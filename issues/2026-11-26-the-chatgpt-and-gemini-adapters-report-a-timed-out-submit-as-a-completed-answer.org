@@ -140,3 +140,38 @@
   deep-research branches of the loop (they differ only in the window lengths),
   ChatGPT's deep-research path, or the CLI's exit code. The CLI behaviour above
   was read, not run.
+
+* Addendum 2026-11-30: the Claude and Grok adapters, and the adapter guide
+
+  From the d023 spec review (deep-think), checked by an independent reader
+  on 2026-11-30 against =origin/agents= =3019830c7=; measured by search,
+  nothing run.
+
+  - The same unconditional ending is in the two other shipped adapters.
+    ~ClaudeAdapter.submitPrompt~ (=claude/index.ts=) has the same
+    ~maxWaitForResponseMs = Math.min(timeout, 30000)~ window and loop, and
+    after it ~yield { event: 'completed', durationMs }~ (line 483).
+    ~GrokAdapter.submitPrompt~ (=grok/index.ts=) breaks on
+    ~timedOutWaiting = !responseAppeared && Date.now() - pollStartTime > 30000~
+    and then yields ~completed~ (line 675). All four adapters guard the
+    first poll with ~responseAppeared~, so an answer that is slow to start
+    is not cut off; only the deadline and no-response endings are wrong.
+
+    #+begin_example
+    $ for a in claude grok chatgpt gemini; do git show origin/agents:electron-app/src/main/browser-automation/adapters/$a/index.ts | grep -n "event: 'completed'" | head -1; done
+    483:    yield { event: 'completed', durationMs } as ChatStreamEvent;
+    675:      event: 'completed',
+    854:    yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;
+    1035:    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
+    #+end_example
+
+  - =docs/Extending-Chat-Adapters.md= § Step 3 taught the pattern: its
+    ~submitPrompt()~ template set up the observer after sending, left the
+    loop on the first poll without a stop button, and yielded ~completed~
+    after a timeout. The guide was corrected on branch
+    =campaign/spec-review-d023= (=36bef2e03=): observe before sending, wait
+    for positive evidence that the answer began, throw ~ChatError.timeout~
+    on either deadline, clean up in ~finally~. The fix of this record
+    applies the same ending to all four adapters, and the adversarial test
+    on ~provisional/submit-timeout-is-reported~ gains a Claude and a Grok
+    case.

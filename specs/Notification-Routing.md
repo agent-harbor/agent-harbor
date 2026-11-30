@@ -56,10 +56,10 @@ WebUI-edited preferences are fully expressive.
 - Allow each [Delegated Agent](Delegated-Agent-Layer.md) to override the
   default user routing for its specific notifications (draft approvals,
   policy-violation alerts).
-- Support failover (if an SMS sink doesn't get an ack in 60s, escalate to
-  email; then to WebUI inbox) and fan-out (a route the user configures
-  with `AllMatching` delivers to several sinks simultaneously, with the
-  first ack retracting the siblings). Presence-aware delivery, Critical
+- Support failover (if an SMS sink's notification gets no response in 60s,
+  escalate to email; then to WebUI inbox) and fan-out (a route the user
+  configures with `AllMatching` delivers to several sinks simultaneously,
+  with the first response retracting the siblings). Presence-aware delivery, Critical
   included, reaches the user one target at a time in their reach order
   (§ Presence-Aware Resolution).
 
@@ -339,17 +339,17 @@ impl SinkRegistry {
 
 ### Built-in Sinks
 
-| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per connected channel type of the server's shared `ChannelRouter` (sink id `communication_channel:<type>`, e.g. `communication_channel:telegram`); the adapter sends through the channel and retracts through its `retract`. It lives in `ah-rest-server` (`notification_reach.rs`), because this crate does not depend on `ah-core`, where the channels are. |
-| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                                                                                                          |
-| `Screen`                  | `ScreenSink`                       | Rings or shows a notification on one live client over `GET /api/v1/notifications/stream`. Only the `PresenceAware` resolver targets it, with a `client_id`. Retraction is an event on the same stream.                                                                                                                                                                 |
-| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                                                                                                               |
-| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                                                                                                         |
-| `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push.                                                                              |
-| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                                                                                                       |
-| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                                                                                              |
-| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                          |
+| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per connected channel type of the server's shared `ChannelRouter` (sink id `communication_channel:<type>`, e.g. `communication_channel:telegram`); the adapter sends through the channel and retracts through its `retract`. It lives in `ah-rest-server` (`notification_reach.rs`), because this crate does not depend on `ah-core`, where the channels are.                                                                             |
+| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                                                                                                                                                                                      |
+| `Screen`                  | `ScreenSink`                       | Rings or shows a notification on one live client over `GET /api/v1/notifications/stream`. Only the `PresenceAware` resolver targets it, with a `client_id` and `ring_secs` (the target's timeout). A response-required notification rings until `ring.until`; others are shown. A client with no open stream cannot ring: the delivery is `Unavailable` and the walk moves on at the target's deadline. Retraction is an event on the same stream. |
+| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                                                                                                                                                                                           |
+| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push.                                                                                                                                                          |
+| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                                                                                                                                                                          |
+| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                                                                                                      |
 
 Exception (proposed): a kind of
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
@@ -496,12 +496,15 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
                 ..
             },
             sink_kind: SinkKind::PresenceAware,
-            sink_config: json!({ "step_timeout_secs": 45, "idle_limit_secs": 120 }),
-            failover: Some(FailoverChain {
-                timeout_secs: 45,
-                next_route_id: /* the user's next configured sink */,
-                max_escalations: 2,
+            sink_config: json!({
+                "step_timeout_secs": 45,
+                "critical_step_timeout_secs": 20,
+                "idle_limit_secs": 120
             }),
+            priority: 1100, // above the Critical rule: a Critical call keeps the call settings
+            // No chain of its own: the reach order is the escalation. A user's
+            // own UrgentCall route may add a failover after its last target.
+            failover: None,
             ..
         },
         // Default: WebUI inbox + no-op other sinks
@@ -868,8 +871,10 @@ retrieval command — never the response itself
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
 
-`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state;
-on a person-answered notification it needs the person's UI credential like
+`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
+It moves that delivery only: a notification with `expect_response=true` keeps
+waiting for its response, and its failover and its other deliveries go on.
+On a person-answered notification it needs the person's UI credential like
 `/respond` and `/reassign`, and is otherwise refused (`403`, audited as
 `person_answer_acknowledge_refused`). `manager_agent { session_id }` is excluded: the
 suggestion path records the _target_ session there, not a session that raised anything.
@@ -1333,8 +1338,11 @@ host's local SQLite file in that mode, by design: it is per-machine daemon state
 addressed by file path (as are the recorder's own database and the account-limits
 snapshot import), not part of the hub's shared state. No data flows from that
 queue into the inbox: the router writes the inbox when it publishes, and the
-agent-session sink writes the queue as one delivery of that notification. The
-hosted multi-tenant schema is unchanged and carries no notification table.
+agent-session sink writes the queue as one delivery of that notification.
+
+The hosted multi-tenant deployment carries no notification table, so it serves
+no notification routing: a hosted server mounts neither
+`/api/v1/notification-routes` nor `/api/v1/notifications`.
 
 ## Quiet Hours
 

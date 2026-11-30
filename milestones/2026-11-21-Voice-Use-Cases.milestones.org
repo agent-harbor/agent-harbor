@@ -733,7 +733,7 @@
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-S1
    :complexity: large
    :END:
@@ -749,7 +749,7 @@
 ** VUC-C6: Urgent-call policy (VMC8, part 1)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C5
    :complexity: large
    :END:
@@ -765,7 +765,7 @@
 ** VUC-C7: Urgent-call delivery and escalation (VMC8, part 2)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C6
    :complexity: large
    :END:
@@ -781,7 +781,7 @@
 ** VUC-C8: Urgent-call review in real use (by approval)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C7
    :complexity: medium
    :END:
@@ -996,11 +996,11 @@
    :END:
 
 *** Deliverables
-    - [ ] A wake on a focused waiting session is feedback; otherwise a Manager request
+    - [ ] A wake heard while the user is present at that device (Notification Routing's presence tracker, 60 s input window) is feedback to a focused waiting session, otherwise a Manager request; with no presence at that device it becomes a proposal card (Voice-Apps.md § The desktop's always-on Manager wake, D4)
 
 *** Verification
     - test_name: vuc_w1_wake_routing_fixture
-      description: Routing on a fixture of focused and unfocused states is 100 % correct (deterministic); the false-wake rate is unchanged from the prototypes' wake bench
+      description: Routing on a fixture of focused and unfocused states, crossed with present, idle over 60 s, locked and present-on-another-device, is 100 % correct (deterministic); no absent state routes past the proposal card; the false-wake rate is unchanged from the prototypes' wake bench
       status: pending
 
 ** VUC-W2: One set of activation modes (Voice-Activation.md)

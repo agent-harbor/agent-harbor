@@ -34,7 +34,10 @@ just test-results-output my_test_name   # output of a specific test
 
 ## Profile selection
 
-By default the script auto-detects which JUnit file was written most recently.
+By default the script auto-detects which JUnit file was written most recently,
+which is right for triage of the run you just made. A check of what a commit's
+full suite did (a completion criterion, a gate) names the profile instead
+(`--profile default`), so that a later single-test run cannot stand in for it.
 Override with `--profile` or `--junit-path`:
 
 ```bash

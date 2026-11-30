@@ -133,7 +133,7 @@ pub(crate) fn start_at(
 
 /// The URL of the database's file, opened read-only; `None` for an
 /// in-memory database.
-fn read_only_url(url: &url::Url) -> Option<String> {
+pub(crate) fn read_only_url(url: &url::Url) -> Option<String> {
     let text = url.as_str();
     if text.contains(":memory:")
         || url.query_pairs().any(|(key, value)| key == "mode" && value == "memory")

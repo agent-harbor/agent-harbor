@@ -95,7 +95,7 @@ exit 0). The host's `~/Library/Logs/agent-harbor.log` will contain:
 
 ```text
 LR3: launching VM session via daemon REST endpoint daemon=http://192.168.64.1:4111
-LR3: VM enrolled and session ready vm_id=ah-macos-tahoe-agent-harbor session_id=vm-session-ah-macos-tahoe-agent-harbor
+LR3: VM enrolled and session ready vm_id=ah-macos-tahoe-agent-harbor session_id=vm-session-ah-macos-tahoe-agent-harbor-<jti>
 ```
 
 And `~/Library/Logs/acp-access-point.log`:
@@ -218,7 +218,7 @@ for upstream AHR replication.
 ### What changed at the wire level
 
 - The host's `vm-sessions/launch` handler now pre-registers a session
-  row in its local DB (id = `vm-session-<vm_id>`) immediately before
+  row in its local DB (id = `vm-session-<vm_id>-<jti>`, where `<jti>` is the id of the launch's bootstrap token, so two launches of one VM name never share a session id) immediately before
   dispatching `ExecuteAgent`, so the in-VM uploader's first
   `recording/append` POST finds an existing session row instead of
   bouncing with `404`.
@@ -297,10 +297,10 @@ and the host's recordings directory carries the in-VM AHR file:
 
 ```text
 $ curl -fsS http://127.0.0.1:4111/api/v1/vm-sessions/launch -d '{...,"cwd":"/var/lib/ah/agent-harbor",...}'
-{"session_id":"vm-session-ah-macos-tahoe-agent-harbor","status":"agent_exited","exit_code":1,
+{"session_id":"vm-session-ah-macos-tahoe-agent-harbor-<jti>","status":"agent_exited","exit_code":1,
  "stdout":"[SC8 in-VM recording] uploaded 4 AHR records to http://192.168.64.1:4111 …"}
 
-$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/"
+$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/"
 events.ahr   # AHRC magic + 4 length-prefixed records (637 bytes)
 ```
 
@@ -382,7 +382,7 @@ diff endpoint is verified live against `ah-macos-tahoe-agent-harbor`:
 ```jsonc
 // POST /api/v1/vm-sessions/launch (...,"cwd":"/var/lib/ah/agent-harbor",...)
 {
-  "session_id": "vm-session-ah-macos-tahoe-agent-harbor",
+  "session_id": "vm-session-ah-macos-tahoe-agent-harbor-<jti>",
   "executor_id": "ah-macos-tahoe-agent-harbor",
   "status": "agent_exited",
   "exit_code": 1,
@@ -392,9 +392,9 @@ diff endpoint is verified live against `ah-macos-tahoe-agent-harbor`:
 // After modifying a tracked file inside the in-VM repo:
 //   ssh admin@<vm-ip> 'cd /var/lib/ah/agent-harbor && \
 //     sudo -u ah-enroll bash -c "echo \"sc19 marker line\" >> README.md"'
-// GET /api/v1/sessions/vm-session-ah-macos-tahoe-agent-harbor/diff
+// GET /api/v1/sessions/vm-session-ah-macos-tahoe-agent-harbor-<jti>/diff
 {
-  "subject": { "kind": "session", "id": "vm-session-ah-macos-tahoe-agent-harbor" },
+  "subject": { "kind": "session", "id": "vm-session-ah-macos-tahoe-agent-harbor-<jti>" },
   "from":    { "kind": "snapshot", "id": "git-head",      "contentId": "git-head" },
   "to":      { "kind": "snapshot", "id": "git-worktree",  "contentId": "git-worktree" },
   "diff":    "diff --git a/README.md b/README.md\nindex 5847ad306..5f820768f 100644\n--- a/README.md\n+++ b/README.md\n@@ -313,3 +313,4 @@ ...\n+sc19 marker line\n",
@@ -462,7 +462,7 @@ ran inside codex's address space:
 
 ```sh
 ah agent replay --fast --no-colors \
-  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/events.ahr \
+  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/events.ahr \
   | grep ah_command_trace_shim
 #  INFO ah_command_trace_shim::core: Socket path not set or empty -
 #       disabling shim (safe default)

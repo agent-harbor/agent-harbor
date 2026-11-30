@@ -117,6 +117,46 @@ pub struct ClaimOutcome {
     pub owner_node: Option<String>,
 }
 
+/// The backoff of [`ServerNodeStore::register_retrying_while_busy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyBackoff {
+    pub initial: std::time::Duration,
+    pub max: std::time::Duration,
+}
+
+impl Default for BusyBackoff {
+    /// 0.5 s, doubling to 10 s.
+    fn default() -> Self {
+        Self {
+            initial: std::time::Duration::from_millis(500),
+            max: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
+/// Whether `error` is the database being busy or locked by another
+/// connection (SQLite's `SQLITE_BUSY` 5 and `SQLITE_LOCKED` 6, extended
+/// codes included), which a retry can outlast.
+fn is_busy(error: &ShardError) -> bool {
+    let ShardError::Db(sqlx::Error::Database(database)) = error else {
+        return false;
+    };
+    let primary = database
+        .code()
+        .and_then(|code| code.parse::<i64>().ok())
+        .map(|code| code & 0xff);
+    matches!(primary, Some(5 | 6)) || database.message().contains("database is locked")
+}
+
+/// `delay` with up to a quarter of it added at random, so restarted
+/// replicas do not retry in step.
+fn jittered(delay: std::time::Duration) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    delay + delay.mul_f64(f64::from(nanos % 1_000) / 4_000.0)
+}
+
 /// The server-node registry over the `server_nodes` table (§4).
 pub struct ServerNodeStore {
     pool: AnyPool,
@@ -158,6 +198,46 @@ impl ServerNodeStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// [`Self::register`], retried for as long as the database is busy
+    /// (`SQLITE_BUSY` / `SQLITE_LOCKED`, "database is locked"), with a
+    /// jittered backoff from `backoff.initial` doubling to `backoff.max`,
+    /// each retry logged. Any other error is returned at once.
+    ///
+    /// A gateway registers after its fleet endpoint is published, when the
+    /// clients that waited for its restart arrive together: one statement
+    /// waiting out the pool's busy timeout behind them must not end the
+    /// process (production, 2026-11-27 09:16: `database is locked` a minute
+    /// after a restart, during 452 requests in 70 s).
+    pub async fn register_retrying_while_busy(
+        &self,
+        node_id: &str,
+        version: &str,
+        endpoint: &str,
+        backoff: BusyBackoff,
+    ) -> ShardResult<()> {
+        let mut delay = backoff.initial;
+        let mut attempt = 1_u32;
+        loop {
+            match self.register(node_id, version, endpoint).await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_busy(&error) => {
+                    let wait = jittered(delay);
+                    tracing::warn!(
+                        node_id,
+                        attempt,
+                        retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        error = %error,
+                        "registering the server node: the database is busy; retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                    delay = (delay * 2).min(backoff.max);
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
@@ -741,6 +821,110 @@ fn row_to_shard(row: &sqlx::any::AnyRow) -> ShardResult<Shard> {
 mod tests {
     use super::*;
     use crate::connection::Database;
+
+    /// A pool over the SQLite file at `url` whose statements wait at most
+    /// 200 ms for a lock another connection holds (production's pool waits
+    /// 60 s).
+    async fn short_busy_pool(url: &str) -> AnyPool {
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA busy_timeout = 200").execute(conn).await.map(|_| ())
+                })
+            })
+            .connect(url)
+            .await
+            .expect("a short-busy pool")
+    }
+
+    /// The production hotfix of 2026-11-27: a gateway's node registration
+    /// outlasts another connection holding the write lock past its busy
+    /// timeout, retrying until the lock is released, where a plain
+    /// registration fails (the revert check) and the gateway exited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registering_outlasts_a_write_lock_held_past_the_busy_timeout() {
+        use sqlx::Connection as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hub.sqlite");
+        let db = Database::open_sqlite_path(
+            &path,
+            &crate::PoolConfig {
+                min_connections: 0,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("a migrated database");
+        let url = format!("sqlite://{}", path.display());
+        let short = short_busy_pool(&url).await;
+        let nodes = ServerNodeStore::new(&short);
+
+        let mut holder = sqlx::SqliteConnection::connect(&url).await.expect("the holder");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .expect("hold the write lock");
+
+        // The revert check: the registration the gateway ran fails.
+        let plain = nodes.register("n1", "v", "e").await;
+        assert!(
+            plain.as_ref().is_err_and(is_busy),
+            "a plain registration fails while the lock is held: {plain:?}"
+        );
+
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            sqlx::query("COMMIT").execute(&mut holder).await.expect("release the lock");
+        });
+        let started = std::time::Instant::now();
+        nodes
+            .register_retrying_while_busy(
+                "n1",
+                "v",
+                "e",
+                BusyBackoff {
+                    initial: std::time::Duration::from_millis(50),
+                    max: std::time::Duration::from_millis(200),
+                },
+            )
+            .await
+            .expect("registered once the lock is released");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(800),
+            "it waited for the release"
+        );
+        release.await.expect("released");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM server_nodes WHERE node_id = 'n1'")
+                .fetch_one(db.pool())
+                .await
+                .expect("count");
+        assert_eq!(rows, 1);
+    }
+
+    /// An error other than a busy database is not retried.
+    #[tokio::test]
+    async fn registering_returns_another_error_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A database without the `server_nodes` table.
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("empty.sqlite").display()
+        );
+        crate::connection::Database::open_in_memory().await.expect("the drivers");
+        let pool = short_busy_pool(&url).await;
+        let started = std::time::Instant::now();
+        let result = ServerNodeStore::new(&pool)
+            .register_retrying_while_busy("n1", "v", "e", BusyBackoff::default())
+            .await;
+        assert!(
+            result.as_ref().is_err_and(|error| !is_busy(error)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[tokio::test]
     async fn leaderless_claim_then_renew_and_release() {

@@ -584,7 +584,7 @@
 
 ** M7: Hub container image support in ah server (BPP SI8: REST TLS, first-start init, healthcheck)
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -610,9 +610,9 @@
       description: Exit 0 against a healthy hub with the default and the mounted-certificate forms; exit 1 with a one-line reason for a stopped hub, a timeout, a wrong root and a 500; the output never holds a token or key.
       status: passing (2026-11-29), 10 unit tests in =crates/ah-cli/src/server/healthcheck.rs= (module =server::healthcheck=), reviewed independently; the review's findings (IPv6 unspecified host, proxy environment, trust store, unreadable root, empty =AH_REST_TLS_DIR=) are fixed; the spawned-process exit path is covered by =healthcheck_process_exit_codes_and_single_line= in =crates/ah-cli/tests/server_rest_tls_dir.rs= (exit 0 against a live TLS hub, exit 1 with one line when it is gone)
     - test_name: container_form_vm_or_docker_test
-      file: to be decided with BPP-M6
-      description: The image's one-liner end to end (start, token via exec, login, healthcheck); owned by the image's milestone, the hub-side cases above are this milestone's.
-      status: pending, not written yet
+      file: crates/ah-cli/tests/server_container_form.rs
+      description: A Docker-based test of the container form: a stock =debian:bookworm= container as uid 65532 with one named volume at =/var/lib/ah=, the image's environment, the real =ah= bind-mounted, Docker's health check running =ah server healthcheck=, the token read with =docker exec ... ah server bootstrap-token= and checked against the root certificate's fingerprint, absent from the log and the volume (the volume search proven able to find a string that is there), =ah login --bootstrap-token= over the published HTTPS port, a claimed hub with no token after a restart and an unchanged root; and a second test where all interfaces without a TLS directory exit non-zero naming =--rest-tls-dir= and =--rest-allow-plain-http=.
+      status: passing (2026-11-30), 2 tests; they need a Docker daemon, so they are marked =#[ignore]= and run by =just test-server-container-form-docker= (=--run-ignored only=; the recipe fails, never passes, when the daemon or the =debian:bookworm= image is missing); an independent review's findings are fixed (volume search exit code and control, restart wait on the start time, root unchanged, fingerprint check, timeout on the refusal wait, token redaction). Not covered, noted in the file header: the probe turning unhealthy, a custom certificate, =--rest-allow-plain-http=, a read-only root filesystem, a second redemption. The hub image itself (BPP-M6) is not in this repository; the test bind-mounts the binary into a stock image instead.
 
 *** Implementation Details
     - TLS reuses the M2 code (=ensure_internal_tls=, the certificate and key match check of the runtime selector); the REST server gains a rustls acceptor with a reloading certificate resolver. The first-start init calls the =bootstrap-token --init= function directly, not a subprocess. =ah server healthcheck= is a thin client of the same trust-anchor code =ah login= uses for the pin.

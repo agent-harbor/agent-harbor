@@ -1,0 +1,65 @@
+#+TITLE: Every cross-repo workflow mints the CI Token Provider token for the App's whole installation
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: .github/workflows/sync-*.yml, .github/workflows/update-public-submodule.yml, .github/workflows/release.yml
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  Each =actions/create-github-app-token= step in the sync, submodule and
+  release workflows passes =owner:= and no =repositories:= or
+  =permission-*:= input, so every job's token has the App's whole
+  installation: contents and pull-request write on both =agent-harbor= and
+  =agent-harbor-public=. A sync job can therefore write the private
+  repository, or push a =v*= tag to the mirror, which triggers the npm
+  publication.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-cross-repo-github-app.md= § "Why a
+  GitHub App": each job narrows its token to the repositories and
+  permissions its task needs; § "Verification" step 4: a job's token is
+  refused writes outside its task. What stops a non-release job from
+  creating a =v*= tag (a second App with a tag ruleset, or a protected
+  =npm= environment) is an open operator question.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =d7f64b480= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ for f in sync-ahlib sync-docs sync-rest-client sync-openapi update-public-submodule release; do printf '%s: app-token steps=%s owner-lines=%s repositories-lines=%s permission-lines=%s
+  ' $f $(git grep -c 'create-github-app-token' -- .github/workflows/$f.yml | cut -d: -f2) $(git grep -c '^ *owner:' -- .github/workflows/$f.yml | cut -d: -f2) $(git grep -c '^ *repositories:' -- .github/workflows/$f.yml | cut -d: -f2 || echo 0) $(git grep -c '^ *permission-' -- .github/workflows/$f.yml | cut -d: -f2 || echo 0); done
+  sync-ahlib: app-token steps=1 owner-lines=1 repositories-lines= permission-lines=
+  sync-docs: app-token steps=1 owner-lines=1 repositories-lines= permission-lines=
+  sync-rest-client: app-token steps=1 owner-lines=1 repositories-lines= permission-lines=
+  sync-openapi: app-token steps=1 owner-lines=1 repositories-lines= permission-lines=
+  update-public-submodule: app-token steps=1 owner-lines=1 repositories-lines= permission-lines=
+  release: app-token steps=8 owner-lines=8 repositories-lines= permission-lines=
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The check owed by the
+  fix: a workflow lint (beside the repository's other workflow checks)
+  that fails on any =create-github-app-token= step without =repositories:=
+  and at least one =permission-*:= input. It fails on today's workflows.
