@@ -1510,8 +1510,10 @@ normalization), in `llm_api_proxy::prefix_normalization`:
      [Manager Agent → Results (2026-11-15)](Manager-Agent.md#results-2026-11-15-cache-parity-for-claude-code-acp-agy-on-claude-and-agys-in-process-fork-codex-and-opencode-blocked-on-the-hub)).
      Continuing forward never sends it. The stage drops every `user` turn of
      the request's Gemini `contents` whose parts are all text and whose text
-     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`; a turn
-     quoting a notice, a model turn or a turn with a file is kept.
+     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`, which
+     includes a turn that quotes a whole notice in a `<SYSTEM_MESSAGE>` (see
+     Risks); a turn quoting part of a notice, a model turn or a turn with a
+     file is kept.
 
   Both rules are needed for agy's measured parity: without the first a fork
   shares nothing past the start of its system instruction (§ Results
