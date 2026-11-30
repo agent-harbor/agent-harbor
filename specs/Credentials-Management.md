@@ -6944,10 +6944,9 @@ _Serves: `RAR-AREQ8`_
 > from the durable log by the CLI's progress channel, which `ah review` runs use), and
 > the anti-halting `stall.concluded` publisher (`AntiHaltingChannel::observe`) takes the
 > same gate. The stall detector takes a planned-wait pause
-> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`).
-> Neither `AntiHaltingChannel` nor `AntiHaltingMonitor` has a production caller yet
-> (both are exercised by tests only), so in production the paused watchdog is
-> `session.slow`; the anti-halting pauses take effect once the monitor is wired.
+> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`), which
+> the live anti-halting monitor of the session (`LiveAntiHaltingSetup` in `ah-cli`) applies for
+> the same wait, so no watchdog concludes a stall while the session waits out a limit.
 
 Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
 rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific
