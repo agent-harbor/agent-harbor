@@ -669,16 +669,17 @@ login`, on demand via `ah credentials sync`, and on a background interval in the
 
 ### Hosted vault storage
 
-The vault-sync server stores three kinds of records: devices (per-device
-wrapped UMKs and public keys), objects (versioned ciphertext) and team
-directory entries (the members and refresher of a sharing team). Each record
+The vault-sync server stores four kinds of records: devices (per-device
+wrapped UMKs and public keys), objects (versioned ciphertext), team
+directory entries (the members and refresher of a sharing team) and team
+objects (the versioned ciphertext shared with a team). Each record
 has exactly one of the two owner kinds this spec defines: **a user** (the
 personal vault) or **an organization** (a vault inside an org, whose team
 directory belongs to a team in that org). The bearer token selects the vault:
 a token with no organization claim reaches the caller's personal vault, a
 token scoped to an organization reaches that organization's vault.
 
-**Storage (implemented, Hosted-Tenant-Isolation Batch 9).** Each kind of
+**Storage.** Each kind of
 record is stored in **two relation families**, split by owner kind, and no row
 has a NULL owner:
 
@@ -687,6 +688,7 @@ has a NULL owner:
 | devices           | `user_vault_devices`, unique `(user_id, device_id)`               | `vault_devices`, unique `(org_id, user_id, device_id)`               |
 | objects           | `user_vault_objects`, unique `(user_id, object_id)`               | `vault_objects`, unique `(org_id, user_id, object_id)`               |
 | directory entries | `user_vault_team_members`, unique `(user_id, team_id, member_id)` | `vault_team_members`, unique `(org_id, user_id, team_id, member_id)` |
+| team objects      | none: a team belongs to an organization                           | `vault_team_objects`, unique `(org_id, team_id, object_id)`          |
 
 - **Personal relations** carry no organization column. In hosted mode they
   are under forced row-level security with the platform's user scope (the
@@ -702,10 +704,18 @@ has a NULL owner:
   a RESTRICTIVE policy on the request role requires the signed user to own
   every device and object row a request reads or writes, and every directory
   entry it writes. The team directory itself is readable by the whole
-  organization, as the membership chain requires; `team_id` is a column of the
-  directory only (a shared object's team travels in its client-side envelope
-  and in the PUT's advisory `team` field, which the server never stores).
-- The request role holds SELECT and INSERT on all six relations, plus UPDATE
+  organization, as the membership chain requires.
+- **Team objects** hold the credentials shared with a team, whose DEKs are
+  wrapped to the Team Key ([Team Sharing Model](#team-sharing-model)). They
+  belong to the team, not to the user who wrote them: a RESTRICTIVE policy lets
+  a request read or write a team object only while the signed user is an active
+  member of its team in `team_members`
+  ([Membership and rotation](#membership-and-rotation)), so every current member
+  pulls the shared ciphertext and a removed member pulls nothing. Which member
+  may write a new version is the authorized refresher's signature, checked by
+  every member's client; the server's refresher check on a write is advisory
+  ([Authorized refresher, shared use](#authorized-refresher-shared-use)).
+- The request role holds SELECT and INSERT on all seven relations, plus UPDATE
   of the columns a write rewrites (an object's `version`, `ciphertext` and
   `updated_at`; a directory entry's two keys, `is_refresher` and
   `updated_at`). No principal holds DELETE or TRUNCATE, and no worker holds
