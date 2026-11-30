@@ -60,7 +60,7 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 | Full-login consent mint, custody and launch materialization (`mint --full-login`)             | ◐      | CLD-M1 part 1: [`claude_full_login.rs`](../crates/ah-credentials/src/claude_full_login.rs); hermetic (mock provider, real Chromium); email re-login [`claude_full_relogin.rs`](../crates/ah-credentials/src/claude_full_relogin.rs) hermetic; live claude.ai pages and locators unverified (operator step) |
 | Daemon background sync materialization, deletion tombstones and encrypted-at-rest launch read | ✓      | Self-Hosted-Fleet M7 (AH-M14): [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs) `run_background_pass`, [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs); tests `fleet_credentials_m7.rs`                                                                                         |
 | Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                                      |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                                                                                        |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ⚠     | Sweeper runs for the default tenant (`run_login_request_expiry_sweep`); the hosted sweep across organizations and the resume guard are M24 / CM6                                                                                                                                                           |
 
 ## Soft-Credential Minting and Capture
 
@@ -1044,7 +1044,7 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
   playbooks (Gmail browser+API and Workspace API: framework and playbooks done in part A,
   2026-10-20; Outlook/M365, Yahoo Mail, Fastmail, Proton Mail: parts B and C), and Tier-2
   interactive agent-driven `ah browser` / `ah desktop` setup.
-- ☐ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweeper and WebUI resume guard.
+- ⚠ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweep across the organizations of a hosted deployment, and the WebUI resume guard.
 
 ---
 
