@@ -44,9 +44,14 @@
  *   (capabilities, the task's session list, the session record, feedback,
  *   milestones, search status, diffs) are answered by `page.route`, as in the
  *   other Task Details specs, because the mock tenant does not carry them.
- * - `GET /files/content/*` is answered from the real workspace the agent ran
+ * - `GET /files/*` and `GET /files/content/*`, the routes the WebUI opens a
+ *   clicked file through, are answered from the real workspace the agent ran
  *   in, at the path the click asked for, so the content shown proves which
- *   file the click opened.
+ *   file the click opened. The broker serves a file the session did not
+ *   change from those same routes, described with status `unchanged`, but
+ *   only for a session it launched into a workspace it holds; this session
+ *   is seeded, so the broker has no workspace to read. The answer has the
+ *   shape the broker gives for such a file (`status: 'unchanged'`).
  * - `POST /resolve-path` answers "no candidates" and is counted. The terminal
  *   panel still has matchers of its own that resolve hovered text through that
  *   endpoint; answering nothing means any link on the terminal is one the
@@ -247,6 +252,7 @@ async function showRecordedSession(
       contentType: 'application/json',
       body: JSON.stringify({
         path: rel,
+        status: 'unchanged',
         binary: false,
         contentType: 'text/plain',
         sizeBytes: Buffer.byteLength(text),
