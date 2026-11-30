@@ -5278,6 +5278,9 @@ impl DefaultServerDependencies {
         // Notification-Routing A.10a/A.10b: the live client attention state the
         // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
         let notification_screens = ah_notification_routing::InMemoryScreens::new();
+        // A.10d: the live clients' notification streams, and the `screen`
+        // sink that rings the client the user is at.
+        let notification_screen_hub = ah_notification_routing::ScreenHub::new();
         let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
             notification_routes.as_ref().map(|store| {
                 // A.10a: `presence_state` route filters read the live attention state.
@@ -5704,6 +5707,9 @@ impl DefaultServerDependencies {
         // any request).
         if let (Some(store), Some(resolver)) = (&notification_routes, &notification_resolver) {
             crate::notification_reach::register_channel_sinks(&channel_router, &notification_sinks);
+            notification_sinks.register(Arc::new(ah_notification_routing::ScreenSink::new(
+                notification_screen_hub.clone(),
+            )) as Arc<dyn ah_notification_routing::Sink>);
             let channels: Arc<dyn ah_notification_routing::ChannelPresence> =
                 Arc::new(crate::notification_reach::BindingChannelPresence::new(
                     background_chat_bindings.clone(),
@@ -6281,6 +6287,8 @@ impl DefaultServerDependencies {
             notification_webpush,
             // Notification-Routing A.10a — the live attention state the tracker reads.
             notification_screens,
+            // Notification-Routing A.10d — the per-client notification streams.
+            notification_screen_hub,
             notification_awaiters,
             // AMPA v1.1 E.2 — manifest store starts empty.  The
             // discovery loader (E.4) will populate it at startup;

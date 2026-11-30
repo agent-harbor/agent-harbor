@@ -223,6 +223,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         notification_resolver: None,
         notification_webpush: None,
         notification_screens: Default::default(),
+        notification_screen_hub: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),

@@ -515,6 +515,7 @@ impl MockServerDependencies {
             notification_resolver: None,
             notification_webpush: None,
             notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -2691,6 +2692,7 @@ impl RealAgentDependencies {
             notification_resolver: None,
             notification_webpush: None,
             notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
