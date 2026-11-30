@@ -604,8 +604,13 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
 
 - The public source lags npm by several releases; fixtures and parsers must be
   validated against the npm build AH pins, not the source mirror.
-- `mcode login` defaults to the **China** region; AH must always pass the
-  region explicitly.
+- `mcode login` and the runtime both default to the **China** region. AH
+  derives the region from the session's account (its `region` companion,
+  `global` when absent) and passes it on every launch surface: `--region` to
+  `mcode login` and `mcode acp login`, and `MAVIS_REGION` (`en` for `global`,
+  `cn` for `cn`) in the environment of every `mcode` run, TUI, `exec` and
+  ACP alike, including custom-provider launches. `MCODE_REGION` does not
+  select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
