@@ -2829,3 +2829,33 @@ tested at their seams.
 - =ah_screen_activity::exclusions::tests::agent_harbor_gui_and_tui_windows_are_excluded_by_default=, =::the_webui_tab_is_excluded_by_the_daemon_origin=, =::the_opt_in_stops_excluding_agent_harbor_windows= — SAA-AREQ9 default-exclude (deliverable 5).
 - =ah_cli::health::screen_capture::tests= (4 tests) — the =ah health= screen-capture gate (deliverable 4).
 - =ah_rest_server::data_access::clipboard::tests= (3 tests) — clear-after-timeout timing and supersede logic (deliverable 2 seam).
+
+** SDS28: Personal browser profiles hidden on macOS and Windows
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5
+:complexity: medium
+:END:
+
+Implements the browser-profile part of SDS-AREQ4 and SDS-AREQ1
+([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § Session
+availability, the =sensitive-data= set). Today
+=browser_profile_stores= (=crates/ah-domain-types/src/browser_stores.rs=) is
+Linux-only (=the_set_is_empty_on_macos_and_windows=), and the default macOS
+Seatbelt profile (=crates/ah-cli/src/sandbox.rs=) reads from
+=allow_read_subpath("/")=, so a sandboxed agent on macOS can read the person's
+browser cookie stores, including the WebUI's =ah_ui_session=.
+
+*** Deliverables
+
+- [ ] =browser_profile_stores= lists the macOS profile and user data directories of the browsers the Linux list names, and Safari's data; the macOS Seatbelt profile denies them.
+- [ ] The same on Windows (=%LOCALAPPDATA%= and =%APPDATA%= user data and profile directories), enforced by the Windows sandbox.
+
+*** Verification
+
+- test_name: the_default_sandbox_hides_personal_browser_profiles_on_macos
+  description: A default-sandboxed agent on macOS cannot list or read a fixture Chromium user data directory and Firefox profile at their standard paths under a test home, while Playwright's browser cache stays readable. Control: the same paths read outside the sandbox.
+  status: pending
+- test_name: the_sandbox_hides_personal_browser_profiles_on_windows
+  description: The Windows counterpart, on the Windows fleet.
+  status: pending
