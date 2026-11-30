@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap -->
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess -->
 
 # Decisions
 
@@ -180,3 +180,30 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-935: a proposal's receipt is readable only by the bound session and the deciders.
 - 2026-11-30 — Q-937: the PostgreSQL deployment promises real PITR (physical base backups plus WAL).
 - 2026-11-30 — Q-941: a source restricted to some LLM accounts confines the session's other egress by default, with an audited per-grant opt-out.
+- 2026-11-30 — Q-943: a recorder snapshot is optional: a barrier some live thread cannot reach is released and the snapshot recorded as unavailable.
+- 2026-11-30 — Q-948: a departed member's public badge keeps counting their work in the organization they left.
+- 2026-11-30 — Q-945: shared memory with an unrecorded writer is settled by a new MCR spec on shared-memory recording (the rr paper's techniques plus CodeTracer's own, with guidelines for MCR agents), which reconciles MCR-Joint-Replay § 2.3 and XW-3.
+- 2026-11-30 — Q-950: a registered command's SDK token reaches only its own lineage.
+- 2026-11-30 — Q-952: a multi-tenant Manager's long-lived ACP host runs on the tenant's executor with a server relay, built now; never on a multi-tenant server.
+- 2026-11-30 — Q-954: an add-on agent that lost its sequence floor re-establishes it before applying anything.
+- 2026-11-30 — Q-955: a push that relaxes policy is rejected when the gateway cannot refresh its ratchet anchor.
+- 2026-11-30 — Q-957: an undecodable correlation marker is skipped (and recorded); the index does not freeze.
+- 2026-11-30 — Q-959: RunQuota measures memory on the most accurate basis each platform offers (cgroup or PSS on Linux, `phys_footprint` on macOS, Windows chosen by the implementer); never RSS sums.
+- 2026-11-30 — Q-961: lane workflows stay at `@dev`; runs record the resolved workflow commit; a manual rerun can pin the lane revision.
+
+## 2026-11-30: the closed pipeline (operator)
+
+The operator: answers lead to spec edits; spec edits gradually clear a bundle's status, so no work is pending
+and the bundle is ready for the next review. Built as `tools/pipeline.py` (state: `~/spec-review-run-pipeline`,
+ledger: `ledgers/finding-states.tsv`): every finding has a state (unchecked, checked, awaiting-decision,
+edit-pending, provisional, resolved); sessions record outcomes in `resolutions.json`; answered questions are
+cut into edit batches (`experiment/filing-briefs/apply-decisions.md`); findings checked without a recorded
+outcome go to reconcile sessions (`reconcile.md`); a bundle is ready when nothing is owed and its provisional
+count is under the bound (per bundle, Q-001); ready bundles whose text changed form the next round, which is
+reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop repeats.
+
+- 2026-11-30 — Q-966: Approve during an inline AREQ edit saves the edit first and approves the card as edited; a failed save approves nothing.
+- 2026-11-30 — Q-944: recorder memory lives in a reserved area outside the program state replay recreates; recorders avoid dynamic allocation; recorder-internal allocations outside the area are defects, and the recorder-internal band is retired.
+- 2026-11-30 — Q-970: a user gets one ReproOS integration host, shared by their desktop sessions.
+- 2026-11-30 — Q-972: the nim-shm-queue downstream lane treats exactly the case-B failure as a machine-checked known failure until case B is decided.
+- 2026-11-30 — Q-975 (general principle; the question itself stays open): the operator: "codetracer recordings may contain sensitive information. it's inevitable that they will store credentials and other stuff. we can never close all possible ways for this to happen. We need to store everything that's necessary for replay and we can only potentially tag the recordings with warnings that are surfaced to the user when certain clasess of sensitive information are detected. A team may establish policies regarding the sharing/propagation of such sensitive information which are enforced by our cloud products."

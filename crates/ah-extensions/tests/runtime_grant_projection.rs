@@ -3,7 +3,7 @@
 
 //! EX18 runtime grant projection and use-time broker re-check.
 //!
-//! Every Extra here is really published, really signed and really installed, so
+//! Every Extension here is really published, really signed and really installed, so
 //! the authority a "running" part exercises is the authority the install
 //! transaction committed — not a value handed to the resolver. The regressions
 //! below are about the three properties install-time resolution cannot express:
@@ -44,7 +44,7 @@ use ah_extensions::grants::{
     TrustedScope,
 };
 use ah_extensions::install::{
-    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extra,
+    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extension,
 };
 use ah_extensions::runtime_grant_projection::{
     CollectingGrantAudit, DenialCause, LayeredGrantState, RuntimeGrantBroker, RuntimeGrantError,
@@ -54,7 +54,7 @@ use ah_extensions::update::{InstalledRecordError, apply_update, installed_revisi
 use ah_extensions::update_policy::{
     CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdatePolicy,
 };
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
 use config_core::Scope;
 use serde_json::json;
 use support::logged;
@@ -158,7 +158,7 @@ fn write_source(root: &Path, version: &str, ui_body: &str, proxy_code: &[u8]) ->
     fs::write(
         root.join("extra.toml"),
         format!(
-            "name='{EXTRA}'\nversion='{version}'\ndescription='Signed mixed Extra'\n\n\
+            "name='{EXTRA}'\nversion='{version}'\ndescription='Signed mixed Extension'\n\n\
              [[skills]]\npath='skill.md'\n\n\
              [[credentials]]\nname='figma-token'\nkind='api_key'\n\
              inject_as={{ env = 'FIGMA_API_KEY' }}\n\n\
@@ -201,13 +201,13 @@ fn publish(
 ) -> R<VerifiedArtifact> {
     let source = workdir.join(format!("source-{version}"));
     write_source(&source, version, ui_body, proxy_code)?;
-    let extra = load_extra(&source)?;
+    let extra = load_extension(&source)?;
     // The coarse flag this milestone keeps only as a lower-trust clamp. It is
     // TRUE for this fixture, which is what makes every refusal below meaningful:
-    // a privileged Extra still authorizes nothing the record does not carry.
+    // a privileged Extension still authorizes nothing the record does not carry.
     assert!(
         extra.is_privileged(),
-        "the fixture must be a privileged Extra"
+        "the fixture must be a privileged Extension"
     );
     registry.publish(&extra, &source, publisher)?;
     Ok(registry.verify(EXTRA, version)?)
@@ -270,7 +270,7 @@ fn runtime_for(envelopes: &BTreeMap<PartKey, CapabilityEnvelope>) -> RuntimeSupp
     })
 }
 
-/// A published, signed, really installed Extra plus the layers a brokered use
+/// A published, signed, really installed Extension plus the layers a brokered use
 /// re-reads.
 struct World {
     _temp: tempfile::TempDir,
@@ -322,7 +322,7 @@ impl World {
         )?;
         let runtime = runtime_for(&envelope_map(&v1)?);
         let owner = owner_view(&v1, choose)?;
-        install_verified_extra(InstallRequest {
+        install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &owner_store,
@@ -467,7 +467,7 @@ fn a_grant_revoked_after_install_is_refused_at_the_next_brokered_use() {
         let broker = world.broker(audit.clone());
 
         // ---- Positive control: with the install's approvals still in force the
-        //      brokered use succeeds, for every part the Extra declares.
+        //      brokered use succeeds, for every part the Extension declares.
         let before = broker.project(EXTRA)?;
         writeln!(log, "installed projection: {:#?}", states(&before))?;
         assert_eq!(
@@ -1150,7 +1150,7 @@ fn the_projection_and_the_update_planner_agree_about_what_is_installed() {
             Err(RuntimeGrantError::NotLoadable { .. })
         ));
 
-        // ---- An Extra with no install record projects to nothing at all, never
+        // ---- An Extension with no install record projects to nothing at all, never
         //      to an empty-but-authorized projection.
         let absent = RuntimeGrantProjection::project(
             &world.owner_document()?,
@@ -1200,9 +1200,9 @@ fn a_part_the_repository_deselected_at_install_time_still_projects_the_extra() {
             "the fixture's deselected part really does carry mandatory scopes"
         );
 
-        // The whole Extra must still project. Refusing here treated an honest
+        // The whole Extension must still project. Refusing here treated an honest
         // record as an edited one, and because the projection fails as a unit it
-        // made every OTHER part of the Extra unauthorizable as well.
+        // made every OTHER part of the Extension unauthorizable as well.
         let owner = owner_approving_all(&world.v1)?;
         let admin = administrator()?;
         let projection = world.project(

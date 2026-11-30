@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision: remote-mode park)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 7a089ee96
   :area: specs/Credentials-Management.md § RAR-AREQ8 and § Configurable 5-Hour Session Limit Wait-Out Before Switching; specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out
@@ -75,11 +75,14 @@
      task failure it prevents. Not specified how: the design must say
      whether such tasks launch through the managed proxy, or how else the
      switcher reaches them.
-  2. *Remote mode.* Whether the remote proxy must make the device park the
-     session (a durable wait intent from proxy to device), or the
-     requirement is narrowed to local mode, is the owner's choice
-     (* Decision needed). Decision Q114 settled the case with an alternate
-     (switch); it left the case with none as a pass-through.
+  2. *Remote mode.* The device parks the session (operator decision,
+     2026-11-30, see * Decision): a wait-out the agent's hold cannot serve,
+     with no permitted alternate, is answered with =waiting_for_limit_reset=
+     carrying a =park= intent (=reset_at_ms=, the binding generation); the
+     device's daemon parks the session =Dormant= and resumes it at the reset
+     on the same account through the =Dormant= delivery path, and a repeated
+     intent for the same generation changes nothing. With a permitted
+     alternate the session switches (Q114).
 
   Until then the two section headings claim more than is built.
 
@@ -141,13 +144,42 @@
     session is parked =Dormant= and resumed at the reset on the same
     account. Today the agent receives the =429=. Control: the same session
     launched by =ah agent start --llm-api-proxy-url= parks and resumes.
-  - Remote path (once decided): a capture session with no permitted
-    alternate meets a =429= whose reset exceeds =client_hold_limit=; assert
-    whatever the decision chooses (a device-side park, or the documented
-    pass-through with the narrowed requirement). Control: the same session
-    with a permitted alternate switches (Q114).
+  - Remote path: a capture session with no permitted alternate meets a
+    =429= whose reset exceeds =client_hold_limit=; assert that the device
+    receives a =park= intent with the reset and the binding generation, and
+    that a repeated intent changes nothing. Control: the same session with a
+    permitted alternate switches (Q114).
 
-* Decision needed
+* Decision
+
+  Operator, 2026-11-30 (question Q-801): "Device parks the session". The
+  specifications now say so:
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Runtime switching and
+  wait-out (the "wait out, park" bullet, with a =☐= status line linking
+  this record; Q37 and Q114 follow it) and =specs/Credentials-Management.md=
+  § Repository LLM policy in remote mode (=☐= the park).
+
+  What the fix does (remote half; the daemon-task half is item 1 of
+  * Expected and its design is the fix's):
+
+  1. Specify where the =park= intent travels from the proxy to the device
+     (the capture-session protocol of =specs/Remote-LLM-Proxy.md=, beside
+     the binding generation the device already holds), and make it durable
+     on the device before it is acknowledged, so a relay or daemon restart
+     does not lose it.
+  2. =llm-api-proxy= =serve-remote=: in =decide_rate_limit_action='s
+     wait-out that the hold cannot serve, with no permitted alternate, emit
+     the intent instead of only passing the =429= on.
+  3. The device relay hands the intent to the daemon; the daemon parks the
+     session through =ah_local_db::park_session_for_rate_limit= (the local
+     park), and the =RateLimitWakeWorker= resumes it at =reset_at_ms= on
+     the same account; an intent for a generation already parked is a
+     no-op.
+  4. Tests: the remote-path test under * Confirmation asserts the park and
+     the resume on the same account; =a_limit_without_a_permitted_alternate_is_passed_on_and_counted=
+     (=Remote-LLM-Proxy-Account-Selection.md= § tests) gains the intent.
+
+  The question as it was put:
 
   In remote mode, when no alternate is permitted and the reset is beyond
   what the agent's request can be held for, what does =RAR-AREQ8= require?

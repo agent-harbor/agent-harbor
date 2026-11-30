@@ -5612,7 +5612,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),

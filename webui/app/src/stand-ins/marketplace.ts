@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The Marketplace page's stand-in services (WTA-AREQ10): the unified Extras
+ * The Marketplace page's stand-in services (WTA-AREQ10): the unified Extensions
  * surface over an offered catalog, with an effective default set that an
  * install changes (so Install, through its approval screen, round-trips into
  * the "installed" badge and the effective-set panel) and the grants each
@@ -190,7 +190,7 @@ export function createStandInMarketplaceApi(
       );
       return grantsOf(name);
     },
-    setExtraDefaults: async request => {
+    setExtensionDefaults: async request => {
       for (const entry of request.add ?? []) effective.add(entry.name);
       return {
         scope: request.scope,

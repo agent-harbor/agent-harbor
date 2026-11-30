@@ -347,6 +347,7 @@ infra; dev-guidelines policies.
     - [ ] One ledger per wave, committed after every round
     - [ ] Per wave: issues filed in the owning repositories, questions for the operator in a single digest
     - [ ] After the first two waves, re-read the delivery rules and prompts against what was learned, and loop tool and spec changes back through M6; guide changes wait for M7
+    - [ ] The bound on provisional issues waiting for a test is counted per reviewed bundle (operator decision Q-001, 2026-11-30; [[file:../specs/Fleet-Balance/Issue-Hunting-Campaigns.md][Issue-Hunting-Campaigns]] § Filing and confirmation): every provisional record names the cluster whose review filed it; the round scheduler and the deferred-backlog driver count each cluster's waiting records and send no cluster for review again while it is at the bound; findings held in =ledger-waiting.json= under the per-project reading are filed
 
 *** Verification
     - test_name: every-cluster-has-verdict

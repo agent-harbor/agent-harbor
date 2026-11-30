@@ -58,7 +58,7 @@ describe('test_rest_client_marketplace_browse', () => {
 
     // The registry + q are sent as query params on a GET (no method override).
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/marketplace/extras?registry=%2Fsrv%2Fmarket&q=figma',
+      'http://localhost:8080/api/v1/marketplace/extensions?registry=%2Fsrv%2Fmarket&q=figma',
       expect.objectContaining({ headers: expect.any(Object) }),
     );
     const [, init] = fetchMock.mock.calls[0]!;
@@ -75,7 +75,7 @@ describe('test_rest_client_marketplace_browse', () => {
     await client.browseMarketplace();
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/marketplace/extras',
+      'http://localhost:8080/api/v1/marketplace/extensions',
       expect.objectContaining({ headers: expect.any(Object) }),
     );
   });

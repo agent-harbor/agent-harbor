@@ -31,7 +31,8 @@ placeholders.
   leaves carries a failing test.
 - `deferred`: the campaign files and does not confirm. A confirmation pass, or the session that
   later fixes the issue, writes the test. The finder never waits for a build, and one build can
-  serve many confirmations. The bound on unconfirmed issues is then what stops the campaign.
+  serve many confirmations. The bound on unconfirmed issues then keeps a scope unit from being
+  reviewed again before its issues have tests.
 
 **Who does each step.** The steps do not need the same capability, so each names its own agent
 and model:

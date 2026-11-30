@@ -1,0 +1,30 @@
+#+TITLE: The NI-OD5 and NI-OD6 session channel tests fail on every run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (NI-OD tests)
+  :END:
+
+* Observed
+
+  Both fail deterministically, run alone:
+
+  - =test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel=:
+    for =turn-ended-host-died= the list and detail say =interrupted= /
+    =waiting_on_operator=, but the inbox entry is =(EndedTurn, Running)=; the
+    test expects =Interrupted=.
+  - =test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status=
+    fails at =sessions.rs:23082= after listing each case's channels before the
+    delete. The 2026-11-21 issue on its intermittent 500 is resolved; this
+    failure is not intermittent.
+
+  The 2026-11-14 issue (list and detail disagree for a dormant session under
+  load) is related but does not cover the inbox.
+
+* What closes it
+
+  The inbox projects an interrupted session's status as the list and detail
+  do, and NI-OD6 passes; or the NI-OD spec says otherwise and the tests follow.

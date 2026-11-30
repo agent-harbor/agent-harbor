@@ -4,11 +4,11 @@
  *
  * Marketplace feature-slot (thin route shell, PM2 / EX17 re-gate).
  *
- * RE-GATED per `specs/Extras-Marketplace-WebUI.md`: the OSS Marketplace
- * FRAMEWORK (browse / install / enable-disable of free & OSS Extras, options +
+ * RE-GATED per `specs/Extensions-Marketplace-WebUI.md`: the OSS Marketplace
+ * FRAMEWORK (browse / install / enable-disable of free & OSS Extensions, options +
  * default editors, disabled card, self-hosted-admin catalog management) renders
  * UNCONDITIONALLY — it is OSS-available and no longer wrapped in `PlatformOnly`.
- * Only the commercial paid-Extra purchase / entitlement flow and the
+ * Only the commercial paid-Extension purchase / entitlement flow and the
  * multi-tenant admin (the `MarketplacePage` from the platform submodule via the
  * `@agent-harbor/platform-contract/marketplace` seam) stay behind
  * `<PlatformOnly feature="billing">`, degrading to an `UpgradeCTA` in OSS while
@@ -18,10 +18,10 @@
  * showed only an upgrade CTA for the entire marketplace in the OSS edition.
  *
  * The page is pages/portal/PortalMarketplacePageView; the route supplies the
- * framework's Extras calls (`useMarketplaceServices`), the commercial calls
+ * framework's Extensions calls (`useMarketplaceServices`), the commercial calls
  * (`usePortalPlatformServices`) and the org id from the platform context.
  *
- * No Stripe loader is threaded through — the paid-Extra purchase flow is a plain
+ * No Stripe loader is threaded through — the paid-Extension purchase flow is a plain
  * Stripe Checkout REDIRECT (the returned URL from `createExtraCheckout`), so the
  * shell never imports `@stripe/stripe-js`.
  */

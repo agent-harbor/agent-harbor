@@ -23,10 +23,15 @@ ssh -o BatchMode=yes "$host" "test -f ~/$d/report.md" || {
   exit 2
 }
 read -r born done_at < <(ssh -o BatchMode=yes "$host" "echo \$(stat -c %W ~/$d) \$(stat -c %Y ~/$d/report.md)")
-for f in report.md checks.json ledger-waiting.json candidates.json; do
+for f in report.md checks.json ledger-waiting.json candidates.json resolutions.json new-questions.md; do
   scp -q "$host:$d/$f" "$out/" 2>/dev/null || true
 done
 scp -q "$host:$d/friction-notes-$slug.md" "$root/reports/friction-$slug.md" 2>/dev/null || true
+# Open operator questions go to the broker's inbox (experiment/filing-briefs/question-broker.md).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) # the campaign data directory
+mkdir -p "$here/questions/inbox"
+scp -q "$host:$d/questions-$slug.md" "$here/questions/inbox/$slug.md" 2>/dev/null || true
+scp -q "$host:$d/new-questions.md" "$here/questions/inbox/$slug-new.md" 2>/dev/null || true
 cp "$out/report.md" "$root/reports/$slug.md"
 printf '%s\t%s\t%s\t%s\t%s\n' "$slug" "$host" "$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(sys.argv[1]))))' "$born")" \
   "$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(sys.argv[1]))))' "$done_at")" "$(((done_at - born) / 60))" >>"$root/confirm-durations.tsv"

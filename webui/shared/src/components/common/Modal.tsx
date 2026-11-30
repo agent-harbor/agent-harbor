@@ -79,7 +79,7 @@ export interface ModalProps {
   closeOnEscape?: boolean;
   /** The body's padding and layout; `px-5 py-4` when absent. */
   bodyClass?: string;
-  /** Extra classes on the panel. */
+  /** Extension classes on the panel. */
   class?: string;
   /** The accessible name, when the title is not a good one. */
   ariaLabel?: string;
@@ -91,7 +91,7 @@ export interface ModalProps {
   testId?: string;
   backdropTestId?: string;
   closeTestId?: string;
-  /** Extra attributes on the panel (data-*). */
+  /** Extension attributes on the panel (data-*). */
   panelAttrs?: Record<string, string | undefined>;
 }
 
