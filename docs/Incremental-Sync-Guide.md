@@ -35,6 +35,8 @@ Each exported chat now includes additional metadata fields:
 - `lastSyncedAt`: ISO timestamp of last successful sync
 - `messageCount`: Number of messages in the chat
 - `updatedAt`: ISO timestamp of last update
+- `incompleteArtifacts`: the parts of the export that failed to extract (for example
+  `{"kind": "research", "messageIndex": 7}`); absent or empty when the export is complete
 
 ### Change Detection
 
@@ -47,7 +49,9 @@ During incremental discovery, the system:
      the list or from `getQuickMetadata()`, and the last-activity time where the list shows
      one) with the stored values
      - **Changed**: some evidence differs. Queues for update
-     - **Stale**: nothing differs, but `lastSyncedAt` is older than the revalidation age
+     - **Incomplete**: the stored export lists `incompleteArtifacts`. Queues for update, so a
+       failed extraction is retried without any change upstream
+     - **Stale**: nothing differs and nothing is incomplete, but `lastSyncedAt` is older than the revalidation age
        (`--revalidate-after <days>`, default 7). Queues for update, because equal or missing
        evidence cannot show that content did not change (an answer regenerated in place keeps
        its count)
