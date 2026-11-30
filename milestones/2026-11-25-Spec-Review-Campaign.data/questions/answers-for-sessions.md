@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint splitmix -->
 
 # Answers for sessions
 
@@ -1004,3 +1004,18 @@ proposals show` prints the target, and an approval approves that target.
 
   > It replaces bodies whose writer this build cannot identify, so it is a deliberate act: never passed by any
   > generated or shell-entry caller. Bodies of known older builds need no flag; `ensure` migrates them.
+
+### Q-976 — Keyed hash + chain cap (2026-11-30)
+
+- Decision: the live correlation index keeps G6's worst-case insert bound: H1 mixes a random per-member `hash_key` into splitmix64, and an insert that would lengthen a chain past `max_chain` blocks splits that bucket at once, so no insert moves more than `max_chain` blocks (`max_chain` chosen by the benchmark rerun).
+- Applies to: `questions/inbox/d050.md` Q2 (ctfs-keyed-families.md §1 G6, §5.3, §5.8.4). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-976.md`:
+  - **Drafted wording (option 1),** for §5.3's H1 row: "splits one bucket per insert, and an insert
+    that would lengthen a chain past `max_chain` blocks splits that bucket at once; with a
+    per-container hash key, no insert moves more than `max_chain` blocks". For §5.8.0 "The hash":
+    "H1 mixes the member's 64-bit `hash_key`, drawn at random when the member is created, into
+    splitmix64 before taking the bucket." For §5.8.4 Insert, a step 3: "If `b`'s chain would exceed
+    `max_chain` blocks, split `b` before appending." `max_chain` is chosen by the benchmark rerun.
+  - **Gap plan once answered.** An issue in codetracer-trace-format-spec (public, so citing only
+    public documents) for the spec and both writers, held in `ledger-waiting.json` while the bound is
+    reached.
