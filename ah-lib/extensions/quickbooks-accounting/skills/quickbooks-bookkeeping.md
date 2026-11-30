@@ -48,8 +48,9 @@ flattened: `columns`, and `rows` that each carry their `section` path, a
 `type` (`data` or `summary`) and `cells` (an account cell carries its `id`).
 
 Save what you ingest (the `structuredContent` of each executed read) as JSON under `${options.artifact_inbox_dir}/` (one file
-per pull, named by report and period, for example
-`balance-sheet-2026-10-31.json`) exactly as returned, and post the reconciled
+per pull, named by `realm_id`, report, period and the pull's UTC time, for example
+`9130-balance-sheet-2026-10-31-20261101T0900Z.json`) exactly as returned, never
+replacing an earlier pull, and post the reconciled
 figures to `departments/finance/ledgers/`, each citing its `source_id` or
 report cell id.
 

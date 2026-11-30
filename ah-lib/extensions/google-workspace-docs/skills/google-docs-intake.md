@@ -24,7 +24,8 @@ records and as `comments_markdown`.
 ## File
 
 Save each counterparty contract as Markdown under
-`${options.artifact_inbox_dir}/` (one file per document, named after it),
+`${options.artifact_inbox_dir}/` (one file per document, named by a slug of
+its title, in lower-case letters, digits and hyphens, and its document id),
 with its comment threads appended and the document id and revision noted at
 the top, exactly as returned. To compare it with the playbook, pass the
 Markdown to `legal.clauses.diff` (the `docusign-pandadoc-legal` connector)

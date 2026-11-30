@@ -33,8 +33,8 @@ Page with `starting_after` set to the previous `page.next_cursor` until
 page it returned (`page_metrics`): sum the pages yourself.
 
 Save what you ingest as JSON under `${options.artifact_inbox_dir}/`, one file
-per pull, named by object kind and period (for example
-`balance-transactions-2026-10.json`), keeping the records exactly as the tool
+per pull, named by account, object kind, period and the pull's UTC time (for
+example `acct_1Nq-balance-transactions-2026-10-20261101T0900Z.json`), keeping the records exactly as the tool
 returned them. Never edit an ingested file; a correction is a new file.
 
 ## Reconcile
