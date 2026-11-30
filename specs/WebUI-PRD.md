@@ -3400,6 +3400,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 - **Save Timing**: Save requests are sent only after 500ms of continuous inactivity
 - **Concurrent Typing Protection**: Ongoing typing invalidates previous save requests, preventing text truncation
 - **Server Response Handling**: Save confirmations for invalidated requests are ignored if newer changes exist
+- **Server Refresh Ordering**: A draft published by a refresh (`GET /api/v1/drafts`, `GET /api/v1/drafts/{id}`) replaces the local prompt only while there are no unsaved or in-flight edits, and only when its `updatedAt` is not older than that of the newest server draft the client has already accepted, from a save response (`PUT` returns the updated draft) or an earlier refresh. A refresh answered before a save completed therefore never overwrites the saved prompt, however late it arrives
 - **Integrated Positioning**: Indicators overlay the textarea corner without affecting layout
 
 ### Performance Targets
