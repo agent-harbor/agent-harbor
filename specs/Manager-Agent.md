@@ -2213,6 +2213,16 @@ already drive against both agents' mocks.
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be
   found, and until it is, agy runs with no user-level MCP configuration in its
   isolated home (`FM-AREQ38`).
+- **Where.** The long-lived host is placed like any session of its tenant. On
+  a server with one tenant it runs on the server as described above. On a
+  hosted or multi-tenant server it runs on one of the tenant's own executors
+  ([Hosted-Tenant-Isolation.md § Hosted session
+  placement](Hosted-Tenant-Isolation.md#hosted-session-placement)), started
+  there by `ah agent start` in its executor-side long-lived ACP mode, and the
+  server relays its ACP stdio over the executor's connection; the server
+  remains its only ACP client. A multi-tenant server never starts a Manager
+  ACP host itself. ☐ Not built: the executor-side mode and the relay (M18 in
+  [Inbox-Prioritization](../milestones/2026-10-14-Inbox-Prioritization.milestones.org)).
 - **One baseline per conversation.** The baseline is one ACP session of that
   process. Its first `session/prompt` is the seed's start, and each journal item
   is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
