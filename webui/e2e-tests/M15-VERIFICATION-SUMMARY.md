@@ -6,30 +6,29 @@ This document maps all M15 verification tests to their implementations in the pe
 
 ## Verification Status
 
-All **10 required verification tests** have been implemented, plus 1 bonus test for theme switching performance.
+The **8 required verification tests** of the plan have been implemented, plus 2 bonus tests (concurrent sessions and theme switching).
 
 ## Test Mapping
 
-### Required Tests (from WebUI-E2E-Testing.status.org)
+### Required Tests (from milestones/WebUI-E2E-Testing.plan.org § M15)
 
-| #   | Test Name                                | Status         | File                                  | Description                                                   |
-| --- | ---------------------------------------- | -------------- | ------------------------------------- | ------------------------------------------------------------- |
-| 1   | `test_perf_first_contentful_paint`       | ✅ Implemented | `tests/performance-tests.spec.ts:108` | Verifies FCP < 1.5s (1500ms) using web-vitals library         |
-| 2   | `test_perf_largest_contentful_paint`     | ✅ Implemented | `tests/performance-tests.spec.ts:133` | Verifies LCP < 2.5s (2500ms) using web-vitals library         |
-| 3   | `test_perf_tti_under_2s_3g_fast`         | ✅ Implemented | `tests/performance-tests.spec.ts:160` | Verifies TTI < 2s on 3G Fast network (PRD requirement)        |
-| 4   | `test_perf_cumulative_layout_shift`      | ✅ Implemented | `tests/performance-tests.spec.ts:197` | Verifies CLS < 0.1 using web-vitals library                   |
-| 5   | `test_perf_bundle_size_within_budget`    | ✅ Implemented | `tests/performance-tests.spec.ts:223` | Verifies initial JS bundle < 500KB using Performance API      |
-| 6   | `test_perf_sse_latency_under_300ms`      | ✅ Implemented | `tests/performance-tests.spec.ts:248` | Verifies SSE event latency < 300ms (PRD requirement)          |
-| 7   | `test_perf_virtual_scroll_200_sessions`  | ✅ Implemented | `tests/performance-tests.spec.ts:288` | Verifies virtual scrolling with 200+ sessions                 |
-| 8   | `test_perf_memory_usage_sse_streaming`   | ✅ Implemented | `tests/performance-tests.spec.ts:335` | Verifies memory stable during SSE streaming (< 10MB increase) |
-| 9   | `test_perf_concurrent_sessions_handling` | ✅ Implemented | `tests/performance-tests.spec.ts:375` | Verifies app handles 10+ concurrent sessions (TTI < 3.5s)     |
-| 10  | _(Mapping note)_                         | ℹ️ Covered     | Multiple tests                        | 10th verification requirement covered by comprehensive suite  |
+| #   | Test Name                               | Status         | File                                  | Description                                                                    |
+| --- | --------------------------------------- | -------------- | ------------------------------------- | ------------------------------------------------------------------------------ |
+| 1   | `test_perf_first_contentful_paint`      | ✅ Implemented | `tests/performance-tests.spec.ts:108` | Measures FCP with web-vitals; asserts the dev budget, logs the PRD 1.5s target |
+| 2   | `test_perf_largest_contentful_paint`    | ✅ Implemented | `tests/performance-tests.spec.ts:133` | Verifies LCP < 2.5s (2500ms) using web-vitals library                          |
+| 3   | `test_perf_tti_under_2s_3g_fast`        | ✅ Implemented | `tests/performance-tests.spec.ts:160` | Measures TTI on 3G Fast; asserts the dev budget, logs the PRD 2s target        |
+| 4   | `test_perf_cumulative_layout_shift`     | ✅ Implemented | `tests/performance-tests.spec.ts:197` | Verifies CLS < 0.1 using web-vitals library                                    |
+| 5   | `test_perf_bundle_size_within_budget`   | ✅ Implemented | `tests/performance-tests.spec.ts:223` | Verifies initial JS bundle < 500KB using Performance API                       |
+| 6   | `test_perf_sse_latency_under_300ms`     | ✅ Implemented | `tests/performance-tests.spec.ts:248` | Verifies SSE event latency < 300ms (PRD requirement)                           |
+| 7   | `test_perf_virtual_scroll_200_sessions` | ✅ Implemented | `tests/performance-tests.spec.ts:288` | Verifies virtual scrolling with 200+ sessions                                  |
+| 8   | `test_perf_memory_usage_sse_streaming`  | ✅ Implemented | `tests/performance-tests.spec.ts:335` | Verifies memory stable during SSE streaming (< 10MB increase)                  |
 
-### Bonus Test
+### Bonus Tests
 
-| #   | Test Name                               | Status         | File                                  | Description                                        |
-| --- | --------------------------------------- | -------------- | ------------------------------------- | -------------------------------------------------- |
-| 11  | `test_perf_theme_switching_performance` | ✅ Implemented | `tests/performance-tests.spec.ts:415` | Verifies theme switching < 300ms (light/dark mode) |
+| #   | Test Name                                | Status         | File                                  | Description                                                                                 |
+| --- | ---------------------------------------- | -------------- | ------------------------------------- | ------------------------------------------------------------------------------------------- |
+| 9   | `test_perf_concurrent_sessions_handling` | ✅ Implemented | `tests/performance-tests.spec.ts:375` | Measures TTI with 10+ concurrent sessions; asserts the dev budget, logs the PRD 3.5s target |
+| 10  | `test_perf_theme_switching_performance`  | ✅ Implemented | `tests/performance-tests.spec.ts:415` | Verifies theme switching < 300ms (light/dark mode)                                          |
 
 ## Performance Targets
 
@@ -263,14 +262,14 @@ Performance baselines will be established after initial test run. See `PERFORMAN
 
 ## Completion Status
 
-- ✅ All 10 required verification tests implemented
-- ✅ 1 bonus test implemented (theme switching)
+- ✅ The 8 required verification tests of the plan, plus `test_perf_concurrent_sessions_handling` and `test_perf_theme_switching_performance`, implemented
 - ✅ Playwright configuration updated
 - ✅ Performance testing documentation created
-- ✅ Performance baselines documented
 - ✅ Monitoring approach defined
+- ☐ PRD targets verified on a production build (the dev-sensitive tests assert dev budgets and log the PRD targets)
+- ☐ Performance baselines recorded
 
-**M15 Milestone: COMPLETE**
+M15's status and its outstanding tasks are kept in `milestones/WebUI-E2E-Testing.plan.org` § M15.
 
 ---
 

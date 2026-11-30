@@ -1388,6 +1388,29 @@
       same way (sentinel payload kind + handler match), avoiding
       schema churn on the =ScheduledTaskSpec= enum.
 
+** S.9: A task fire succeeds only on an outcome
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.5
+   :related_spec: [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md §"Run history"]], [[file:../specs/Glossary.md][Glossary §"Terminal Outcome"]]
+   :END:
+
+   A =task= fire's run is =Succeeded= only when at least one of its task's
+   sessions carries the outcome succeeded; =finished= and =reclaimed= carry
+   none, and a run whose sessions carry no outcome is =Failed=. Today
+   =task_outcome_from_sessions= in
+   =crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs= answers
+   =Succeeded= for any all-terminal set without a failed, interrupted,
+   stopped or cancelled session.
+
+*** Deliverables
+    - [ ] =task_outcome_from_sessions= reads each status through =TerminalOutcome::from_status= and answers =Failed= (=no session carries an outcome=) when none does.
+
+*** Verification
+    - test_name: test_task_fire_with_only_reclaimed_sessions_fails
+      description: A scheduled task's task ends with one =reclaimed= and one =finished= session and no other; the run is =Failed= with the no-outcome error and =ScheduledTaskFailed= is published under =notify_on_failure=. Control: the same task with one =completed= session beside them is =Succeeded=.
+      status: pending
+
 * References
 - [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]]
 - [[file:../specs/Delegated-Agent-Layer.md][Delegated Agent Layer]]

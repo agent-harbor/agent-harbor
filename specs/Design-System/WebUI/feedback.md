@@ -192,8 +192,11 @@ Send, Close), the stage, ‹ › arrows at the sides.
 
 ### 2.4 Answered questions in the feed
 
-- **FB-20** An answered question leaves a feed row authored by **You**
-  (the user's author colour of [activity-feed.md](activity-feed.md)): the
+- **FB-20** An answered question leaves a feed row authored by whoever
+  answered it (the request's `respondedBy`): **You** in the viewer's author
+  colour when the viewer answered, otherwise that operator's name in the
+  `operator` colour (the author roles of [activity-feed.md](activity-feed.md)
+  and FST-1); every viewer sees one row for one answer: the
   question's title, then the answer (the choice's label, the text, "Approved"
   / "Rejected", "Acknowledged", or "Form answered" with a one-line summary
   and an expand control for the JSON), the time. It takes ≤ 2 lines (≤ 48 px

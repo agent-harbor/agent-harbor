@@ -128,7 +128,7 @@ the operator's primary workspace, with no AMPA adapters involved.
 │   schedule:  cron | interval | r_rule + timezone + jitter            │
 │   target: task payload | delegated-agent inbound                     │
 │   concurrency_policy: Allow | Forbid | Replace                       │
-│   misfire_policy: run_once | run_all { catch_up_window_secs }        │
+│   misfire_policy: run_once | run_all { catch_up_window_secs } | skip │
 │   history_retention: max_runs, max_age_days                          │
 │   status: Enabled | Paused | Disabled  (+ paused_until)              │
 └────────────────────────────┬────────────────────────────────────────┘
@@ -148,13 +148,15 @@ the operator's primary workspace, with no AMPA adapters involved.
 │      d. Record target_task_id / target_session_id, or Failed +       │
 │         error / failure_reason. A task fire's run stays Running       │
 │         until its task ends (see Run history).                        │
-│      e. Recompute next_fire_at; sleep.                                │
-│   - On Runner startup:                                                │
+│      e. Advance next_fire_at to the next occurrence; sleep.           │
+│   - On Runner startup, and on a fire later than the threshold:        │
 │      a. Per row, evaluate misfire_policy against missed fires.        │
 │      b. run_once: dispatch the most recent missed fire; record older │
 │         missed fires as Skipped(Misfire).                             │
 │      c. run_all: dispatch every missed fire inside                    │
 │         catch_up_window_secs; record older ones as Skipped(Misfire). │
+│      d. skip: dispatch none; record every missed fire as             │
+│         Skipped(Misfire).                                            │
 └────────────────────────────┬────────────────────────────────────────┘
                              │
        ┌─────────────────────┼─────────────────────┐
@@ -370,7 +372,11 @@ per (task, base-time) pair (useful for tests and for spreading load
 predictably across a fleet of AH hosts).
 
 Bound: implementations cap `jitter_secs` at a host-config limit
-(default 3600). Larger values are rejected at the REST layer.
+(default 3600), and at the shortest interval between two base fires of
+the schedule, so jittered fires keep the order of their occurrences.
+Larger values are rejected at the REST layer. An occurrence is
+identified by its unjittered base instant; the jittered time is only
+when it becomes due.
 
 ### Concurrency policy
 
@@ -400,8 +406,9 @@ and is recorded.
 
 ### Misfire policy
 
-When the scheduler comes back online after a host downtime, missed
-fires need a policy:
+A fire found more than `misfire_lateness_threshold_secs` late is
+missed, whether the scheduler was down or a running Runner stalled.
+Missed fires need a policy:
 
 ```rust
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -414,19 +421,22 @@ pub enum MisfirePolicy {
     /// fire due within `catch_up_window_secs` of now; older missed fires are
     /// recorded as Skipped(Misfire). Each catch-up fire is a separate run.
     RunAll { catch_up_window_secs: u64 },
+    /// `{"kind": "skip"}`. Run no missed fire; every one is recorded as
+    /// Skipped(Misfire), and the next fire is the next occurrence after now.
+    Skip,
 }
 ```
 
 `catch_up_window_secs` is required when `run_all` is selected. A
 create body that omits `misfire_policy` gets `{"kind": "run_once"}`.
 
-`startingDeadlineSeconds` (Kubernetes CronJobs) is approximated by
-`RunOnce` + a host configuration "if a fire is more than N seconds
-late, treat it as missed and apply the misfire policy". This avoids
-firing a scheduled run "for last Tuesday" because the host happened
-to come back up. The Runner's threshold
-(`misfire_lateness_threshold_secs`) defaults to 300 seconds, and the
-misfire reconciler runs once, when the Runner starts.
+`startingDeadlineSeconds` (Kubernetes CronJobs) is the host
+configuration `misfire_lateness_threshold_secs` (default 300 seconds):
+a fire later than that is missed and goes to the policy. `Skip` never
+runs a missed fire, so a host that comes back up does not fire a run
+"for last Tuesday"; `RunOnce` runs the newest missed fire however late
+it is. The Runner applies the policy when it starts and whenever it
+finds a due fire later than the threshold.
 
 ### History retention
 
@@ -698,7 +708,7 @@ pub enum RunState {
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
     Running,        // dispatched; a `task` fire's run stays here until its task ends
     Succeeded,      // a `task` fire's task succeeded; a `delegated_agent_inbound` fire's inbound was accepted
-    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
+    Failed,         // the dispatch failed, its task failed, crashed or ended with no outcome, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
@@ -716,7 +726,12 @@ status):
   `ScheduledTaskFailed`.
 - otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
   notification is published.
-- otherwise `Succeeded`.
+- otherwise `Succeeded` if at least one session carries the outcome
+  succeeded ([Terminal Outcome](Glossary.md): `finished` and `reclaimed`
+  carry none and count for nothing here).
+- otherwise `Failed`, with an `error` that says no session carries an
+  outcome: a run is never green because its sessions went quiet. A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
 
 A `delegated_agent_inbound` fire's run ends `Succeeded` when the inbound
 is accepted, with the session it reached recorded as `target_session_id`.
@@ -924,6 +939,10 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
         let now = clock.now();
         let due = store.due_now(now).await?;
         for row in due {
+            if now - row.next_fire_at > misfire_lateness_threshold {
+                apply_misfire_policy(&row, now).await?; // advances next_fire_at
+                continue;
+            }
             // concurrency policy
             match row.concurrency_policy {
                 Allow => spawn_fire(row, /* allow_concurrent */ true).await?,
@@ -940,7 +959,7 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
                     spawn_fire(row, /* allow_concurrent */ false).await?;
                 }
             }
-            store.advance_next_fire(&row, now).await?;
+            store.advance_next_fire(&row).await?;
         }
         let sleep_until = store.earliest_next_fire().await?;
         sleep_until_or_signal(sleep_until).await;
@@ -951,10 +970,11 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
 `due_now` returns rows where `status = 'Enabled' AND next_fire_at <= now
 AND (paused_until IS NULL OR paused_until <= now)`.
 
-`advance_next_fire` recomputes the next fire from the schedule
-spec + the current `now` plus one second (so two fires that should
-have happened in the same tick are not coalesced unless the misfire
-policy says so).
+`advance_next_fire` moves `next_fire_at` to the occurrence after the
+one just handled, enumerated from that occurrence's base instant, never
+from `now`. A Runner that wakes late therefore meets every occurrence it
+missed, in order, and the misfire policy decides which of them run; two
+occurrences due in the same tick are not coalesced.
 
 **Wakeups.** The Runner re-polls every 5 seconds by default. A
 `PATCH`, `pause`, `resume` or `trigger` also wakes a co-located
@@ -1351,8 +1371,14 @@ same execution editor as webhook, persistent-agent, and conversation bindings.
 workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
 compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
 shared durable operation API, a scheduled run can execute a multi-stage pipeline with
-**arbitrary gates** — including human approval gates (`wait` on a feedback request),
-CI/verification script gates (`script`), and metric/threshold gates.
+**arbitrary gates** — including human approval gates, CI/verification script gates
+(`script`), and metric/threshold gates. A human approval gate is a `wait` on a
+feedback request that presents the proposed action and its digest, followed by a
+condition on the recorded answer: only an `approve` decision, from a person the
+workflow names as an approver, for the digest the request presented, reaches the
+gated write. A `reject`, any other answer, a timeout, a withdrawal, a cancelled
+run or a proposal whose digest has changed since the request takes the
+non-approval branch. Receiving an answer is not approval.
 
 The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Review**
 ([Manager-Agent.md → Executive / CEO Scheduled Trajectory Reviews](Manager-Agent.md#executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind)):

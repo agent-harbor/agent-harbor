@@ -526,13 +526,16 @@ or `/finalize`:
        minute by default); nothing is stored for it, because the observation is in no session's
        events: after a restart the detector finds the request open in the fold again, observes it
        again and delivers it again, which the rule makes harmless.
-   - **Organization of a row**: each commit and request row records the organization it is
-     counted under (`org_id`): that of the session that first observed it. A row whose
-     organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
-     that a build before the column existed wrote without one, moves to the organization of the
-     next feeding session that observes the same commit, change or request; until then it does
-     not count. So a commit that sessions of two organizations observed keeps counting when one
-     of them opts out or is hidden, and one only an excluded organization observed does not.
+   - **Organization of a row**: beside each deduplicated commit and request row the ledger
+     keeps one observation per organization whose sessions observed it (`org_id`, the time of
+     that organization's first observation, and the line counts it observed), written by the
+     same idempotent writes. The row counts when at least one of its observing organizations
+     feeds the user's badge (§ "Badge Scope Across Organizations"), under the earliest such
+     observation, whose time and counts it takes; the choice is made at materialization from
+     the current opt-outs and hidden organizations. So a commit that sessions of two
+     organizations observed keeps counting when one of them opts out or is hidden, with no
+     further session activity, and counts again under the first when it opts back in; one only
+     an excluded organization observed does not count.
 3. **Merge State: Git Detection, Optional Forge Verification**:
    A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
    rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
@@ -622,8 +625,8 @@ or `/finalize`:
      that organization: by the organization rule above its rows do not count while the organization
      stays hidden or opted out, and they count once the owner shows it again or the organization
      opts back in, which the uploaded frames could not give back later (they are not among the
-     stored session events a materialization replays). Such an observation takes no row over from
-     another organization: a row moves only to a feeding session's organization. Events that reach
+     stored session events a materialization replays). Such an observation is kept as its
+     organization's observation of the row and changes nothing for the others. Events that reach
      the server other than as recording frames (events the server records for a session it runs
      itself, such as its own Git capture of the session's workspace) are written when the owner's
      rollup is next materialized, which replays the owner's stored session events through the same
@@ -715,9 +718,9 @@ controls narrow it:
    organization). None of its sessions then feeds any user's badge: their tokens, runs,
    recoveries, briefs and inventory are not replayed, and ledger rows counted under it do not
    count. The recording ingest still records its sessions' commits and requests in each
-   owner's ledger under that organization, as it does for a hidden one (§2 "Ledger timing"),
-   and those rows take no row over from another organization; so when the organization opts
-   back in, the commits and requests its sessions made while it was opted out count. An
+   owner's ledger under that organization, as it does for a hidden one (§2 "Ledger timing" and
+   "Organization of a row"); so when the organization opts back in, the commits and requests
+   its sessions made while it was opted out count. An
    organization without a setting takes part.
 2. **Hidden organizations.** A user can hide chosen organizations from their own badge
    (`TelemetryBadgeConfig.hidden_org_ids`); a hidden organization is excluded from that user's
@@ -727,7 +730,13 @@ A session feeds a badge only when its organization (`sessions.org_id`) neither o
 is hidden by the badge's owner. Changing an organization's opt-out deletes every
 materialized rollup in the same transaction; saving a user's configuration (its hidden
 organizations included) deletes that user's (§ "Rate Limiting & Pre-Computed
-Materialization").
+Materialization"). A materialization that read the opt-outs before such a change
+committed reads them again after storing its rollup; when they moved, it deletes the row
+and computes again, and never answers with what it computed under the old setting. After
+an opt-out or a hide, the origin serves no badge computed before it, and a shared cache
+may keep serving an earlier response for at most its `Cache-Control` lifetime
+(`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
+cannot be withdrawn.
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
@@ -947,6 +956,13 @@ milestone.
   than 256 hidden organizations or an id longer than 128 characters; a handle another user
   holds is `409`. An empty handle means none. `hidden_org_ids` is stored sorted and without
   duplicates.
+- `PUT` carries the `revision` the client last read, and saves only while the stored
+  configuration still has that revision; otherwise it is refused with `412` and nothing is
+  saved, so a whole configuration read before another surface's save cannot undo that save
+  (a hidden organization shown again, a disabled badge enabled again). Every saving client
+  reads again after a `412`: the CLI re-applies its options to the fresh configuration once
+  (they are changes, not a whole configuration), and the WebUI shows that the settings
+  changed elsewhere and reloads them.
 - `GET /api/v1/org/telemetry-badge-settings` answers `{"badges_opt_out": bool}` for the
   request's organization to any authenticated member; `PUT` with the same body sets it and is
   refused with `403` unless the caller is an administrator of that organization (role `owner`,
@@ -1095,8 +1111,8 @@ HTML. The snippet names the saved handle and needs one.
 
 The WebUI user settings screen has a **Public Badge** tab with the badge configuration
 (enabled, handle, default window and theme, forge-verified pull requests only, and one switch
-per category, all off by default), saved with one `PUT` of the whole configuration; a `400` or
-`409` shows the server's reason. Below it:
+per category, all off by default), saved with one `PUT` of the whole configuration and the
+revision it was loaded at (§ 3); a `400` or `409` shows the server's reason. Below it:
 
 - **Live preview**: when the saved badge is enabled, the dark and light renderings side by
   side, fetched from the public SVG route on the WebUI's own origin with the saved default

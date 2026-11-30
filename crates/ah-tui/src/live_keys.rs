@@ -406,7 +406,9 @@ pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<Str
 /// attached (`inbox_count`; LRK-AREQ7, no leader), New conversation and All
 /// shortcuts by their post-leader keys (`keys:new-conversation`'s `n`, `?`,
 /// which opens the command palette after the leader), and the leader the
-/// caption names. Every key is the user's binding.
+/// caption names. Every key is the user's binding. The `tools` chips depend
+/// on the session's configured tools, which the caller adds
+/// ([`live_tool_chips`]).
 pub fn live_status_shortcuts(
     keymap: &KeymapConfig,
     form: LeaderForm,
@@ -427,7 +429,41 @@ pub fn live_status_shortcuts(
         )),
         help: Some(ShortcutKey::after_leader(HELP_KEY)),
         leader: leader_label(keymap, form),
+        tools: Vec::new(),
     }
+}
+
+/// The `tools` widget's chips in the live recorder's views (SVSB-AREQ13):
+/// one per tool of `configured`, in its order, each with its follower as the
+/// leader-mode row names it ([`command_key_label`]: the user's
+/// `keys:open-workspace-*`, `t`, `g`, `e` by default), typed after the
+/// leader. A tool whose follower the user unbound keeps its chip, with its
+/// label alone.
+pub fn live_tool_chips(
+    keymap: &KeymapConfig,
+    configured: &[WorkspaceTool],
+) -> Vec<crate::view::status_bar::ToolChip> {
+    use crate::view::status_bar::{ShortcutKey, ToolChip};
+    configured
+        .iter()
+        .map(|&tool| ToolChip {
+            tool,
+            key: ShortcutKey::after_leader(
+                command_key_label(keymap, tool.open_operation()).unwrap_or_default(),
+            ),
+        })
+        .collect()
+}
+
+/// The `tools` widget's chips in a viewer without the live recorder's leader
+/// (the post-record viewer, the `.ahr` replay viewer, whose leader opens only
+/// its popups, LRK-AREQ9): one per tool of `configured`, with no key
+/// (`Shell  Changes  Editor`, SVSB-AREQ13); they are clicked.
+pub fn keyless_tool_chips(configured: &[WorkspaceTool]) -> Vec<crate::view::status_bar::ToolChip> {
+    configured
+        .iter()
+        .map(|&tool| crate::view::status_bar::ToolChip::keyless(tool))
+        .collect()
 }
 
 /// The `.ahr` replay viewer's shortcut widgets (SVSB-AREQ14): All shortcuts

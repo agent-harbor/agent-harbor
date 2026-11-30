@@ -153,8 +153,11 @@ const result = await sdk.waitOperation(operation);
   (`[operations.workflow-commands]`: program, interpreter, fixed arguments,
   input/output schemas, `idempotent`) — on a hosted deployment, in its
   organization's executors' own configuration
-  ([below](#operation-executions-on-an-organizations-executor)); the program's digest is pinned when the
-  operation is created (`OperationRecord.pinned`), and a program changed since
+  ([below](#operation-executions-on-an-organizations-executor)); the command's
+  **registration digest** — the `sha256:` of its canonical registration:
+  program digest, interpreter, fixed arguments, input/output schemas,
+  `idempotent` and `timeoutSeconds` — is pinned when the operation is created
+  (`OperationRecord.pinned`), and a registration changed since in any of these
   is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
   SDK route can mint, no model-token reservation), admitted through
@@ -192,14 +195,19 @@ const result = await sdk.waitOperation(operation);
   header carrying the operation's idempotency key, whether the receiver is
   `idempotent`, a `reconcile-url` lookup, timeout and response limit); the
   request supplies only `input`, so a payload cannot choose a target or a
-  credential. Each send is claimed first; a received answer is recorded as an
-  `effect_performed` receipt (non-2xx is `execution_failed`, never retried);
-  a request that never connected is `dispatch_failed`. An effect whose answer
-  was lost — the sender timed out, or stopped holding the claim — is
-  recovered only as the registration declares: re-sent under the same key to
-  an idempotent receiver, or looked up (`200` performed, `404` not performed
-  and sent once more); otherwise the operation is `blocked` with
-  `effect_ambiguous`. `POST /{operationId}/reconcile` (`performed` with a
+  credential. Each send is claimed first; a `2xx` answer is recorded as an
+  `effect_performed` receipt; any other answer is `execution_failed`, never
+  retried, except `502`, `503` and `504`, which are a gateway's or proxy's
+  and do not show whether the receiver acted, so they are a lost answer; a
+  request that never connected is `dispatch_failed`. An effect whose answer
+  was lost — the sender timed out, stopped holding the claim, or got a
+  gateway answer — is recovered only as the registration declares: re-sent
+  under the same key to an idempotent receiver, or looked up through a
+  `reconcile-url` (`200` performed, `404` not performed and sent once more).
+  The registration declares a lookup only for a receiver whose `404` is
+  final: it answers from the store the write commits to, and no write under
+  that key can still commit after it answers. Otherwise the operation is
+  `blocked` with `effect_ambiguous`. `POST /{operationId}/reconcile` (`performed` with a
   validated result, or `notPerformed` to attempt again) resolves it and is
   recorded as a receipt naming the role; `resume` refuses it. Redirects are
   never followed. [status:implemented]
@@ -227,11 +235,8 @@ const result = await sdk.waitOperation(operation);
   `crates/ah-rest-server/src/handlers/proposals.rs`): approving a proposal sends
   its held call (an MCP `tools/call`) with `operation_effects::send` to the
   action registered under the tool's name, with the proposal id as its idempotency
-  key, and recovers a lost answer by exactly the rules above (re-send to an
-  `idempotent` receiver, `reconcile-url` lookup, otherwise ambiguous and never
-  re-sent); for a proposal a `502`, `503` or `504` answer is also treated as a
-  lost answer, because a gateway in front of the connector may have forwarded
-  the call. A proposal is not a task `integration` operation, because a direct
+  key, and classifies answers and recovers a lost one by exactly the rules
+  above. A proposal is not a task `integration` operation, because a direct
   launch has no task; its durable record, and its effect's, is the proposal
   store (`connector_proposals` and the effect log `connector_proposal_effects`,
   [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)),
@@ -421,8 +426,8 @@ the same containment, lease and ambiguity rules as a server's own executor.
   ([Executor Enrollment §6.8](Executor-Enrollment.md#68-capability-advertisement)).
   Its attributes carry the workflow commands the executor's own configuration
   registers (`workflowCommands`: per name the program's `sha256:` digest, its
-  interpreter, `idempotent`, `timeoutSeconds` and schemas), one
-  `workflowPins` entry `<name>@<digest>` per command, and the script
+  interpreter, fixed arguments, `idempotent`, `timeoutSeconds` and schemas),
+  one `workflowPins` entry `<name>@<registration digest>` per command, and the script
   interpreters on the `PATH` its executions run with (`interpreters`, GW4;
   `[operations] execution-path` of its `operations-config`, else its own
   `PATH`): a `script` execution is placed only on an executor listing its
@@ -444,12 +449,12 @@ the same containment, lease and ambiguity rules as a server's own executor.
   hosted deployment refuses to start with one configured. A `workflow`
   operation names a command the organization's executors register in their
   own configuration (`operations-config` of the enrollment, the same TOML
-  section) and advertise; its pin is the advertised digest, read in the
+  section) and advertise; its pin is the advertised registration digest, read in the
   organization's signed transaction from the executor the task already runs
   on, else from another executor of the fleet that registers it. A command no
   reachable executor registers is `not_registered`, and the operation's
   execution is placed only on an executor whose `workflowPins` contains
-  exactly the pinned `<name>@<digest>`.
+  exactly the pinned `<name>@<registration digest>`.
 - **The command.** Placement records an `ExecuteOperation` command for the
   chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
   the session, task, operation id, key and attempt, the program — a script's
@@ -501,7 +506,9 @@ unchanged. Constructors produce `WorkflowDefinition` data; they do not execute
 tasks during graph construction.
 
 A versioned definition contains `id`, `schemaVersion`, `inputSchema`,
-`outputSchema`, `body`, `assets`, and completion/resource policies. Nodes have
+`outputSchema`, `body`, `output`, `assets`, and completion/resource policies.
+`output` is an optional pure expression, evaluated when `body` completes, over
+what the body exports; it is the workflow's result. Nodes have
 stable `id` and discriminated `kind`; operation nodes carry typed `input`
 bindings and output schemas. Control nodes carry named branches/bodies, join
 policy, collection/iteration limits, and declared carried state. References name
@@ -818,8 +825,8 @@ and every step signed for the run's organization).
   records changed mappings and invalidates affected results.
   [status:implemented] for pinning (GW4): a run stores its definition's
   canonical JSON (re-verified against its digest on every read) and its asset
-  bundle, and a `workflow` node runs the registered command at the program
-  digest it pins; drafts and migration are GW11.
+  bundle; a `workflow` node and a command gate run the registered command at
+  the registration digest they pin (GW14); drafts and migration are GW11.
 - Parallelism does not imply filesystem independence. Require isolation or
   declared serial/resource constraints for conflicting writes.
   [status:implemented] (GW4): two nodes that run in the task's workspace and
@@ -836,8 +843,9 @@ and every step signed for the run's organization).
   integrity checks; review gates count only successful distinct reviewers.
   General automations complete on their declared validated output predicate;
   they do not inherit a software-review gate merely by using the scheduler.
-  [status:implemented] (GW4): when the body completes, its output is checked
-  against `outputSchema` and the completion policy decides — an
+  [status:implemented] (GW4): when the body completes, the `output` expression
+  is evaluated and checked against `outputSchema` (an `unknown` result
+  blocks completion) and the completion policy decides — an
   `outputPredicate` (false is `completion_gate_unmet`, unknown blocks), the
   built-in `review` gate (the scheduler's own review count over the reviewer
   sessions of the final reviewed round: two distinct reviewers that
@@ -902,11 +910,13 @@ of these:
   integrations, a `script` or `workflow` where no executor can run operation
   programs;
 - every `workflow` node invokes a registered workflow command AT the revision
-  it pins — the command's program digest (`sha256:…`) — else
+  it pins — the command's registration digest (`sha256:…`) — else
   `asset_unavailable` (or `not_registered`); a registry revision of a graph is
   resolved through the registry (GW7);
 - a `commandGate` other than the built-in `review` names a registered workflow
-  command (`not_registered`);
+  command (`not_registered`), and its registration digest is pinned on the run
+  at admission: the gate operation created when the body completes runs that
+  pin, so the gate that judges a run is the one it was admitted with;
 - workspace isolation of nodes that may run at once (above);
 - the input satisfies the definition's `inputSchema`;
 - the **nested-workflow path**, derived from the AUTHENTICATED ORIGINATOR of
@@ -933,6 +943,17 @@ of these:
   (outermost first) and `depth`. A `script` execution is given no SDK
   credential: a script asset is a definition's content, a registered command
   a program the executor's operator registered.
+- **a nested run is bounded by every run in its lineage.** Its operations
+  take slots in each ancestor's `maxConcurrency`, its sessions' tokens and
+  its elapsed time count against each ancestor's `maxCostTokens` and
+  `maxDurationSeconds`, and admission reserves them against every ancestor
+  before the run is recorded (`limit_exceeded` naming the ancestor). The
+  workspace-isolation check of nodes that may run at once spans the whole
+  lineage: a nested run that writes the task's workspace while its ancestor
+  may run another writer is refused (`policy_violation`) unless that
+  ancestor is serial or the writers are isolated. Cancelling a run cancels
+  every run its executions started, and a run frozen by `budget_exhausted`
+  freezes its descendants.
 - **what an execution's token can do.** It is scoped to the task and carries
   the role its operation was created under — the run's starter's for a run's
   node, the creating caller's otherwise — so it acts with no more authority
