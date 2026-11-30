@@ -287,6 +287,9 @@ pub enum SessionViewerMouseAction {
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
     ContributedWidget(usize),
+    /// Click on a `tools` chip (SVSB-AREQ13): open the workspace tool, or
+    /// focus the one already open, as its key does (TWT-AREQ2).
+    OpenWorkspaceTool(crate::workspace_tools::WorkspaceTool),
 }
 
 /// What the live recorder's leader shows in place of the native status row
@@ -698,7 +701,8 @@ pub struct SessionViewerViewModel {
 
     /// Whether the status row leaves the switch affordance out: in the live
     /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
-    /// switch is reached through the leader (`t`) and the command palette.
+    /// switch is reached through the leader (`Tab`, or `F4`) and the command
+    /// palette.
     /// The Agent Activity view and the post-record viewer keep it.
     pub switch_hidden_in_row: bool,
 

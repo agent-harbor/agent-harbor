@@ -445,3 +445,19 @@
       description: The project view renders a context-size heatmap bucketed by agent role
       status: pending
       note: Spec written and registered (=webui/e2e-tests/tests/session-analytics-m5-context-heatmap.spec.ts=, added to the =browser-tests= project) — switches to the Project scope tab and asserts one heatmap row per agent role (implementation + research) with time-bucketed cells. Same environment block as above (mock REST control server not running in this sandbox).
+
+** M6: Analytics tiers select with the session listing's visibility
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   =specs/Session-Analytics.md= § Aggregation Tiers ("Authorization comes before aggregation"): every tier selects the sessions the caller may read, with the visibility the session listing applies, before rolling up. Today =select_sessions= in =crates/ah-rest-server/src/handlers/analytics.rs= filters the project and global tiers by organization only (=list_sessions_for_tenant=), while the changes and snapshots handlers narrow to the caller's teams (=list_sessions_for_team=). No rollup cache exists today; one added later is keyed by the authorized scope.
+
+*** Deliverables
+    - [ ] =select_sessions= selects project and global tiers through the session listing's visibility (organization and team).
+
+*** Verification
+    - test_name: test_analytics_global_counts_only_readable_sessions
+      description: Two organizations, and two teams in one of them, each with sessions; a member of team A requests the global and project tiers and gets totals, empty results and drill-downs computed only from the sessions the session listing shows that member. Control: an organization administrator who may read both teams gets both.
+      status: pending

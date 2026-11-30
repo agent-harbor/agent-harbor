@@ -152,6 +152,12 @@ pub enum NotificationKind {
     /// (`specs/Inbox-Prioritization.md` § "Notifications"), so the operator
     /// can be told on another channel while answering still saves the cache.
     SessionCacheExpiring,
+
+    // Voice
+    /// An urgent call the Manager places (`specs/Voice-Channel.md` § Urgent
+    /// Calls): rung through the presence-aware reach order, one target at a
+    /// time; responses `answer`, `decline`, `later(time)`, `text_me`.
+    UrgentCall,
 }
 
 impl NotificationKind {
@@ -729,8 +735,11 @@ pub enum SinkKind {
     AgentSession,
     Webhook,
     Mqtt,
-    /// Generic mobile push (APNs/FCM).
+    /// The user's subscribed devices: Web Push now, APNs/FCM later (A.10c).
     Push,
+    /// The one live client the user is at, over its notification stream
+    /// (A.10d). Only the presence-aware resolver targets it.
+    Screen,
     Sms,
     /// Meta-sink that resolves at delivery time.
     PresenceAware,
@@ -751,6 +760,7 @@ impl SinkKind {
             Self::Webhook => "webhook".to_string(),
             Self::Mqtt => "mqtt".to_string(),
             Self::Push => "push".to_string(),
+            Self::Screen => "screen".to_string(),
             Self::Sms => "sms".to_string(),
             Self::PresenceAware => "presence_aware".to_string(),
             Self::Custom(name) => format!("custom:{name}"),
@@ -780,6 +790,9 @@ impl SinkKind {
         }
         if s == "push" {
             return Some(Self::Push);
+        }
+        if s == "screen" {
+            return Some(Self::Screen);
         }
         if s == "sms" {
             return Some(Self::Sms);
@@ -1001,6 +1014,7 @@ mod tests {
             QuotaExceeded,
             ResourceCleanupSuggested,
             SessionCacheExpiring,
+            UrgentCall,
         ]
     }
 
@@ -1083,6 +1097,7 @@ mod tests {
             SinkKind::Webhook,
             SinkKind::Mqtt,
             SinkKind::Push,
+            SinkKind::Screen,
             SinkKind::Sms,
             SinkKind::PresenceAware,
             SinkKind::CommunicationChannel("telegram:bot1".to_string()),

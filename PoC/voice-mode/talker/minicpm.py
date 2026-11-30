@@ -7,7 +7,8 @@ Uses the model's half-duplex streaming API: `streaming_prefill` appends each
 item to one persistent KV cache (the session), `streaming_generate` yields
 (waveform chunk, text spoken in it) pairs: 1 s chunks in the model's own
 setting, 0.56 s and then 0.48 s ones with this backend's defaults
-(chunked_generate). Breaking out of the generator
+(chunked_generate), with a short top-up chunk second when the server's
+leading-silence trim left the first one short (ChunkSchedule). Breaking out of the generator
 is a valid barge-in: the next user prefill closes the cut-off turn with
 `<|tts_eos|><|im_end|>` itself.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import math
 import os
 import textwrap
 import time
@@ -56,6 +58,12 @@ DEFAULT_FLOW_STEPS = 5
 DEFAULT_TTS_CHUNK = 1
 DEFAULT_FIRST_CHUNK = 14
 DEFAULT_WAV_CHUNK = 12
+# The smallest chunk ChunkSchedule makes to top up a first delta that the
+# leading-silence trim left short. The model's own duplex streaming code
+# vocodes chunks this small (modeling_minicpmo.py at MODEL_REVISION, its
+# token2wav loop "while len(self.token2wav_buffer) >= self.pre_lookahead +
+# 5": chunks of 5 tokens and up), so token2wav is known to work on them.
+MIN_TOPUP_CHUNK = 5
 
 # The model revision this backend was written and measured against, and the
 # sha256 of that revision's modeling_minicpmo.py (its Hugging Face git blob
@@ -96,10 +104,63 @@ def check_source(fn, expected: str | None = None) -> str:
     return path
 
 
-def chunked_generate(model, first_chunk: int, wav_chunk: int, expected_sha256: str | None = None):
+class ChunkSchedule:
+    """The size, in speech tokens, of each token2wav chunk of a reply: the
+    first is `first`, and every later one `later`, except while the server
+    still holds the first delta because the leading-silence trim left it
+    short (server.py, onset.FirstDeltaBuffer). Then the next chunk is just
+    long enough to make up what is missing: ceil(missing s x 25 tokens/s),
+    at least MIN_TOPUP_CHUNK and at most `later`.
+
+    Why a short top-up rather than a longer first chunk for every reply: the
+    trim removes a different amount from each reply (0.20-0.25 s in 30
+    replies, talker/README.md "Leading silence"), and is only known once the
+    first chunk is vocoded. Each top-up token costs one TTS step (about
+    10-17 ms) and the top-up one more token2wav call; waiting instead for a
+    whole `later` chunk would cost all of its tokens.
+
+    `size(idx)` is called by the patched streaming_generate's token2wav loop
+    up to three times per chunk (the length check before each new token,
+    the slice, and the advance after the chunk is yielded), and the server
+    consumes the yielded chunk between the slice and the advance, which
+    changes `missing`. So each chunk's size is fixed the first time it is
+    asked for, and every later call for that chunk returns the same value.
+    begin() starts a reply: it forgets the sizes and takes the reply's
+    `missing` callable (None: no first-delta buffer, plain first/later)."""
+
+    def __init__(self, first: int, later: int):
+        if first < 1 or later < 1:
+            raise ValueError(f"chunk sizes must be positive, not {first}/{later}")
+        self.first, self.later = first, later
+        self.min_topup = min(MIN_TOPUP_CHUNK, later)
+        self.missing: Callable[[], float] | None = None
+        self.sizes: dict[int, int] = {}
+
+    def begin(self, missing: Callable[[], float] | None) -> None:
+        self.missing = missing
+        self.sizes = {}
+
+    def _size(self, idx: int) -> int:
+        if idx == 0:
+            return self.first
+        need = self.missing() if self.missing is not None else 0.0
+        if need <= 0:
+            return self.later
+        return max(self.min_topup, min(self.later, math.ceil(need * TOKENS_PER_SEC - 1e-9)))
+
+    def size(self, idx: int, _model_size: int | None = None) -> int:
+        if idx not in self.sizes:
+            self.sizes[idx] = self._size(idx)
+        return self.sizes[idx]
+
+
+def chunked_generate(model, first_chunk: int, wav_chunk: int, expected_sha256: str | None = None,
+                     schedule: ChunkSchedule | None = None):
     """`model.streaming_generate` with a first token2wav chunk of
     `first_chunk` speech tokens and later chunks of `wav_chunk`, instead of
-    the model's MODEL_CHUNK (25 tokens, 1 s) for every chunk.
+    the model's MODEL_CHUNK (25 tokens, 1 s) for every chunk. With a
+    `schedule` (ChunkSchedule), its sizes are used instead, so the chunk
+    after a too-short first delta can be a short top-up.
 
     The chunk size is a local constant inside the remote code's
     streaming_generate (modeling_minicpmo.py, snapshot d59117d: the
@@ -124,7 +185,10 @@ def chunked_generate(model, first_chunk: int, wav_chunk: int, expected_sha256: s
                                "streaming_generate (not the model revision this was written for)")
         src = src.replace(old, new)
     ns = dict(inspect.unwrap(fn).__globals__)
-    ns["_talker_chunk"] = lambda idx, _model_size: first_chunk if idx == 0 else wav_chunk
+    if schedule is None:
+        ns["_talker_chunk"] = lambda idx, _model_size: first_chunk if idx == 0 else wav_chunk
+    else:
+        ns["_talker_chunk"] = schedule.size
     exec(compile(src, f"<streaming_generate, chunks {first_chunk}/{wav_chunk} tokens>", "exec"), ns)  # noqa: S102
     return types.MethodType(ns["streaming_generate"], model)
 
@@ -202,8 +266,12 @@ class MiniCpmTalker:
         self.wav_chunk = env_int("TALKER_WAV_CHUNK", DEFAULT_WAV_CHUNK, 1, 100)
         model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "0") == "1", n_timesteps=self.flow_steps)
         self.model = model
-        self._streaming_generate = (model.streaming_generate if self.first_chunk == self.wav_chunk == MODEL_CHUNK
-                                    else chunked_generate(model, self.first_chunk, self.wav_chunk))
+        # The chunk sizes, with the top-up of a too-short first delta
+        # (ChunkSchedule). Always patched, also at the model's own 25/25:
+        # the top-up needs the chunk size to be a function.
+        self.schedule = ChunkSchedule(self.first_chunk, self.wav_chunk)
+        self._streaming_generate = chunked_generate(model, self.first_chunk, self.wav_chunk,
+                                                    schedule=self.schedule)
         # Barge-in: the generator only yields once per audio chunk (0.48 s by
         # default after the first, 1 s in the model's own setting), so a cancel is checked
         # before every LLM and TTS forward step instead.
@@ -418,11 +486,18 @@ class MiniCpmTalker:
     # ---- generation ---------------------------------------------------------
 
     def generate(self, cancelled: Callable[[], bool],
-                 text_decoding: str = "sample") -> Iterator[tuple[str, object]]:
+                 text_decoding: str = "sample",
+                 first_delta_missing: Callable[[], float] | None = None) -> Iterator[tuple[str, object]]:
         """One reply. `text_decoding`: one of TEXT_DECODINGS ("greedy":
-        do_sample=False, which reaches the text LLM only; see TEXT_DECODINGS)."""
+        do_sample=False, which reaches the text LLM only; see TEXT_DECODINGS).
+        `first_delta_missing`: the seconds of audio the server's first delta
+        still lacks after the leading-silence trim (server.py); while it is
+        positive the next token2wav chunk is a short top-up (ChunkSchedule)."""
         if text_decoding not in TEXT_DECODINGS:
             raise ValueError(f"text_decoding must be one of {TEXT_DECODINGS}, not {text_decoding!r}")
+        schedule = getattr(self, "schedule", None)
+        if schedule is not None:
+            schedule.begin(first_delta_missing)
         self.user_turn_open = False
         self._cancelled = cancelled
         if self.profile:
@@ -460,6 +535,7 @@ class MiniCpmTalker:
         """The generation settings this backend runs with (GET /health)."""
         return {"flow_steps": self.flow_steps, "tts_chunk": self.tts_chunk, "first_chunk": self.first_chunk,
                 "first_chunk_secs": self.first_chunk / TOKENS_PER_SEC, "wav_chunk": self.wav_chunk,
+                "min_topup_chunk": min(MIN_TOPUP_CHUNK, self.wav_chunk),
                 "tts_fp16": os.environ.get("TALKER_TTS_FP16", "0") == "1"}
 
     def warmup(self) -> None:

@@ -173,11 +173,12 @@ directory). No overlay, no workspace population.
 
 **Mode knobs (off by default).** `--agentharborfs` runs the remote daemon with the
 AgentHarborFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
-mutually exclusive. NOTE: `--sandbox` currently enables the overlay backend and
-records the requested profile, but **applying the platform sandbox profile on the
-remote is not yet implemented** — the session runs in overlay mode without the
-profile, and a warning is emitted. Remote-side sandbox application is tracked for
-a later milestone.
+mutually exclusive. `--sandbox` runs the remote agent in the overlay backend,
+confined by the named platform sandbox profile. An explicit sandbox request fails
+closed: when the remote cannot apply the profile (an unknown profile, a platform
+without that sandbox, a daemon that does not support it), the launch is refused
+before the agent starts, with an error naming the profile and the reason, and the
+session's recorded mode is `sandbox` only when the profile is in force.
 
 **Starting-point boundaries.** Remote project sessions are not generic SSH/WinRM
 administration commands, and default in-place mode is not a managed dirty

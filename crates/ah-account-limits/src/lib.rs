@@ -76,6 +76,7 @@ pub mod headers;
 pub mod key_check;
 pub mod load;
 pub mod merge;
+pub mod meter_weights;
 pub mod model;
 pub mod pacing;
 pub mod plan_cost;

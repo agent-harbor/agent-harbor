@@ -8,7 +8,7 @@ The daemon requires root privileges to perform chroot, apply Seatbelt policies, 
 
 ## Solution: Passwordless Sudo for Development
 
-We provide a **safe, scoped** sudo configuration that allows specific daemon-related commands to run without password prompts during development.
+We provide a sudo configuration that lets the daemon-related commands below run without a password prompt during development. It is equivalent to passwordless root for every process that runs as you (see [Security Considerations](#security-considerations)).
 
 ### One-Time Setup
 
@@ -25,7 +25,7 @@ You'll be prompted for your password **one time** during installation.
 - Creates `/etc/sudoers.d/agent-harbor-dev` with NOPASSWD entries for:
   - Running the daemon binary (`target/debug/ah-fs-snapshots-daemon`)
   - Stopping and starting a launchd-managed daemon (`launchctl stop`/`start`)
-- **Security**: These permissions are scoped to exact command paths (no wildcards)
+- **Scope**: the two daemon binaries by exact path, and `launchctl` subcommands for arguments matching `*agent-harbor*`
 - **Validation**: The script validates sudoers syntax before installation to prevent lockout
 
 **To remove later:**
@@ -114,7 +114,7 @@ Only these specific commands are allowed without password:
 - `sudo /path/to/target/debug/ah-fs-snapshots-daemon [args]`
 - `sudo /path/to/target/release/ah-fs-snapshots-daemon [args]`
   (if `$CARGO_TARGET_DIR` is set, the actual build path is under it instead of `target/`)
-- `sudo launchctl [stop|start|list] *agent-harbor*`
+- `sudo launchctl [list|load|unload|start|stop] *agent-harbor*`
 
 **Everything else still requires your password.** General `sudo` access is NOT granted.
 
@@ -128,12 +128,11 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 
 ### Security Considerations
 
-**Safe for local development:**
+**What it grants:**
 
-- Commands are scoped to exact binary paths within your repo
-- No wildcards or general access
-- Only applies to your user account
-- Standard system commands still require password
+- The daemon binaries are built by you, under `target/` or `$CARGO_TARGET_DIR`, so any process running as your user can replace one and then run it as root without a password. That includes build scripts, test fixtures and coding agents.
+- Install it only on a machine where every process that runs as your user may have root.
+- Other commands still require your password.
 
 **Not for production:**
 

@@ -95,7 +95,7 @@ impl FleetLifecycleRelay {
                         .get(&row.session_id)
                         .is_some_and(|relayed| relayed.server < row.server);
                     if !other_name_first {
-                        self.upsert(row).await;
+                        self.upsert(*row).await;
                     }
                 }
                 FleetSessionChange::Removed { server, session_id } => {

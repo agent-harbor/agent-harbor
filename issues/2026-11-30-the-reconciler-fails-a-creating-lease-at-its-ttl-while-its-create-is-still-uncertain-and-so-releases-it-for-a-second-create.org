@@ -1,0 +1,99 @@
+#+TITLE: The reconciler fails a creating lease at its TTL while its create is still uncertain, and so releases it for a second create
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f3
+  :area: crates/ah-cli/src/agent/reconciler.rs (Reconciler per-lease rules, uncertain-operation pass), specs/Durable-Execution-State-and-HA.md § 3 "Then, per lease"
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the durability-ha cluster, batch d016), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Durable-Execution-State-and-HA.md= § 3, "Then, per lease":
+
+  #+begin_quote
+  - **lease in `creating` past a TTL, no matching resource** → resolve via
+    the operations ledger (§4). While the create operation is `uncertain` the
+    lease stays `creating` and no second create is issued for its session: the
+    next inventory adopts the resource by tag, or the provider's conclusive
+    answer (the operation's status, or a lookup by its idempotency token, §4)
+    settles the operation `failed`. Only a `failed` operation makes the lease
+    `failed` and releases it for retry.
+  #+end_quote
+
+  The reconciler marks any =Creating= or =Intended= lease with no matching
+  resource =failed= once it is older than =creating_ttl= (600 s), without
+  reading its operation (=reconciler.rs=, the per-lease rule commented
+  "creating past TTL, no matching resource → failed (§3)"). The
+  uncertain-operation pass then sees the owning lease terminal and settles
+  the still-uncertain operation =failed= too ("M4: resolved uncertain op →
+  failed (owning lease reconciled to terminal)"). Nothing has shown that the
+  create failed: a slow provider create (a Nomad allocation, a cloud VM
+  past 10 minutes) can still bring the resource up. With both rows
+  terminal, a retry issues a new create, and the late resource is found
+  only by the unknown-resource quarantine, which deletes it after two scans
+  and a minimum age while the session runs on its replacement.
+
+* Expected
+
+  The specification quoted above: an uncertain create keeps its lease
+  =creating= past the TTL until inventory adopts the resource or the
+  provider settles the operation =failed=, and a late resource tagged with a
+  terminal lease is reaped under that lease. The §4 operations rule says the
+  same ("An ambiguous timeout sets the op `uncertain`; reconciliation
+  resolves it (adopt-by-tag or retry), and we never blindly re-create").
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =0ea27574f3=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n -E "creating past TTL, no matching resource|is_past_creating_ttl\(lease\)$|store.mark_failed\(&lease.lease_id\)|LeaseState::Failed \| LeaseState::Terminated =>|resolved uncertain op → failed" crates/ah-cli/src/agent/reconciler.rs
+  1202:                LeaseState::Failed | LeaseState::Terminated => {
+  1214:                        info!(operation_id = %op.operation_id, lease_id = %lease_id, "M4: resolved uncertain op → failed (owning lease reconciled to terminal)");
+  1334:            // creating past TTL, no matching resource → failed (§3).
+  1337:                if self.is_past_creating_ttl(lease)
+  1338:                    && store.mark_failed(&lease.lease_id).await.is_ok()
+  #+end_example
+
+  The rule at 1334-1338 is the match arm =(LeaseState::Creating |
+  LeaseState::Intended, _, None)=; it takes no operation into account. The
+  arm at 1202 is in the uncertain-operation pass, which resolves the
+  operation from the lease's state.
+
+  The spec's § 3 bullet was made explicit about the lease state on branch
+  =spec-review-d016= (=5c91a06433=); before it, the
+  bullet already said "only `failed` operations release the lease for
+  retry", which the code did not follow either. An independent reader (a
+  fresh sub-agent given only the claim and the repository) upheld the
+  finding in part: the reviewer's premise that a timeout marks the
+  operation =failed= is wrong, the TTL rule above is what makes it so.
+
+  Searched =issues/= (live and history) for =creating_ttl=, =uncertain=,
+  =mark_failed=, "Creating past" and "late create": no record of this
+  defect. Related: =2026-11-05-a-failed-quarantine-destroy-fails-every-reconcile-pass-on-a-mac.org=
+  (the quarantine path, a different defect).
+
+* Related
+
+  - [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 3 "Then, per lease"; § 4 operations ledger.
+  - =milestones/Durable-Execution-State-and-HA.milestones.org= M3 "Orphan policy" (=creating= past TTL with no matching resource ⇒ =failed=), which states the code's rule and is corrected by the fix.
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, in =crates/ah-cli/tests/= beside =reconciler_m3.rs=: a
+  =creating= lease whose create operation is =uncertain=, an adapter mock
+  whose =list= returns nothing until after =creating_ttl=, and a reconcile
+  pass past the TTL. Assert the lease stays =creating=, the operation stays
+  =uncertain=, and no second create is issued; then make the mock list the
+  tagged resource and assert the next pass adopts it (lease =running=,
+  operation =succeeded=). Variant: the resource appears after the operation
+  was settled =failed= by the provider's answer; assert it is reaped under
+  its lease and not quarantined. Control: a =creating= lease whose
+  operation is =failed= becomes =failed= at the TTL, as today.

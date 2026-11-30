@@ -26,12 +26,18 @@ The workflows mint a token at run time with
   with:
     app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
     private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-    owner: agent-harbor # token covers all repos the App is installed on
+    owner: agent-harbor
+    repositories: agent-harbor-public # only the repository this job writes
+    permission-contents: write # only the permission this job uses
 # …later steps use ${{ steps.app-token.outputs.token }}
 ```
 
-The token lives only for the job and is scoped to the App's installed repos +
-permissions.
+The token lives only for the job. Each job narrows it to the repositories and
+permissions its own task needs, never the App's whole installation: a sync job
+gets `contents: write` on `agent-harbor-public` alone,
+`update-public-submodule.yml` gets `contents: read` on the mirror and
+`contents: write` + `pull-requests: write` on `agent-harbor` in a second token,
+and only `release.yml` gets a token that may create a release.
 
 ## Convention (secret names)
 
@@ -123,6 +129,10 @@ All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
 2. The **Generate cross-repo token** step should succeed (a failure here means a bad
    App ID / key or the App isn't installed on the target repo).
 3. The push/PR to `agent-harbor-public` should succeed.
+4. The same job's token must be refused everything outside its task: a write to
+   `agent-harbor` from a sync job, and the creation of a `v*` tag in the mirror
+   from any job but `release.yml`, fail with `Resource not accessible by
+   integration` (or the ruleset's refusal).
 
 ## Troubleshooting
 

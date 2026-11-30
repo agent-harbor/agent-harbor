@@ -1821,6 +1821,22 @@ fn parent_element_needle(parent: &str) -> String {
     serde_json::to_string(parent).unwrap_or_else(|_| format!("\"{parent}\""))
 }
 
+/// The statuses a session list's status filter names, lower-cased: one, or
+/// several separated by commas. At least one entry, so the `IN` list
+/// [`push_session_list_filters`] writes is never empty.
+fn session_status_filter_entries(status: &str) -> Vec<String> {
+    let entries: Vec<String> = status
+        .split(',')
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        vec![String::new()]
+    } else {
+        entries
+    }
+}
+
 /// The values [`push_session_list_filters`] binds, in the order it appends
 /// their placeholders (`postgres` as given to it).
 fn session_list_filter_binds(
@@ -1830,7 +1846,7 @@ fn session_list_filter_binds(
 ) -> Vec<String> {
     let mut binds = Vec::new();
     if let Some(status) = filter.status.as_ref() {
-        binds.push(status.to_ascii_lowercase());
+        binds.extend(session_status_filter_entries(status));
     }
     if let Some(project_id) = filter.project_id.as_ref() {
         binds.push(project_id.clone());
@@ -1875,8 +1891,12 @@ const SHOWN_HANDLE_SUBQUERY_HEAD: &str = " AND id IN (SELECT h.session_id FROM s
 /// Append `filter`'s conditions; [`session_list_filter_binds`] gives their
 /// values in the same order. `postgres` selects the substring function.
 fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter, postgres: bool) {
-    if filter.status.is_some() {
-        sql.push_str(" AND status = ?");
+    if let Some(status) = filter.status.as_ref() {
+        // One status, or several separated by commas (the REST list's
+        // `status=running,queued`): `IN` over each, bound in that order by
+        // [`session_list_filter_binds`].
+        let placeholders = vec!["?"; session_status_filter_entries(status).len()].join(", ");
+        sql.push_str(&format!(" AND status IN ({placeholders})"));
     }
     if filter.project_id.is_some() {
         sql.push_str(" AND project_id = ?");

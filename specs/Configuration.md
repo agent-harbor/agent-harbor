@@ -685,6 +685,16 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     exports only to an endpoint a trusted layer configured (see
     [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
     operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `[semantic-index] embedding-endpoint`, `embedding-api-key-env` and
+    `embedding-api-key-file` — the endpoint receives the repository's document
+    text and the key names which of the user's secrets is sent with it, so they
+    are honoured only from trusted scopes, the rule `breakage-reports.endpoint`
+    follows: a repository's value is ignored and reported. Every other key of
+    the section is an ordinary preference: a repository may choose its model
+    or turn embeddings off, and it reaches only an endpoint a trusted layer
+    configured (see [`[semantic-index]`](#semantic-index-section)). This is
+    SI-AREQ6 of [Semantic-Index.md](Semantic-Index.md), approved by the
+    operator on 2026-11-26.
   - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
     trust level decides who may vouch for executors that receive the user's
     credentials, so only the user and org scopes are read, a lower scope may
@@ -787,10 +797,10 @@ grant) to the enforced floor or a refused launch — never to the relaxed repo v
 ### Key scopes: daemon-wide and task-scoped keys
 
 > **Status:** ☐ Planned. Direction approved 2026-11-24 by operator (relayed
-> by fm-mgr); this text: approval pending. Only the statements marked
-> _(direction)_ restate the direction. Everything else in this section is a
-> proposal awaiting review, including the scope names, the layer sets, the
-> reporting format and the migration rule.
+> by fm-mgr); this text, including the scope names, the layer sets, the
+> reporting format and the migration rule: _Approved 2026-12-01 by ZK
+> (per-key configuration scopes)._ The statements marked _(direction)_ restate the
+> direction. The open questions below stay open until answered.
 >
 > **Milestones:** [2026-11-24-Configuration-Key-Scopes](../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org)
 > (CKS-M0 to CKS-M3). Triggering defect:
@@ -2432,11 +2442,16 @@ checked: a misspelled one applies to no agent.
 The soft threshold after which a running command reports itself as `session.slow`
 on the agent notification channel
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "2. Progress
-from sessions this agent spawned").
+from sessions this agent spawned"), and the bounds on the LLM API proxy's
+re-arm of an ended monitor watch
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
+monitor armed: proxy re-arm after expiry").
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
+monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
+monitor-rearm-max = 200                     # re-arms per session
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2467,6 +2482,35 @@ runs — so turning it off would quietly convert "nothing to report" into "nothi
 is watching". A malformed value is reported against the layer that set it rather
 than silently replaced, so a typo in a repo config cannot restore the default
 while the file says otherwise.
+
+The two re-arm keys:
+
+- `notifications.monitor-rearm-min-interval`: a duration in the same syntax
+  (default **5 minutes**). The proxy never re-arms one session's monitor twice
+  within it; a re-arm it holds back waits for the next request that starts a
+  turn after the interval.
+- `notifications.monitor-rearm-max`: a whole number (default **200**, enough
+  for four days of 30-minute watches), the most re-arms one session gets.
+
+How the two keys are resolved and checked (FM2 Spec Changes record 5, approved
+2026-11-29 by the operator, relayed by fm-mgr, with the malformed-value rule
+below): `monitor-rearm-max` accepts a TOML integer or a string of digits.
+`ah agent start` resolves both through the standard chain (no flag or
+environment variable maps them: file layers > built-in default) when it arms the
+monitor bootstrap, and hands them to the proxy in the session's bootstrap spec
+(`MonitorBootstrapSpec::rearm`). A malformed value follows the `slow-threshold`
+rule above: it is reported against the layer that set it rather than silently
+replaced, so the launch is refused with an error naming the key and that layer
+(`invalid [notifications] monitor-rearm-max in the repo configuration layer: …`),
+and a typo in a repo config cannot restore the default while the file says
+otherwise. Every layer's value is checked, including one a higher layer
+overrides, and a value of a type the schema rejects (`monitor-rearm-max = -3`),
+which drops its whole layer, is refused the same way. `0` is honoured for both: an interval of `0` leaves only the other
+bounds, and a maximum of `0` turns re-arm off for the session. The root key
+`notifications` is shared with the boolean or string toggle that
+`ah task --notifications <yes|no>` writes ([CLI/task.md](CLI/task.md)), so the
+schema admits a scalar there beside this table, and a scalar leaves both re-arm
+keys at their defaults.
 
 ### `[task]` Section
 
@@ -2519,13 +2563,11 @@ config = { membership-path = "workspace/projects.toml" }  # validated against th
 | `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
 | `config`                | table       | Sent with every request                                                                               |
 
-Registering a descriptor lets `ah` start a process, so an entry is honoured only
-when **every** key of it comes from a layer of the configured trust tier: System,
-User, the database layers, or the workspace file at its enrolled revision
-([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
-An entry any other layer declared or changed — repository scopes, an unenrolled
-workspace file, `AH_*` environment variables, `--config`, flags — is not
-registered, and `ah workspace materialize` reports it with the offending scopes.
+Registering a descriptor lets `ah` start a process, so which layers may set an
+entry, and which of its keys, is restricted as
+[Project materializer protocol](Workspace-Repositories.md#project-materializer-protocol)
+("Trusted configuration") states; `ah workspace materialize` reports an entry it
+did not register with the offending scopes.
 `plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
@@ -2663,8 +2705,17 @@ mirror-location = "reprobuild-clones"
   on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
   refuses to start with `reprobuild-clones`, checked when its TOML file is
   loaded and again at boot.
-- On the server, `interval` replaces the workspace feed's
-  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+- On the server, `interval` replaced the workspace feed's
+  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2; amended in RSF-M2,
+  _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the feed's commit producer, a consumer
+  of the fetcher, records at once, on each change notification of the
+  fetcher and every `interval`. With `enabled = false` it records no commits,
+  since nothing else fetches.
+- On a multi-tenant server (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._) the fetcher runs in its `NetworkOnly` mode with full mirrors
+  whatever `filter` says, and fetches a tenant's private repository only with
+  the credential reference its membership names
+  ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials));
+  `[workspace-feed] fetch-allow` admits its non-global destinations.
 
 ### `[badges]` Section
 
@@ -2741,10 +2792,9 @@ merge-detector-lookback = "30d"
 
 ### `[vcs-activity-metrics]` Section
 
-◐ VAM-M1, VAM-M2 and VAM-M3 (the keys below; `forge-import` arrives with
-VAM-M4 and is refused as an unknown key until then; the VAM-M2 keys were added
-in VAM-M2 and the `authors` tables in VAM-M3, approval pending operator
-review). The settings of the
+◐ VAM-M1, VAM-M2, VAM-M3 and VAM-M4 (the keys below; the VAM-M2 keys were
+added in VAM-M2, the `authors` tables in VAM-M3 and the `forge-import-*` keys
+in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). The settings of the
 [VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
 per-author commits and lines counted from the repository state fetcher's
 mirrors (`EngineSettings` in `ah-vcs-activity`;
@@ -2762,20 +2812,28 @@ value in any other layer is ignored and logged with its scope. Every key is
 also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
 with the `TrustedScopesOnly` rule.
 
-| Key                                         | Type                         | Purpose                                                                                                                                         | Default  |
-| ------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `vcs-activity-metrics.enabled`              | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
-| `vcs-activity-metrics.include-repos`        | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
-| `vcs-activity-metrics.exclude-repos`        | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
-| `vcs-activity-metrics.max-commits-per-pass` | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
-| `vcs-activity-metrics.min-pass-interval`    | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
-| `vcs-activity-metrics.export`               | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
-| `vcs-activity-metrics.refresh-interval`     | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
-| `vcs-activity-metrics.max-series`           | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
-| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
-| `vcs-activity-metrics.include-authors`      | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
-| `vcs-activity-metrics.exclude-authors`      | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
-| `vcs-activity-metrics.authors.<key>`        | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+| Key                                                   | Type                         | Purpose                                                                                                                                         | Default  |
+| ----------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`                        | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
+| `vcs-activity-metrics.include-repos`                  | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`                  | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass`           | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`              | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
+| `vcs-activity-metrics.export`                         | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
+| `vcs-activity-metrics.refresh-interval`               | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
+| `vcs-activity-metrics.max-series`                     | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
+| `vcs-activity-metrics.unresolved-authors`             | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
+| `vcs-activity-metrics.include-authors`                | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
+| `vcs-activity-metrics.exclude-authors`                | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
+| `vcs-activity-metrics.authors.<key>`                  | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+| `vcs-activity-metrics.forge-import`                   | bool                         | The forge import (VAM-M4): accounts, public signing keys and the token's verified emails from GitHub and GitLab; only with `enabled = true`     | `false`  |
+| `vcs-activity-metrics.forge-import-max-requests`      | integer                      | Requests one import run sends each forge (1 to 5000); the forge's rate-limit headers stop it sooner                                             | `100`    |
+| `vcs-activity-metrics.forge-import-github-api-url`    | URL                          | GitHub REST API base URL (`https://`, or `http://` to a loopback host only; no user info, query or fragment)                                    | GitHub's |
+| `vcs-activity-metrics.forge-import-github-token-env`  | environment variable name    | The variable holding the GitHub import token (a reference, never the token); none: unauthenticated                                              | none     |
+| `vcs-activity-metrics.forge-import-github-token-file` | absolute or `~/` path        | The file holding the GitHub import token; at most one of `-token-env` and `-token-file`                                                         | none     |
+| `vcs-activity-metrics.forge-import-gitlab-api-url`    | URL                          | GitLab REST API base URL (as for GitHub)                                                                                                        | GitLab's |
+| `vcs-activity-metrics.forge-import-gitlab-token-env`  | environment variable name    | The variable holding the GitLab import token                                                                                                    | none     |
+| `vcs-activity-metrics.forge-import-gitlab-token-file` | absolute or `~/` path        | The file holding the GitLab import token                                                                                                        | none     |
 
 ```toml
 [vcs-activity-metrics]
@@ -2792,7 +2850,7 @@ openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
 forge-accounts = ["github:12345"]
 ```
 
-- **Authors** (VAM-M3, added in VAM-M3, approval pending operator review). Each
+- **Authors** (VAM-M3, added in VAM-M3, approved 2026-11-29 by operator, relayed by fm-mgr). Each
   `[vcs-activity-metrics.authors.<key>]` table declares one author of the
   [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
   which wins every conflict with the registry's other sources (the user's own
@@ -2812,6 +2870,28 @@ forge-accounts = ["github:12345"]
   author by author: the user's `authors.<key>` table replaces the system
   file's table of the same key whole, and the system file's other authors
   stand.
+- **Forge import** (VAM-M4, amended in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). `forge-import = true` turns on the
+  [forge import](VCS-Activity-Metrics.md#forge-import-vam-m4), which takes
+  effect only with `enabled = true`. A forge's token is named by reference
+  only, as `[telemetry.otel]` names its credentials:
+  `forge-import-<forge>-token-env` (a variable of the daemon's environment)
+  or `forge-import-<forge>-token-file` (an absolute or `~/` path), not both; a
+  higher layer that sets either replaces the lower layer's reference whole.
+  An inline token key (`forge-import-github-token`) is refused as unknown,
+  and an error never repeats a refused value. The token is read at each run;
+  one that cannot be read stops that forge's run (logged) rather than running
+  it unauthenticated. The API URL keys exist for a proxy and for tests; the
+  forges are github.com and gitlab.com, by the host of the repository's
+  canonical form. Every `forge-import-*` key is `TrustedScopesOnly`. A
+  multi-tenant server refuses `forge-import = true`.
+
+  ```toml
+  [vcs-activity-metrics]
+  enabled = true
+  forge-import = true
+  forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
+  ```
+
 - Repository globs use the repository state fetcher's syntax: `*`, `?` and
   `[…]` never match a `/`; `**` matches any number of path components. Author
   globs match the label, and their `*` matches any character. A malformed or
@@ -2823,8 +2903,8 @@ forge-accounts = ["github:12345"]
 - **Readers.** The device daemon and `ah server start` read the section from
   their host configuration as above; the standalone `ah-rest-server` reads a
   `[vcs-activity-metrics]` table from its own TOML file (unknown keys
-  refused). A multi-tenant server refuses to start with `enabled = true`
-  (in its TOML file and at boot), as it refuses `mirror-location =
+  refused). A multi-tenant server refuses to start with `enabled = true` or
+  `forge-import = true` (in its TOML file and at boot), as it refuses `mirror-location =
 "reprobuild-clones"`.
 - **Refusal.** A malformed or out-of-range value in the files the daemon
   reads (or one of those files that does not load at all) turns the consumer
@@ -3752,6 +3832,37 @@ force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
 
+### `[semantic-index]` Section
+
+The Semantic Index and its embedding provider (`SemanticIndexConfig`,
+`crates/ah-config-types/src/semantic_index.rs`; `deny_unknown_fields`). The
+behaviour is
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
+
+| Key                                     | Type    | Purpose                                                                  | Default                 |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------ | ----------------------- |
+| `semantic-index.backend`                | string  | The index backend; only `sqlite` is implemented                          | `sqlite`                |
+| `semantic-index.db-path`                | string  | The index database, relative to the repository root                      | `.ah/semantic-index.db` |
+| `semantic-index.embedding-provider`     | string  | `local`, `openai-compatible` or `none`                                   | `local`                 |
+| `semantic-index.embedding-model`        | string  | The local model, or the model an endpoint is asked for                   | `all-MiniLM-L6-v2`      |
+| `semantic-index.embedding-dim`          | integer | The endpoint model's vector dimension (required with an endpoint)        | the local model's       |
+| `semantic-index.embedding-endpoint`     | string  | OpenAI-compatible API base URL; `https://`, or `http://` to loopback     | none                    |
+| `semantic-index.embedding-api-key-env`  | string  | Environment variable holding the endpoint's bearer token                 | none                    |
+| `semantic-index.embedding-api-key-file` | string  | File holding the endpoint's bearer token (`~` expanded); wins over `env` | none                    |
+| `semantic-index.bm25-weight`            | number  | Weight of keyword ranking in hybrid fusion                               | `0.5`                   |
+| `semantic-index.vector-weight`          | number  | Weight of vector ranking in hybrid fusion                                | `0.5`                   |
+| `semantic-index.max-results`            | integer | Results `ah search` returns without `--limit`                            | `10`                    |
+| `semantic-index.chunk-size`             | integer | Words per chunk                                                          | `512`                   |
+| `semantic-index.chunk-overlap`          | integer | Words repeated between the windows of a long section                     | `64`                    |
+
+`embedding-endpoint` and the two key references are **security-critical**
+`TrustedScopesOnly` keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)).
+`ah search` resolves the section from the layers of its repository, and the
+daemon from the host's own layers. The generic loader does not apply the
+floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
+the section's only reader.
+
 ### `[telemetry]` Section
 
 OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
@@ -4051,8 +4162,9 @@ that is not allowed or a credential that is not a vault reference is an error
 
 ### `[workspace-feed]` Section (server)
 
-Tunes the REST server's workspace feed commit sweep
-([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)). The
+Tunes the multi-tenant fetching behind the REST server's workspace feed
+([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)),
+which since RSF-M2 is the repository state fetcher's. The
 server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
 `deny_unknown_fields`) and refuses to start when an entry is malformed.
@@ -4075,10 +4187,11 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - An entry widens what tenants' URLs can reach from the server's network: list only
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
-- ☐ Planned (RSF-M2): the key keeps its name and meaning when the sweep's fetching
-  moves to the [repository state fetcher](Repository-State-Fetcher.md): it then
-  governs the fetcher's multi-tenant mode, which every multi-tenant fetch of a
-  tenant repository goes through.
+- The key kept its name and meaning when the sweep's fetching moved to the
+  [repository state fetcher](Repository-State-Fetcher.md) (RSF-M2; amended
+  in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): it governs the fetcher's
+  multi-tenant mode, which every multi-tenant fetch of a tenant repository
+  goes through, a fetch with a tenant's own credential reference included.
 
 ### `[named-starting-points]` Section (server)
 

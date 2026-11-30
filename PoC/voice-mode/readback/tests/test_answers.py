@@ -265,3 +265,32 @@ def test_words_to_int(testlog):
     assert A.words_to_int("a hundred forty".split()) == 140
     assert A.words_to_int("two thousand".split()) == 2000
     assert A.words_to_int(["and"]) is None and A.words_to_int(["cat"]) is None
+
+
+CALL = A.ReadBack("c", "Go with option B and keep LedgerWriter single-threaded.",
+                  (A.Correction("ledger writer", "LedgerWriter", 0.88),), "Decision for the ledger-sync call.", (),
+                  "call_decision")
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "issues/2026-11-30-the-read-back-parser-applies-a-replacement-that-changes-nothing.org: a replacement "
+    "whose new words are the words it replaces is returned as a Replace; Voice-Read-Back.md, Answering a "
+    "Read-Back, asks about it instead. The fix flips this test"))
+@pytest.mark.parametrize("t, rb", [("It's LedgerWriter.", CALL), ("Change LedgerWriter to LedgerWriter.", CALL),
+                                   ("not sqlite-vec, sqlite-vec", TASK)])
+def test_a_replacement_that_changes_nothing_is_asked_about(t, rb, testlog):
+    r = parse(t, rb)
+    testlog(t, r)
+    assert not isinstance(r, (A.Replace, A.Confirm)), "a no-op replacement was taken as an answer"
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "issues/2026-11-30-the-read-back-parser-applies-a-replacement-that-changes-nothing.org: apply() keeps the "
+    "old `understood` sentence after a replacement; Voice-Read-Back.md, Answering a Read-Back, has the next "
+    "read-back name the change. The fix flips this test"))
+def test_the_next_read_back_names_the_change(testlog):
+    r = parse("not sqlite-vec, Qdrant")
+    rb = A.apply(TASK, r)
+    testlog("not sqlite-vec, Qdrant", rb)
+    assert isinstance(r, A.Replace) and "Qdrant" in rb.corrected, "vacuity: the replacement applied"
+    assert "Qdrant" in rb.understood, "the spoken sentence does not name the change"

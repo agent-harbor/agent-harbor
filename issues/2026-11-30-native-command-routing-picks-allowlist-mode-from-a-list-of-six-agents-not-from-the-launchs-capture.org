@@ -1,0 +1,108 @@
+#+TITLE: Native command routing picks allowlist mode from a list of six agents, not from the launch's capture
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ a667d8cb1e
+  :area: crates/ah-cli/src/agent_launchers.rs, crates/ah-command-trace-shim/src/passthrough.rs, specs/Proxy-Driven-Command-Routing.md
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the llm-request-capture-active-proxy cluster, batch d057), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Proxy-Driven-Command-Routing.md=, at =a667d8cb1e=, before the
+  change that accompanies this record: "The proxy =tool_use= is the
+  universal source (every agent's provider traffic is MITM'd after M19) ...
+  there is no per-agent capability flag or fallback to configure", and
+  "route-everything is retired as the native routing strategy".
+  =specs/LLM-Request-Capture.md= § "Monitoring Capability Model" says Amp has
+  "no production route" and a remote-mode device-relay launch starts no
+  local MITM, so the two documents could not both hold.
+
+  The code gates by a hard-coded list instead of either rule. The launcher
+  passes =--populate-command-allowlist= only for Gemini, Grok, Cursor CLI,
+  Qwen, Codex and Cloud Codex. The shim treats a launch without an
+  allowlist socket as route-everything (=command_is_allowed= returns =true=
+  when =allowlist_socket= is =None=). So Amp and remote-mode launches keep
+  route-everything, as they must, but so do native launches the proxy does
+  capture (Claude Code, OpenCode and Copilot among them: monitoring is
+  on by default for =ah claude=), which therefore still forward their own
+  launch machinery to the remote host.
+
+* Expected
+
+  =specs/Proxy-Driven-Command-Routing.md= § "Sources compose; the capture
+  decides the mode" (changed with this record): a native launch the proxy
+  observes gets the proxy-populated allowlist, and one it does not observe
+  has no allowlist socket and stays on route-everything. No per-agent list
+  decides it.
+
+* Evidence
+
+  Demonstrated by a search over the code at agent-harbor =a667d8cb1e=
+  (branch =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -A10 "@spec specs/Proxy-Driven-Command-Routing.md" -- crates/ah-cli/src/agent_launchers.rs
+  crates/ah-cli/src/agent_launchers.rs:2713:    // @spec specs/Proxy-Driven-Command-Routing.md
+  crates/ah-cli/src/agent_launchers.rs-2714-    if matches!(
+  crates/ah-cli/src/agent_launchers.rs-2715-        agent,
+  crates/ah-cli/src/agent_launchers.rs-2716-        AgentSoftware::Gemini
+  crates/ah-cli/src/agent_launchers.rs-2717-            | AgentSoftware::Grok
+  crates/ah-cli/src/agent_launchers.rs-2718-            | AgentSoftware::CursorCli
+  crates/ah-cli/src/agent_launchers.rs-2719-            | AgentSoftware::Qwen
+  crates/ah-cli/src/agent_launchers.rs-2720-            | AgentSoftware::Codex
+  crates/ah-cli/src/agent_launchers.rs-2721-            | AgentSoftware::CloudCodex
+  crates/ah-cli/src/agent_launchers.rs-2722-    ) {
+  crates/ah-cli/src/agent_launchers.rs-2723-        wrapper_args.push("--populate-command-allowlist".to_string());
+  $ git grep -n "fn command_is_allowed" -- crates/ah-command-trace-shim/src/passthrough.rs
+  crates/ah-command-trace-shim/src/passthrough.rs:259:    fn command_is_allowed(&self, cmd_string: &str) -> bool {
+  #+end_example
+
+  The body of =command_is_allowed= is =match &self.allowlist_socket {
+  Some(sock) => match_and_consume_rpc(sock, cmd_string), None => true }=.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the contradiction with corrections: the reviewer's
+  trigger (a remote action runs locally) does not happen, because a
+  launch with no allowlist routes everything; the defect is the routing
+  text, which the accompanying change corrects, and the list above, which
+  this record carries. =milestones/SSH-Remote-Sessions.milestones.org=
+  records Amp as "route-everything-viable", which is the intended outcome
+  for a launch the proxy does not observe. Whether route-everything
+  actually breaks a captured agent not in the list (Claude Code, OpenCode
+  and Copilot) was not run; the reach is therefore low.
+
+  Searched =issues/= at =a667d8cb1e= (live records, and the names of the 544
+  records deleted from it) for =populate-command-allowlist=,
+  =route-everything=, =allowlist= and =Proxy-Driven-Command-Routing=.
+  Related, not the same:
+  =2026-11-30-the-command-allowlist-dedups-entries-by-command-so-parallel-calls-of-one-command-lose-a-route-and-a-late-corroboration-recreates-a-spent-one.org=.
+
+* Suggested direction
+
+  Decide allowlist mode where the launch's capture is set up: pass
+  =--populate-command-allowlist= whenever the launch runs behind the local
+  capture MITM, and never for a launch without one. The six-agent list
+  then goes away.
+
+* Related
+
+  - [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven-Command-Routing.md]].
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § "Monitoring Capability Model".
+  - [[file:../milestones/SSH-Remote-Sessions.milestones.org][SSH-Remote-Sessions.milestones.org]].
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The test owed with the fix
+  is a launcher unit test: building the wrapper arguments for a captured
+  native Claude Code launch includes =--populate-command-allowlist=, and
+  for an Amp launch (no production capture route) does not. The real-agent
+  cell to rerun afterwards is the Claude-native SSH cell of
+  =crates/ah-cli/tests/remote_agent_matrix.rs=, with its remote-marker and
+  no-local-leak assertions. No expected-failure test was added: the host
+  has no Rust toolchain outside the repository's dev shell; it would go on
+  a =provisional/<property>= branch.

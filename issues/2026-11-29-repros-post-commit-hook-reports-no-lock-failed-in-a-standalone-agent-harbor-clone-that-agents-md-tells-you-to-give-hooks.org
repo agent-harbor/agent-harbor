@@ -1,0 +1,41 @@
+#+TITLE: repro's post-commit hook reports no-lock-failed in a standalone agent-harbor clone, the kind AGENTS.md tells you to give hooks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: a plain =git clone= of agent-harbor at =~/ah/fsa13-memory/agent-harbor= on high-mem-server (no workspace files in any ancestor), hooks installed with =repro hooks ensure --vcs .= (repro 0.2.35), a commit on 2026-11-29
+  :area: reprobuild's post-commit lock writer (=post_commit_trace.nim=, outcome =pcoNoLockFailed=); agent-harbor =AGENTS.md= "Landing on =agents=", "A new clone or sibling workspace". The defect is in reprobuild; a record in =reprobuild-pm/issues/= is still due, and this file is its agent-harbor half.
+  :severity: low (the commit lands and the pre-push gate still checks the lock; every commit in such a clone prints a failure)
+  :END:
+
+* Observed
+
+  AGENTS.md says a new clone needs =repro hooks ensure --vcs .= before its
+  first push. I did that in a standalone clone, and the next commit printed
+
+  #+begin_example
+  repro post-commit: no-lock-failed: NO lock written: `repro workspace lock` requires either `.repro/workspace-state.toml` or a <project> argument; neither was present at ~/ah/fsa13-memory/agent-harbor -- remedy: `repro workspace enable <project>` records the active project set (`repro workspace projects list` names the projects); or pass <project> to this command to run it once without recording a set
+  #+end_example
+
+  No ancestor of the clone carries =projects/=, =repro-workspace.toml= or
+  =.repro/workspace-state.toml=; the clone commits =repro.lock=. The remedy
+  it names does not apply: a plain clone has no =projects/= to enable. The
+  push that followed passed =repro check --mode=pre-push=, which reported
+  the committed lock as an older record and nothing to fix.
+
+* Expected
+
+  =reprobuild-pm/spec/Workspace-And-Develop-Mode.md=, "Finding the workspace
+  root: =.repro/= is not the marker": "Only when no manifest-bearing ancestor
+  exists does the manifest-optional marker (a committed =repro.lock=) decide,
+  and then the nearest such ancestor wins — a standalone committed-lock repo
+  genuinely is its own workspace." So the hook should treat the clone as its
+  own workspace and refresh its =repro.lock= (or report a specified skip),
+  not refuse for want of a state file. =post_commit_trace.nim= reserves
+  =no-lock-failed= for "a stray undeclared checkout" with "no resolvable
+  anchor"; this clone has one.
+
+* Related
+
+  - =reprobuild-pm/issues/2026-10-02-nothing-checks-the-post-commit-lock-writers-outcome.md=.

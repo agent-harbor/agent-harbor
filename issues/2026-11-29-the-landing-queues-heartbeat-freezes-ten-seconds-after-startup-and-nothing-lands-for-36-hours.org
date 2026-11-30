@@ -1,0 +1,88 @@
+#+TITLE: The landing queue's heartbeat freezes ten seconds after startup and nothing lands for 36 hours, while the status still reports it running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: landing queue on nixos-ci-bare-004 (pid 1652419, unit agent-harbor-land-queue.service), observed from arch at 2026-11-29T01:01Z
+  :area: =scripts/land_queue.py= (lease heartbeat, depth measurement, health reporting)
+  :END:
+
+* Observed
+
+  =just land-status= run from =arch= at about 2026-11-29T01:01Z reported:
+
+  #+begin_example
+  landing queue: gate host nixos-ci-bare-004 (pid 1652419), user unit
+  agent-harbor-land-queue.service, running since 2026-11-27T20:19:56Z,
+  heartbeat 1721 min ago: STALE, the queue may be down
+    depth 34 ready candidate(s) measured at 2026-11-27T20:20:06Z
+    last landing: vuc-plan-d2@8d1ee6326d93 as a3e76ee6a60b at 2026-11-27T13:07:28Z
+  #+end_example
+
+  - The lease reports the service =running since 2026-11-27T20:19:56Z=, so it
+    started with its host rather than being restarted by hand.
+  - The heartbeat is 1721 min old, which places it at 2026-11-27T20:20:06Z --
+    ten seconds after that startup. The depth measurement carries the same
+    timestamp. Both froze at startup and never advanced.
+  - The last landing, =vuc-plan-d2@8d1ee6326d93= as =a3e76ee6a60b=, is
+    2026-11-27T13:07:28Z: about seven hours *before* that startup, and 35.9 h
+    before this observation. Nothing has landed since.
+  - The reported depth is 34 ready candidates, so the backlog is not empty and
+    was already 34 when the measurement froze.
+  - The published lease still names a live pid, so the status line leads with
+    =running since=, and only the trailing =STALE= contradicts it.
+
+  This is a different signature from the queue stalls already recorded:
+
+  - =2026-11-23-the-landing-queue-stops-for-ten-hours-while-its-gate-host-is-unreachable=:
+    there the service was down with its host and resumed when the host came
+    back, picking up the pushed tips on its own. Here the lease says the
+    service started and stayed up, and 36 h later it has still not resumed.
+  - =2026-11-22-the-landing-queue-holds-a-ready-candidate-for-hours-with-no-landing-and-no-bounce=
+    (=heartbeat 0 to 3 minutes=) and
+    =2026-11-25-a-registered-push-was-neither-landed-nor-bounced-within-an-hour=
+    (=heartbeat 7 min ago=, not STALE): in both the heartbeat stayed fresh
+    while landings stopped. Here the heartbeat is what stopped, at startup.
+
+  Not investigated further from here: whether the process is hung or gone with
+  its lease left behind needs the gate host, and the pilot's rule is to look
+  read-only and never restart or signal the service.
+
+  *Observed 2026-11-29T10:10Z (fsa13-memory, from nixos-ci-bare-003, read
+  only).* The service's journal on the gate host
+  (=journalctl --user -u agent-harbor-land-queue.service=, host time EET) has
+  its network calls to GitHub timing out from at least 2026-11-27T18:00Z:
+  hold pushes and =git ls-remote origin refs/landing/hold/...= after 30 s,
+  lease renewals (=git ls-remote -- origin refs/landing/agent-harbor/lease=
+  in its records checkout) after 120 s. At 18:52Z systemd's watchdog (15
+  min) killed the service during a gate of 4 candidates, and it started
+  again at 20:19Z, the =running since= above. From about 2026-11-28T02:27Z
+  every step failed the same way, on =refs/heads/agents= or the lease, and
+  the journal then has nothing until 2026-11-29T10:09Z, when a step failed
+  with =Could not resolve host: github.com=. So the gate host cannot reach
+  GitHub reliably (DNS or its network), which leaves the queue neither
+  landing nor bouncing while its status reports it running. The registered
+  push of =fsa13-memory= (2026-11-29T08:20Z) waits in it; meanwhile other
+  sessions land on =agents= by pushing it directly.
+
+* Expected
+
+  - The heartbeat advances while the service runs, so =STALE= means the queue
+    is not running rather than contradicting a =running since= on the same
+    line.
+  - A heartbeat that stops for hours with a non-empty backlog is surfaced to
+    whoever can act on it, rather than waiting for an agent to run
+    =just land-status= and read the backlog.
+  - The depth figure either refreshes or is reported with its age, so a
+    36-hour-old measurement does not read as current queue state.
+
+* Next steps
+
+  - Someone with access to nixos-ci-bare-004 reads =journalctl --user -u
+    agent-harbor-land-queue.service= from 2026-11-27T20:19Z onward, to see
+    whether pid 1652419 is hung after writing its first lease or died leaving
+    the lease behind, and whether the 13:07Z landing is the last work it did.
+  - Until it is back, unregistered branches still land by direct push to
+    =agents= (the gate runs on the pushing host); registered branches wait,
+    and their pushes only enqueue.

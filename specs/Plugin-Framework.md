@@ -86,9 +86,10 @@ Operator decisions of 2026-11-11, approved 2026-11-11 in the operator's review
 of the promotion monitor's full-width table
 ([2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org),
 PMON-P1 "Operator review, round 2") (PF-AREQ1 to PF-AREQ3), and the operator's
-decision of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
+decisions of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
 approved 2026-11-22 by the operator, relayed by the promotions manager; same
-file, PMON-M3). The contracts specified before 2026-11-11 carry no areq ids.
+file, PMON-M3) and how it reads GitHub (PF-AREQ5, approved the same way; same
+file, PMON-M4). The contracts specified before 2026-11-11 carry no areq ids.
 
 <a id="pf-areq1"></a>
 
@@ -150,6 +151,25 @@ input; a plugin that declares only `data.read` asking the same is refused with
 `not-granted`, and a plugin enabled for tenant A never receives a session of
 tenant B. Design: [Sessions read](#sessions-read).
 
+<a id="pf-areq5"></a>
+
+### PF-AREQ5: A plugin reads GitHub without holding a credential
+
+A plugin that needs a forge's branches, comparisons and pull request checks
+gets them through the `forge.provider` service, and on a server configured
+with a GitHub token the server itself provides that service for GitHub, so the
+plugin never holds a token. Non-negotiable constraints (the operator chose the
+means): `forge.provider@1` is **extended** with branch, comparison and
+pull-request-check calls, additively; the server makes the GitHub calls with
+its own token; secrets are **not** passed into the plugin host. _Why_: a
+plugin that holds the token can leak it, and the promotion monitor cannot run
+on a real server otherwise. _Observed_: the promotion monitor, whose manifest
+declares no `network` and no `secrets`, shows every repository's promotion
+phase on a server whose GitHub token is configured; the token appears in
+neither the plugin host's environment nor any line between the server and the
+host. Design: [Core providers](#core-providers),
+[Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md#refs-comparisons-and-pull-request-checks-11).
+
 ## Status and Stability
 
 - **Feature-gated.** The framework is enabled by an experimental
@@ -181,14 +201,21 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.3` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+- The **Plugin Protocol** at `1.6` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
   the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
   method and the manifest's slot `location` ([Extension Points](#extension-points));
   minor 2 is the 2026-11-11 additions: the panel placement hint
   [`span`](#panel-placement-hint-span), plugin options and `plugin/options`
   ([Plugin Protocol](#plugin-protocol)); minor 3 is the 2026-11-22
   [`sessions.read`](#sessions-read) capability's `sessions/query` /
-  `sessions/result` pair.
+  `sessions/result` pair; minor 4 is the 2026-11-23
+  [per-viewer slot content](#per-viewer-slot-content): `session` and `view` on
+  `contribution/open` and `viewer` on `contribution/close`; minor 5 is the
+  2026-11-25 intents layer ([Intents](Intents.md)): `intent/run` /
+  `intent/result` and the `intent` slot action; minor 6 is the 2026-11-22
+  [core providers](#core-providers): `service/invoke` from the host to the
+  core with `plugin` and `provider`, and `service/result` with `plugin` and
+  `code`.
   Each earlier minor's baseline and schema are recorded beside the current one
   (`fixtures/v1-baseline/contract-v1.<minor>.json` and
   `plugin-protocol-1.<minor>.schema.json`, each schema pinned by the SHA-256 its
@@ -261,13 +288,14 @@ extension may bundle:
 
 - one or more **plugins** — UI contributions, services, capabilities (this spec);
 - **skills and plugin files for the third-party coding agents** (e.g. a Claude
-  Code skill or an agent plugin) that Agent Harbor installs into the relevant
-  agent when the extension is installed;
+  Code skill or an agent plugin) that Agent Harbor delivers to the relevant
+  agent when a session starts with the extension enabled;
 - supporting assets (icons, docs, default config).
 
 Installing an extension installs each part into the right place: plugins into the
-Plugin Host, agent skills/plugins into the agent adapter layer
-([`ah-agents`](../crates/ah-agents)). So one marketplace entry — say a
+Plugin Host, agent skills/plugins into the installed store, from which the agent
+adapter layer ([`ah-agents`](../crates/ah-agents)) delivers them to each session
+that enables the extension. So one marketplace entry — say a
 `repo-stats` extension — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
 the plugin part; the extension manifest that lists an extension's parts is the unified
@@ -275,7 +303,12 @@ the plugin part; the extension manifest that lists an extension's parts is the u
 plugin via a `[[ui_plugins]]` entry (`path = "<dir with ah-plugin.json>"`)
 alongside its `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]`. The
 standalone `ah-extra.json` envelope is retired into that superset, so a plugin
-and its agent pieces install and enable under **one** path. Whether the extension
+and its agent pieces install and enable under **one** path: the server fetches
+the signed extension, verifies it, records its install and the approved grants
+in the installing organization's owner grants record, and stages each
+`[[ui_plugins]]` directory into the Plugin Host under its `ah-plugin.json` id
+(`POST /api/v1/extensions/install`, [REST API](REST-Service/API.md) §
+Extensions; [Extensions](Extensions.md) § Capability-bearing parts and grants). Whether the extension
 _affects agent sessions_ is the `extension.toml` `affects_sessions` classification;
 a pure `[[ui_plugins]]` extension is workspace-surface-only.
 
@@ -1170,13 +1203,66 @@ enforced at the boundary.
   the network egress, and the webhook; the consumer owns none of them.**
   `repo-stats` calls `forge.listOpenPRs(repo)` and gets normalized data — it
   never holds the GitHub token and cannot exfiltrate it. This is AMPA's
-  tenant-safety property applied between plugins.
+  tenant-safety property applied between plugins. The provider may also be the
+  server itself ([Core providers](#core-providers)), which holds the
+  credential in the server process.
 - **Interface ownership.** An interface may be defined by a plugin (simplest —
   the consumer owns the contract) or promoted to a **host-level shared
   contract** once a second consumer appears. `repo-stats` defines
   `forge.provider` / `ci.provider` initially (drafted in [Forge & CI Provider
   Contracts](Forge-CI-Provider-Contracts.md)); promotion is an
   [open question](#open-questions).
+
+### Core providers
+
+✓ Implemented 2026-11-22 (PMON-M4; specified 2026-11-22, the operator's
+decision (2), approved 2026-11-22 by the operator, relayed by the promotions
+manager; serves [PF-AREQ5](#pf-areq5)). A **core provider** is a service
+interface the server implements for consumer plugins, so that the server
+makes the calls with its own credential and no plugin, and no plugin host,
+receives it. Today there is one: `core:github`, the server's
+`forge.provider@1.1` for GitHub
+([Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md#the-cores-github-provider-coregithub)),
+offered when a GitHub token is configured for the server.
+
+- **Naming.** A core provider's id starts with `core:` (`core:github`). No
+  plugin can take it: a plugin id never contains `:`, which separates it from
+  the contribution in every contribution id.
+- **Announcement.** The supervisor starts the host with
+  `AH_PLUGIN_HOST_CORE_PROVIDERS`, a JSON list of
+  `{ id, interface, forge? }` (`[{ "id": "core:github", "interface":
+"forge.provider@1.1", "forge": "github" }]`): ids and versions, never a
+  credential. A core that offers none sets nothing, and a host of an older
+  minor ignores it.
+- **Who is offered one.** The broker lists a core provider to a tenant-tier
+  consumer beside the plugin providers of its tenant, but only when the
+  consumer's `consumes` entry for the interface requires **minor 1 or later**
+  (`"version": "1.1"`). A consumer of `^1`, written against 1.0, knows none of
+  the 1.1 capability flags and is never offered a core provider, which serves
+  only the 1.1 reads (`history: false`). A shared-tier consumer is offered
+  none.
+- **A call.** The broker checks it as it checks a call to a plugin provider
+  (the consumer is enabled for its tenant, consumes the interface at the
+  required minor, is within its rate limit), then writes one `service/invoke`
+  line to the core, tagged with the consumer's tenant (`scope: "tenant"`,
+  `tenant`) and naming the calling `plugin` and the `provider`; the core
+  answers with one `service/result` that echoes `requestId` and `plugin`,
+  tagged with the same tenant, carrying `value`, or `error` with a `code`
+  ([Plugin Protocol](#plugin-protocol)). The consumer's `invokeService`
+  resolves with the value or rejects with an `Error` carrying the `code`.
+- **Defense in depth.** The core checks each call again: a shared-tier line is
+  refused `shared-tier`, a provider it does not have `no-provider`, an
+  interface of another name or major `invalid`, and a plugin that the tenant's
+  `hello` did not name with a `consumes` entry of minor 1 or later (so also a
+  plugin the tenant has not enabled) `not-granted`.
+- **Time out.** The host answers the consumer `unavailable` when the core has
+  not answered within `AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS` (120 s by default):
+  that is what a core of protocol 1.5 or older does, which drops the method.
+- **Recorded provider (tests only).** When the host's environment sets
+  `AH_PLUGIN_HTTP_FIXTURES` to a directory holding `core-github.json`, the host
+  offers `core:github` itself and answers it from that recorded capture, never
+  asking the core. The variable belongs to whoever starts the host (a test),
+  never to a tenant.
 
 ## Host Capabilities
 
@@ -1539,16 +1625,16 @@ from configuration declares `span` and `options` (✓, 2026-11-16 and
     ],
   },
   "options": [{ "key": "refresh-interval", "type": "duration", "default": "5m" }],
-  "capabilities": {
-    "network": ["api.github.com"],
-    "secrets": ["github_token"],
-    "sessions": ["read"],
-  },
+  "consumes": [{ "interface": "forge.provider", "version": "1.1", "cardinality": "one" }],
+  "capabilities": { "sessions": ["read"] },
 }
 ```
 
 The promotion monitor also reads its tenant's sessions, so it declares
-[`sessions.read`](#sessions-read) explicitly (✓, 2026-11-22).
+[`sessions.read`](#sessions-read) explicitly (✓, 2026-11-22). It reads GitHub
+through `forge.provider@1.1`, which the server provides
+([Core providers](#core-providers), ✓ 2026-11-22), so it declares no `network`
+and no `secrets`.
 
 ## Plugin Protocol
 
@@ -1570,6 +1656,7 @@ Host → Core
   data/query            { ... }                          // one-shot rollup read
   sessions/query        { requestId, plugin, status? }   // sessions.read: the tenant's sessions (1.3)
   intent/run            { requestId, plugin, url, viewer? }   // ctx.intents.run: an agent-harbor:// intent (1.5)
+  service/invoke        { requestId, interface, method, args, plugin, provider }   // to a core provider (1.6)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1583,7 +1670,7 @@ Core → Host
   intent/result         { requestId, plugin, ok, error?: { code, message } }   // code: not-granted | invalid | unavailable | refused (1.5)
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
-  service/result        { requestId, value | error }
+  service/result        { requestId, value | error, plugin?, code? }   // plugin, code: from a core provider (1.6)
 ```
 
 ✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
@@ -1645,6 +1732,23 @@ beside the older ones. A core of an older minor drops `intent/run`, and the
 host answers the plugin `unavailable` when its timeout passes; a host or core
 of a minor from `1.1` to `1.4` does not list `intent` among the action kinds,
 so its viewer shows such a widget with no action.
+
+✓ Protocol `1.6` is in effect with the [core providers](#core-providers)
+(2026-11-22; the operator's decision (2) of 2026-11-22,
+[PF-AREQ5](#pf-areq5); built as `1.4`, and renumbered `1.5` and then `1.6`
+because the per-viewer slot content and then the intents layer landed first
+as `1.4` and `1.5`). It is one **additive minor**: `service/invoke`, until
+now a message between the broker and a provider worker inside the host, also
+travels from the host to the core when the provider is a core provider,
+carrying two new optional fields, the calling `plugin` and the `provider`, and
+the core's `service/result` carries two new optional fields, the echoed
+`plugin` and the failure's `code` (not enumerated, so a later minor's code is
+not a schema error; a reader treats an unknown one as `failed`). Both lines
+carry the routing tag (`scope`, `tenant`). Nothing existing changed, and the
+baseline was re-frozen at `1.6` with the `1.5` record kept beside the others.
+A core of an older minor drops the line, and the host answers the consumer
+`unavailable` when its timeout passes; a host of an older minor never sends
+one, so its consumers find no core provider.
 
 ## CI Custom Metrics Scheme
 
@@ -1791,8 +1895,11 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   granted scopes or another plugin's namespaced series. `sessions.read` returns
   only the asking worker's tenant's sessions, only their identifying fields,
   and only to a plugin that declared it ([Sessions read](#sessions-read)).
-- **Credential isolation.** Secrets are held by the provider that declares them;
-  consumers reach data only through host-brokered service calls.
+- **Credential isolation.** Secrets are held by the provider that declares them,
+  or by the server for a [core provider](#core-providers) (`core:github`'s
+  GitHub token never enters the plugin host: not its environment, not a
+  protocol line); consumers reach data only through host-brokered service
+  calls.
 - **Resource budgets.** Per-frame size and per-contribution frame-rate budgets
   prevent a plugin from wedging the render loop; workers are killed and
   restarted with backoff on crash or budget breach.
