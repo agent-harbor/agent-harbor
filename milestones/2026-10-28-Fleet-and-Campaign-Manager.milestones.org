@@ -14,7 +14,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Fulfill all 31 authoritative requirements (FM-AREQ1..FM-AREQ31) in specs/Manager-Agent.md with zero-compaction Three-Part Manager Context, Fork-from-Main-Manager (--loop smart), Fork-to-Distill, Post-Hoc Review Sidebar, Self-Adjusting Autonomy, ah session rewind, Fleet Capacity signals, Inbox CLI/SSE cursors, Observed Session Trees, Multiplexer Capability Tiers, Variant Sweeps, Starter Packs, and Issue-Tracker intake.
-  :related_specs: [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Spec-Index-Agent.md][Spec-Index-Agent.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]], [[file:../specs/Milestones-Execution.md][Milestones-Execution.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Fleet-Capacity.md][Fleet-Capacity.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/CLI/manager.md][CLI/manager.md]], [[file:../specs/CLI/inbox.md][CLI/inbox.md]], [[file:../specs/CLI/review.md][CLI/review.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :related_specs: [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Spec-Index-Agent.md][Spec-Index-Agent.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]], [[file:../specs/Milestones-Execution.md][Milestones-Execution.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Fleet-Capacity.md][Fleet-Capacity.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/CLI/manager.md][CLI/manager.md]], [[file:../specs/CLI/inbox.md][CLI/inbox.md]], [[file:../specs/CLI/review.md][CLI/review.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Task-Details-Review-Sidebar.md][Task-Details-Review-Sidebar.md]]
   :END:
 
 This milestone plan implements the full Fleet & Campaign Manager architecture, the Three-Part Manager Context (Workspace Index, Manager Behavior Files, and Org-mode Manager Journal), fork-based zero-bloat orchestration (`--loop smart` Fork-from-Main-Manager and `Fork-to-Distill`), Post-Hoc Review Sidebar for `AREQs` and wide-blast-radius changes, Bandwidth-Aware Self-Adjusting Autonomy, `ah session status` & `ah session rewind`, Executive / CEO Trajectory Reviews, Fleet Capacity signals, Inbox CLI/SSE cursors and Unified Task-Details Navigation, Observed Session Trees & Multiplexer Capability Tiers, `--shared-context-fork` Variant Sweeps, Day-1 Engineering Starter Packs, and Zero-Ceremony GitHub/Linear `@ah` PR/Issue Bot intake.
@@ -1595,7 +1595,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :PROPERTIES:
    :status: planned
    :depends_on: FM6
-   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M4, 2026-10-14-Inbox-Prioritization.milestones.org#M5
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M4, 2026-10-14-Inbox-Prioritization.milestones.org#M5, Task-Details-Review-Sidebar.milestones.org#RS2
    :complexity: large
    :END:
 
