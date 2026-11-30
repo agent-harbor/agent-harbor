@@ -114,11 +114,11 @@ into a trampoline / hook page. This was required because real grok's musl
   a silently-wrong branch.
 - **Internal targets are refused:** the rebase preserves a branch's original
   target, which is right only for a target outside the patch window. A relative
-  branch whose target lies inside the copied window `[orig_addr, orig_addr +
-  window_len)` would jump back into bytes the body patch has overwritten, so the
-  decoder refuses such a window with UNSUPPORTED_INSTRUCTION before any code is
-  written, whether the branch points forward or backward and whatever its
-  displacement width.
+  branch whose target lies inside the copied window
+  `[orig_addr, orig_addr + window_len)` would jump back into bytes the body
+  patch has overwritten, so the decoder refuses such a window with
+  UNSUPPORTED_INSTRUCTION before any code is written, whether the branch points
+  forward or backward and whatever its displacement width.
 
 ## SBI-A aarch64 sibling (`stackable_linux_bodypatch_aarch64.c`)
 
