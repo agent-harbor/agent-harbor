@@ -662,6 +662,19 @@ pub enum AgentActivity {
     /// The agent read a file (a successful read-tool call), with the path it
     /// read.
     FileRead(String),
+    /// The agent ran a command through its own command tool (Claude Code's
+    /// `Bash`, Gemini CLI's `run_shell_command`, …: [`command_run`]), with
+    /// the command string it gave the tool.
+    ///
+    /// The command-trace shim reports the same run when it can see it, but
+    /// it cannot always: on macOS Claude Code's binary is signed with the
+    /// hardened runtime and dyld never loads the shim into it, and an agent
+    /// whose commands run in a namespace or on another host is out of its
+    /// reach too. A command run is meaningful progress for the
+    /// thinking-stall detector whichever source saw it; the loop detector
+    /// keeps counting the shim's reports alone, so one run is never counted
+    /// twice as a repeat.
+    CommandRun(String),
     /// A human sent the agent a new instruction: a fresh start for both
     /// detectors.
     UserTurn,
@@ -1198,9 +1211,20 @@ struct LiveCommands {
     /// progress counter, so a command that prints while it works keeps the
     /// baseline moving.
     session_output_bytes: u64,
-    /// The last command the agent ran, as its monitor was told it. A new one
-    /// is meaningful progress; running the same one again is not.
+    /// The last command the command-trace shim reported the agent ran, as
+    /// its monitor was told it. A new one is meaningful progress; running
+    /// the same one again is not.
     last_command: Option<String>,
+    /// The last command the agent's own command tool call ran
+    /// ([`AgentActivity::CommandRun`]), compared the same way. Kept apart
+    /// from [`Self::last_command`] because the two sources spell one run
+    /// differently (the shell the shim saw, the command string the agent
+    /// wrote), so comparing across them would make every repeat look new.
+    last_command_call: Option<String>,
+    /// Commands run so far that were not a repeat of the one before them
+    /// from the same source: the thinking-stall detector's third progress
+    /// counter ([`AntiHaltingMonitor::update_workspace_progress`]).
+    new_commands: u64,
     /// Monitored commands recognised as **test runs**, by key: the test
     /// command, remembered until its exit code says whether it passed
     /// ([`AntiHaltingMonitor::record_test_run`]).
@@ -1333,6 +1357,8 @@ impl LiveCommands {
             session_writes: 0,
             session_output_bytes: 0,
             last_command: None,
+            last_command_call: None,
+            new_commands: 0,
             test_commands: HashMap::new(),
         }
     }
@@ -1593,6 +1619,9 @@ impl LiveCommands {
         self.behaviour.record_command_action(&description);
         if is_test_command(&description) {
             self.test_commands.insert(key, description.clone());
+        }
+        if self.last_command.as_deref() != Some(description.as_str()) {
+            self.new_commands = self.new_commands.saturating_add(1);
         }
         self.last_command = Some(description.clone());
         self.commands.insert(
@@ -1967,7 +1996,7 @@ impl LiveCommands {
         self.behaviour.update_workspace_progress(
             self.session_writes,
             self.session_output_bytes,
-            self.last_command.as_deref(),
+            self.new_commands,
         );
         if let Some(feedback) = self.behaviour.check_loop_detection() {
             debug!(
@@ -2302,6 +2331,16 @@ impl LiveCommands {
             // A file read feeds both detectors: the loop detector's
             // `read_loop` and the thinking-stall detector's `research_loop`.
             AgentActivity::FileRead(path) => self.behaviour.record_file_read(path),
+            // A command the agent ran through its own tool is a new command
+            // run unless it repeats the one its last such call ran: the same
+            // progress a shim-reported command is, from the one source that
+            // sees the command when the shim cannot.
+            AgentActivity::CommandRun(command) => {
+                if self.last_command_call.as_deref() != Some(command.as_str()) {
+                    self.new_commands = self.new_commands.saturating_add(1);
+                }
+                self.last_command_call = Some(command);
+            }
             // A new human instruction is a fresh start: whatever the agent
             // was repeating, it was just told something else, and the clock
             // for "no meaningful progress" starts again. Both standing
@@ -2309,7 +2348,19 @@ impl LiveCommands {
             AgentActivity::UserTurn => {
                 self.behaviour.clear_loop_history();
                 self.behaviour.reset_stall_baseline();
+                // The reset baseline holds zero counters and the session's
+                // are cumulative: re-baseline at where they stand now, or the
+                // next tick would take everything the session ever wrote,
+                // printed or ran for progress made after the instruction, and
+                // clear what the agent did since (the reads a research loop
+                // is made of) along with it.
+                self.behaviour.update_workspace_progress(
+                    self.session_writes,
+                    self.session_output_bytes,
+                    self.new_commands,
+                );
                 self.last_command = None;
+                self.last_command_call = None;
             }
         }
     }
@@ -2869,7 +2920,12 @@ impl AgentActivityReader {
                     }
                     self.pending.insert(tool_id.clone(), path);
                 }
-                vec![AgentActivity::ToolCall]
+                // A command tool call is a turn and a command run: the turn
+                // is counted first, so the run that follows it ends the
+                // deliberation it would otherwise extend.
+                let mut activities = vec![AgentActivity::ToolCall];
+                activities.extend(command_run(tool_name, args).map(AgentActivity::CommandRun));
+                activities
             }
             SessionEntryType::ToolResult {
                 tool_id, is_error, ..
@@ -2982,6 +3038,52 @@ fn read_path(args: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+/// The command this tool call runs, if its tool is one whose **whole job**
+/// is running a shell command: the command string, joined with
+/// [`shell_words::join`] when the tool takes an argument vector.
+///
+/// The spellings are the ones the watched agents put in their session files,
+/// each pinned by `the_command_tool_spellings_are_the_ones_the_watchers_emit`:
+///
+/// | Spelling | Agent | Command argument | Where it is seen |
+/// | --- | --- | --- | --- |
+/// | `Bash` | Claude Code, and Codex's `local_shell_call` and user shell commands | `command` | `session_watchers/claude_code.rs`, `session_watchers/codex.rs` |
+/// | `bash` | opencode | `command` | `session_watchers/opencode.rs` |
+/// | `exec_command` | Codex's unified exec | `cmd` | `session_watchers/codex.rs` (a `function_call` keeps its name), [`AgentBackgroundLaunches`] |
+/// | `shell`, `shell_command` | Codex's older `shell` function (an argument vector) and its `shell_command` (a string) | `command` | the shell tool names `codex-rs/protocol/src/openai_models/guardian.rs` lists beside `exec_command` |
+/// | `run_shell_command` | Gemini CLI, Qwen Code | `command` | `session_watchers/gemini.rs`, `session_watchers/qwen.rs` |
+/// | `developer__shell` | Goose | `command` | `session_watchers/goose.rs` |
+/// | `run_command` | AntiGravity | `CommandLine` | `session_watchers/agy.rs` |
+///
+/// A call that names no command (an empty or missing argument) is not a run:
+/// there is nothing to compare with the run before it, and a tool that was
+/// refused before it ran anything is not progress either.
+fn command_run(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    let runs_commands = matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "bash"
+            | "execcommand"
+            | "shell"
+            | "shellcommand"
+            | "runshellcommand"
+            | "developershell"
+            | "runcommand"
+    );
+    if !runs_commands {
+        return None;
+    }
+    ["command", "cmd", "CommandLine"].iter().find_map(|key| match args.get(key)? {
+        serde_json::Value::String(command) => {
+            Some(command.clone()).filter(|command| !command.trim().is_empty())
+        }
+        serde_json::Value::Array(argv) => {
+            let words: Vec<&str> = argv.iter().filter_map(serde_json::Value::as_str).collect();
+            (!words.is_empty()).then(|| shell_words::join(words))
+        }
+        _ => None,
+    })
 }
 
 /// The most file-writing tool calls awaiting their result at once.
@@ -4968,6 +5070,97 @@ mod tests {
         }
     }
 
+    /// The command-tool spellings are the ones the watched agents emit (the
+    /// table on [`command_run`]), each with the argument its command is in,
+    /// and every such call is a tool call **and** a command run; a tool that
+    /// does not run commands, or a command tool call that names none, is
+    /// only a tool call.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_command_tool_spellings_are_the_ones_the_watchers_emit() {
+        use crate::session_watchers::SessionEntryType;
+        let mut reader = AgentActivityReader::default();
+        let mut observe = |tool: &str, args: serde_json::Value| {
+            reader.observe(&SessionEntryType::ToolUse {
+                tool_name: tool.to_string(),
+                tool_id: Some("t".to_string()),
+                args,
+            })
+        };
+        for (tool, args, command) in [
+            // Claude Code, and Codex's shell calls as its watcher maps them.
+            (
+                "Bash",
+                serde_json::json!({"command": "ssh m4 true"}),
+                "ssh m4 true",
+            ),
+            // opencode.
+            ("bash", serde_json::json!({"command": "ls"}), "ls"),
+            // Codex's unified exec.
+            (
+                "exec_command",
+                serde_json::json!({"cmd": "cargo build"}),
+                "cargo build",
+            ),
+            // Codex's `shell_command`, and its older `shell` function's
+            // argument vector.
+            (
+                "shell_command",
+                serde_json::json!({"command": "git status"}),
+                "git status",
+            ),
+            (
+                "shell",
+                serde_json::json!({"command": ["bash", "-lc", "echo a b"]}),
+                "bash -lc 'echo a b'",
+            ),
+            // Gemini CLI and Qwen Code.
+            (
+                "run_shell_command",
+                serde_json::json!({"command": "npm test"}),
+                "npm test",
+            ),
+            // Goose.
+            (
+                "developer__shell",
+                serde_json::json!({"command": "printf 4"}),
+                "printf 4",
+            ),
+            // AntiGravity.
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "ls"}),
+                "ls",
+            ),
+        ] {
+            assert_eq!(
+                observe(tool, args),
+                vec![
+                    AgentActivity::ToolCall,
+                    AgentActivity::CommandRun(command.to_string())
+                ],
+                "{tool} runs a command"
+            );
+        }
+        for (tool, args) in [
+            ("Read", serde_json::json!({"file_path": "/r/a.rs"})),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "/r/a.rs", "command": "x"}),
+            ),
+            ("Glob", serde_json::json!({"pattern": "**/*.rs"})),
+            ("Bash", serde_json::json!({})),
+            ("Bash", serde_json::json!({"command": "  "})),
+            ("shell", serde_json::json!({"command": []})),
+        ] {
+            assert_eq!(
+                observe(tool, args.clone()),
+                vec![AgentActivity::ToolCall],
+                "{tool} {args} runs no command"
+            );
+        }
+    }
+
     /// The read-tool spellings are the ones the watched agents emit, and an
     /// **overloaded** editor tool is a read only when its `command` says so.
     ///
@@ -5950,6 +6143,307 @@ mod tests {
         assert!(
             !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
             "no command stalled in this session: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// The pace the two thinking-stall tests below keep, scaled down from
+    /// the observed session's: `[anti_halting.thinking_stall]` defaults
+    /// (`stall_timeout` 10 min, `warning_timeout` 5 min) become `STALL` and
+    /// `WARNING`, and one step of the session — a tool call, roughly once
+    /// a minute in the observed one — is `STEP`.
+    ///
+    /// The clock is the real one (the stall detector reads `Instant`), so
+    /// the margins are what make these tests rather than races: `STEPS`
+    /// steps run for well over twice `STALL`, and a step is a tenth of it,
+    /// so only a scheduling pause longer than `STALL` between two steps
+    /// could make a running session look stalled.
+    const THINKING_STALL_STALL: Duration = Duration::from_millis(1_000);
+    const THINKING_STALL_WARNING: Duration = Duration::from_millis(500);
+    const THINKING_STALL_STEP: Duration = Duration::from_millis(100);
+    const THINKING_STALL_STEPS: usize = 25;
+
+    /// A live session's behavioural detectors over a real
+    /// `AntiHaltingChannel` and a real SQLite `NotificationStore`, for the
+    /// two thinking-stall tests below: the `LiveCommands` task, its queue,
+    /// and the directories both live in.
+    ///
+    /// The `MockBackend` is the process inspector's: these tests start no
+    /// process, and none of the shim's reports they make names one, so an
+    /// inspector with no processes is the honest stand-in. Everything the
+    /// detectors decide is the production code's.
+    async fn thinking_stall_session(
+        org: &str,
+        session: &str,
+    ) -> (
+        LiveCommands,
+        ah_notification_routing::AgentEventQueue,
+        [tempfile::TempDir; 2],
+    ) {
+        use ah_hang_diag::EngineConfig;
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            NotificationStore, register_anti_halting_producer,
+        };
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.path().join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the session queue");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:hmsg5"),
+            org,
+            session,
+            session,
+        );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(ah_hang_diag::engine::mock::MockBackend::new()),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        // The hang ladder stays out of it (no command reaches its deadline),
+        // and so does the loop detector (no command is repeated three
+        // times): only the thinking-stall detector can publish.
+        let mut config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_secs(3_600))
+            .with_evidence_dir(evidence.path())
+            .with_stall_timeout(THINKING_STALL_STALL);
+        config.behaviour.stall_warning_timeout = THINKING_STALL_WARNING;
+        let setup = LiveAntiHaltingSetup::new(config, session)
+            .with_channel(channel)
+            .with_engine(engine);
+        (
+            LiveCommands::new(setup, Arc::new(AtomicUsize::new(0))),
+            queue,
+            [directory, evidence],
+        )
+    }
+
+    /// Hand `entries` — what a session watcher emitted for one step of the
+    /// agent's — to the live session the way the recorder does
+    /// (`ah-tui/src/record.rs`): through `AgentActivityReader`, every
+    /// activity it makes of them, then one sampling tick.
+    fn thinking_stall_step(
+        live: &mut LiveCommands,
+        reader: &mut AgentActivityReader,
+        entries: &[crate::session_watchers::SessionEntryType],
+    ) {
+        for entry in entries {
+            for activity in reader.observe(entry) {
+                live.agent_activity(activity);
+            }
+        }
+        live.check();
+    }
+
+    /// A session that runs a command every minute and writes no file is not
+    /// a thinking stall (`issues/2026-11-27-thinking-stall-fires-while-the-
+    /// agent-runs-a-command-every-minute.org`, milestone HMSG5;
+    /// specs/Agent-Notification-Channel.md § "The two behavioural detectors
+    /// (M12)", and `specs/Agent-Anti-Halting.md` § "How it is wired, and what
+    /// "meaningful progress" means here": a new command run is progress).
+    ///
+    /// The observed session was Claude Code 2.1.322 on macOS diagnosing an
+    /// unreachable host: for ten minutes it ran a Bash command about once a
+    /// minute — ssh attempts, a probe of the remote sshd, a terminal's
+    /// screen read — most of them failing or printing little, none writing
+    /// a file. Its commands never reached the command-trace shim: Claude
+    /// Code's macOS binary is signed with the hardened runtime and no
+    /// `com.apple.security.cs.allow-dyld-environment-variables`, so dyld
+    /// drops `DYLD_INSERT_LIBRARIES` and the shim never loads into it. What
+    /// the detectors saw was only the session file, and they took each Bash
+    /// call for a model turn without a change: `analysis_paralysis`.
+    ///
+    /// So the commands here reach the session the only way they did there:
+    /// as Claude Code `Bash` tool calls in its native session file (the
+    /// `ToolUse`/`ToolResult` pair `session_watchers/claude_code.rs` makes
+    /// of a `tool_use` block and its `tool_result`), with no report from the
+    /// shim, most results errors. The session runs them for more than twice
+    /// the stall timeout; nothing may be published.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_commands";
+        /// The observed session's commands, in kind: ssh attempts (one of
+        /// them run twice in a row, as a retry is), a probe of the remote
+        /// sshd, a terminal's screen read, a look at the ssh configuration.
+        const COMMANDS: [&str; 6] = [
+            "ssh -o ConnectTimeout=10 m4 'echo hello'",
+            "ssh -o ConnectTimeout=10 m4 'echo hello'",
+            "ssh -v -o ConnectTimeout=10 m4 'echo hello' 2>&1 | tail -30",
+            "ping -c 3 10.0.0.44 2>&1 | tail -3",
+            "nc -z -w 5 10.0.0.44 22; echo \"exit=$?\"",
+            "tmux capture-pane -p -t main:1 | tail -20",
+        ];
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            let command = COMMANDS[step % COMMANDS.len()];
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({
+                            "command": command,
+                            "description": "Probe the unreachable host",
+                        }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "ssh: connect to host m4 port 22: Operation timed out".to_string(),
+                        // Most of them failed.
+                        is_error: step % 4 != 0,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert!(
+            stalls.is_empty(),
+            "a session that ran a command every {THINKING_STALL_STEP:?} for \
+             {:?} (stall timeout {THINKING_STALL_STALL:?}) was told it made no progress: \
+             {stalls:#?}",
+            THINKING_STALL_STEP * THINKING_STALL_STEPS as u32
+        );
+        live.finish().await;
+    }
+
+    /// The other half of the same contract: a session whose tool calls run
+    /// nothing — no command, no file written, no output — for the same time
+    /// still gets its `thinking.stall`, classified as the observed one was.
+    /// It keeps the pace of
+    /// [`test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall`]
+    /// and differs from it only in the tool it calls: `Glob` runs no
+    /// command and reads no file.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_runs_nothing_still_gets_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_nothing";
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Glob".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({ "pattern": format!("**/*{step}*.rs") }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "No files found".to_string(),
+                        is_error: false,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(
+            stalls.len(),
+            1,
+            "a session that runs nothing is told so, once: {events:#?}"
+        );
+        assert!(
+            stalls[0].summary.contains("analysis_paralysis"),
+            "model turns without a change: {:#?}",
+            stalls[0]
+        );
+        live.finish().await;
+    }
+
+    /// Running the **same** command again is not progress, whichever source
+    /// saw it (`specs/Agent-Anti-Halting.md` § "How it is wired, and what
+    /// "meaningful progress" means here"): a session whose command tool
+    /// calls rerun one command, at the pace of
+    /// [`test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall`],
+    /// still gets its `thinking.stall`. This pins the per-source repeat check
+    /// in `LiveCommands` (`last_command_call`), which the monitor's count
+    /// (`AntiHaltingMonitor::update_workspace_progress`) relies on its caller
+    /// to make.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_reruns_one_command_still_gets_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_rerun";
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({
+                            "command": "ssh -o ConnectTimeout=10 m4 'echo hello'",
+                        }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "ssh: connect to host m4 port 22: Operation timed out".to_string(),
+                        is_error: true,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(
+            stalls.len(),
+            1,
+            "a session that reruns one command is told it made no progress, once: {events:#?}"
         );
         live.finish().await;
     }

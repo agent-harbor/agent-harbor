@@ -24,6 +24,11 @@ needed for the padding. After `max_trim` seconds without an onset (a reply
 spoken too quietly to trigger it) trimming stops and the audio is sent as
 is, so a quiet reply loses at most `max_trim`.
 
+`FirstDeltaBuffer` then holds the trimmed reply's first audio until it is
+long enough (talker/README.md, "The first delta after the trim"), so the
+trim does not leave the player a first delta too short to cover the next
+chunk's arrival.
+
 The default parameters (talker/README.md, "Leading silence") come from 30
 MiniCPM-o replies measured on gpu-server-002 (2026-11-02): in the silence
 tokens' stretch (0.16-0.26 s into each reply) the RMS of 10 ms windows
@@ -139,3 +144,71 @@ class LeadingSilenceTrimmer:
             self.dropped += len(self.held)
             self.held = np.zeros(0, np.float32)
         return np.zeros(0, np.float32)
+
+
+class FirstDeltaBuffer:
+    """Holds a reply's first audio until it is `min_secs` long; one instance
+    per reply, fed what LeadingSilenceTrimmer lets through.
+
+    Why: the trim shortens the first chunk the model yields. MiniCPM-o's
+    first chunk of 14 speech tokens is 0.56 s, and the trim leaves
+    0.32-0.36 s of it, so a player that starts at the first delta runs dry
+    unless the next chunk arrives within about 0.34 s. Under load it did
+    not (latency/results/2026-11-26-gpu2-talker-cpushares-ab.md: all 4 of
+    arm B's stalls and 13 of arm A's 15 at the first or second chunk
+    boundary). Counting the trimmed silence toward the first chunk, rather
+    than making every first chunk longer, keeps accumulating the sound
+    after the trim until the first delta holds `min_secs`.
+
+    feed() returns nothing while the first delta is still short, then
+    everything held at once, then every later chunk unchanged. finish()
+    returns what is still held when the reply ends: a reply shorter than
+    `min_secs` is sent whole, at its end. `missing_secs` is how much audio
+    the first delta still lacks (0 once it is sent), which a backend may
+    use to size the chunk it makes next (minicpm.py, ChunkSchedule).
+    `min_secs` <= 0 disables the buffer: feed() passes everything."""
+
+    def __init__(self, min_secs: float, rate: int):
+        if min_secs < 0 or rate <= 0:
+            raise ValueError(f"invalid first-delta buffer: min_secs {min_secs}, rate {rate}")
+        self.rate = rate
+        self.min_samples = int(round(min_secs * rate))
+        self.released = self.min_samples <= 0
+        self.held: list[np.ndarray] = []
+        self.held_samples = 0
+        self.first_delta_samples: int | None = None  # length of the first delta, once sent
+        self.chunks = 0  # chunks fed into the first delta
+
+    @property
+    def missing_secs(self) -> float:
+        if self.released:
+            return 0.0
+        return max(0, self.min_samples - self.held_samples) / self.rate
+
+    def feed(self, audio: np.ndarray) -> np.ndarray:
+        audio = np.asarray(audio, np.float32).reshape(-1)
+        if self.released:
+            return audio
+        if not len(audio):
+            return audio
+        self.held.append(audio)
+        self.held_samples += len(audio)
+        self.chunks += 1
+        if self.held_samples < self.min_samples:
+            return np.zeros(0, np.float32)
+        return self._release()
+
+    def _release(self) -> np.ndarray:
+        out = np.concatenate(self.held) if self.held else np.zeros(0, np.float32)
+        self.released = True
+        self.held = []
+        self.held_samples = 0
+        if len(out):
+            self.first_delta_samples = len(out)
+        return out
+
+    def finish(self) -> np.ndarray:
+        """The end of the reply: whatever is held goes out now."""
+        if self.released:
+            return np.zeros(0, np.float32)
+        return self._release()

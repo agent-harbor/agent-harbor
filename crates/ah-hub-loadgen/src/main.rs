@@ -101,6 +101,15 @@ pub struct Args {
     #[arg(long, default_value_t = 3)]
     pub watch_cards: usize,
 
+    /// Of each WebUI client's `--watch-cards`, how many watch ENDED
+    /// (historical) sessions instead of active ones, as a production
+    /// dashboard also shows recently ended sessions. Such a card has no live
+    /// topic in the hub, so it takes the hub's topic-less path. The total
+    /// number of cards is unchanged. 0 (the default) keeps every card on an
+    /// active session, as before; the report records it only when non-zero.
+    #[arg(long, default_value_t = 0)]
+    pub watch_ended_cards: usize,
+
     /// CLI/TUI pollers (inbox and the running list).
     #[arg(long, default_value_t = 30)]
     pub cli_pollers: usize,

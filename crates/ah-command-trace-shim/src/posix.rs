@@ -170,7 +170,7 @@ fn forget_client_in(first: i32, last: i32) {
     if !client_touched() {
         return;
     }
-    let me = unsafe { libc::getpid() } as u32;
+    let me = signal_safe::getpid();
     let _ = CLIENT.try_with(|cell| {
         // Borrowed further up this thread's stack means the call came from
         // the client itself (closing its own descriptor); nothing to forget.
@@ -435,7 +435,10 @@ where
 /// `tc`'s connection, as stack-built frames written with a raw `write(2)`.
 ///
 /// Async-signal-safe: it allocates nothing, takes no lock and never connects
-/// (`owns_connection` is an `fstat`). The caller holds `tc` mutably and is
+/// (the ownership check is one `fstat`), and on macOS it makes no libc call,
+/// so no other library's hook runs: the `fstat` and the `write` are traps
+/// ([`signal_safe::descriptor_identity`], `signal_safe::write_frame`). The
+/// caller holds `tc` mutably and is
 /// inside a [`TraceGuard`], so no other frame on this connection is in
 /// flight. A frame that went out only in part marks the connection broken;
 /// its end stays queued and is sent again on the next connection.
@@ -446,7 +449,7 @@ fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
     let Some(client) = tc.client.as_mut() else {
         return;
     };
-    if !client.owns_connection() {
+    if !client.owns_connection_identified_by(signal_safe::descriptor_identity) {
         return;
     }
     let fd = client.raw_handle();
@@ -483,7 +486,7 @@ fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
     let Some(_trace_guard) = TraceGuard::try_enter() else {
         return;
     };
-    let me = unsafe { libc::getpid() } as u32;
+    let me = signal_safe::getpid();
     let _ = CLIENT.try_with(|cell| {
         if let Ok(mut tc) = cell.try_borrow_mut() {
             f(&mut tc, me);
@@ -517,7 +520,7 @@ fn queue_command_end(pid: libc::pid_t, status: libc::c_int) {
         signal,
         end_time_ns: signal_safe::now_ns(),
     };
-    let me = unsafe { libc::getpid() } as u32;
+    let me = signal_safe::getpid();
     // Lost only when the queue is full; `PendingEnds` counts the drop.
     let _ = PENDING_ENDS.push(me, &end);
     flush_pending_ends_signal_safe();
@@ -2063,12 +2066,12 @@ fn send_self_command_end(exit_code: i32) {
 /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn send_self_end_signal_safe(exit_code: libc::c_int) {
     let _errno = signal_safe::ErrnoGuard::save();
-    let pid = unsafe { libc::getpid() };
+    let pid = signal_safe::getpid();
     let Some((exit_code, signal)) = decode_terminal_status(exit_status(exit_code)) else {
         return;
     };
     let end = CommandEnd {
-        command_id: command_id_for_pid(pid as u32),
+        command_id: command_id_for_pid(pid),
         exit_code,
         signal,
         end_time_ns: signal_safe::now_ns(),
@@ -2081,7 +2084,7 @@ fn send_self_end_signal_safe(exit_code: libc::c_int) {
         let Some(client) = tc.client.as_mut() else {
             return;
         };
-        if client.owns_connection() {
+        if client.owns_connection_identified_by(signal_safe::descriptor_identity) {
             let _ = signal_safe::write_frame(client.raw_handle(), &end);
         }
     });

@@ -1057,7 +1057,7 @@ impl SwitchableSession {
     /// the row or the popup must be drawn again (an answer arrived, or the
     /// countdown's minute changed).
     pub fn tick_account(&mut self) -> bool {
-        self.activity.session_usage().tick_account()
+        self.activity.session_usage_mut().tick_account()
     }
 
     /// Close the open status-row popup; the version popup's requests still
@@ -1141,10 +1141,17 @@ impl SwitchableSession {
     /// the session's account, or with the popup closed. Nothing is sent to
     /// the hub until the operator confirms.
     pub fn open_account_switch(&mut self) {
+        self.open_account_switch_to(None);
+    }
+
+    /// The Switch Account confirmation with `to` highlighted (M9e: a viewer
+    /// intent for `agent-harbor://account/switch?to=...`). Opens only as
+    /// [`Self::open_account_switch`] does.
+    pub fn open_account_switch_to(&mut self, to: Option<&str>) {
         if !self.account_popup_open() {
             return;
         }
-        self.account_switch = AccountSwitchFlow::open(self.activity.session_usage());
+        self.account_switch = AccountSwitchFlow::open_to(self.activity.session_usage(), to);
     }
 
     /// A key while the account picker is open: it takes every key

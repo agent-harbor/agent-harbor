@@ -117,6 +117,30 @@
   =--diff-filter=D= over =issues/= for =TDP-AREQ12=, =PLB-AREQ4=,
   =step-up=) and agent-harbor-pm =issues/=: no record of this.
 
+
+  2026-11-29, round 4 (batch r4ap1): a deep-think review of the
+  agent-harbor specs s2 cluster, at snapshot =8b3c12e154=, raised the
+  same finding independently (rated high): TDP-AREQ12 keeps the last
+  good list on a 403, and nothing invalidates data already fetched when
+  membership, a workspace grant or a session grant is revoked. It adds
+  what the record left unread: TDP-AREQ1's warm items keep a watch-only
+  terminal follower each, and no WebUI spec says what happens to a
+  follower, or to a warm page, after a 403. A second independent reader
+  checked it against =specs/WebUI-Task-Details-Page.md= and
+  =specs/WebUI-Task-Page-Load-Budget.md= at =8b3c12e154= and upheld it in
+  part (gap, low). It found the 401, sign-out and credential-revocation
+  cases already specified: TDP-AREQ12 "On a server that requires sign-in,
+  a 401 instead replaces the page with the sign-in page", PLB-AREQ4 "is
+  cleared on sign-out", and =specs/Platform-Login-and-Credential-Sync.md=
+  § "Gate matrix" "a connected socket is closed at revocation" (of a
+  credential). What remains is this record's part 1 plus the followers:
+  whether a 403 from membership, workspace or session revocation drops
+  the warm pages and closes their followers, and whether the server cuts
+  a WebUI follower on membership (not credential) revocation, which the
+  cited specs do not state. Nothing was run. The question under
+  "Decision needed" covers it; answer (b) would close the followers of a
+  refused workspace too.
+
 * Suggested direction
 
   Part 2 can be settled without the decision: TDP-AREQ12's design points

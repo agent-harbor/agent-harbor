@@ -1,0 +1,147 @@
+#+TITLE: The repository fetcher identifies a remote by a form that drops the port and the path's case, so two distinct repositories on one host share a mirror and a published model
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e154
+  :area: specs/Repository-State-Fetcher.md (Terms, Daemon-owned mirrors, Which repositories, A round), crates/ah-git-remote-identity/src/lib.rs, crates/ah-repository-fetcher/src/fetcher.rs
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-specs-s1, external deep-think review, checked 2026-11-29 (batch r4ap1)
+  :END:
+
+* Observed
+
+  =specs/Repository-State-Fetcher.md= § "Terms": "Remotes are identified
+  by their **canonical form**, computed with the badge identity's
+  canonicalization ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md)
+  §1 item 3, `canonicalize_remote`: `host/path`, lowercased, scheme, user
+  info, port and `.git` dropped)", and "A remote's **id** is the first 32
+  hex characters of `SHA-256(\"ah-rsf-remote-v1:\" || \"canonical\" |
+  \"path\" || \":\" || identity)`".
+
+  Everything the fetcher keeps hangs off that id:
+  - § "Daemon-owned mirrors (default)": "Mirrors are keyed by `(org_id,
+    remote id)`, never per workspace".
+  - § "Which repositories": the set is "deduplicated by remote within an
+    organization".
+  - § "A round": "For a daemon-owned mirror the URL is tried in the
+    order: the URL that last succeeded, then each other URL checkouts
+    give for the same remote (an `ssh` and an `https` form of one
+    repository share a mirror and the one that authenticates wins)."
+
+  The canonicalization was written for badge fingerprints.
+  =specs/Public-Telemetry-Badges.md= §1 item 3 justifies the case folding
+  only for some forges: "host and path are lowercased (GitHub, GitLab and
+  Gitea resolve owner and repository names case-insensitively)". Nothing
+  justifies dropping the port, and nothing requires the URLs that share a
+  canonical form to be shown to name the same repository. Two servers on
+  one host that differ by port (=git.example.com:8443/team/app= and
+  =git.example.com:9443/team/app=), or two repositories on a
+  case-sensitive server (=team/App= and =team/app=), get one remote id:
+  one mirror, one entry in the repository set, one published model, with
+  each fetch round taking the tips of whichever URL "last succeeded".
+
+  Measured (see Evidence): =canonicalize_remote= maps all four of these
+  URLs to =git.example.com/team/app=. Read, not run: the fetcher's
+  =register_checkout_read= and =register_url=
+  (=crates/ah-repository-fetcher/src/fetcher.rs=) look up the spec by
+  =(org_id, remote_id)= and append each new URL to its =fetch_urls=, so
+  the merge is in the code as well as in the spec. Nobody has watched two
+  distinct repositories share a mirror.
+
+* Expected
+
+  Not specified. Proposed: § "Terms" separates the identity that keys a
+  mirror from the badge fingerprint. Two URLs share a mirror only when
+  nothing distinguishes them but transport and user info (scheme, user,
+  and the default port of the scheme), or when an explicit alias says
+  they are one repository. The port is kept otherwise, and the path's
+  case is kept except on hosts known to resolve names case-insensitively.
+
+* Evidence
+
+  The canonicalization was run. The crate is std-only, so its source was
+  compiled on its own with a substitute toolchain (rustc 1.95.0 from the
+  Nix store, linker gcc-wrapper 14.3.0; not the repository's own build)
+  and called from this driver (run with the absolute path of the file):
+
+  #+begin_src rust
+  #[path = "crates/ah-git-remote-identity/src/lib.rs"]
+  mod identity;
+  fn main() {
+      for u in ["https://git.example.com:8443/team/app.git",
+                "https://git.example.com:9443/team/app.git",
+                "ssh://git@git.example.com:2222/Team/App.git",
+                "https://git.example.com/team/APP"] {
+          println!("{u} -> {:?}", identity::canonicalize_remote(u));
+      }
+  }
+  #+end_src
+
+  #+begin_example
+  https://git.example.com:8443/team/app.git -> Some("git.example.com/team/app")
+  https://git.example.com:9443/team/app.git -> Some("git.example.com/team/app")
+  ssh://git@git.example.com:2222/Team/App.git -> Some("git.example.com/team/app")
+  https://git.example.com/team/APP -> Some("git.example.com/team/app")
+  #+end_example
+
+  Everything else is inferred from reading the spec and the code at
+  8b3c12e154 (branch =agents=, the review's snapshot); the fetcher was
+  not run.
+
+  An independent checker (a fresh sub-agent given only the claim and the
+  spec) found every passage and upheld the claim as written, kind
+  =design=, lowering the severity from the reviewer's critical to
+  medium: it needs one host serving distinct repositories that differ
+  only by port or case. It found no defeater. The RSF Terms amendment
+  approved 2026-11-26 settles which URL is canonicalized, not whether
+  the canonical form is a sound fetch identity.
+
+  Searched before filing: every version of every file that ever existed
+  under =issues/= on =agents= (2902 paths) and in agent-harbor-pm (278)
+  for "Repository-State-Fetcher" together with "canonical", and for
+  "repository fetcher". No record of this.
+
+* Suggested direction
+
+  Keep =canonicalize_remote= for badges, and give the fetcher an identity
+  of its own (host with a non-default port, path with case kept), with
+  an alias list for the forges that fold case. The trade-off: an =ssh=
+  form on port 2222 and an =https= form of one self-hosted repository
+  stop sharing a mirror unless aliased, which costs one more mirror.
+
+  The canonicalization rule is stated twice: in
+  =specs/Public-Telemetry-Badges.md= §1 item 3, and restated in the
+  parenthetical of § "Terms" here. Whatever is decided, the Terms entry
+  should name the rule by reference only.
+
+* Related
+
+  - =specs/Public-Telemetry-Badges.md= §1 item 3 (the canonicalization).
+  - =milestones/2026-11-19-Repository-State-Fetcher.milestones.org= RSF-M1
+    (the fetcher). No test under =crates/ah-repository-fetcher/tests/=
+    uses a URL with a port (searched for =:[0-9]{4}/=); the identity
+    crate's own unit test asserts that the port is dropped
+    (=https://gitlab.example.org:8443/group/sub/project=), which is right
+    for badges and is the behaviour at issue for mirrors.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. An integration
+  test of =crates/ah-repository-fetcher= (beside its existing tests of
+  registration and rounds), with two real bare repositories with
+  different histories served on one host name under two ports (two
+  =git daemon= or =git http-backend= instances on 127.0.0.1, ports A
+  and B), registered from two checkouts in one organization.
+  - Assertion 1: the two checkouts map to two remote ids. Expected today:
+    one.
+  - Assertion 2: after a round, each mirror's =heads/main= equals its own
+    server's tip. Expected today: one mirror, holding the tip of
+    whichever URL last succeeded.
+  - Variant: one server, a case-sensitive path (=team/App= and
+    =team/app=), same assertions.
+  - Control: an =https= and an =ssh= URL of one repository (same port
+    defaults) map to one remote id and one mirror, and pass today.
+  Exact comparison of remote ids and tips. Linux is enough.

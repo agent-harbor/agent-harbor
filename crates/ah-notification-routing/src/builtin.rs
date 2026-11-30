@@ -9,25 +9,21 @@
 //! table; the resolver holds them in memory and consults them only when
 //! no higher-precedence scope produced a matching rule.
 //!
-//! ## A.3 mapping vs. the spec
+//! ## The defaults
 //!
-//! The spec proposes three default rules:
-//!
-//! 1. `urgency >= Critical` → `SinkKind::PresenceAware` + `AllMatching`,
-//!    priority 1000.
-//! 2. Automation 2FA / login expired / CAPTCHA → `SinkKind::PresenceAware`
-//!    + failover chain.
+//! 1. `urgency >= Critical` → `SinkKind::PresenceAware`, priority 1000: the
+//!    user's reach order one target at a time with the short Critical
+//!    timeout (`critical_step_timeout_secs`, 20 s) — never every target at
+//!    once (`specs/Notification-Routing.md` § Presence-Aware Resolution).
+//! 2. Automation 2FA / login expired / CAPTCHA → `SinkKind::PresenceAware`.
 //! 3. Default catch-all → `SinkKind::WebUiInbox` + `FirstAvailable`,
 //!    priority 0.
 //!
-//! A.3 only ships the [`WebUiInboxSink`](crate::sinks::WebUiInboxSink);
-//! the `PresenceAware` sink is implemented in a later milestone (see the
-//! `Notification-Routing.md` § "Built-in Sinks" table).  Until then the
-//! defaults below ship the **route shape** the spec specifies but
-//! substitute `WebUiInbox` for `PresenceAware` so the router doesn't need
-//! a sink that doesn't exist yet.  The defaults remain compatible: once
-//! the `PresenceAware` sink lands, swapping the `sink_kind` is a one-line
-//! change here.
+//! A.3 shipped these with `WebUiInbox` in place of `PresenceAware`, because
+//! the presence-aware walk did not exist. A.10b built it (the escalation
+//! engine, `crate::escalation`), so the routes now carry the sink kind the
+//! spec names. Where no escalation engine is installed, a presence-aware
+//! route still reaches the inbox through the router's last-resort fallback.
 //!
 //! ## Owner id sentinel
 //!
@@ -78,40 +74,28 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
     let ts = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 
     vec![
-        // 1) Critical urgency → fan out across all available sinks.
-        //
-        // The spec wants this to fan out via the PresenceAware sink (so
-        // every channel the user is reachable on lights up at once).  A.3
-        // doesn't ship PresenceAware yet, so this rule selects
-        // WebUiInbox + AllMatching; the only sink currently available
-        // resolves to a single delivery, but the FanoutMode metadata
-        // remains honored so the router exercises the AllMatching code
-        // path.
+        // 1) Critical urgency → the reach order, one target at a time, with
+        //    the short Critical timeout.
         NotificationRoute {
             id: BUILTIN_CRITICAL_ID,
             org_id: BUILTIN_TENANT_ID.to_string(),
             owner_scope: OwnerScope::BuiltInDefault,
             owner_id: BUILTIN_OWNER_ID.to_string(),
-            name: Some("builtin: critical fan-out".to_string()),
+            name: Some("builtin: critical reach order".to_string()),
             match_filter: MatchFilter {
                 urgency_min: Some(Urgency::Critical),
                 ..Default::default()
             },
-            sink_kind: SinkKind::WebUiInbox,
-            sink_config: serde_json::Value::Null,
+            sink_kind: SinkKind::PresenceAware,
+            sink_config: serde_json::json!({ "critical_step_timeout_secs": 20 }),
             priority: 1000,
-            fanout: FanoutMode::AllMatching,
+            fanout: FanoutMode::FirstAvailable,
             failover: None,
             enabled: true,
             created_at: ts,
             updated_at: ts,
         },
-        // 2) Automation 2FA / login-expired / CAPTCHA — presence-aware,
-        //    immediate.  Failover chain ships in A.6 once `failover` is
-        //    actually exercised by the router; here we ship the route
-        //    shape with a single WebUiInbox sink so the rule still
-        //    catches these notifications when no user/tenant rule covers
-        //    them.
+        // 2) Automation 2FA / login-expired / CAPTCHA — presence-aware.
         NotificationRoute {
             id: BUILTIN_AUTOMATION_ID,
             org_id: BUILTIN_TENANT_ID.to_string(),
@@ -126,7 +110,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
                 ])),
                 ..Default::default()
             },
-            sink_kind: SinkKind::WebUiInbox,
+            sink_kind: SinkKind::PresenceAware,
             sink_config: serde_json::Value::Null,
             priority: 500,
             fanout: FanoutMode::FirstAvailable,
@@ -173,9 +157,12 @@ mod tests {
         // Catch-all must have priority 0 and an empty filter.
         let catchall = rs.iter().find(|r| r.priority == 0).expect("catch-all");
         assert_eq!(catchall.match_filter, MatchFilter::default());
-        // Critical rule must require urgency_min = Critical and AllMatching.
+        // Critical rule: urgency_min = Critical, walked presence-aware with
+        // the short timeout, never fanned out.
         let crit = rs.iter().find(|r| r.priority == 1000).expect("critical");
         assert_eq!(crit.match_filter.urgency_min, Some(Urgency::Critical));
-        assert_eq!(crit.fanout, FanoutMode::AllMatching);
+        assert_eq!(crit.sink_kind, SinkKind::PresenceAware);
+        assert_eq!(crit.fanout, FanoutMode::FirstAvailable);
+        assert_eq!(crit.sink_config["critical_step_timeout_secs"], 20);
     }
 }

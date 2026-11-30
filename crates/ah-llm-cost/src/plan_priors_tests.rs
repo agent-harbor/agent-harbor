@@ -13,7 +13,7 @@ fn day(text: &str) -> NaiveDate {
 #[test]
 fn builtin_priors_load_and_carry_the_pinned_version() {
     let priors = PlanPriors::builtin().expect("the compiled-in priors are valid");
-    assert_eq!(priors.version(), "2026-11-04.1");
+    assert_eq!(priors.version(), "2026-11-27.1");
     assert_eq!(priors.researched(), "2026-11-04");
     // The main weekly rows of Credentials-Management.md § Plan cost.
     let pro = priors
@@ -198,18 +198,393 @@ fn a_class_without_a_row_scales_the_row_by_price_and_limit_per_token() {
 
 #[test]
 fn claude_plan_tiers_follow_the_operator_rule() {
-    let choice = |plan, assumed_tier| Some(ClaudePlanChoice { plan, assumed_tier });
-    assert_eq!(claude_plan_for("pro"), choice("claude-pro", false));
-    assert_eq!(claude_plan_for("max_5x"), choice("claude-max", false));
+    let choice = |label| plan_for("anthropic", label).map(|c| (c.plan, c.assumed_tier));
+    assert_eq!(choice("pro"), Some(("claude-pro", false)));
+    assert_eq!(choice("max_5x"), Some(("claude-max", false)));
+    assert_eq!(choice("default_claude_max_5x"), Some(("claude-max", false)));
+    assert_eq!(choice("max_20x"), Some(("claude-ultra", false)));
     assert_eq!(
-        claude_plan_for("default_claude_max_5x"),
-        choice("claude-max", false)
+        choice("default_claude_max_20x"),
+        Some(("claude-ultra", false))
     );
-    assert_eq!(claude_plan_for("max_20x"), choice("claude-ultra", false));
-    assert_eq!(claude_plan_for("ultra"), choice("claude-ultra", false));
+    assert_eq!(choice(" ultra "), Some(("claude-ultra", false)));
     // A bare `max` with no other evidence: Claude Max, and an assumed tier.
-    assert_eq!(claude_plan_for("max"), choice("claude-max", true));
-    // Other labels are left unpriced.
-    assert_eq!(claude_plan_for("team"), None);
-    assert_eq!(claude_plan_for("plus"), None);
+    assert_eq!(choice("max"), Some(("claude-max", true)));
+    // Other labels are left unpriced, and a label is read under its provider.
+    assert_eq!(choice("team"), None);
+    assert_eq!(choice("plus"), None);
+    assert_eq!(plan_for("openai-chatgpt", "max_5x"), None);
+}
+
+/// The ChatGPT labels are mapped by the provider's own naming of each plan
+/// (operator decision of 2026-11-23): each is assumed until the operator
+/// confirms it, and each names its source.
+#[test]
+fn chatgpt_plan_types_are_mapped_by_evidence_and_assumed_until_confirmed() {
+    for (label, plan) in [
+        ("plus", "chatgpt-plus"),
+        ("prolite", "chatgpt-pro-100"),
+        ("pro", "chatgpt-pro-200"),
+        ("promax", "chatgpt-pro-500"),
+    ] {
+        let choice = plan_for("openai-chatgpt", label).expect(label);
+        assert_eq!((choice.provider, choice.plan), ("openai", plan), "{label}");
+        assert!(choice.assumed_tier, "{label} is assumed until confirmed");
+        assert!(choice.source.contains("subscription.rs"), "{label}");
+    }
+    for label in ["free", "go", "team", "business", "enterprise"] {
+        assert_eq!(plan_for("openai-chatgpt", label), None, "{label}");
+    }
+}
+
+/// Every mapping names a plan that has a row in the priors, and its
+/// evidence; an assumed mapping is never silently confirmed.
+#[test]
+fn every_mapping_names_a_plan_with_rows_and_a_source() {
+    let priors = PlanPriors::builtin().unwrap();
+    for mapping in PLAN_MAPPINGS {
+        assert!(
+            priors
+                .rows()
+                .iter()
+                .any(|row| row.provider == mapping.provider && row.plan == mapping.plan),
+            "{mapping:?}"
+        );
+        assert!(!mapping.source.is_empty(), "{mapping:?}");
+    }
+    let confirmed: Vec<&str> = PLAN_MAPPINGS
+        .iter()
+        .filter(|mapping| mapping.status == MappingStatus::Confirmed)
+        .map(|mapping| mapping.label)
+        .collect();
+    assert_eq!(
+        confirmed,
+        [
+            "pro",
+            "max_5x",
+            "default_claude_max_5x",
+            "max_20x",
+            "default_claude_max_20x",
+            "ultra"
+        ]
+    );
+}
+
+/// A series as the tests compare it: class, mode, prior, derived.
+type Series = (String, &'static str, (f64, f64, f64), bool);
+
+fn series_of(provider: &str, plan: &str) -> Vec<Series> {
+    let priors = PlanPriors::builtin().unwrap();
+    let table = crate::PriceTable::builtin().unwrap();
+    prior_series(&priors, &table, provider, plan, "weekly", day("2026-11-24"))
+        .into_iter()
+        .map(|series| (series.class, series.mode, series.prior, series.derived))
+        .collect()
+}
+
+/// A Claude plan has an Opus series from its row and a Sonnet series that
+/// takes the Opus row (`sonnet-5.5` is `value_per_limit_as = "opus-5.5"`).
+/// The priors give Anthropic no speed weight, so no fast series has a prior.
+#[test]
+fn a_claude_plan_has_opus_and_sonnet_series_and_no_fast_prior() {
+    let max = series_of("anthropic", "claude-max");
+    assert_eq!(
+        max,
+        [
+            (
+                "opus".to_string(),
+                "standard",
+                (520.0, 775.0, 1316.0),
+                false
+            ),
+            (
+                "sonnet".to_string(),
+                "standard",
+                (520.0, 775.0, 1316.0),
+                true
+            ),
+        ]
+    );
+}
+
+/// A ChatGPT plan has its Sol row in the standard mode and a fast series at
+/// the row over the speed weight (2.5): the price table prices no OpenAI
+/// model in fast mode, so a fast request's API-equivalent equals a standard
+/// one's and only its share of the window differs.
+#[test]
+fn a_chatgpt_plan_has_a_fast_series_where_fast_meters_differently() {
+    let table = crate::PriceTable::builtin().unwrap();
+    let openai = table.providers.iter().find(|p| p.id == "openai").unwrap();
+    assert!(
+        openai.models.iter().all(|model| model.fast.is_none()),
+        "the fast prior's derivation assumes no OpenAI fast rates"
+    );
+    let plus = series_of("openai", "chatgpt-plus");
+    assert_eq!(plus.len(), 2, "{plus:?}");
+    assert_eq!(
+        plus[0],
+        ("sol".to_string(), "standard", (49.0, 60.0, 66.0), false)
+    );
+    let (class, mode, (low, median, high), derived) = &plus[1];
+    assert_eq!((class.as_str(), *mode, *derived), ("sol", "fast", true));
+    assert!((low - 49.0 / 2.5).abs() < 1e-9);
+    assert!((median - 24.0).abs() < 1e-9);
+    assert!((high - 66.0 / 2.5).abs() < 1e-9);
+    // A plan with no row has no series.
+    assert!(series_of("openai", "chatgpt-team").is_empty());
+}
+
+/// Each row's numeric cache share is the share its `cache_mix` text states
+/// (the main source's), and a row whose sources state none has no share.
+#[test]
+fn every_row_states_the_cache_share_its_cache_mix_names() {
+    let priors = PlanPriors::builtin().unwrap();
+    for row in priors.rows() {
+        let expected = if row.cache_mix.starts_with("~92%") || row.cache_mix == "as claude-pro" {
+            Some(0.92)
+        } else if row.cache_mix.starts_with("~96%") {
+            Some(0.96)
+        } else if row.cache_mix.starts_with("assumed ~75%") {
+            Some(0.75)
+        } else {
+            None
+        };
+        assert_eq!(
+            row.cache_share, expected,
+            "{} {}: {}",
+            row.plan, row.window, row.cache_mix
+        );
+    }
+    assert!(priors.rows().iter().any(|row| row.cache_share.is_none()));
+}
+
+/// The compiled-in file records no meter weights: they come only from a fit
+/// of the fleet's own series, which needs `ah_llm_proxy_account_tokens_total`
+/// deployed and collecting (milestone M6c), so no prior is rescaled yet. The
+/// first recorded fit changes this test.
+#[test]
+fn no_meter_weights_are_recorded_before_the_fleet_fit() {
+    let priors = PlanPriors::builtin().unwrap();
+    for provider in ["anthropic", "openai", "google", "xai"] {
+        for window in PRIOR_WINDOWS {
+            assert!(
+                priors.meter_weights_in_force(provider, window, day("2100-01-01")).is_none(),
+                "{provider} {window}"
+            );
+        }
+    }
+}
+
+/// A priors file with one row and the given `[[meter_weights]]` entries.
+fn with_meter_weights(entries: &str) -> Result<PlanPriors, PlanPriorsError> {
+    PlanPriors::from_toml_str(&format!(
+        r#"
+version = "t"
+researched = "t"
+[[prior]]
+provider = "anthropic"
+plan = "x"
+plan_price_usd_month = 20
+model_class = "opus"
+window = "weekly"
+low = 10
+median = 20
+high = 30
+basis = "reported"
+confidence = "low"
+cache_mix = "~92%"
+cache_share = 0.92
+model_mix = "m"
+effective_from = "2026-01-01"
+{entries}
+"#
+    ))
+}
+
+fn meter_entry(effective_from: &str, input: &str, output: &str) -> String {
+    format!(
+        r#"
+[[meter_weights]]
+provider = "anthropic"
+window = "weekly"
+effective_from = "{effective_from}"
+hypothesis = "H1"
+evidence = "H1 supported; H2 dBIC 41.0 rejected"
+fitted_from = "fixture"
+accounts = 3
+increments = 90
+input = {input}
+output = {output}
+cache_read = {{ weight = 0.05, spread = 0.01 }}
+"#
+    )
+}
+
+/// The entry in force is the latest dated on or before the day; a kind the
+/// fit had no data for is absent.
+#[test]
+fn the_latest_meter_weights_in_force_are_chosen() {
+    let unit = "{ weight = 1.0, spread = 0.0 }";
+    let priors = with_meter_weights(&format!(
+        "{}{}",
+        meter_entry("2026-12-01", unit, "{ weight = 5.0, spread = 0.2 }"),
+        meter_entry("2027-01-01", unit, "{ weight = 4.0, spread = 0.1 }")
+    ))
+    .expect("loads");
+    assert!(
+        priors
+            .meter_weights_in_force("anthropic", "weekly", day("2026-11-30"))
+            .is_none()
+    );
+    let december = priors.meter_weights_in_force("anthropic", "weekly", day("2026-12-15")).unwrap();
+    assert_eq!(december.output.unwrap().weight, 5.0);
+    assert!(december.cache_creation.is_none());
+    let january = priors.meter_weights_in_force("anthropic", "weekly", day("2027-02-01")).unwrap();
+    assert_eq!(january.output.unwrap().weight, 4.0);
+    assert!(
+        priors
+            .meter_weights_in_force("anthropic", "rolling_5h", day("2027-02-01"))
+            .is_none()
+    );
+}
+
+/// The loader refuses weights not relative to input, a negative weight or
+/// spread, an unknown window, and a cache share outside 0..1.
+#[test]
+fn invalid_meter_weights_and_cache_shares_are_refused() {
+    let unit = "{ weight = 1.0, spread = 0.0 }";
+    let five = "{ weight = 5.0, spread = 0.2 }";
+    for entry in [
+        meter_entry("2026-12-01", "{ weight = 2.0, spread = 0.0 }", five),
+        meter_entry("2026-12-01", unit, "{ weight = -1.0, spread = 0.2 }"),
+        meter_entry("2026-12-01", unit, "{ weight = 5.0, spread = -0.2 }"),
+        meter_entry("2026-12-01", unit, five).replace("\"weekly\"", "\"monthly\""),
+        meter_entry("2026-12", unit, five),
+    ] {
+        assert!(
+            matches!(
+                with_meter_weights(&entry),
+                Err(PlanPriorsError::InvalidMeterWeights { .. })
+            ),
+            "{entry}"
+        );
+    }
+    let text = with_meter_weights("").map(|_| ()).map_err(|error| error.to_string());
+    assert_eq!(text, Ok(()));
+    let bad_share = PlanPriors::from_toml_str(&BUILTIN_PLAN_PRIORS.replacen(
+        "cache_share = 0.96",
+        "cache_share = 1.5",
+        1,
+    ));
+    assert!(
+        matches!(bad_share, Err(PlanPriorsError::InvalidRow { .. })),
+        "{bad_share:?}"
+    );
+}
+
+/// No weights reach the rescale without the hypothesis the evidence
+/// supports: an entry with no hypothesis, an unknown one, one under which the
+/// weights differ between accounts (H3, H3c: one entry per provider cannot
+/// state them) or no evidence is refused; H1, H2 and H4 load.
+#[test]
+fn meter_weights_without_a_recordable_hypothesis_are_refused() {
+    let unit = "{ weight = 1.0, spread = 0.0 }";
+    let five = "{ weight = 5.0, spread = 0.2 }";
+    let entry = meter_entry("2026-12-01", unit, five);
+    let hypothesis_line = "hypothesis = \"H1\"\n";
+    let evidence_line = "evidence = \"H1 supported; H2 dBIC 41.0 rejected\"\n";
+    // Vacuity guard: the entry as written loads.
+    assert!(with_meter_weights(&entry).is_ok());
+    // Each refusal says why: an entry must name a hypothesis, one under which
+    // the provider's accounts share the weights, and its evidence.
+    let unnamed = "hypothesis must name";
+    let unshared = "weights differ between the provider's accounts";
+    let no_evidence = "evidence must state";
+    for (refused, reason) in [
+        (entry.replace(hypothesis_line, ""), unnamed),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H5\"\n"),
+            unnamed,
+        ),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H3\"\n"),
+            unshared,
+        ),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H3c\"\n"),
+            unshared,
+        ),
+        (entry.replace(evidence_line, ""), no_evidence),
+        (
+            entry.replace(evidence_line, "evidence = \" \"\n"),
+            no_evidence,
+        ),
+    ] {
+        assert_ne!(refused, entry);
+        match with_meter_weights(&refused) {
+            Err(error @ PlanPriorsError::InvalidMeterWeights { .. }) => {
+                assert!(
+                    error.to_string().contains(reason),
+                    "{error} (expected {reason:?})"
+                );
+            }
+            other => panic!("{refused}: {other:?}"),
+        }
+    }
+    for shared in ["H2", "H4"] {
+        let loaded = with_meter_weights(
+            &entry.replace(hypothesis_line, &format!("hypothesis = \"{shared}\"\n")),
+        )
+        .expect("loads");
+        let weights =
+            loaded.meter_weights_in_force("anthropic", "weekly", day("2026-12-02")).unwrap();
+        assert_eq!(weights.hypothesis, shared);
+    }
+}
+
+/// The hypothesis ids the loader knows are the fit's, and the recordable
+/// ones those under which the provider's accounts share the weights.
+#[test]
+fn the_loaders_hypotheses_are_the_fits() {
+    use ah_account_limits::meter_weights::Hypothesis;
+    let ids: Vec<&str> = Hypothesis::ALL.iter().map(|hypothesis| hypothesis.id()).collect();
+    assert_eq!(ids, METER_HYPOTHESES);
+    let shared: Vec<&str> = Hypothesis::ALL
+        .iter()
+        .filter(|hypothesis| hypothesis.weights_shared_by_provider())
+        .map(|hypothesis| hypothesis.id())
+        .collect();
+    assert_eq!(shared, RECORDABLE_METER_HYPOTHESES);
+}
+
+/// A derived series carries the cache share of the row it comes from.
+#[test]
+fn derived_series_keep_their_rows_cache_share() {
+    let priors = PlanPriors::builtin().unwrap();
+    let table = crate::PriceTable::builtin().unwrap();
+    let max = prior_series(
+        &priors,
+        &table,
+        "anthropic",
+        "claude-max",
+        "weekly",
+        day("2026-11-27"),
+    );
+    assert!(
+        max.iter().all(|series| series.cache_share == Some(0.92)),
+        "{max:?}"
+    );
+    let plus = prior_series(
+        &priors,
+        &table,
+        "openai",
+        "chatgpt-plus",
+        "weekly",
+        day("2026-11-27"),
+    );
+    assert!(plus.iter().any(|series| series.mode == FAST_MODE));
+    assert!(
+        plus.iter().all(|series| series.cache_share == Some(0.96)),
+        "{plus:?}"
+    );
 }

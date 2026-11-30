@@ -1,0 +1,70 @@
+#+TITLE: A session launched while the daemon starts is marked interrupted by the startup grace, even after it failed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: =ah server start= 0.6.17-dev (and a 0.6.16-dev build) on xps-nixos, isolated home, loopback REST with an API key; measured by ctf-live, relayed by the ctf-proto manager (Note 638)
+  :area: crates/ah-cli/src/daemon/runtime.rs (startup order: the REST listener before the recording aggregator), the recording aggregator's startup grace sweep, crates/ah-rest-server task creation
+  :spec: specs/Auto-Daemonization.md (the start's recovery of sessions awaiting a recorder: the 12 s startup grace and its steps); specs/Session-Lifecycle.md
+  :END:
+
+* Observed
+
+  One probe task (an ACP agent whose launch command is =true=), posted as
+  soon as =/healthz= answered. From the server's own log
+  (=acp-access-point.log=):
+
+  | Time         | Event                                                                               |
+  |--------------+-------------------------------------------------------------------------------------|
+  | 11:49:12.570 | REST listener bound; =/healthz= answers from here on                                |
+  | 11:49:15.758 | =POST /api/v1/tasks= accepted, the session launched                                 |
+  | 11:49:17.912 | "daemon recording aggregator listening"                                             |
+  | 11:49:17.913 | "daemon startup complete; PID file published" (=elapsed_ms=5354=)                   |
+  | 11:49:29.913 | session status changed: =interrupted= (previous status not reported)               |
+  | 11:49:29.948 | "judged a supervised session's execution end ... observation=daemon_restarted"     |
+  | 11:49:29.953 | "marked a stale recording session interrupted ... no active connection after the startup grace" |
+
+  - The session's history gains "no recorder reconnected after the daemon
+    restarted; interrupted until one does" and =Status: interrupted=, about
+    12 s after it had already written its terminal =status: failed= events.
+  - No daemon restart happened.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= describes the startup grace as the recovery
+  of sessions left awaiting their recorder when the daemon (re)starts. It
+  stops them unless a recorder connects within 12 s, and "a session that
+  ended any other way stays as it ended: by its own terminal status, by its
+  agent's exit, ...". So:
+  - a session that already reached a final status is never marked
+    =interrupted= by the grace;
+  - a session launched during this start is not one left over from a
+    previous run, and the grace does not judge it at all;
+  - and either the REST API refuses (=503=, retryable) or holds task
+    creation until the daemon's start is complete, or the grace sweeps only
+    the sessions that existed before the start.
+
+* Effect on clients
+
+  A client or test harness that creates a session as soon as =/healthz=
+  answers gets sessions marked interrupted on any host where the daemon
+  starts slowly (5.4 s here; well under a second on a fast host, where it
+  does not show). nim-agent-harbor's test launchers now wait for the
+  daemon's PID file first (nim-agent-harbor 1317b6d), but the server
+  behaviour remains, and =/healthz= answering suggests readiness it does
+  not have.
+
+* Evidence
+
+  - Measured 2026-11-29 by ctf-live on xps-nixos with ah 0.6.17-dev (and
+    the same on a 0.6.16-dev build): nim-agent-harbor's
+    =testing/real_server=, =server start --acp-uds <root>/acp.sock
+    --task-manager-sock <root>/tm.sock --acp-agent-cmd true=.
+  - Repro: start =ah server= as above on a loaded or slower machine; post a
+    probe task as soon as =/healthz= answers (before the state directory's
+    =server.pid= exists); after about 15 s read the session's
+    =/events/history=. It ends with =Status: interrupted= after its =failed=
+    events.
+  - Related: =issues/2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed.org=
+    (the same kind of probe session's repeated terminal status).
