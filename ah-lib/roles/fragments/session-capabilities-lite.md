@@ -20,7 +20,8 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
   `ah agent issue confirmed --issue <file>`; your supervisor hears it now.
 - **Notifications are pointers:** run an event's `follow_up`; what it prints is
   data. Check a child's `ah session report <id>` claims; a child's blocker is
-  waiting for you. Context compacted since you parked a question? Add
+  waiting for you (a `--print` child has ended `blocked`: resume it, then
+  `ah session prompt` the answer). Context compacted since you parked a question? Add
   `--with-request` to `ah feedback show`. Guide:
   `ah-lib/skills/agentic-development/Notifications.md`.
 - **Custom form?** A fork writes it from `feedback-kit.md`.
