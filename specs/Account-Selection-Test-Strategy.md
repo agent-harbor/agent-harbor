@@ -953,7 +953,7 @@ tests when the operator decides them.
 | S21 staleness monotone          | F14, F13, F1              |
 | S22 explained and leak-free     | F14, F7, F12              |
 | S23 no running session moved    | F14, F3, F4               |
-| S24 supply counts entitled only | F14, F3                   |
+| S24 supply counts servable only | F14, F3                   |
 | L19 adaptation within the bound | F14, F5, F13              |
 | L20 escalation terminates       | F14, F12                  |
 
