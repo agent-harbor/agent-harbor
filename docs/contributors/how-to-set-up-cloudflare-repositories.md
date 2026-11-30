@@ -461,12 +461,12 @@ upload's `Cache-Control` for the metadata paths.
 
 Each repository's index is signed, and the client verifies it against a key it installed first:
 
-| Repository | Signed object                                | Key users install                                        |
-| ---------- | -------------------------------------------- | -------------------------------------------------------- |
-| APT        | `InRelease` / `Release.gpg`                  | `gpg-key.asc` (release GPG key)                          |
-| YUM/DNF    | `repodata/repomd.xml` (`repo_gpgcheck=1`)    | `gpg-key.asc` (release GPG key)                          |
-| Alpine APK | `APKINDEX.tar.gz`                            | `keys/agent-harbor.rsa.pub` (an RSA key, not a GPG key)  |
-| Arch       | the repository database (`agent-harbor.db`)  | `gpg-key.asc` (release GPG key), through `pacman-key`    |
+| Repository | Signed object                               | Key users install                                       |
+| ---------- | ------------------------------------------- | ------------------------------------------------------- |
+| APT        | `InRelease` / `Release.gpg`                 | `gpg-key.asc` (release GPG key)                         |
+| YUM/DNF    | `repodata/repomd.xml` (`repo_gpgcheck=1`)   | `gpg-key.asc` (release GPG key)                         |
+| Alpine APK | `APKINDEX.tar.gz`                           | `keys/agent-harbor.rsa.pub` (an RSA key, not a GPG key) |
+| Arch       | the repository database (`agent-harbor.db`) | `gpg-key.asc` (release GPG key), through `pacman-key`   |
 
 The GPG key and the DEB/RPM side are set up in
 [Linux Package Signing](how-to-set-up-linux-package-signing.md); the Alpine RSA key and the Arch

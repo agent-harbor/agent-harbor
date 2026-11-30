@@ -33,6 +33,7 @@ your host and that you are on macOS with Tart installed.
   entry scp's this blob into the VM at build time. After a successful
   build the image carries `/usr/local/bin/codex`. The build silently
   skips the copy when `CODEX_HOST_PATH` is unset (`optional = true`).
+
 - **A project image built with `CODEX_HOST_PATH` set.** Run `ah vm build .ah/vm-recipe.toml` from a
   repo checkout. See
   [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
