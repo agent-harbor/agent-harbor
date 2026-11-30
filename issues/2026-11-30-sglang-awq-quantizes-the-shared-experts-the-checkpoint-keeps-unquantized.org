@@ -1,0 +1,82 @@
+#+TITLE: SGLang 0.5.23's AWQ path quantizes the layers the Qwen3.6 AWQ checkpoint keeps unquantized, so their weights never load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4e68bc2abf (sglang-env /nix/store/1g5jp2jwcpvis7i6vxfnz9j708d1d5bg-sglang-env, SGLang 0.5.23)
+  :area: nix/inference-node/sglang-env (uv.lock), nix/inference-node-python.nix, specs/Inference-Node.md (IN-AREQ12 engines)
+  :kind: defect
+  :severity: high
+  :source: IN11 window Q42 on gpu-server-001, 2026-11-30 10:43–11:01 +02:00
+  :END:
+
+* Observed
+
+  The node started SGLang on the catalog's =qwen3.6-35b-a3b-awq4=
+  (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit, verified by sha256), with tensor
+  parallelism 2 on two 24 GB Ampere cards. The weights loaded in 211 s.
+  During the load both ranks logged, for the layers:
+
+  #+begin_example
+  Parameter model.layers.8.mlp.shared_expert.gate_up_proj.weight not found in params_dict
+  Parameter model.layers.8.mlp.shared_expert.gate_gate_up_proj.weight not found in params_dict
+  Parameter model.layers.7.qkv_proj.weight not found in params_dict
+  #+end_example
+
+  The server never became ready within the window. It spent its remaining
+  18 minutes capturing prefill CUDA graphs. Even had it finished, the layers
+  above would have kept uninitialised weights.
+
+* Cause
+
+  - *What the checkpoint does.* It keeps 502 modules unquantized and lists
+    them in =quantization_config.modules_to_not_convert=. These include every
+    layer's =mlp.shared_expert.{gate,up,down}_proj=, =shared_expert_gate= and
+    the =linear_attn= projections. They are stored as plain =.weight=
+    tensors, not as =qweight=, =qzeros= and =scales=. Names use the
+    =model.language_model.layers.N= prefix, which is also the prefix SGLang
+    builds its layers under, so the names compare directly.
+  - *What SGLang does.* Its AWQ config decides "skip quantization" with
+    =is_layer_skipped_awq= (=sglang/srt/layers/quantization/awq/awq.py:61=),
+    a plain substring test: =any(module_name in prefix for module_name in
+    modules_to_not_convert)=. SGLang builds one fused layer (=qkv_proj=,
+    =gate_up_proj=, =in_proj_qkvz=, =in_proj_ba=) from the checkpoint's
+    separate projections. Its generic =is_layer_skipped=
+    (=quantization/utils.py:70=) maps a fused name back to its shards; the
+    AWQ path does not, so =...shared_expert.gate_up_proj= matches no listed
+    module.
+  - *Reproduced on CPU, 2026-11-30.* With the shards listed,
+    =is_layer_skipped_awq= returns False for
+    =model.language_model.layers.7.self_attn.qkv_proj= and
+    =...mlp.shared_expert.gate_up_proj=.
+  - *Corrected, 2026-11-30.* The first version of this issue named a second
+    cause, a =language_model.= prefix mismatch. There is none: the model's
+    layer prefixes carry =language_model.= too. The log's =model.layers.N=
+    names are the weight loader's, after its own renaming.
+  - *The result.* The layer is built as an AWQ layer, the checkpoint's
+    =.weight= has no parameter to load into, and the loader's
+    stacked-parameter renaming runs a second time
+    (=gate_gate_up_proj=).
+
+* Expected
+
+  IN-AREQ12's engines paragraph, approved 2026-11-29, has SGLang serve =llm=
+  behind the node, and IN11 measures it. The engine must load every tensor
+  of the catalog's model.
+
+* Next steps
+
+  1. Carry an SGLang patch, and prepare it as an upstream bundle like the
+     llama.cpp series (=upstream-patches/=). In progress:
+     =nix/inference-node/sglang-patches/awq-skip-fused-layers.patch=, applied
+     to =sglang-env='s SGLang. It makes =is_layer_skipped_awq= map a fused
+     layer to its shards through the model's =packed_modules_mapping= (which
+     both AWQ configs now keep from the loader), and refuses a fused layer
+     with only some shards listed. =check_awq_skips.py= beside it, run by
+     =llm-engines-check=, fails on the unpatched environment and passes on
+     the patched one.
+  2. Add a node-side check before a window: load the checkpoint's index
+     against the engine's parameter names, and fail on any "not found".
+  3. Then measure in a later window, with a warmed Triton cache so CUDA-graph
+     capture fits the window.
