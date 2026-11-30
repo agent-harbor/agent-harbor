@@ -247,3 +247,16 @@ Every prepared cluster has a saved `--deep-think` review. Every batch of finding
 with provisional issues filed up to the bound and the rest in the ledgers. Spec commits (116 in eight audits, listed one per row in `experiment/spec-commit-ledger.md`)
 carry a recorded gap or the evidence that none is needed, except where noted for the owner (`9bbae6a5`). The
 recurring monitor and pipeline-tick jobs of the manager session are deleted; nothing in the campaign is running.
+
+### Round 11 and the verdict on the stopping rule (2026-11-30)
+
+Round 11 re-reviewed the six clusters where round 10 made spec commits. Held in full, per batch: `r11ct` 3,
+`r11mc` 4, `r11rbq` 6, `r11rb` 1 (14 in all, 2.3 per cluster); held in part 1, 3, 2, 1; rejected 6, 3, 2, 7; spec
+commits 3, 2, 1, 2.
+
+The stopping rule set during the run was "fewer than about one finding in full per cluster". Round 11 does not meet it.
+What does hold is a softer observation, and it is a different criterion: most of the held findings are rediscoveries of
+records already filed (`r11ct` 0 of 10 new above the bar, `r11mc` 1 new), and the number of defects new to the tracker
+has fallen to about one per batch. The loop has reached diminishing returns; it has not reached zero. Another round
+would re-review the eight spec commits of round 11 and would cost about four hours of reviewer time; whether to run it
+is the operator's decision. The campaign stops here by that decision rule, not by the original threshold.
