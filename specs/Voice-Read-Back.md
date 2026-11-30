@@ -18,7 +18,7 @@ correction marked, and one sentence saying what will be done with it — shows i
 both, and waits for the user's OK, a spoken or typed correction, or cancel. Calls use the same
 read-back for their decisions.
 
-_Approved 2026-11-21 by Zahary Karadjov._
+_Approved 2026-11-21 by ZK._
 
 ## Goals
 
@@ -47,7 +47,26 @@ memo, a channel message), the action and the text are spoken or sent as a messag
 use the TTS content adaptation ([Voice Backend System](Voice-Backend-System.md)): identifiers are
 spelled or pronounced from the vocabulary, code is never read aloud.
 
-_Approved 2026-11-26 by Zahary Karadjov (S-1, G1; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G1)._
+
+**A call's verdict** ([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call))
+is read back on a surface with no screen, and on a large screen
+([Voice-Channel.md → The verdict, by surface](Voice-Channel.md#the-verdict-by-surface)). What is
+spoken is short: the question in a few words, the decision, then each condition and open item in
+one sentence each. A low confidence is said first ("I'm not sure I understood this one"). It ends
+with "Confirm, change, or discard?". The answer is parsed as any read-back answer
+([Answering a Read-Back](#answering-a-read-back)):
+
+- confirm words confirm it;
+- a correction ("change it to Friday", "not Alice, Bob") amends the verdict, and the amended
+  verdict is read back again;
+- "discard" or "drop it", alone, discards it: the record is kept and nothing is relayed;
+- "later" leaves it to confirm, as an inbox item.
+
+Doubt never confirms and never discards. A confirm or a discard is followed by "Done. Say undo to
+take it back", and "undo" within 10 s reverses it.
+
+_The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## When the Read-Back Comes
 
@@ -122,8 +141,8 @@ or text as a phrase, the user corrects it in the read-back, or by keyboard.
 withdraws that read-back and keeps appending to the input. If a withdrawn read-back proves
 cheap enough, a dictation may also end on a silence.
 
-_Approved 2026-11-24 by Zahary Karadjov. The pause and hold values and the timing rules
-approved 2026-11-24 by Zahary Karadjov (VUC-R6)._
+_Approved 2026-11-24 by ZK. The pause and hold values and the timing rules
+approved 2026-11-24 by ZK (VUC-R6)._
 
 ## Going Ahead or Waiting for OK
 
@@ -143,7 +162,7 @@ dictation (§ Closing phrases). Whether they may is set by `override_phrases` (d
 `true`). When it is `false`, they act as plain end commands: the dictation ends, and only
 `auto_submit` decides what follows.
 
-_Approved 2026-11-24 by Zahary Karadjov._
+_Approved 2026-11-24 by ZK._
 
 ## Answering a Read-Back
 
@@ -172,10 +191,10 @@ OK commits only when the whole utterance is confirm words (`confirm_words`) and 
 never a commit, and "OK, but drop the second one" is the item operation. "It's" followed by a
 confirm word or by "fine", "right" or "good" ("it's fine") is ambiguous, approval or a replacement
 by that word, and is asked about. A word that is not in `confirm_words`, such as "yeah", is not a
-confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by Zahary Karadjov.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
+confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by ZK.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
 edit the read-back at any time; voice is never the only way.
 
-_Approved 2026-11-26 by Zahary Karadjov (S-1, G5, G6, G7; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G5, G6, G7)._
 
 ## Committing
 
@@ -212,7 +231,7 @@ The whole `CorrectionResult` is recorded with the commit (§ Committing).
 `Anchor` is specified in
 [Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback).
 
-_Approved 2026-11-26 by Zahary Karadjov (S-1, G3, G4; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G3, G4)._
 
 ## Measurements
 
@@ -232,7 +251,7 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
   context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
   the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (m1-mini, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
-  after a 0.6 s turn end. _Approved 2026-11-26 by Zahary Karadjov (R1-1)._ _Approved 2026-11-26 by Zahary Karadjov (S-1, G2; relayed by voice-mgr)._
+  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 

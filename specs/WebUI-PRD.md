@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
 
 ### Product Summary
 
@@ -3241,8 +3241,8 @@ The REST routes are in
 
 The surfaces were prototyped on the labs page `/labs/call-demo` (VUC-D1), where
 the operator took real calls; the product components replace that page's
-components. _Approved 2026-11-27 by Zahary Karadjov (call-demo question 10,
-decision 1; the text: call-surfaces question 1; relayed by voice-mgr)._
+components. _Approved 2026-11-27 by ZK (call-demo question 10,
+decision 1; the text: call-surfaces question 1)._
 
 ### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
 
@@ -3437,11 +3437,92 @@ call, it shows the call's state and offers no audio.
 
 Settings → **Calls**, a tab of its own
 ([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
-the background (WCALL-AREQ3); This device's name (WCALL-AREQ2); the activation
-mode; the TTS engine and voice
+the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
+[Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
+Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation: who moves
+between items, when verdicts are reviewed, and when they are read back
+([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
+`[voice.inbox_mode]`); the activation mode; the TTS engine and voice
 ([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
 Show call timings; and the call settings of `[voice.call]` the user may change
 (`accept_call_requests`, `urgent_calls`).
+
+### WCALL-AREQ9: A large-screen mode, readable across the room `[status:proposed]`
+
+**Large-screen mode** lays the call out for a screen seen from across a room: a TV, or a monitor.
+It is turned on in Settings → Calls → **Large-screen mode** on that device, or by opening a call
+page with `?display=large`. A surface in it declares `screen = "large"`
+([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+
+- **Type and contrast:**
+  - body text at least 32 px and the decision at least 56 px, on a 1920 × 1080 CSS px viewport,
+    scaled with the viewport;
+  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced));
+  - no text over images, and no meaning carried by colour alone.
+- **Layout:**
+  - one column of at most 40 characters per line;
+  - nothing within 5 % of the screen's edges, which a TV may crop;
+  - at most three buttons in a row.
+- **The call:** the state, the microphone state of the audio surface, the item ("Item 2 of 5:
+  <title>"), and the last two spoken turns in large type. The assistant's activity and the
+  timings are not shown.
+- **The verdict card** shows, in this order: the decision, largest; the conditions and
+  follow-ups, with who acts; the open items; a low confidence, as a line above the decision.
+  Below them: **Confirm**, **Change** and **Discard**.
+  - **Change** opens the verdict's text with the on-screen keyboard and also accepts a spoken
+    correction.
+  - A confirm or a discard shows "Done", with **Undo**, for 10 s.
+- **The read-back.** The verdict is also read back on the call's audio
+  ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back)). The first
+  answer, spoken or pressed, wins, and the card follows it.
+- **As a companion display**
+  ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
+  shows the call held on another of the user's surfaces, with no audio of its own.
+  - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
+    sends the call to the one chosen.
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+- **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
+  browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
+  browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
+  the verdict card with D-pad input only. It is built for an oldest supported engine that is a
+  build setting, not a fixed device.
+
+### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
+
+Everything on the call surfaces works from a keyboard or a TV remote's D-pad alone: the ring, the
+call panel and bar, the verdict review and card, the inbox voice mode and the calls settings, in
+large-screen mode and in every other mode. Pointer and touch work too, but no action depends on
+them, on hover, on a drag or on a double click.
+
+- **Focus.**
+  - It moves in reading order: Tab and Shift+Tab, and the arrow keys between the controls of a
+    group and across groups, to the nearest control in that direction.
+  - The focus is always visible: a ring at least 3 px wide, and 6 px in large-screen mode, with
+    at least 3:1 contrast ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
+    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)).
+  - Focus is never trapped, and the page always has a focused control.
+- **Keys:**
+  - OK or Enter activates the focused control.
+  - **Back** goes back one level: it closes an open editor, then the panel. The Back key is
+    Escape, a remote's Back key, or the browser's back. For example, webOS reports a remote's
+    Back as `keyCode` 461 and its arrows and OK as 37–40 and 13
+    ([LG, Magic Remote](https://webostv.developer.lge.com/develop/guides/magic-remote)).
+  - Back never hangs up and never confirms.
+  - The inbox voice mode's next and back are the on-screen **Next** and **Back to item**
+    buttons, which the D-pad reaches, and Page Down/Up on a keyboard
+    ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  - A remote's channel keys are not used: TV platforms do not reliably give them to web apps
+    (for example webOS; LG, Magic Remote).
+- **Where focus starts.**
+  - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1).
+- **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
+  it. Nothing appears only on hover. Where a platform hides the pointer on the first arrow key
+  and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
+  page keeps a focused control in either mode.
+
+_WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
+(call-surfaces q4); ux-home@agent-upgrades' agreement pending._
 
 ### Real-Time Behavior
 
@@ -3639,7 +3720,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
-| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                       |
+| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                        |
 | `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
 | `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
 | `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |
