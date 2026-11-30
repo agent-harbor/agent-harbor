@@ -1123,6 +1123,10 @@ SELECT 'sync rows under an email or unknown key', count(*) FROM chat_sync_conver
  WHERE account_key = '' OR account_key LIKE 'email:%';
 SELECT 'sync rows whose account differs from their session', count(*) FROM chat_sync_conversations c
   JOIN chat_sessions s ON s.session_id = c.session_id WHERE c.account_key IS NOT s.account_key;
+SELECT 'sync rows naming no session', count(*) FROM chat_sync_conversations c
+ WHERE c.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE s.session_id = c.session_id);
+SELECT 'aliases naming no session', count(*) FROM chat_session_aliases a
+ WHERE NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE s.session_id = a.session_id);
 SELECT 'profiles pointing at no account', count(*) FROM chat_backfill_cursors b WHERE last_account_key IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM chat_accounts a WHERE a.provider = b.provider AND a.account_key = b.last_account_key);
 SELECT 'listing and account rows', (SELECT count(*) FROM chat_sync_listings) + (SELECT count(*) FROM chat_sync_accounts);
