@@ -250,10 +250,14 @@
 *** Deliverables
     - [ ] A heartbeat's respawn holds the request's surface lock and re-reads the request under it; =complete=, =withdraw= and =expire= take the same lock before their reap, so no surface starts for a request that is no longer =pending=
     - [ ] The surface panel says that a challenge which was half-way through in a reaped window starts again
+    - [ ] Completion delivery is durable (spec § The requester parks and resumes): the =Completed= transition of a request with a =session_id= records an owed delivery in the same transaction; the daemon delivers every owed delivery at start; =deliver= carries the request id and a session already resumed for it ignores a repeat. Today =deliver_login_completion_to_session= in =crates/ah-rest-server/src/handlers/login.rs= runs after the commit and is best-effort, and nothing re-delivers after a restart
 
 *** Verification
     - test_name: heartbeat_respawn_racing_withdraw_starts_no_surface
       description: A heartbeat for a reaped surface and a withdraw of the same request are released together (a barrier in the spawn seam); whichever order they take the lock in, no login-session process exists for the withdrawn request afterwards. Control: a heartbeat alone respawns the surface of a pending request.
+      status: pending
+    - test_name: login_completion_owed_delivery_survives_a_daemon_restart
+      description: The daemon is stopped (a fault-injection seam) after a task-backed request commits =Completed= and before =deliver=; the restarted daemon resumes the parked session once, and a second restart delivers nothing more. Control: without the fault the session resumes once and no delivery is owed afterwards.
       status: pending
 
 * References

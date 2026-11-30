@@ -228,7 +228,14 @@ re-drive. It blocks, and it is unblocked by completion:
 
 Because the park and resume ride `Session::deliver`, the requester survives
 process death: a dormant, login-parked session is resumable by the standard
-resumer once the request completes, with no login-specific restart machinery.
+resumer once the request completes. The delivery survives the daemon's death
+too. The transition to `Completed` of a request that names a `session_id`
+records, in the same transaction, that its delivery is owed; the mark is
+cleared when `deliver` has released the session. At start the daemon delivers
+every completed request whose delivery is still owed. A delivery carries the
+request id, and a session already resumed for that request ignores a repeat,
+so a daemon that stops between the commit and the delivery leaves no session
+parked on a completed login and none resumed twice.
 
 ## Surface Provider Model
 
