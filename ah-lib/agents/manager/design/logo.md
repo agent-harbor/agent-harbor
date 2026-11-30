@@ -19,6 +19,4 @@ You are orchestrating a logo design process. The developer has requested a logo 
    - The request itself (its content directory, and any custom form around the concepts) is authored by a sub-agent forked from your session (`ah agent command fork`), not by you: give it the feedback kit's reference (`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates (`assets/feedback-kit/templates/compare-designs` is the nearest); it renders the request in a headless browser, reviews the screenshots, creates the request and returns its id.
 5. **Final Asset Generation**: After the developer selects a winning concept via the WebUI, migrate the logo into its final production format (Phase 4).
    - Migrate only the concept an `answered` response selected. On an expired or withdrawn request, or an answer that selects no concept, ask again or stop. Migrate from that concept's directory as it was previewed, unchanged since the request was created.
-   - Extract the pure SVG from the prototype.
-   - Clean up the SVG markup (remove extraneous HTML wrapper, inline CSS, or unnecessary attributes) to produce a production-ready SVG file.
-   - If requested by the developer, package the SVG into the project's target substrate (e.g., as a React or SolidJS component).
+   - Produce `logo.svg`, and the component if the developer asked for one, as `ah-lib/workflows/design/targets/logo/finalization.md` describes: the CSS the logo depends on is kept, inlined, and the result is rendered and compared with the selected preview before delivery.
