@@ -2,10 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * EX16 — a disabled `[[ui_plugins]]` Extra renders a disabled card showing the
+ * EX16 — a disabled `[[ui_plugins]]` Extension renders a disabled card showing the
  * remediation markdown instead of its live surface; the disabled state surfaces
  * as a badge in settings. Exercises the framework-agnostic disabled-card model
- * (`extras-disabled-card`) plus a round-trip of the enablement list through the
+ * (`extensions-disabled-card`) plus a round-trip of the enablement list through the
  * REST client.
  */
 
@@ -15,8 +15,8 @@ import {
   extraStateBadge,
   isDisabledExtra,
   remediationMarkdown,
-} from '../src/extras-disabled-card.js';
-import type { ExtraEnablementEntry } from '../src/types.js';
+} from '../src/extensions-disabled-card.js';
+import type { ExtensionEnablementEntry } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -27,13 +27,13 @@ function jsonResponse(body: unknown): Response {
 
 /** An enabled entry, a session-affecting disabled entry, and a disabled
  *  `[[ui_plugins]]`-only entry (the one whose card replaces its live surface). */
-const ENABLED: ExtraEnablementEntry = {
+const ENABLED: ExtensionEnablementEntry = {
   name: 'repo-stats',
   title: 'Repository Stats',
   affectsSessions: true,
   state: 'enabled',
 };
-const DISABLED_SESSION: ExtraEnablementEntry = {
+const DISABLED_SESSION: ExtensionEnablementEntry = {
   name: 'figma-bridge',
   title: 'Figma Bridge',
   affectsSessions: true,
@@ -41,7 +41,7 @@ const DISABLED_SESSION: ExtraEnablementEntry = {
   disabledReason: 'Removed from the offered catalog on 2026-07-20.',
   remediation: 'Navigate to https://example.com/extras/figma to install the replacement.',
 };
-const DISABLED_UI_PLUGIN: ExtraEnablementEntry = {
+const DISABLED_UI_PLUGIN: ExtensionEnablementEntry = {
   name: 'stats-panel',
   title: 'Stats Panel',
   affectsSessions: false,
@@ -49,7 +49,7 @@ const DISABLED_UI_PLUGIN: ExtraEnablementEntry = {
   disabledReason: 'Removed from the offered catalog.',
   remediation: 'inline fallback',
   remediationFile: 'ah-db://acme/stats-panel',
-  remediationMarkdown: '## Panel removed\nInstall the replacement Extra from the marketplace.',
+  remediationMarkdown: '## Panel removed\nInstall the replacement Extension from the marketplace.',
 };
 
 describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
@@ -59,19 +59,19 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     expect(card!.badge).toBe('disabled');
     expect(card!.title).toBe('Stats Panel');
     expect(card!.reason).toBe('Removed from the offered catalog.');
-    // A `[[ui_plugins]]`-only disabled Extra REPLACES its live surface with the card.
+    // A `[[ui_plugins]]`-only disabled Extension REPLACES its live surface with the card.
     expect(card!.replacesSurface).toBe(true);
     // The card body shows the RENDERED remediation-file markdown, not the surface
     // and not the bare inline fallback.
     expect(card!.markdown).toBe(
-      '## Panel removed\nInstall the replacement Extra from the marketplace.',
+      '## Panel removed\nInstall the replacement Extension from the marketplace.',
     );
   });
 
   it('chooses the remediation-file markdown when set, else the inline string', () => {
     // File set + rendered markdown → the markdown wins.
     expect(remediationMarkdown(DISABLED_UI_PLUGIN)).toBe(
-      '## Panel removed\nInstall the replacement Extra from the marketplace.',
+      '## Panel removed\nInstall the replacement Extension from the marketplace.',
     );
     // File set but markdown not yet resolved → fall back to the inline string.
     expect(remediationMarkdown({ ...DISABLED_UI_PLUGIN, remediationMarkdown: undefined })).toBe(
@@ -83,7 +83,7 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     );
   });
 
-  it('a session-affecting disabled Extra is greyed (no surface to replace)', () => {
+  it('a session-affecting disabled Extension is greyed (no surface to replace)', () => {
     const card = buildDisabledCard(DISABLED_SESSION);
     expect(card).not.toBeNull();
     expect(card!.replacesSurface).toBe(false);
@@ -98,7 +98,7 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     expect(extraStateBadge(DISABLED_UI_PLUGIN)).toBe('disabled');
 
     expect(isDisabledExtra(ENABLED)).toBe(false);
-    // An enabled Extra renders no card (its normal row/surface shows instead).
+    // An enabled Extension renders no card (its normal row/surface shows instead).
     expect(buildDisabledCard(ENABLED)).toBeNull();
   });
 
@@ -106,8 +106,8 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     const listBody = { extras: [ENABLED, DISABLED_SESSION, DISABLED_UI_PLUGIN] };
     const fetchMock = vi.fn(async () => jsonResponse(listBody));
 
-    const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extras');
-    const raw = (await response.json()) as { extras: ExtraEnablementEntry[] };
+    const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extensions');
+    const raw = (await response.json()) as { extras: ExtensionEnablementEntry[] };
     const cards = raw.extras
       .map(buildDisabledCard)
       .filter((c): c is NonNullable<typeof c> => c !== null);
@@ -117,6 +117,6 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     // The ui-plugin card replaces its surface with the rendered markdown.
     const panel = cards.find(c => c.name === 'stats-panel')!;
     expect(panel.replacesSurface).toBe(true);
-    expect(panel.markdown).toContain('Install the replacement Extra');
+    expect(panel.markdown).toContain('Install the replacement Extension');
   });
 });

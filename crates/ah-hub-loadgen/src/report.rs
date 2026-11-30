@@ -170,6 +170,9 @@ impl Report {
         // Only non-default options (ended-session cards, a herd model) are
         // named, so the default workload (and the CI gate's stored baseline)
         // is unchanged.
+        if args.resume_follow_cursors.is_some() {
+            workload["follow_cursors"] = serde_json::Value::from("resumed");
+        }
         if args.watch_ended_cards != 0 {
             workload["watch_ended_cards"] = serde_json::Value::from(args.watch_ended_cards);
         }

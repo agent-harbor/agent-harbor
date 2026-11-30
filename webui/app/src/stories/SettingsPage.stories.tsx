@@ -65,10 +65,10 @@ export const KeyboardShortcuts: Story = { render: () => page('keyboard') };
 export const ActiveAgents: Story = { render: () => page('active') };
 
 /**
- * The Extras tab: the installed Extras (one in the default set, one clamped
+ * The Extensions tab: the installed Extensions (one in the default set, one clamped
  * out of it by policy) and the default editors of each scope.
  */
-export const Extras: Story = {
+export const Extensions: Story = {
   render: () =>
     page('extras', {
       extras: {
@@ -79,8 +79,8 @@ export const Extras: Story = {
     }),
 };
 
-/** The Extras tab when the hub cannot list the Extras. */
-export const ExtrasError: Story = {
+/** The Extensions tab when the hub cannot list the Extensions. */
+export const ExtensionsError: Story = {
   render: () => page('extras', { extrasError: { status: 503, detail: 'The hub is restarting.' } }),
 };
 

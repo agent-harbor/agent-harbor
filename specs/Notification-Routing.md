@@ -521,7 +521,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
 
 Urgent-call budgets are enforced by the Voice Channel before publication
 ([Voice-Channel.md → Urgent Calls](Voice-Channel.md#urgent-calls)), not by the router
-(approved 2026-11-21 by Zahary Karadjov).
+(approved 2026-11-21 by ZK).
 
 ## Inbox State Machine
 
@@ -553,15 +553,16 @@ Urgent-call budgets are enforced by the Voice Channel before publication
 
 ### Notification states (parent record)
 
-| State               | Meaning                                                                            |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `pending`           | Created, no delivery yet (transient, microseconds).                                |
-| `routing`           | Router is selecting sinks.                                                         |
-| `delivering`        | At least one Delivery is in flight.                                                |
-| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                 |
-| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded). |
-| `failed`            | All sinks failed and failover exhausted.                                           |
-| `expired`           | `expires_at` reached before a response.                                            |
+| State               | Meaning                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `pending`           | Created, no delivery yet (transient, microseconds).                                     |
+| `routing`           | Router is selecting sinks.                                                              |
+| `delivering`        | At least one Delivery is in flight.                                                     |
+| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                      |
+| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded).      |
+| `failed`            | All sinks failed and failover exhausted.                                                |
+| `expired`           | `expires_at` reached before a response.                                                 |
+| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared. |
 
 ### Per-Delivery states
 
@@ -694,8 +695,8 @@ and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
 sessions, where it can read 0), idle counts as unknown, never as active.
 
-_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2).
-Camera presence (milestone A.13) approved 2026-11-30 by Zahary Karadjov
+_A.12 approved 2026-11-27 by ZK (notif-routing question 2).
+Camera presence (milestone A.13) approved 2026-11-30 by ZK
 (notif-routing question 6, revised)._
 
 ```rust
@@ -779,7 +780,7 @@ Presence signals consulted, in order:
 `idle_limit_secs` defaults to 600 (10 minutes) and is configurable per route;
 the built-in `UrgentCall` route uses 120.
 
-_Approved 2026-11-27 by Zahary Karadjov (notif-routing question 1, with the
+_Approved 2026-11-27 by ZK (notif-routing question 1, with the
 change that targets ring in turn in a user-set order)._
 
 ### Failover execution

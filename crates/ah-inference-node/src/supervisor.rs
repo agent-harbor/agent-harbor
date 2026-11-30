@@ -252,11 +252,17 @@ pub struct Supervisor {
     http: reqwest::Client,
     /// Warm-up loads a model, which can take minutes.
     warmup_http: reqwest::Client,
+    /// How long a started engine may take to answer its health endpoint for
+    /// the first time ([`READY_TIMEOUT`] unless overridden).
+    ready_timeout: Duration,
 }
 
-/// How long a started engine may take to answer its health endpoint before
-/// it is declared failed. Loading a 22 GB model took 62 s on the fleet.
-const READY_TIMEOUT: Duration = Duration::from_secs(1800);
+/// How long a started engine may take to answer its health endpoint for the
+/// first time before it is declared failed. Loading a 22 GB GGUF took 62 s;
+/// SGLang's first start, CUDA-graph capture included, took 1396 s on two
+/// 24 GB Ampere cards (IN11, 2026-11-30). Once an engine has been ready, a
+/// failed health check never counts against this limit: see `watch`.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(1800);
 /// The longest wait between restarts.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long an engine gets to exit after SIGTERM.
@@ -284,7 +290,16 @@ impl Supervisor {
                 .timeout(Duration::from_secs(1800))
                 .build()
                 .expect("a plain HTTP client builds"),
+            ready_timeout: READY_TIMEOUT,
         }
+    }
+
+    /// Overrides how long a started engine may take to become ready for the
+    /// first time (default [`READY_TIMEOUT`]). Tests use a short limit; a
+    /// library consumer may need a longer one for a slow engine.
+    pub fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
     }
 
     /// The shared status table the control API reads.
@@ -428,6 +443,12 @@ impl Supervisor {
     ) -> Watched {
         let started = tokio::time::Instant::now();
         let mut ready = false;
+        // Whether the engine has answered its health check at least once.
+        // The readiness limit applies only until then: a serving engine
+        // whose health check fails (SGLang's /health queues behind a long
+        // prefill and misses the 5 s client timeout) is reported, never
+        // killed for "not becoming ready" (IN11 window, 2026-11-30).
+        let mut ever_ready = false;
         let mut warmed = false;
         loop {
             tokio::select! {
@@ -458,6 +479,7 @@ impl Supervisor {
                     }
                     if ok && !ready {
                         ready = true;
+                        ever_ready = true;
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
                         self.set(name, |s| { s.state = EngineState::Ready; s.ready_since = now; }).await;
                         tracing::info!(engine = %name, "engine ready");
@@ -469,8 +491,8 @@ impl Supervisor {
                     } else if ok {
                         self.set(name, |s| if s.state != EngineState::Ready { s.state = EngineState::Ready }).await;
                         ready = true;
-                    } else if started.elapsed() > READY_TIMEOUT {
-                        return Watched::NeverReady(format!("no healthy answer from {health} within {}s", READY_TIMEOUT.as_secs()));
+                    } else if !ever_ready && started.elapsed() > self.ready_timeout {
+                        return Watched::NeverReady(format!("no healthy answer from {health} within {}s", self.ready_timeout.as_secs()));
                     }
                 }
             }

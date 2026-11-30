@@ -52,7 +52,7 @@ vi.mock('~/lib/api', async () => {
       updateUserPreferences: vi.fn(async () => ({})),
       getVoiceTtsBackends: vi.fn(async () => ({ engines: [] })),
       listExtras: vi.fn(async () => ({ items: [] })),
-      getExtraDefaults: vi.fn(async () => ({ scope: 'org', enabled: [], effective: [] })),
+      getExtensionDefaults: vi.fn(async () => ({ scope: 'org', enabled: [], effective: [] })),
     },
   };
 });

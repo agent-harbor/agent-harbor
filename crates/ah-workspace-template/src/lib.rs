@@ -50,8 +50,8 @@ use std::path::{Path, PathBuf};
 use ah_core::workspace::{self, WorkspaceConfig};
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::schema::{
-    AutonomyMode, ExtraManifest, ExtraOption, OptionType, OptionValue, WORKSPACE_TEMPLATE_CATEGORY,
-    WorkspaceTemplateSpec,
+    AutonomyMode, ExtensionManifest, ExtensionOption, OptionType, OptionValue,
+    WORKSPACE_TEMPLATE_CATEGORY, WorkspaceTemplateSpec,
 };
 use anyhow::{Context as _, Result, bail};
 use cap_std::fs::Dir;
@@ -458,7 +458,7 @@ struct SplitOverrides {
 /// A practice named by `enabled_practices` and what it resolved to.
 struct PracticeResolution {
     name: String,
-    manifest: Option<ExtraManifest>,
+    manifest: Option<ExtensionManifest>,
     /// Why it did not resolve, for the hint.
     problem: Option<String>,
     /// Whether no Extension of that name exists at all, as opposed to one that
@@ -510,7 +510,7 @@ fn resolve_practices(
 /// the template (its `practice_options`, `--set <practice>.<option>` included)
 /// or from the workspace file being merged into, in declaration order.
 fn missing_required_options(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     practice_options: &BTreeMap<String, OptionValue>,
     workspace_file: &toml::Table,
 ) -> Vec<String> {
@@ -534,7 +534,7 @@ fn missing_required_options(
 /// Classify each override as a template option or a `<practice>.<option>`
 /// value, failing closed on anything else.
 fn split_overrides(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     spec: &WorkspaceTemplateSpec,
     practices: &[PracticeResolution],
     overrides: &[(String, String)],
@@ -592,7 +592,7 @@ fn split_overrides(
 }
 
 /// A string `text` as the typed value of option `declared`.
-fn typed_value(declared: &ExtraOption, text: &str) -> Result<toml::Value> {
+fn typed_value(declared: &ExtensionOption, text: &str) -> Result<toml::Value> {
     Ok(match declared.option_type {
         OptionType::Int => toml::Value::Integer(
             text.trim()
@@ -1913,7 +1913,7 @@ pub struct TemplateDetail {
     #[serde(flatten)]
     pub summary: TemplateSummary,
     /// The declared options.
-    pub options: Vec<ExtraOption>,
+    pub options: Vec<ExtensionOption>,
     /// The `[workspace_template]` table with option defaults interpolated.
     pub workspace_template: WorkspaceTemplateSpec,
 }
@@ -2679,7 +2679,7 @@ mod tests {
             "without a declared service any service counts"
         );
 
-        let manifest: ah_extensions::schema::ExtraManifest = toml::from_str(
+        let manifest: ah_extensions::schema::ExtensionManifest = toml::from_str(
             "name = \"quickbooks-accounting\"\nversion = \"1.0.0\"\ndescription = \"q\"\n\n\
              [[credentials]]\nname = \"qbo-oauth\"\nservice = \"quickbooks\"\n\
              kind = \"oauth_subscription\"\ninject_as = { env = \"QBO\" }\n\n\

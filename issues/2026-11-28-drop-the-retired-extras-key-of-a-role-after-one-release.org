@@ -1,0 +1,31 @@
+#+TITLE: Drop the retired extras key of a role after one release
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= (milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org=)
+  :area: =crates/ah-config-types/src/extensions.rs= (=RETIRED_EXTENSIONS_KEY=), =crates/config-core/src/loader.rs= (=parse_layer=), =crates/ah-cli/src/config_commands.rs= (=warn_about_retired_extras_keys=)
+  :END:
+
+* Observed
+
+  M9g renamed a role's own Extension set, in a =[[review_agents]]= entry and
+  in a =[roles.<role>]= table, from =extras= to =extensions=, and the
+  per-task overrides of an =[execution-profiles.<name>]= profile with it
+  (manager, 2026-11-28, option b). A user's
+  existing configuration file still names it =extras=, so the loader reads
+  the old key as the new one, and =ah config= warns of each one, naming the
+  file and the key and saying to rename it (manager, 2026-11-28: "This is
+  reading the user's own data, not a client alias"). Only =extensions= is
+  written and documented (specs/Configuration.md, specs/Extensions.md).
+
+* What closes it
+
+  One release after the one that ships the rename, remove
+  =rename_retired_extras_keys= from =parse_layer=, so an entry that still
+  says =extras= is refused as a layer fault naming its replacement (as the
+  retired =[extras]= table is), and remove =warn_about_retired_extras_keys= and
+  =retired_extras_keys=. The =extras= alias on a published profile revision
+  stays; that is
+  =issues/2026-11-28-rewrite-the-extras-key-of-published-execution-profile-revisions-at-a-format-bump.org=.
