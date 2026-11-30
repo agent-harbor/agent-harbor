@@ -145,6 +145,12 @@ pub struct VectorCoverage {
     pub embedded: usize,
     /// All chunks.
     pub chunks: usize,
+    /// Chunks the provider refused (counted in `chunks`, not in `embedded`).
+    #[serde(default)]
+    pub rejected: usize,
+    /// Why one of them was refused, when some were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
 }
 
 impl VectorCoverage {
@@ -152,6 +158,18 @@ impl VectorCoverage {
     pub fn is_partial(&self) -> bool {
         self.embedded < self.chunks
     }
+}
+
+/// What [`SqliteSemanticIndex::refresh_embeddings`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshReport {
+    /// Chunks that got a vector.
+    pub embedded: usize,
+    /// Chunks the provider refused; each keeps the reason.
+    pub rejected: usize,
+    /// Why one of them was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
 }
 
 /// A query's results, and how they were ranked.
@@ -195,6 +213,11 @@ pub enum SemanticIndexError {
     Json(#[from] serde_json::Error),
     #[error("Index not found at {0}")]
     IndexNotFound(String),
+    /// The embedding provider refused this input (an endpoint's 400, 413 or
+    /// 422: typically longer than the model accepts), as opposed to failing
+    /// altogether. The index embeds the other chunks and reports this one.
+    #[error("{0}")]
+    EmbeddingRejected(String),
     #[error("{0}")]
     Other(String),
 }

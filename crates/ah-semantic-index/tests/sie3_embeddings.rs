@@ -150,6 +150,54 @@ async fn sie3_provider_outage_prints_keyword_only_notice() {
     assert_eq!(report.keyword_only, Some(KeywordOnly::NoProvider));
 }
 
+/// SI-AREQ1: a chunk the endpoint refuses (longer than its model accepts) is
+/// reported, never silently left without a vector, and costs no other chunk
+/// its vector.
+#[tokio::test]
+async fn sie3_a_chunk_the_endpoint_refuses_is_reported_and_its_neighbours_are_embedded() {
+    let stub = StubEmbeddings::start_with_limit(32, 200);
+    let repo = fixture_repo();
+    std::fs::write(
+        repo.path().join("specs/Logbook.md"),
+        format!(
+            "# Logbook\n\n## Entries\n\n{}\n\n## Short\n\nA short note.\n",
+            "The keeper writes the weather into the logbook. ".repeat(10)
+        ),
+    )
+    .unwrap();
+    let index = SqliteSemanticIndex::open(&repo.path().join("index.db"))
+        .await
+        .unwrap()
+        .with_embeddings(provider(&stub, "m"));
+    for doc in ah_semantic_index::evaluation::load_corpus(repo.path()) {
+        index.index_document(&doc.meta, &doc.content).await.unwrap();
+    }
+
+    let coverage = index.vector_coverage().unwrap().unwrap();
+    assert_eq!(coverage.rejected, 1, "{coverage:?}");
+    assert_eq!(
+        coverage.embedded,
+        coverage.chunks - 1,
+        "the neighbours of the long chunk have vectors"
+    );
+    let why = coverage.rejection.clone().unwrap();
+    assert!(why.contains("HTTP 413"), "{why}");
+
+    // Reindexing tries it again and reports it again.
+    let report = index.refresh_embeddings().unwrap();
+    assert_eq!((report.embedded, report.rejected), (0, 1));
+    assert!(report.rejection.unwrap().contains("refused"));
+
+    // The query says so, and the refused chunk is still found by keywords.
+    let answer = index.query_with_report("keeper weather logbook", &hybrid(5)).await.unwrap();
+    assert_eq!(answer.vectors.as_ref().unwrap().rejected, 1);
+    assert!(
+        answer.results.iter().any(|r| r.location() == "specs/Logbook.md#entries"),
+        "{:?}",
+        answer.results.iter().map(|r| r.location()).collect::<Vec<_>>()
+    );
+}
+
 fn layer(tag: &str, tier: ConfigScopeTier, text: &str) -> SemanticIndexLayer {
     let doc = serde_json::to_value(toml::from_str::<toml::Value>(text).unwrap()).unwrap();
     SemanticIndexLayer::from_layer_document(ScopeRef::new(tag, tier), &doc)
@@ -282,11 +330,15 @@ async fn sie3_model_change_re_embeds_chunks() {
     index.remove(&meta.id).await.unwrap();
 
     assert_eq!(
-        index.refresh_embeddings().unwrap(),
+        index.refresh_embeddings().unwrap().embedded,
         chunks,
         "every chunk is embedded again"
     );
-    assert_eq!(index.refresh_embeddings().unwrap(), 0, "and only once");
+    assert_eq!(
+        index.refresh_embeddings().unwrap().embedded,
+        0,
+        "and only once"
+    );
     let after = index.vector_coverage().unwrap().unwrap();
     assert_eq!((after.embedded, after.chunks), (chunks, chunks));
     drop(index);

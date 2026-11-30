@@ -32,6 +32,13 @@ pub struct StubEmbeddings {
 impl StubEmbeddings {
     /// Serve vectors of `dimension` on a free loopback port.
     pub fn start(dimension: usize) -> Self {
+        Self::start_with_limit(dimension, usize::MAX)
+    }
+
+    /// Like [`StubEmbeddings::start`], refusing with HTTP 413 any request
+    /// with an input longer than `max_input_chars`, as a server does for an
+    /// input longer than its model accepts.
+    pub fn start_with_limit(dimension: usize, max_input_chars: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -46,7 +53,7 @@ impl StubEmbeddings {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             requests.fetch_add(1, Ordering::SeqCst);
-                            serve(stream, dimension, &auth);
+                            serve(stream, dimension, max_input_chars, &auth);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -122,7 +129,12 @@ pub fn bag_of_words(text: &str, dimension: usize) -> Vec<f32> {
 }
 
 /// Answer one `POST /v1/embeddings` request and close the connection.
-fn serve(stream: TcpStream, dimension: usize, auth: &Mutex<Option<String>>) {
+fn serve(
+    stream: TcpStream,
+    dimension: usize,
+    max_input_chars: usize,
+    auth: &Mutex<Option<String>>,
+) {
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -154,17 +166,24 @@ fn serve(stream: TcpStream, dimension: usize, auth: &Mutex<Option<String>>) {
             .as_array()
             .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let data: Vec<serde_json::Value> = inputs
-            .iter()
-            .enumerate()
-            .map(|(index, text)| {
-                serde_json::json!({ "index": index, "embedding": bag_of_words(text, dimension) })
-            })
-            .collect();
-        (
-            "200 OK",
-            serde_json::json!({ "data": data, "model": request["model"] }),
-        )
+        if inputs.iter().any(|t| t.chars().count() > max_input_chars) {
+            (
+                "413 Payload Too Large",
+                serde_json::json!({ "error": "input too long" }),
+            )
+        } else {
+            let data: Vec<serde_json::Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    serde_json::json!({ "index": index, "embedding": bag_of_words(text, dimension) })
+                })
+                .collect();
+            (
+                "200 OK",
+                serde_json::json!({ "data": data, "model": request["model"] }),
+            )
+        }
     };
     let body = response.to_string();
     let mut stream = stream;

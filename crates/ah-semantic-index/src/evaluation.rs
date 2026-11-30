@@ -390,8 +390,12 @@ pub async fn index_corpus_with(
     if let Some(coverage) = index.vector_coverage()? {
         if coverage.is_partial() {
             return Err(SemanticIndexError::Other(format!(
-                "only {} of {} chunks have vectors of {}",
-                coverage.embedded, coverage.chunks, coverage.model
+                "only {} of {} chunks have vectors of {} ({} refused: {})",
+                coverage.embedded,
+                coverage.chunks,
+                coverage.model,
+                coverage.rejected,
+                coverage.rejection.as_deref().unwrap_or("-")
             )));
         }
     }

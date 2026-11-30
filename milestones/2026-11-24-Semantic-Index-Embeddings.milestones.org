@@ -103,7 +103,7 @@
 
 *** Verification
     - test_name: sie3_hybrid_search_beats_keyword_baseline_on_natural_language
-      description: Real index, real local model, the evaluation set; hybrid recall on natural-language queries exceeds the recorded baseline by the recorded margin. Ignored by default (it embeds the whole corpus); run explicitly. Measured 2026-11-29: natural-language recall@10 is 0.57 with the default model and fusion, against a target of 0.73; no local model measured reaches it (specs/Semantic-Index.md, Vector and hybrid results).
+      description: Real index, real local model, the evaluation set; hybrid recall on natural-language queries exceeds the recorded baseline by the recorded margin. Ignored by default (it embeds the whole corpus); run explicitly. Measured 2026-11-29: natural-language recall@10 is 0.57 with the default model and fusion, against a target of 0.73; no local model measured reaches it (specs/Semantic-Index.md, Vector and hybrid results). SIE4 reports (memory-mgr, 2026-11-30) that the self-hosted Qwen3-Embedding-0.6B reaches 0.81 through the OpenAI-compatible provider with every other class at the baseline, so the local default need not meet the target; this criterion names the local model, and amending it is for the plan's owner.
       status: failing
     - test_name: sie3_provider_outage_prints_keyword_only_notice
       description: An endpoint that refuses connections; the output names keyword-only and the reason.

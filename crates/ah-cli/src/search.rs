@@ -263,11 +263,22 @@ async fn run_reindex(
     }
 
     // Chunks without a vector of the configured model: new or changed text
-    // whose embedding failed, and every chunk after a change of model.
+    // whose embedding failed, every chunk after a change of model, and chunks
+    // the provider refused before.
     if let Some(model) = index.embedding_model().map(str::to_string) {
         match index.refresh_embeddings() {
-            Ok(0) => {}
-            Ok(n) => eprintln!("Embedded {n} chunks with {model}."),
+            Ok(report) => {
+                if report.embedded > 0 {
+                    eprintln!("Embedded {} chunks with {model}.", report.embedded);
+                }
+                if report.rejected > 0 {
+                    eprintln!(
+                        "warning: {model} refused {} chunks, which are found by keywords only: {}",
+                        report.rejected,
+                        report.rejection.as_deref().unwrap_or("no reason given")
+                    );
+                }
+            }
             Err(e) => eprintln!("keyword-only: the embedding provider failed: {e}"),
         }
     }
@@ -366,13 +377,22 @@ pub fn keyword_only_notice(
     if let Some(reason) = &report.keyword_only {
         return Some(reason.to_string());
     }
-    report.vectors.as_ref().filter(|v| v.is_partial()).map(|v| {
-        format!(
-            "note: {} of {} chunks have vectors of {}; the others are found by keywords only \
-             until `ah search reindex`",
-            v.embedded, v.chunks, v.model
-        )
-    })
+    let vectors = report.vectors.as_ref().filter(|v| v.is_partial())?;
+    let mut note = format!(
+        "note: {} of {} chunks have vectors of {}; the others are found by keywords only",
+        vectors.embedded, vectors.chunks, vectors.model
+    );
+    if vectors.rejected > 0 {
+        note.push_str(&format!(
+            " ({} were refused by the provider: {})",
+            vectors.rejected,
+            vectors.rejection.as_deref().unwrap_or("no reason given")
+        ));
+    }
+    if vectors.embedded + vectors.rejected < vectors.chunks {
+        note.push_str("; run `ah search reindex` to embed the rest");
+    }
+    Some(note)
 }
 
 fn print_text_results(results: &[RankedResult], query: &str) {

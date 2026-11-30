@@ -15,8 +15,9 @@
 
 use crate::chunking::{ChunkConfig, Markup, Section, chunk_document};
 use crate::{
-    DocType, DocumentMeta, KeywordOnly, MatchType, QueryOptions, QueryReport, RankedResult, Result,
-    SearchMode, SemanticIndex, SemanticIndexError, VectorCoverage, embedding::EmbeddingProvider,
+    DocType, DocumentMeta, KeywordOnly, MatchType, QueryOptions, QueryReport, RankedResult,
+    RefreshReport, Result, SearchMode, SemanticIndex, SemanticIndexError, VectorCoverage,
+    embedding::EmbeddingProvider,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -89,6 +90,39 @@ fn embed_all(provider: &dyn EmbeddingProvider, texts: &[&str]) -> Result<Vec<Vec
         vectors.extend(got);
     }
     Ok(vectors)
+}
+
+/// Each text's vector, or why the provider refused that text
+/// ([`SemanticIndexError::EmbeddingRejected`]). A batch the provider refuses
+/// is retried one text at a time, so one chunk longer than the model accepts
+/// does not cost its neighbours their vectors.
+///
+/// # Errors
+///
+/// The provider failed for another reason (it is unreachable, or answered
+/// wrongly): no vector would come, so nothing is retried.
+fn embed_each(
+    provider: &dyn EmbeddingProvider,
+    texts: &[&str],
+) -> Result<Vec<std::result::Result<Vec<f32>, String>>> {
+    let mut outcomes = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
+        match embed_all(provider, batch) {
+            Ok(vectors) => outcomes.extend(vectors.into_iter().map(Ok)),
+            Err(SemanticIndexError::EmbeddingRejected(_)) if batch.len() > 1 => {
+                for text in batch {
+                    match embed_all(provider, &[text]) {
+                        Ok(mut vector) => outcomes.push(Ok(vector.remove(0))),
+                        Err(SemanticIndexError::EmbeddingRejected(why)) => outcomes.push(Err(why)),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(SemanticIndexError::EmbeddingRejected(why)) => outcomes.push(Err(why)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(outcomes)
 }
 
 /// How many chunks each search leg asks for per requested result. Several
@@ -323,34 +357,44 @@ impl SqliteSemanticIndex {
         let Some(provider) = self.embedding_provider.as_deref() else {
             return Ok(None);
         };
-        let (embedded, chunks): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*) FILTER (WHERE embedding IS NOT NULL AND embedding_model = ?1
-                                     AND embedding_dim = ?2),
-                    COUNT(*)
-             FROM chunks",
-            params![provider.model_id(), provider.dimension() as i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (embedded, rejected, chunks, rejection): (i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(*) FILTER (WHERE embedding IS NOT NULL AND embedding_model = ?1
+                                         AND embedding_dim = ?2),
+                        COUNT(*) FILTER (WHERE embedding IS NULL AND embedding_error IS NOT NULL
+                                         AND embedding_model = ?1 AND embedding_dim = ?2),
+                        COUNT(*),
+                        MIN(CASE WHEN embedding IS NULL AND embedding_model = ?1
+                                      AND embedding_dim = ?2 THEN embedding_error END)
+                 FROM chunks",
+                params![provider.model_id(), provider.dimension() as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
         Ok(Some(VectorCoverage {
             model: provider.model_id().to_string(),
             embedded: embedded as usize,
             chunks: chunks as usize,
+            rejected: rejected as usize,
+            rejection,
         }))
     }
 
     /// Give every chunk that has no vector of the attached provider's model
     /// one: chunks indexed without a provider or while it failed, and every
-    /// chunk after the configured model changed (SI-AREQ2). Returns how many
-    /// were embedded; 0 without a provider. Each batch is stored as soon as
-    /// it is embedded, so an interrupted refresh keeps its progress.
+    /// chunk after the configured model changed (SI-AREQ2), and chunks the
+    /// provider refused before, which are tried again. A chunk the provider
+    /// refuses keeps the reason, so the coverage reports it (SI-AREQ1: no
+    /// chunk is left without a vector silently). Does nothing without a
+    /// provider. Each batch is stored as soon as it is embedded, so an
+    /// interrupted refresh keeps its progress.
     ///
     /// # Errors
     ///
     /// The provider fails (the vectors stored before the failure stay), or
     /// the database cannot be written.
-    pub fn refresh_embeddings(&self) -> Result<usize> {
+    pub fn refresh_embeddings(&self) -> Result<RefreshReport> {
         let Some(provider) = self.embedding_provider.as_deref() else {
-            return Ok(0);
+            return Ok(RefreshReport::default());
         };
         let conn = self.conn.lock().unwrap();
         let model = provider.model_id();
@@ -366,23 +410,46 @@ impl SqliteSemanticIndex {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
+        let mut report = RefreshReport::default();
         for batch in stale.chunks(EMBED_BATCH) {
             let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
-            let vectors = embed_all(provider, &texts)?;
+            let outcomes = embed_each(provider, &texts)?;
             let tx = conn.unchecked_transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    "UPDATE chunks SET embedding = ?1, embedding_model = ?2, embedding_dim = ?3
-                     WHERE rowid = ?4",
+                    "UPDATE chunks SET embedding = ?1, embedding_model = ?2, embedding_dim = ?3,
+                                       embedding_error = ?4
+                     WHERE rowid = ?5",
                 )?;
-                for ((rowid, _), vector) in batch.iter().zip(&vectors) {
-                    stmt.execute(params![embedding_to_blob(vector), model, dim, rowid])?;
+                for ((rowid, _), outcome) in batch.iter().zip(outcomes) {
+                    match outcome {
+                        Ok(vector) => {
+                            stmt.execute(params![
+                                embedding_to_blob(&vector),
+                                model,
+                                dim,
+                                None::<String>,
+                                rowid
+                            ])?;
+                            report.embedded += 1;
+                        }
+                        Err(why) => {
+                            stmt.execute(params![None::<Vec<u8>>, model, dim, why, rowid])?;
+                            report.rejected += 1;
+                            report.rejection.get_or_insert(why);
+                        }
+                    }
                 }
             }
             tx.commit()?;
         }
-        debug!(chunks = stale.len(), model, "Refreshed embeddings");
-        Ok(stale.len())
+        debug!(
+            embedded = report.embedded,
+            rejected = report.rejected,
+            model,
+            "Refreshed embeddings"
+        );
+        Ok(report)
     }
 
     /// The ids of every indexed document, in id order.
@@ -446,6 +513,7 @@ impl SqliteSemanticIndex {
                 embedding    BLOB,
                 embedding_model TEXT,
                 embedding_dim   INTEGER,
+                embedding_error TEXT,
                 UNIQUE (doc_id, ordinal)
             );
             CREATE INDEX IF NOT EXISTS chunks_by_doc ON chunks (doc_id);
@@ -464,6 +532,7 @@ impl SqliteSemanticIndex {
         Self::ensure_column(conn, "documents", "chunking", "TEXT")?;
         Self::ensure_column(conn, "chunks", "embedding_model", "TEXT")?;
         Self::ensure_column(conn, "chunks", "embedding_dim", "INTEGER")?;
+        Self::ensure_column(conn, "chunks", "embedding_error", "TEXT")?;
         if version < 2 {
             Self::migrate_to_chunks(conn, chunking)?;
         }
@@ -548,18 +617,27 @@ impl SqliteSemanticIndex {
         tags_json: &str,
     ) -> Result<()> {
         let chunks = chunk_document(Markup::of_path(source_path), content, chunking)?;
-        // One provider call per batch of chunks. A provider that fails leaves
-        // the document without vectors (it is still found by keywords), and
-        // the next `refresh_embeddings` tries again.
-        let vectors: Vec<Option<Vec<u8>>> = match provider {
-            None => vec![None; chunks.len()],
+        // One provider call per batch of chunks. A chunk the provider refuses
+        // keeps the reason (`embed_each`); a provider that fails altogether
+        // leaves the document without vectors (it is still found by
+        // keywords), and the next `refresh_embeddings` tries again, and
+        // reports what it could not do.
+        type Stored = (Option<Vec<u8>>, Option<String>);
+        let stored: Vec<Stored> = match provider {
+            None => vec![(None, None); chunks.len()],
             Some(p) => {
                 let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-                match embed_all(p, &texts) {
-                    Ok(vectors) => vectors.iter().map(|v| Some(embedding_to_blob(v))).collect(),
+                match embed_each(p, &texts) {
+                    Ok(outcomes) => outcomes
+                        .into_iter()
+                        .map(|o| match o {
+                            Ok(vector) => (Some(embedding_to_blob(&vector)), None),
+                            Err(why) => (None, Some(why)),
+                        })
+                        .collect(),
                     Err(e) => {
                         tracing::warn!(id = %doc_id, error = %e, "Failed to compute embeddings, skipping");
-                        vec![None; chunks.len()]
+                        vec![(None, None); chunks.len()]
                     }
                 }
             }
@@ -570,14 +648,16 @@ impl SqliteSemanticIndex {
         };
         let mut insert_chunk = conn.prepare(
             "INSERT INTO chunks (doc_id, ordinal, heading, anchor, heading_path, content,
-                                 embedding, embedding_model, embedding_dim)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                 embedding, embedding_model, embedding_dim, embedding_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut insert_fts = conn.prepare(
             "INSERT INTO chunks_fts (rowid, title, headings, content, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (ordinal, (chunk, embedding)) in chunks.iter().zip(vectors).enumerate() {
-            let (model, dim) = if embedding.is_some() {
+        for (ordinal, (chunk, (embedding, error))) in chunks.iter().zip(stored).enumerate() {
+            // A refused chunk records the model that refused it, so the
+            // coverage of that model counts it.
+            let (model, dim) = if embedding.is_some() || error.is_some() {
                 (model, dim)
             } else {
                 (None, None)
@@ -595,6 +675,7 @@ impl SqliteSemanticIndex {
                 embedding,
                 model,
                 dim,
+                error,
             ])?;
             let rowid = conn.last_insert_rowid();
             // The heading path is searchable on every window of a section,

@@ -253,6 +253,7 @@ CREATE TABLE chunks (
   embedding    BLOB,              -- the chunk's vector, when a provider is attached
   embedding_model TEXT,           -- the provider's model id that made it
   embedding_dim   INTEGER,        -- and its dimension
+  embedding_error TEXT,           -- why the provider refused this chunk, when it did
   UNIQUE (doc_id, ordinal)
 );
 
@@ -343,9 +344,11 @@ interface EmbeddingProvider {
 | `openai-compatible`  | `POST <embedding-endpoint>/embeddings`, the OpenAI embeddings API that vLLM and `llama-server` serve | Every indexing and query    |
 | `none`               | Nothing: keyword search only                                                                         | None                        |
 
-The local model's files are downloaded once into `<user cache>/agent-harbor/embedding-models`, never into the repository. The endpoint must be an `https://` URL, or `http://` to a loopback address, with no user name, password, query or fragment; its bearer token comes from `embedding-api-key-file` or else `embedding-api-key-env`, the order of `[[llm-provider]]` keys, and a configured key that cannot be read is an error rather than an anonymous request. Every response is checked against `embedding-dim`.
+The local model's files are downloaded once into `<user cache>/agent-harbor/embedding-models`, never into the repository. The download uses Hugging Face's hub client, which honours `HF_ENDPOINT`: on a host whose `HF_ENDPOINT` names a mirror that does not serve the model, the download fails and searches report the provider failure (infra#2542). The endpoint must be an `https://` URL, or `http://` to a loopback address, with no user name, password, query or fragment; its bearer token comes from `embedding-api-key-file` or else `embedding-api-key-env`, the order of `[[llm-provider]]` keys, and a configured key that cannot be read is an error rather than an anonymous request. Every response is checked against `embedding-dim`.
 
-**Vectors per model.** Each chunk's vector is stored with the model id and dimension that produced it. A provider that fails while a document is indexed leaves that document's chunks without vectors; they are still found by keywords. `ah search reindex` embeds every chunk that has no vector of the configured model: those, and after a change of model, every chunk (see Incremental Updates).
+**Long inputs.** The local model truncates a chunk to the model's maximum sequence length (512 tokens for all-MiniLM-L6-v2) by its own tokenizer, so a longer chunk's vector represents its beginning. Agent Harbor does not truncate for an endpoint, whose tokenizer it does not have: an endpoint that refuses an input (HTTP 400, 413 or 422) has that one chunk refused. A refused batch is retried one chunk at a time, so the other chunks get their vectors, and the refused chunk keeps the reason. The vector coverage counts refused chunks, `ah search reindex` prints how many and why, and `ah search` repeats it, so no chunk is left without a vector silently. Choosing a `chunk-size` that fits the model, or a server that truncates, avoids them.
+
+**Vectors per model.** Each chunk's vector is stored with the model id and dimension that produced it. A provider that fails altogether while a document is indexed leaves that document's chunks without vectors; they are still found by keywords, and the next reindex embeds them or reports why it cannot. `ah search reindex` embeds every chunk that has no vector of the configured model: those, and after a change of model, every chunk (see Incremental Updates).
 
 **Keyword-only operation.** A query that asked for vector ranking and ranked by keywords alone reports why, and `ah search` prints it on stderr as `keyword-only: <reason>`:
 

@@ -341,7 +341,15 @@ impl HttpEmbeddingProvider {
         let response: Response = match request.send_json(body) {
             Ok(response) => response.into_json().map_err(|e| fail(format!("bad response: {e}")))?,
             // The body of an error answer is not echoed: it could repeat the
-            // request's text.
+            // request's text. 400, 413 and 422 refuse this input (most often
+            // longer than the model accepts), so the index can embed the rest;
+            // any other status means the endpoint is not usable.
+            Err(ureq::Error::Status(code @ (400 | 413 | 422), _)) => {
+                return Err(SemanticIndexError::EmbeddingRejected(format!(
+                    "embeddings endpoint {}: HTTP {code}: the input was refused",
+                    self.url
+                )));
+            }
             Err(ureq::Error::Status(code, _)) => return Err(fail(format!("HTTP {code}"))),
             Err(e) => return Err(fail(e.to_string())),
         };
