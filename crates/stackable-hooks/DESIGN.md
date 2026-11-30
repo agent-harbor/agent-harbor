@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees spawnattr setflags -->
 
 # stackable-hooks Design Document
 

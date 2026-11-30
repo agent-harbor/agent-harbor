@@ -460,13 +460,13 @@ region=cn`, an optional field of the onboarding descriptor). A China key
 
 ## Agent Harbor Output Options Mapping
 
-| AH Options                    | Agent Native Option                         | Notes                                |
-| ----------------------------- | ------------------------------------------- | ------------------------------------ |
-| `--output-format=text`        | `mcode [prompt]` (TUI)                      | Full TUI                             |
-| `--output-format=basic-text`  | `mcode exec --output-format text`           | Final text only; no live line stream |
-| `--output-format=json`        | `mcode exec --output-format json`           | One `ExecResult`                     |
-| `--output-format=stream-json` | `mcode exec --output-format stream-json`    | NDJSON events                        |
-| `--non-interactive`           | `mcode exec --permission smart`             | `ask` is refused headless            |
+| AH Options                    | Agent Native Option                      | Notes                                |
+| ----------------------------- | ---------------------------------------- | ------------------------------------ |
+| `--output-format=text`        | `mcode [prompt]` (TUI)                   | Full TUI                             |
+| `--output-format=basic-text`  | `mcode exec --output-format text`        | Final text only; no live line stream |
+| `--output-format=json`        | `mcode exec --output-format json`        | One `ExecResult`                     |
+| `--output-format=stream-json` | `mcode exec --output-format stream-json` | NDJSON events                        |
+| `--non-interactive`           | `mcode exec --permission smart`          | `ask` is refused headless            |
 
 The permission level follows the launch's restriction, never its output
 format or interactivity: `--permission full` and `permissionMode:
