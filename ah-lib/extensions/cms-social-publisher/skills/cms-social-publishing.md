@@ -33,7 +33,10 @@ receipt: `ah proposals show <proposal_id> --json` prints it whole
 `execution.state` is `executed`), and the `## Execution receipt` section of
 the file at `artifact_path` (under
 `departments/marketing/inbox/wordpress/reads/`) carries it too, cut at
-16 KiB. A proposal still `pending` has not run; a `rejected` one never will.
+16 KiB. A proposal still `pending` has not run; a `rejected` one never will. One whose `execution.state` is `failed` or
+`ambiguous` returned no data: report that source as not read (propose the read again
+when the failure says it can be retried), never as empty. A pull that needs several
+reads is complete only when every one of them is `executed`.
 The Webflow, X and LinkedIn reads answer at once.
 
 Save each pull (for WordPress.com, the `structuredContent` of the executed
