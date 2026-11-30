@@ -116,6 +116,11 @@ pub trait ChatCapabilities: Send + Sync {
     fn tier_info(&self) -> Option<TierInfo> {
         None
     }
+
+    /// The adapter as `Any`, so a caller can reach its service-specific
+    /// interface (see Pattern 2: Service Downcasting). Every adapter
+    /// implements it as `self`.
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 #[derive(Debug, Clone)]
@@ -898,7 +903,10 @@ async fn set_web_search(&self, page: &Page, enabled: bool) -> Result<(), ChatErr
 When you need service-specific features:
 
 ```rust
-fn use_service_specific_features(service: &dyn ChatInterface, page: &Page) {
+async fn use_service_specific_features(
+    service: &dyn ChatInterface,
+    page: &Page,
+) -> Result<(), ChatError> {
     // Check if this is a Claude service
     if let Some(claude) = service.as_any().downcast_ref::<ClaudeAdapter>() {
         // Use Claude-specific features
@@ -911,6 +919,8 @@ fn use_service_specific_features(service: &dyn ChatInterface, page: &Page) {
         // Use Gemini-specific features
         gemini.select_gem(page, "research-assistant").await?;
     }
+
+    Ok(())
 }
 ```
 
@@ -1005,6 +1015,10 @@ pub enum ChatError {
 
     #[error("Not implemented: {0}")]
     NotImplemented(&'static str),
+
+    /// An argument outside the range the service accepts
+    #[error("Invalid parameter: {0}")]
+    InvalidParameter(&'static str),
 
     #[error("Not authenticated")]
     NotAuthenticated,
