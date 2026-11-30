@@ -54,9 +54,13 @@ work requires
 
 - Each ready work item belongs to the pool of its requirements. Work without
   requirements belongs to the pool `any`.
-- An executor counts in every pool whose requirements it satisfies. Its spare
-  capacity is split across pools in proportion to their ready work, so one host
-  is never counted twice towards the fleet total.
+- An executor counts in every pool whose requirements it satisfies. The
+  executors' spare capacity is assigned to pools so that it covers as much of
+  the pools' ready work as the requirements allow (a maximum flow from each
+  executor's spare to the ready work of the pools it satisfies), so work that
+  any host can run does not take a capacity that only some hosts have. Spare
+  left once the ready work is covered goes to `any`. One host is never counted
+  twice towards the fleet total (☐ Proposed 2026-11-30).
 - Inference is fleet-wide. An account serves a session whatever executor the
   session runs on
   ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). Inference supply is therefore
@@ -590,8 +594,10 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
   latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
   applies the latency cap; manager-answered items do not raise `a`; the cap
   at `max-sessions` sets `capped`.
-- **Pools.** An executor satisfying two pools is split by ready work and never
-  counted twice. A pool with ready work and no executors reports a compute
+- **Pools.** An executor satisfying two pools is never counted twice. With a
+  Mac whose 2 spare sessions could serve `any` or `macos`, 10 ready `any`
+  items, ample Linux spare and 2 ready macOS items, the Mac's spare goes to
+  macOS and macOS has no compute deficit. A pool with ready work and no executors reports a compute
   deficit equal to its demand.
 - **State.** Every boundary of `tolerance`, the `window` hysteresis with a test
   clock, and `unknown-limit`.
