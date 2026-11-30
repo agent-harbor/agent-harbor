@@ -288,10 +288,11 @@ _(source: `packages/shared/src/local-runtime-paths.ts`,
 ## What is the format of the persistent chat sessions?
 
 JSONL (`messages.jsonl`) plus a SQLite index. The record schema (pi message
-shape with MiniMax extensions) and whether a trimmed `messages.jsonl` is
-accepted without also rewriting `ledger.jsonl` and the index are _(measure in
-M1/M4)_. The index makes session writing (M10) harder than for pure-JSONL
-agents.
+shape with MiniMax extensions), the rows a written or trimmed session needs,
+and the absolute paths in `manifest.json` that a writer rewrites are in
+[MiniMax-Code-Session-File-Format.md](../../docs/research/MiniMax-Code-Session-File-Format.md#writing-a-session-measured-m10):
+`messages.jsonl` is authoritative for the model, and a new session id needs
+its `runtime-state.sqlite` rows.
 
 ## Reverse‑engineering policy for session formats
 
