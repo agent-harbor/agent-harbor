@@ -1276,14 +1276,24 @@ The proxy-auth path holds the local agent response open while AH either waits ou
    - Extract the rate/usage limit reset timestamp $t_{\text{reset}}$ from upstream response headers
      (`anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`, `Retry-After`), structured error body
      fields (`resets_at`, `reset_at`, `resets_in_seconds`), or `HealthTelemetry::rate_limits.reset_at`.
-   - If the fault is a rolling session limit and $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
-     minutes, **hold the request and wait out the limit** on the current `associated_account`
+   - If the limit carries a reset time (a 5-hour or a weekly limit,
+     [RAR-AREQ8](../Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)) and
+     $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ minutes, **hold the request and wait out
+     the limit** on the current `associated_account`
      (emitting `SessionWaitingForRateLimitReset` so anti-halting and slow-session watchdogs pause
      during the wait), then replay the request with the **same** credential to preserve per-account
      prompt-cache locality
      ([Prompt Caching Across Providers and Agents](Prompt-Caching.md#per-account-prompt-cache-isolation-and-empirical-mitm-research-protocol)).
-4. **Select a policy-permitted alternate credential (when $\Delta t > N$ minutes, $N = 0$, or the
-   fault is an auth failure / weekly cap)**:
+   - The request is held in flight only up to the agent's hold limit for the transport the request
+     uses ([§ F8/F9 findings](#f8f9-prompt-cache-account-affinity-findings-2026-10-16)); a longer
+     wait, or a transport with no measured limit, parks the session `Dormant` instead.
+   - Before the replay, the proxy checks again that the agent still waits for this request on its
+     connection (it did not cancel, disconnect or send the request again), that no other attempt of
+     the request was answered, and that the account may still serve the session (in the pool,
+     active, permitted by its repository policy). Otherwise it drops the held request, and where the
+     account no longer serves the session it goes on as step 4.
+4. **Select a policy-permitted alternate credential (when $\Delta t > N$ minutes, $N = 0$, the
+   limit has no reset time, or the fault is an auth failure)**:
    - Reload dynamic alternates from `DynamicCredentialSource` and filter candidates by:
      (a) same provider, auth mode, and billing model; **and**
      (b) the session's **effective repository LLM policy**
@@ -1382,9 +1392,9 @@ the cache side of F8 through `raw-tls-mitm-launch` with account-bound header rew
     prefix (refreshed by the client's own retry ~240 s / ~540 s earlier). Codex read its stable
     11,264-token prefix after every hold and its conversation-specific remainder after 60 s and 600 s
     but not 180 s or 900 s (best-effort routing, no monotone expiry within 900 s).
-  - These limits are the per-agent hold limits in code
-    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`); agents without a row are never
-    held (always parked).
+  - These limits are the hold limits per agent and transport in code
+    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`): Codex's 900 s applies to its
+    HTTPS/SSE transport. An agent or transport without a row is never held (always parked).
 - **Not measured (2026-10-16, `m3`):** whether a **real provider's 429** preserves the account's warm
   entry (inducing one would exhaust the host's only subscription per provider); every **real
   two-account F9 row** (one account per provider); and Gemini CLI, Grok, OpenCode and Cursor Agent,

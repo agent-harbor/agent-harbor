@@ -1,0 +1,46 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Fault Injection, Forking and Agent-Home Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: per-transport hold limits and the pre-replay recheck of a held request.
+  :current_milestone: AFG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the code meet what the third-party-agent specs of the fault-injection, credential-switching and session-forking cluster state, where a spec review found the two apart.
+  :related_specs: [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** AFG-M1: Hold limits per transport and a recheck before a held request is replayed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION= rows and =client_hold_limit= are keyed by agent and transport, so a transport without a measured row (Codex's Responses WebSocket) is parked instead of held ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Proxy-Auth Path step 3, § F8/F9 findings).
+    - [ ] Before a held request is replayed, the proxy checks (the code was not traced for this check; add it where it is missing) that the agent still waits for it on its connection, that no other attempt of it was answered, and that the account may still serve the session; otherwise it drops the request (§ Proxy-Auth Path step 3).
+
+*** Verification
+    - test_name: a_transport_without_a_calibration_row_is_parked_not_held
+      description: A Codex request over the WebSocket transport that meets a limit resetting within N minutes parks the session; the same request over HTTPS/SSE is held (control).
+      status: pending
+    - test_name: a_held_request_whose_client_disconnected_is_not_replayed
+      description: During a hold the agent disconnects, or the account is disabled; at the reset no request reaches the provider. Control: an undisturbed hold replays once.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/rate_limit_wait.rs - hold calibration and limit.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first. The first fails on today's code, which matches the calibration on the agent alone.
