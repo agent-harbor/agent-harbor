@@ -36,9 +36,10 @@ cycle, run on a cadence via
    ingests) — never into the credential-bearing browser domain the agent cannot
    read.
 2. **Reconcile.** Match every ledger transaction to its supporting document and
-   account/category using the books' rules; keep the ledger balanced; flag every
-   unexplained transaction and every document without a matching payment for
-   review. Reconciliation state is the agent's source of truth for what is done
+   account/category using the books' rules; keep the ledger balanced; carry an
+   invoice or bill not yet paid as an open receivable or payable, and flag every
+   unexplained transaction and every document whose payment should exist and does
+   not for review. Reconciliation state is the agent's source of truth for what is done
    and what remains. Each accounting effect is posted once, from one source
    record; the other records that evidence it are matched to it, not posted
    again. Which record posts each effect is a books rule (for a payment
@@ -48,7 +49,14 @@ cycle, run on a cadence via
    already in the ledger.
 3. **Report.** Produce the period's deliverables — the submission package for the
    external accountant/bookkeeper, draft tax filings, management reports — from the
-   reconciled ledger. Every figure traces to a source document.
+   reconciled ledger. Every figure traces to a source document. A period is ready
+   only when every source the books configuration expects for it (each bank and
+   card account, payroll, each processor) covers the whole period, or its gap is
+   flagged and the operator has accepted it; a source that never arrived leaves no
+   unmatched record, so this check is against the expected list, not the ledger.
+   Each proposal lists the expected sources and what each covers. A draft whose
+   period gains or changes a source after it was produced is produced again
+   before it is approved.
 4. **Approve or reject.** Reports, filings, outbound submissions, and any payment
    are **proposals**, not actions. They route to the human who holds the relevant
    grant (see below) through their preferred channel. The human may **approve, or
@@ -150,7 +158,7 @@ rich enough that a fresh session can operate from it alone. Typical structure
 ```
 <entity>/
   ledger/            # the double-entry books (generated + manually maintained)
-  config/            # entity data, vendor/categorization rules, cost splits
+  config/            # entity data, vendor/categorization rules, cost splits, expected sources
   documents/         # statements, invoices, payroll, contracts, tax filings
     inbox/           # drop location for freshly-acquired source files
   tools/             # agent-authored harvesters/importers (versioned)
