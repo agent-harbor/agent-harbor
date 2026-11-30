@@ -202,6 +202,10 @@ For each change it writes an **entry**:
   keyframe when that is smaller;
 - for agent sessions: the session id, and the agent action that preceded the
   change (from the automation log), so a reviewer can see cause and effect.
+- when the user has opted to archive Agent Harbor's own windows
+  (SAA-AREQ9): the data source the window shows (`llm-chat-history`, a
+  session's history, and so on), taken from the window's identity, not from
+  its text. An entry with no source label is plain screen activity.
 
 Exclusions are applied **before** an entry is formed (SAA-AREQ5): secure text
 fields (the accessibility role, and the OS secure-input state on macOS),
@@ -571,6 +575,12 @@ there was and when, not what it was.
 - Full-text search over captured text with FTS5 (words and substrings),
   filtered by time range, application, window title, URL and, for agent
   archives, session.
+- An entry's source label is stored with its index rows and embeddings. A
+  search admits a labelled entry only for a principal that could read its
+  source, in the query itself, before any match is scored or a snippet is
+  cut, so an entry the principal may not read is neither returned nor
+  counted. A returned labelled entry is charged to its source's budget and
+  masked as that source is (SAA-AREQ9).
 - Optional semantic search through [Semantic-Index.md](Semantic-Index.md),
   computed where the key is. Embeddings are as sensitive as the text, so
   they are stored inside the encrypted index, never alongside the sealed
