@@ -160,7 +160,7 @@ path unavailable (the default, unchanged behavior).
 
 Configuration keys (under the `[manager]` section):
 
-- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`continue`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
   - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
   - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")

@@ -18,6 +18,9 @@ the portable policy and its enforcement, runtime switching and wait-out in
 and the roll-over past every limited account (Q94).
 ✓ A wait-out the agent's hold cannot serve switches to a permitted
 alternate, and every `429` passed on is counted by cause (Q114).
+☐ With no permitted alternate, the device's daemon parks the session
+until the reset on the proxy's `park` intent
+([issue](../issues/2026-11-30-rar-areq8s-park-until-reset-is-delivered-neither-in-remote-mode-nor-for-daemon-executed-tasks-while-its-sections-are-marked-implemented.org)).
 ✓ Account health (Q95): a `401` marks an account unhealthy only when it
 persists or a second channel confirms it; in `serve-remote` and in the
 device's local switcher ([§ Local mode](#local-mode)); the second channel itself is a
@@ -539,19 +542,19 @@ reset). It then decides with `decide_rate_limit_action`:
 - **wait out, hold:** the request is held for $\Delta t$ and replayed on the
   same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
   at most the hold limit in total per request;
-- **wait out, park:** the proxy cannot park the device's session `Dormant`
-  (it has no access to the device's daemon). A wait-out whose hold cannot be
-  served (the request's holds so far plus $\Delta t$ exceed the hold limit)
-  therefore **switches** when a permitted alternate exists, as a far reset
-  does (`account_switched`, reason `rate_limit`; decision Q114), whatever
-  $\Delta t$ is against $N$. Only with no permitted alternate (a named
-  session has none) does the proxy pass the provider's `429` on, with its
-  `Retry-After` (`waiting_for_limit_reset` with its cause, and the
-  `passed_on` counter of
-  [Remote-LLM-Proxy.md § Switching counters](Remote-LLM-Proxy.md#switching-counters));
-  the device's agent sees the limit. A near reset is thus kept on the
-  account only while the agent's hold can absorb it: for Claude Code, whose
-  hold limit is 328 s, a reset between 328 s and $N$ away switches;
+- **wait out, park:** a wait-out the hold cannot serve (the request's holds
+  so far plus $\Delta t$ exceed the hold limit), with no permitted alternate
+  (a named session has none), is answered with `waiting_for_limit_reset`
+  carrying a `park` intent (`reset_at_ms`, the binding generation); the
+  device's daemon parks the session `Dormant` and resumes it at the reset on
+  the same account through the `Dormant` delivery path, and a repeated intent
+  for the same generation changes nothing. With a permitted alternate the
+  session switches, as a far reset does (`account_switched`, reason
+  `rate_limit`; decision Q114), whatever $\Delta t$ is against $N$. A near
+  reset is thus kept on the account only while the agent's hold can absorb
+  it: for Claude Code, whose hold limit is 328 s, a reset between 328 s and
+  $N$ away switches when an alternate is permitted, and parks the session
+  otherwise;
 - **switch:** the capture session and its affinity record are re-bound to
   the alternate (`account_switched`), and the request is replayed at once
   with the alternate's credential; every connection of the session uses it
@@ -857,9 +860,9 @@ Q116), and, on its **first** occurrence:
   account onto one its organization refuses) is detoured once more, within
   the replay bound, with reason `organization_refused`; the session stays
   on its own account. With no alternate (a named session, a single
-  permitted account) the refusal goes to the agent: the proxy cannot park
-  the device's session (decision Q37), and the mark is what the operator
-  acts on. A refusal of a WebSocket upgrade reaches the agent too: an
+  permitted account) the refusal goes to the agent: a refusal has no reset
+  to park the session until (decision Q37), and the mark is what the
+  operator acts on. A refusal of a WebSocket upgrade reaches the agent too: an
   upgrade is neither recognised nor replayed. In a session whose credential shim carries the
   switch ([Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)),
   the switch is ordered through the shim and the agent retries on the
@@ -1326,8 +1329,10 @@ The index of every decision is in
 - **Q37. Runtime switching and wait-out replay on the proxy.** _Resolved:_
   the local decision rule (`decide_rate_limit_action`) with the proxy host's
   threshold; a hold replays on the same account, a switch re-binds the
-  capture session durably and replays; a park passes the `429` on because
-  the proxy cannot reach the device's daemon; named sessions never switch.
+  capture session durably and replays; a park is carried out by the
+  device's daemon on the proxy's `park` intent
+  ([§ Runtime switching and wait-out](#runtime-switching-and-wait-out));
+  named sessions never switch.
   _Amended by Q114 (2026-11-04):_ a park is taken only when no permitted
   alternate exists; with one, a wait-out the hold limit cannot serve
   switches instead.
@@ -1410,15 +1415,14 @@ The index of every decision is in
   the status document and `llm-api-proxy --version` name the build (its
   version, and its source commit when the build was given one), so an
   operator can tell a proxy host that predates a fix.
-  A named session keeps Q37: it never switches. Local mode is unchanged,
-  since it can park the session `Dormant`. Rationale: RAR-AREQ8's wait-out
-  keeps the account's warm prompt cache for a wait the agent survives;
-  remote mode cannot park the device's session, so a wait longer than the
-  hold showed the agent the limit (Claude Code ends its turn on it) while
-  free accounts sat idle, contradicting Q98's "remote mode keeps Q94's
-  roll-over, which already serves the request on a free account before the
-  agent sees the `429`". A cold prompt cache on the alternate costs less
-  than a turn the agent abandons.
+  A named session keeps Q37: it never switches. Local mode is unchanged.
+  Rationale: RAR-AREQ8's wait-out keeps the account's warm prompt cache for
+  a wait the agent survives; a wait longer than the hold ends the agent's
+  turn on the limit (Claude Code ends it) while free accounts sit idle,
+  contradicting Q98's "remote mode keeps Q94's roll-over, which already
+  serves the request on a free account before the agent sees the `429`". A
+  cold prompt cache on the alternate costs less than a turn the agent
+  abandons.
 - **Q116. A fault body is classified on its decoded content.** _Resolved
   (2026-11-07, fleet issue
   [2026-11-07 an organization that disabled Claude Code subscription access](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org),
