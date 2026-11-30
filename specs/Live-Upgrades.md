@@ -2022,6 +2022,12 @@ kill`), never by pid or process group: the manager reaps a unit's main
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder and flush the keystrokes they buffered on the
    new runner's first frame, and draw its screen snapshot as it arrives.
+   The new runner does not write that input to the agent yet: input that
+   reaches it by any path (a follower's keystrokes, the daemon's injected
+   input) before the resume is confirmed and the draft restored is held, and
+   written after the draft, in the order received. Input therefore never
+   reaches an agent that is still resuming, and never lands before or inside
+   the restored draft.
    _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no frame announces the new runner to the followers (the old runner
    has released the socket, and `RunnerReplaced` reaches the old runner through
    the manifest alone), so the viewer learns of it by connecting. After
