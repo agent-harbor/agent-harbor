@@ -31,7 +31,7 @@ use sqlx::{Executor, Row};
 /// The PostgreSQL migration files this crate embeds, as `(path relative to the
 /// crate, SQL)`, in the order [`migrate`] applies them.
 /// `tests/embedded_set.rs` fails until this list equals `pg-migrations/`.
-pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 3] = [
+pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 4] = [
     (
         "pg-migrations/0001_notification_routes.sql",
         include_str!("../pg-migrations/0001_notification_routes.sql"),
@@ -44,10 +44,14 @@ pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 3] = [
         "pg-migrations/0003_reach_order_and_push.sql",
         include_str!("../pg-migrations/0003_reach_order_and_push.sql"),
     ),
+    (
+        "pg-migrations/0004_notification_source_tokens.sql",
+        include_str!("../pg-migrations/0004_notification_source_tokens.sql"),
+    ),
 ];
 
 /// The head version of [`POSTGRES_MIGRATION_FILES`].
-const HEAD_VERSION: i64 = 3;
+const HEAD_VERSION: i64 = 4;
 
 // `store::NOTIFICATION_POSTGRES_EMBEDDED_SET` is the digest of `pg-migrations/`,
 // computed by `build.rs` next to the SQLite set.
@@ -56,7 +60,7 @@ const HEAD_VERSION: i64 = 3;
 const MIGRATION_LOCK_KEY: i64 = 0x6168_6e72;
 
 /// The columns each table must have, in any order, after migration.
-const REQUIRED_COLUMNS: [(&str, &[&str]); 6] = [
+const REQUIRED_COLUMNS: [(&str, &[&str]); 7] = [
     (
         "notification_routes",
         &[
@@ -147,6 +151,18 @@ const REQUIRED_COLUMNS: [(&str, &[&str]); 6] = [
     (
         "notification_preferences",
         &["org_id", "user_id", "reach_order", "updated_at"],
+    ),
+    (
+        "notification_source_tokens",
+        &[
+            "id",
+            "org_id",
+            "name",
+            "token_hash",
+            "kinds",
+            "recipients",
+            "created_at",
+        ],
     ),
 ];
 

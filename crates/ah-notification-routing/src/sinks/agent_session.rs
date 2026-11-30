@@ -139,6 +139,18 @@ impl Sink for AgentSessionSink {
                         .to_string(),
                 ));
             }
+            // A session recipient published from outside the substrate is not
+            // delivered through the router's sinks at all: the router stores
+            // it and stops (`BasicNotificationRouter::publish_inner`).
+            // TODO(phase C, Agent-Notification-Channel.md ANC-AREQ3): its
+            // delivery travels by the fleet feed to the holder's daemon, which
+            // writes it into the session's queue; it never fails over.
+            NotificationRecipient::Session { .. } => {
+                return Err(SinkError::Unavailable(
+                    "a session recipient is delivered by the holder's daemon, not by this sink"
+                        .to_string(),
+                ));
+            }
         };
 
         // 2. Resolve the target from the *session record*, never from the
@@ -301,6 +313,9 @@ pub fn event_kind_for(kind: NotificationKind) -> EventKind {
         NotificationKind::ResourceCleanupSuggested => "resource.cleanup_suggested",
         NotificationKind::SessionCacheExpiring => "session.cache_expiring",
         NotificationKind::UrgentCall => "call.urgent",
+        // Agent-Notification-Channel.md ANC-AREQ3: the channel's spelling of
+        // the routing kind `AlertsDigest`.
+        NotificationKind::AlertsDigest => "alerts.digest",
     };
     EventKind::new(raw).expect("built-in channel kinds are valid; pinned by a unit test")
 }
@@ -719,6 +734,7 @@ mod tests {
             NotificationKind::ResourceCleanupSuggested,
             NotificationKind::SessionCacheExpiring,
             NotificationKind::UrgentCall,
+            NotificationKind::AlertsDigest,
         ];
         let mapped: std::collections::BTreeSet<String> =
             kinds.iter().map(|kind| event_kind_for(*kind).as_str().to_string()).collect();
@@ -726,6 +742,16 @@ mod tests {
             mapped.len(),
             kinds.len(),
             "channel kinds collided: {mapped:?}"
+        );
+    }
+
+    /// ANC-AREQ3: the routing kind `AlertsDigest` is the channel kind
+    /// `alerts.digest`, derived, never sent.
+    #[test]
+    fn alerts_digest_maps_to_the_alerts_digest_channel_kind() {
+        assert_eq!(
+            event_kind_for(NotificationKind::AlertsDigest).as_str(),
+            "alerts.digest"
         );
     }
 
