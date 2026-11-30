@@ -2807,6 +2807,23 @@
       closure.
 
 
+** M21: Session-output sinks commit only under the current epoch
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M20
+   :END:
+
+   [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] §8.2 and §8.6: an AH-mediated sink commits an effect only if its epoch equals the session's current epoch, compared against the authority in the committing transaction; a replacement without confirmed termination also needs every direct credential or writable mount of the first instance revoked. The recovery decision (=ah-session-supervision= =recovery_decision.rs=) already compares against the current execution epoch; the sinks that publish results, take snapshots and push to the canonical remote were not found to check an epoch at all (see also =issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org=).
+
+*** Deliverables
+    - [ ] Each AH-mediated session-output sink (result publication, branch snapshot, canonical push, durable outputs) checks the effect's epoch against the session's current epoch in the committing write.
+    - [ ] Replacement under §8.6(b) revokes, and confirms the revocation of, the first instance's direct remote credentials and writable mounts before launch.
+
+*** Verification
+    - test_name: test_old_epoch_write_after_bump_before_replacement_write_is_rejected
+      description: The authority advances a session from epoch 7 to 8; before the replacement's first write the old instance submits an epoch-7 result and an epoch-7 push through the sinks; both are rejected and nothing reaches the canonical remote. Control: the replacement's epoch-8 write commits.
+      status: pending
+
 * References
   - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
   - [[file:../specs/AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).
