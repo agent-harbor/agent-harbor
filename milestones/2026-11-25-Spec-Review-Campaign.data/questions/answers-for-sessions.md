@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint -->
 
 # Answers for sessions
 
@@ -940,3 +940,38 @@ proposals show` prints the target, and an approval approves that target.
   > Approve clicked while the field holds an unsaved edit approves the card as edited: the edit is saved first, and the approval carries the saved card as its expected value; if the save fails or conflicts, nothing is approved and the failure shows on the card (RSB-17). Reject clicked while editing discards the edit.
 
   Gap plan once answered: a WBG milestone with the test "approve_during_an_edit_approves_the_edited_text" (control: approve with no edit).
+
+### Q-944 — recorder memory lives in a reserved area; the recorder-internal band is retired (2026-11-30)
+
+- Decision (operator: "When does a recorder allocates dynamic memory that must be recreated? We tend to instantiate a separate heap for the recorder which is placed in a reserved area. We assume that the reserved area is not part of the program state that must be recreated. We also try to avoid allocating dynamic memory in the recorders as much as possible."): recorder memory lives in a reserved area outside the program state that replay
+  recreates, and recorders avoid dynamic allocation. A recorder-internal call that allocates outside that area is a
+  defect to remove, not a result to record. The question as first asked (binding band entries to the issuing thread)
+  lapses with the band.
+- Applies to: codetracer-specs `spec/Recording-Backends/Multi-Core-Recorder/MCR-Recreation-API-v2.md` §1.4, §2.4 and
+  the `reconstructRecintMmap` lookup (`:266-283`, `:515`); `MCR-Emulator-Replay-Contract.md` (`:3845-3853`,
+  `:3930-3955`, `:4660-4672`); `MCR-Bootstrap-Determinism.md` §1A.9.7 (the reserved region captured at bootstrap);
+  `MCR-Recreation-API.md` owner decision #6; the macOS recorder hooks; inbox d035 Q2. The follow-up session first
+  inventories which macOS hook allocations (stubs, allocation regions) fall outside the reserved area.
+- Drafted wording (a short subsection in `MCR-Emulator-Replay-Contract.md`, beside the bootstrap capture of the
+  injected apparatus; for the session to place):
+
+  > **Recorder memory.** The recorder's own memory (its heap, stubs and allocation regions) lives in a region it
+  > reserves at bootstrap. The region is not program state: replay does not recreate it from recorded results, and
+  > the bootstrap places it at its captured address. Recorders avoid dynamic allocation; what they allocate comes
+  > from that region. A recorder-internal call that maps memory outside the region is a defect, not a recorded
+  > event, so no recorder-internal band exists.
+
+### Q-970 — One host per user (2026-11-30)
+
+- Decision: a user gets one ReproOS integration host, not one per desktop session; each desktop session's consent surface binds to it, and every session records the desktop it was created from.
+- Applies to: `questions/inbox/d046.md` Q5 (spec/ReproOS-Agent-Integration-Protocol.md § Parties; milestones/ReproOS-Agent-Harbor-Integration M0). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-970.md`:
+  - Drafted wording (§"Parties", host row, "Runs as"): "The desktop user, one instance per user; each desktop session's consent surface binds to it, and every session records the desktop it was created from. A surface shows and cancels only its own desktop's sessions."
+
+### Q-972 — Machine-checked known failure (2026-11-30)
+
+- Decision: while nim-shm-lease case B is undecided, the nim-shm-queue downstream lane treats exactly that one failure as known, checked by machine, and every other failure still gates promotion.
+- Applies to: `questions/inbox/d048.md` Q1 (spec/Test-Designs/Shm-Queue-Downstream-Lane.md § Known red). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-972.md`:
+
+  **Recommendation.** (a). Drafted wording for §"Known red", replacing its last paragraph: "Until case B is decided, the Linux leg treats exactly one failure as known: case B's `medWrite > PerturbLimitPermille` assertion in `nim-shm-lease`'s observation integration gate. The job passes with that failure alone, and it names the case B record in its summary. Any other failure, including case B failing on another assertion, fails the job. The exception ends when that record closes."
