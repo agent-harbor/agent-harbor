@@ -419,6 +419,14 @@ as we had in the past."
 - **Renames** become a deletion of the old path and an addition of the new one.
 - **Malformed** `--name-status` lines are an error, never silently dropped.
 
+### Staged updates
+
+A staged update (RS-AREQ16) records the blob of the target file it was made
+against. **Approve & Apply** writes it only while the target still has that
+blob. If the file has changed since, nothing is written: the card says so, and
+the update is distilled again against the current text and staged for a new
+approval.
+
 ### Milestone parsing
 
 The Tests and Implementation Details tabs read the milestone files through the
