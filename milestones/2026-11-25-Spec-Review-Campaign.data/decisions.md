@@ -180,3 +180,6 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-935: a proposal's receipt is readable only by the bound session and the deciders.
 - 2026-11-30 — Q-937: the PostgreSQL deployment promises real PITR (physical base backups plus WAL).
 - 2026-11-30 — Q-941: a source restricted to some LLM accounts confines the session's other egress by default, with an audited per-grant opt-out.
+- 2026-11-30 — Q-943: a recorder snapshot is optional: a barrier some live thread cannot reach is released and the snapshot recorded as unavailable.
+- 2026-11-30 — Q-948: a departed member's public badge keeps counting their work in the organization they left.
+- 2026-11-30 — Q-945: shared memory with an unrecorded writer is settled by a new MCR spec on shared-memory recording (the rr paper's techniques plus CodeTracer's own, with guidelines for MCR agents), which reconciles MCR-Joint-Replay § 2.3 and XW-3.
