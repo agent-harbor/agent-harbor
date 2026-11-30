@@ -2083,6 +2083,43 @@ impl RestClient {
         self.delete(&path).await
     }
 
+    /// One notification of the inbox with its deliveries
+    /// (`GET /api/v1/notifications/{id}`, `specs/Notification-Routing.md`).
+    /// Reads only. Returned as JSON: the notification types belong to the
+    /// routing crate, which this client does not depend on.
+    pub async fn get_notification(&self, id: &str) -> RestClientResult<serde_json::Value> {
+        let path = format!(
+            "/api/v1/notifications/{}",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// The notification `id` and the earlier, still open notifications of
+    /// its correlation, oldest first
+    /// (`GET /api/v1/notifications/{id}/correlated`). Reads only.
+    pub async fn get_correlated_notifications(
+        &self,
+        id: &str,
+    ) -> RestClientResult<Vec<serde_json::Value>> {
+        let path = format!(
+            "/api/v1/notifications/{}/correlated",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// Acknowledge a notification
+    /// (`POST /api/v1/notifications/{id}/acknowledge`).
+    pub async fn acknowledge_notification(&self, id: &str) -> RestClientResult<()> {
+        let path = format!(
+            "/api/v1/notifications/{}/acknowledge",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        let _: serde_json::Value = self.post(&path, &serde_json::json!({})).await?;
+        Ok(())
+    }
+
     /// Get a specific session together with its lifecycle liveness state.
     pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
         let url = format!("/api/v1/sessions/{}", session_id);

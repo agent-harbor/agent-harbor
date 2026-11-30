@@ -71,6 +71,12 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
             state.notification_awaiters.clone(),
         )
     };
+    // Publish from outside the substrate: a session recipient is resolved
+    // once, at publish, by Session-Handles' resolver.
+    let api_state =
+        api_state.with_session_resolver(std::sync::Arc::new(SessionHandlesRecipientResolver {
+            state: state.clone(),
+        }));
     let routes = routes_router(nr_state);
     let inbox = notifications_router(api_state);
     // Notification-Routing A.10c: the push-subscription surface, served from
@@ -137,9 +143,25 @@ async fn inject_person_credential(
     mut req: Request<Body>,
     next: Next,
 ) -> axum::response::Response {
+    // The operator, who alone issues source tokens: on a hub whose REST
+    // authentication validated the caller (the tenant middleware refused
+    // anything else), a caller whose role administers the tenant (a
+    // single-user hub's own keys resolve to its owner; a member of a
+    // multi-tenant server needs an administrator's role), or the person's UI
+    // credential below. Never a single-user hub's open tenant-zero path
+    // (`ah_notification_routing::source_publish`).
+    if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth()
+        && req
+            .extensions()
+            .get::<crate::middleware::tenant::AuthenticatedTenantPrincipal>()
+            .is_some_and(crate::handlers::config_reload::principal_is_admin)
+    {
+        req.extensions_mut().insert(ah_notification_routing::OperatorCredential);
+    }
     if let Some(credential) =
         crate::data_auth::person_ui_credential(&state, req.headers(), req.method())
     {
+        req.extensions_mut().insert(ah_notification_routing::OperatorCredential);
         crate::data_auth::insert_single_user_context(
             &mut req,
             &crate::data_auth::DataPrincipal::HumanUi { credential },
@@ -149,6 +171,112 @@ async fn inject_person_credential(
         });
     }
     next.run(req).await
+}
+
+/// Resolves a session recipient published from outside the substrate
+/// (`specs/Notification-Routing.md` § Publish from outside the substrate,
+/// "Which session") with Session-Handles' resolver, in the token's tenant
+/// only, with that tenant's configured bindings and label sources
+/// ([`crate::session_handles::ResponsibilityContext::of`]).
+///
+/// A responsibility that names no session answers SH-AREQ9's status and
+/// code (`404` bound to nothing, `409` in several sources, `410` no live
+/// holder, `422` a person) with the refusal as `refusal`. A session the
+/// reference resolves to whose record is not the tenant's (a label's other
+/// source may name anyone's) is `403`, checked before anything is written.
+struct SessionHandlesRecipientResolver {
+    state: AppState,
+}
+
+#[async_trait::async_trait]
+impl ah_notification_routing::SessionRecipientResolver for SessionHandlesRecipientResolver {
+    async fn resolve(
+        &self,
+        org_id: &str,
+        reference: &str,
+    ) -> Result<String, ah_notification_routing::SessionRefusal> {
+        use crate::session_handles::SessionResolution;
+        use ah_notification_routing::SessionRefusal;
+        let unavailable = |error: String| SessionRefusal {
+            status: 503,
+            code: "session_store_unavailable".to_string(),
+            detail: format!("the session store could not resolve `{reference}`: {error}"),
+            body: None,
+        };
+        let tenant = ah_local_db::TenantId::new(org_id)
+            .map(TenantContext::new)
+            .map_err(|error| unavailable(error.to_string()))?;
+        let context = crate::session_handles::ResponsibilityContext::of(&self.state, &tenant);
+        let resolution = crate::session_handles::resolve_reference_with(
+            &self.state.db,
+            &tenant,
+            reference,
+            &context,
+        )
+        .await
+        .map_err(|error| unavailable(error.to_string()))?;
+        let session_id = match resolution {
+            SessionResolution::Found {
+                session_id,
+                superseded: false,
+            } => session_id,
+            // A released handle names the session that held it last; a
+            // publisher addresses a live holder only.
+            SessionResolution::Found {
+                session_id,
+                superseded: true,
+            } => {
+                return Err(SessionRefusal {
+                    status: 410,
+                    code: "session_handle_superseded".to_string(),
+                    detail: format!(
+                        "`{reference}` no longer names a live session: {session_id} held it last"
+                    ),
+                    body: None,
+                });
+            }
+            SessionResolution::Ambiguous(candidates) => {
+                return Err(SessionRefusal {
+                    status: 409,
+                    code: "ambiguous_session_reference".to_string(),
+                    detail: format!("`{reference}` names more than one session"),
+                    body: serde_json::to_value(&candidates).ok(),
+                });
+            }
+            SessionResolution::NotFound => {
+                return Err(SessionRefusal {
+                    status: 404,
+                    code: "session_not_found".to_string(),
+                    detail: format!("`{reference}` names no session of this tenant"),
+                    body: None,
+                });
+            }
+            SessionResolution::ResponsibilityRefused(refusal) => {
+                let status =
+                    ah_rest_api_contract::ResponsibilityRefusal::status_for_code(&refusal.code)
+                        .unwrap_or(404);
+                return Err(SessionRefusal {
+                    status,
+                    code: refusal.code.clone(),
+                    detail: refusal.message.clone(),
+                    body: serde_json::to_value(&*refusal).ok(),
+                });
+            }
+        };
+        match crate::session_handles::session_of_tenant(&self.state.db, &tenant, &session_id).await
+        {
+            Ok(true) => Ok(session_id),
+            Ok(false) => Err(SessionRefusal {
+                status: 403,
+                code: "session_in_another_tenant".to_string(),
+                detail: format!(
+                    "`{reference}` resolves to a session whose record is not this tenant's"
+                ),
+                body: None,
+            }),
+            Err(error) => Err(unavailable(error.to_string())),
+        }
+    }
 }
 
 /// Middleware that pulls the [`TenantContext`] inserted by the tenant
