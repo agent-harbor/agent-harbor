@@ -33,21 +33,25 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--round", action="append", type=Path, required=True, help="earlier round root (repeatable)")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--only", type=Path, help="file of cluster names, one per line: keep only these")
     a = ap.parse_args(argv)
-    clusters, refs, names = [], {}, []
+    only = set(a.only.read_text(encoding="utf-8").split()) if a.only else None
+    picked: dict[str, dict] = {}  # a later --round overrides an earlier one: its pack is the newer review
+    refs = {}
     for root in a.round:
         changed = json.loads((root / "changed.json").read_text(encoding="utf-8"))
         table = json.loads((root / "table.json").read_text(encoding="utf-8"))
         refs.update(json.loads((root / "refs.json").read_text(encoding="utf-8")))
         by_name = {c["name"]: c for c in table["clusters"]}
         for name in sorted(changed):
-            if name not in by_name:
+            if name not in by_name or (only is not None and name not in only):
                 continue
-            clusters.append(by_name[name])
-            names.append(name)
+            picked[name] = by_name[name]
             src = root / "prompts" / name
             if src.is_dir():
                 shutil.copytree(src, a.out / "prompts" / name, dirs_exist_ok=True)
+    names = sorted(picked)
+    clusters = [picked[n] for n in names]
     tip: dict[str, tuple[str, str]] = {}
     for c in clusters:
         for r in c.get("resolved_at") or []:
