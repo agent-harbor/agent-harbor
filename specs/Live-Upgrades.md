@@ -4000,6 +4000,17 @@ relays in the sessions reconnect without the agent seeing an error.
   the proxy's store (Remote-LLM-Proxy.md), which the successor reads. No
   in-memory decision may be lost by the hand-over, so any in-memory
   admission state is either persisted at prepare or rebuilt from the store.
+- **The account cache ledger** (`cold-cache-ledger.jsonl` and its checkpoint,
+  [Loss-Metrics.md](Loss-Metrics.md) § Design) has one writer at a time. The
+  predecessor hands it over at prepare: it writes its checkpoint and stops
+  appending to the shared file, and the successor loads that checkpoint and
+  becomes its only writer, the only process that rotates it. Exchanges the
+  predecessor completes while it drains go to a segment of its own in the
+  state directory, which it closes when it exits; the successor replays that
+  segment into the ledger once the predecessor has exited, keyed by each
+  exchange's id so a replay never counts one twice. A crash of either during
+  the overlap loses no entry: the successor replays a closed or abandoned
+  predecessor segment at its next start.
 - **Deployment.** The dotfiles unit gets `X-RestartIfChanged=false`, and an
   activation step runs the upgrade command explicitly. This lands only once
   the hand-over exists, because without it the unit would stay on the old
@@ -4007,12 +4018,13 @@ relays in the sessions reconnect without the agent seeing an error.
 
 **Tests (proposed).**
 
-| Test                                                | Proves                                                                                        |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build |
-| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                |
-| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                 |
-| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                             |
+| Test                                                | Proves                                                                                                                                                                    |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build                                                                             |
+| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                                                                                            |
+| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                                                                                             |
+| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                                                                                                         |
+| `proxy_upgrade_keeps_one_ledger_writer`             | turns completed by the draining predecessor and by the successor are each counted once in the cold-cache series, with a rotation and a crash of either during the overlap |
 
 ## Not Yet Covered
 
