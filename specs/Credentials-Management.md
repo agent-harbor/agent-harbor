@@ -2665,7 +2665,9 @@ _Status:_ decided by the operator on 2026-11-14 (OD-28 to OD-35); the mechanisms
 Codex has **banked rate-limit resets**, and asked for them to be folded into this spec as
 proposed content. Nothing here is approved, no requirement text (`MAS-AREQ1`..`MAS-AREQ6`) is
 changed (a measure that would need to change is listed as a
-[proposed amendment](#mas-reset-amendments)), no milestone exists, and no live call has been made:
+[proposed amendment](#mas-reset-amendments)), MRP12 and MRP13 of
+[Model-Access-And-Reserve-Planning](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org)
+plan it, and no live call has been made:
 the code facts below were read from the source clone, the provider behavior they imply is
 unverified until the probes (Prometheus analyses; live provider calls stay [on hold](#mas-probes)) and the operator say otherwise. Every
 account, count and number in this section is an invented fixture.
@@ -5105,8 +5107,8 @@ identifier are recorded in the spec.
 #### Verification strategy
 
 The verification strategy is the separate document
-[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first,
-no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
+[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first;
+its tests are planned in [Model-Access-And-Reserve-Planning](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org)). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
 and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`, and in its [expiry-ordering section](Account-Selection-Test-Strategy.md#sel-expiry) from `MAS-AREQ7`,
 specifies the deterministic simulator, the oracle fixtures, the scenario catalog and the mutation
 gate, and maps every requirement, invariant and design element to the tests that prove it
