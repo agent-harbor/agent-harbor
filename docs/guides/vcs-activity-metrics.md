@@ -184,7 +184,10 @@ These are gauges, not counters: `rate()` and `increase()` do not apply. The
 Two machines that mirror the same repository export the same values (or one
 exports a lower bound, when it is a fetch behind), each under its own
 `instance`. `max without (instance, job)` removes the duplicates, and a `sum`
-over any label of the result is a total. The rules in
+over any label of the result is a total, among daemons that name authors
+alike
+([VCS-Activity-Metrics.md § Grafana recipes](../../specs/VCS-Activity-Metrics.md#grafana)).
+The rules in
 [`vcs-activity/recording-rules.yaml`](vcs-activity/recording-rules.yaml) do
 that once, so each panel is a lookup:
 

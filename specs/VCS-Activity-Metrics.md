@@ -922,6 +922,11 @@ two teammates' daemons mirroring the same repository, are equal or one is a
 lower bound of the other (one mirrors fewer remotes or is behind by a
 fetch), so `max` across instances is the deduplicated value. Then `sum` over
 any label is a total, because a change is in exactly one series per window.
+Both hold only among daemons that name authors alike: the same author table,
+and no daemon's `self` standing for a person another daemon names by key
+(each person configures their own identity under the shared key). Daemons
+that name one person differently export the same change under two `author`
+labels, and the `sum` counts it once per label.
 
 ```promql
 # Commits per author in the last 30 days, all repositories
