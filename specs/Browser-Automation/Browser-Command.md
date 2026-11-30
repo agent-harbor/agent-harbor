@@ -483,8 +483,9 @@ declare const ah: {
 `requestHumanAttention` rejects with an `Error` whose `code` is
 `HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
 (`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
-request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
-the calling `ah` does not answer handoff requests), `HANDOFF_RATE_LIMITED`
+request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, the
+calling `ah` does not answer handoff requests, or the deployment defines no
+person credential that could answer it; nothing was raised), `HANDOFF_RATE_LIMITED`
 (inside an agent session, the session's bound of handoffs is reached, see
 [Bounds](#handing-the-page-to-a-person); nothing was raised) or
 `INVALID_ARGUMENT`.
@@ -785,8 +786,10 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   process. No credential, an agent's session or SDK token, an invalid UI
   token, or the cookie on a cross-site request is refused (`403`) and
   audited (`ah_audit` event `person_answer_refused`), and the request stays
-  open. A multi-tenant deployment defines no person credential for handoffs
-  and refuses every such answer.
+  open. A multi-tenant deployment defines no person credential for handoffs,
+  so a handoff there is not raised: `requestHumanAttention` rejects at once
+  with `HANDOFF_UNAVAILABLE` instead of parking the script until
+  `HANDOFF_TIMEOUT`.
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
