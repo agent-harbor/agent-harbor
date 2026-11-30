@@ -335,22 +335,22 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
 Every span emitted by `ah-server`, `ah-recorder`, and `llm-api-proxy` carries the
 common resource and session context attributes:
 
-| Attribute                        | Type     | Description & Source                                                                                                                               |
-| -------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                       |
-| `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                            |
-| `ah.campaign_id`                 | `string` | Campaign key: the root session id of the spawn DAG (§ "W3C Trace Context Propagation Across Process Boundaries"; the campaign key of `AH_TELEMETRY_SESSION`)                 |
-| `ah.task_id`                     | `string` | Task ID; the key the spend ledger records as `campaign_id` ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) § "Database Tables")           |
-| `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                      |
-| `ah.session_id`                  | `string` | Canonical session ID                                                                                                                               |
-| `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                      |
-| `ah.role`                        | `string` | Agent role (`"implementer"`, `"reviewer"`, `"manager"`, `"researcher"`, `"verifier"`)                                                              |
-| `ah.agent.harness`               | `string` | Underlying CLI harness (`"claude"`, `"codex"`, `"gemini"`, `"cursor"`, `"opencode"`, `"grok"`)                                                     |
-| `ah.sandbox_type`                | `string` | Active isolation posture (`"incus-vm"`, `"lima-vm"`, `"linux-sandbox"`, `"macos-seatbelt"`, `"windows-sandbox"`, `"unrestricted"`)                 |
-| `ah.snapshot_provider`           | `string` | CoW filesystem snapshot backend (`"agentharborfs-fskit"`, `"agentharborfs-fuse"`, `"agentharborfs-winfsp"`, `"zfs"`, `"btrfs"`, `"git"`, `"none"`) |
-| `ah.anti_halting.recoveries`     | `int64`  | Cumulative prevented-halts count on the session (`PreventedHaltsDerivation`)                                                                       |
-| `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                       |
-| `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                  |
+| Attribute                        | Type     | Description & Source                                                                                                                                         |
+| -------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                                 |
+| `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                                      |
+| `ah.campaign_id`                 | `string` | Campaign key: the root session id of the spawn DAG (§ "W3C Trace Context Propagation Across Process Boundaries"; the campaign key of `AH_TELEMETRY_SESSION`) |
+| `ah.task_id`                     | `string` | Task ID; the key the spend ledger records as `campaign_id` ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) § "Database Tables")                      |
+| `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                                |
+| `ah.session_id`                  | `string` | Canonical session ID                                                                                                                                         |
+| `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                                |
+| `ah.role`                        | `string` | Agent role (`"implementer"`, `"reviewer"`, `"manager"`, `"researcher"`, `"verifier"`)                                                                        |
+| `ah.agent.harness`               | `string` | Underlying CLI harness (`"claude"`, `"codex"`, `"gemini"`, `"cursor"`, `"opencode"`, `"grok"`)                                                               |
+| `ah.sandbox_type`                | `string` | Active isolation posture (`"incus-vm"`, `"lima-vm"`, `"linux-sandbox"`, `"macos-seatbelt"`, `"windows-sandbox"`, `"unrestricted"`)                           |
+| `ah.snapshot_provider`           | `string` | CoW filesystem snapshot backend (`"agentharborfs-fskit"`, `"agentharborfs-fuse"`, `"agentharborfs-winfsp"`, `"zfs"`, `"btrfs"`, `"git"`, `"none"`)           |
+| `ah.anti_halting.recoveries`     | `int64`  | Cumulative prevented-halts count on the session (`PreventedHaltsDerivation`)                                                                                 |
+| `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                                 |
+| `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                            |
 
 ##### Recorder spans (`crates/ah-recorder`, `telemetry.rs`)
 
