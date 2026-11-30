@@ -1909,7 +1909,9 @@ the machine and its last-seen time).
 #### Interrupt the Current Turn
 
 _Proposed 2026-11-30 (Note 727; gap (a) of a client's session-driving gap
-analysis), awaiting approval._ A client that drives a session needs the
+analysis), awaiting approval of the text. The operator approved building it
+on 2026-11-30 (Note 731) and will review this text and the code in the
+landing queue._ A client that drives a session needs the
 "Esc to interrupt" of an agent's own terminal: stop the turn the agent is
 working on and keep the session. Today no route does this. `stop` and
 `DELETE` end the session. The ACP gateway's `session/cancel` stops the
