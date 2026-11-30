@@ -441,9 +441,15 @@ struct PropagationNode {
     enabled: AtomicBool,
 }
 
+/// `lock` serialises writers; readers walk without it. A writer fills in the
+/// node (including `next`) and only then publishes it with
+/// `head.store(node, Release)`; readers load `head` with `Acquire`, so they
+/// see a fully written node and a consistent prefix of the list. Published
+/// nodes are never modified or unlinked.
+#[repr(C)]
 struct PropagationRegistry {
     lock: libc::pthread_mutex_t,
-    head: *mut PropagationNode,
+    head: AtomicPtr<PropagationNode>, // same layout as *mut PropagationNode
 }
 ```
 
@@ -569,11 +575,9 @@ With 3 hooks, typical overhead: ~50-100ns (vs ~10ns for direct call).
 
 Per subprocess spawn:
 
-1. Lock acquisition
-2. Linked list traversal (M libraries)
-3. String concatenation
-4. Environment array duplication (K environment variables)
-5. Unlock
+1. Linked list traversal (M libraries, no lock)
+2. String concatenation
+3. Environment array duplication (K environment variables)
 
 Typical overhead for 3 libraries, 50 env vars: ~10-20μs.
 This is negligible compared to process spawn time (~1-10ms).
