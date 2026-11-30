@@ -1730,9 +1730,13 @@ script }` and an empty `script`).
   to a host outside the pack's domains, so a peer connection's TCP reaches
   no host outside them. The run has the profile's session to itself: it is
   refused (`PROFILE_BUSY`) while another instance is open on the session,
-  and no instance opens on the session (`PROFILE_BUSY`) until it ends. The
-  policy is cleared when the run ends, however it ends, and the run's timeout
-  covers its setup, so a hung page cannot keep the profile held.
+  and no instance opens on the session (`PROFILE_BUSY`) until it ends. When
+  the run ends, however it ends, the host first ends what the run left
+  running: every page and popup of the session is sent to `about:blank`
+  (popups are closed), which stops the page's timers, workers and pending
+  requests, and every service worker registered during the run is
+  unregistered. Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and
@@ -1751,8 +1755,8 @@ script }` and an empty `script`).
   (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
 - **Durable instances.** A pack's run on a durable instance carries the same
   option through the instance's host. The confinement belongs to the run, not
-  to the instance: the next command that is not a pack's run follows the
-  profile's modes again.
+  to the instance: the next command that is not a pack's run starts on
+  `about:blank` and follows the profile's modes again.
 
 ### Integration with the rest of the platform
 
