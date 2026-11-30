@@ -260,6 +260,11 @@ curl -I https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-la
 # Should return: HTTP/2 200
 ```
 
+These requests show that each bucket serves its content. That the content is right is shown by
+installing from it: the release workflow's `verify-apt-repo.sh`, `verify-yum-repo.sh`,
+`verify-arch-repo.sh` and `verify-alpine-repo.sh` steps install from each built repository in a
+clean container.
+
 ### Test DNS Resolution
 
 ```bash
@@ -454,9 +459,19 @@ upload's `Cache-Control` for the metadata paths.
 
 ### Content Security
 
-- All packages should be GPG-signed (see [Linux Package Signing](how-to-set-up-linux-package-signing.md))
-- Repository metadata (InRelease, repomd.xml) should be signed
-- Users verify signatures before installing packages
+Each repository's index is signed, and the client verifies it against a key it installed first:
+
+| Repository | Signed object                                | Key users install                                        |
+| ---------- | -------------------------------------------- | -------------------------------------------------------- |
+| APT        | `InRelease` / `Release.gpg`                  | `gpg-key.asc` (release GPG key)                          |
+| YUM/DNF    | `repodata/repomd.xml` (`repo_gpgcheck=1`)    | `gpg-key.asc` (release GPG key)                          |
+| Alpine APK | `APKINDEX.tar.gz`                            | `keys/agent-harbor.rsa.pub` (an RSA key, not a GPG key)  |
+| Arch       | the repository database (`agent-harbor.db`)  | `gpg-key.asc` (release GPG key), through `pacman-key`    |
+
+The GPG key and the DEB/RPM side are set up in
+[Linux Package Signing](how-to-set-up-linux-package-signing.md); the Alpine RSA key and the Arch
+database signature are milestone IS-M4 of
+[Install Script and Nix Route](../../milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org).
 
 ### Audit Logging
 
