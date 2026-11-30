@@ -28,8 +28,9 @@
   (2026-11-20). The public source mirror lags npm (it is at `0.7.2`); releases
   are cut roughly weekly (`0.7.3` 10-30, `0.7.6` 11-05, `0.7.7` 11-12, `0.7.8`
   11-19, `0.7.9` 11-20).
-- Version tested: none yet (research read the `0.7.2` source and the docs for
-  `0.7.x`).
+- Version tested: `0.7.6` (§ "Measured behaviour") and `0.7.9` (the
+  native-TUI question row, § "Agent-Question Automation & Capability-Model
+  Obligations"); the `0.7.2` source and the `0.7.x` docs were read.
 - Runtime: Node.js `>=22.19 <23 || >=24 <27` _(npm `engines`)_; native
   dependency `better-sqlite3`. The one-line installer
   (`curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`) installs
