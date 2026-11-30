@@ -310,6 +310,17 @@ completed items may continue to stream when the provider protocol permits it.
 Parallel tool calls have independent buffers keyed by provider item ID and
 `call_id`.
 
+Releasing a corrected item commits its correction for the rest of the
+response. The proxy keeps the item's rewrite until the response terminates and
+applies it to every later representation of the item (an output-item or
+response-completed copy). A later copy whose arguments are not the original
+ones the correction was made from, or that the profile cannot parse, is a
+typed protocol violation: the encoder does not pass it through, the configured
+failure policy decides the rest of the stream, and the session's profile is
+demoted to observe-only as for a convergence failure. Silent correction is
+qualified only on a wire profile whose [experiment matrix](#mandatory-experiment-matrix) shows that later
+copies repeat the arguments of the item-done event.
+
 Limits are mandatory:
 
 - maximum logical-item bytes;
