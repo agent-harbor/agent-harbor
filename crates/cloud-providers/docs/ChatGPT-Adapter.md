@@ -607,10 +607,10 @@ async fn test_chatgpt_agent_mode() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    if !adapter.supports(ChatFeature::AgentMode) {
-        println!("Agent mode not available on this account");
-        return;
-    }
+    assert!(
+        adapter.supports(ChatFeature::AgentMode),
+        "this test runs only on an account with agent mode"
+    );
 
     // Get ChatGPT-specific interface
     let chatgpt = adapter.as_chatgpt_service();
@@ -619,15 +619,24 @@ async fn test_chatgpt_agent_mode() {
 
     let stream = adapter.submit_prompt(
         &page,
-        "Create a simple Python script that prints 'Hello, World!'",
+        "Run this Python code with your code tool and report only what it prints: print(6 * 7 + 1000)",
         &SubmitOptions::default(),
     ).await?;
 
     let events: Vec<_> = stream.collect().await;
 
-    // Should see tool calls for code execution
+    // The task can only be answered by running the code
     let has_tool_calls = events.iter().any(|e| matches!(e, ChatStreamEvent::ToolCallStart { .. }));
-    // Note: May not always trigger tools depending on task
+    assert!(has_tool_calls, "agent mode must run the code through a tool");
+    let mut text = String::new();
+    for e in &events {
+        match e {
+            ChatStreamEvent::TextDelta { content } => text.push_str(content),
+            ChatStreamEvent::TextReplace { content } => text = content.clone(),
+            _ => {}
+        }
+    }
+    assert!(text.contains("1042"), "the reply must carry the tool's output");
 }
 ```
 

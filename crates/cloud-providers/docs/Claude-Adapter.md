@@ -609,12 +609,10 @@ async fn test_claude_artifact_detection() {
     // Check for artifacts
     let artifacts = claude.list_artifacts(&page).await?;
 
-    // May or may not generate artifact depending on model's decision
-    if !artifacts.is_empty() {
-        let artifact = &artifacts[0];
-        assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
-        println!("Artifact: {:?}", artifact);
-    }
+    // The prompt asks for an artifact by name; a reply without one is a failure
+    assert!(!artifacts.is_empty(), "an explicit artifact request must produce an artifact");
+    let artifact = &artifacts[0];
+    assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
 }
 ```
 

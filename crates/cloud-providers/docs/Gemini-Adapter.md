@@ -155,8 +155,13 @@ async fn test_gemini_login_verification() {
     let adapter = GeminiAdapter::new();
     let page = launch_with_profile("gemini-main").await?;
 
-    let result = adapter.verify_login(&page).await;
-    // Check for Google account avatar or sign-in prompt
+    // `gemini-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
 }
 ```
 
