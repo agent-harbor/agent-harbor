@@ -13,7 +13,10 @@ recorded.
 For each finding, read its report, its entry in `checks.json`, and (when the report names a spec commit) verify the
 commit exists and touches the cited document: `git -C <repo mirror> log --all -1 --format=%H <sha>` on the
 partial mirrors under `~/spec-review-mirrors` if present, else `gh api`. Then record one state, using
-the contract below. Do not guess: a finding whose outcome you cannot establish is `checked`
+the contract below. A finding about a design that mirrors or consumes another repository's specification (a front-end design in one repo,
+the product spec in agent-harbor): before recording `awaiting-decision`, check the other repository's newest spec (for
+agent-harbor, `origin/agents`); if that spec already settles the point, the design follows it, so record the finding as
+`edit-pending` (the design document is to be brought in line), not as a question for the operator. Do not guess: a finding whose outcome you cannot establish is `checked`
 (left as it is) with the reason in `ref`.
 
 - `resolved`: the finding does not hold, is `already specified`, is a duplicate, was moved to the ledger below the bar, or its spec
