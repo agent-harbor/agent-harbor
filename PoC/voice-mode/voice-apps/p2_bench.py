@@ -141,7 +141,7 @@ def cmd_transcripts(a) -> int:
 def cmd_turbo(a) -> int:
     import p1_hub as hub
     manifest = b.cm.load_manifest(b.MANIFEST)
-    problems = hub.lock_problems() + b.cm.wav_problems(manifest, a.wav_dir) + b.prereg_problems(a.prereg_commit)
+    problems = hub.lock_problems("va-p2") + b.cm.wav_problems(manifest, a.wav_dir) + b.prereg_problems(a.prereg_commit)
     if problems:
         print("\n".join(problems))
         return 1
