@@ -1,3 +1,5 @@
+<!-- cspell:ignore desribed -->
+
 <!-- cspell:words capchas granual -->
 
 <!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint splitmix -->
@@ -1136,3 +1138,35 @@ proposals show` prints the target, and an approval approves that target.
   > (`session.idle-budget`, configurable). The tab sends a heartbeat while it is visible. A session whose tabs are
   > all hidden or idle for longer than the idle budget is suspended, keeping its state; opening or touching its tab
   > resumes it.
+
+### Q-969 — ReproOS names harness requirements; Agent Harbor implements them (2026-12-01)
+
+- Decision (operator, verbatim in `Q-969.md`; its last sentence: "Agent harbor is the default agentic harness for
+  all AI features desribed in the ReproOS specs"): ReproOS specs name only the requirements and contracts an agentic
+  harness must meet: what the agent may access, where its model traffic may go, and its sandbox. Agent Harbor is the
+  default harness and meets them through its configurable workspaces, its LLM proxy and its sandbox. ReproOS
+  components do not implement those duties, so ReproOS gets no host-mediated egress. ReproOS may stay open to other
+  harnesses through the same requirements.
+- Applies to: reprobuild-pm `spec/ReproOS-Agent-Integration-Protocol.md` (§ Capabilities, § Privacy, the provider
+  sandbox at lines 96-103 and 159-160, the local-versus-remote indicator at line 798) and the related ReproOS agent
+  specs; the Q-969 record; inbox d046 Q4. The earlier drafted `remix.submit` fix (a plan names the resolved registry
+  origin and account, never an alias) is independent of this and still applies.
+- **Follow-up work:** audit the ReproOS agent-integration specs for responsibilities that duplicate Agent Harbor's
+  (workspace access, model-traffic routing, sandboxing) and rewrite each as a harness requirement that names the
+  contract, with Agent Harbor's mechanism cited as the default implementation.
+- Drafted wording (a new section in `ReproOS-Agent-Integration-Protocol.md`, before § Capabilities):
+
+  > **The agentic harness.** Every AI feature this specification describes runs inside an agentic harness. Agent
+  > Harbor is the default harness. ReproOS states what a harness must guarantee and does not implement it: the agent
+  > reads only the files its workspace grants; its model traffic goes only to services the user's policy names and
+  > passes through a proxy that enforces that policy; and it runs in a sandbox that denies everything the grants do
+  > not name. Agent Harbor meets these through its configurable workspaces, its LLM proxy and its sandbox. Another
+  > harness may be used if it meets the same requirements.
+
+### Q-988 — Any exit while incomplete (2026-12-01)
+
+- Decision: the relaunch watchdog restarts an agentic supervisor after any exit while the campaign is incomplete, a clean exit included, up to the bounded number of relaunches (default 3, a proposal); heartbeat-based stall detection is left to a later decision.
+- Applies to: `questions/inbox/d057.md` Q2 (specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-988.md`:
+
+  **Drafted wording** (new subsection in `specs/Long-Horizon-Task-Execution.md`, linked from ai-workflow.md): "**Relaunch watchdog.** The process that starts an agentic supervisor watches it. When the supervisor exits, cleanly or not, the watchdog asks the campaign-complete probe; if the campaign is not complete it relaunches the supervisor, which resumes from the durable ledger, up to `max_relaunches` times (default 3; 0 disables). A relaunch is recorded in the ledger with the exit status that caused it."
