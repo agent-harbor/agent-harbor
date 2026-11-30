@@ -321,6 +321,74 @@
     "judged": false,
     "why": "C4 is the baseline (preregistration.md)"
    }
+  },
+  "c5": {
+   "recall": {
+    "clean": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr5": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 0
+   },
+   "cost": null,
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": false
+    },
+    "viable": false
+   }
   }
  }
 }
