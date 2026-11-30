@@ -1211,3 +1211,26 @@
     - =crates/ah-rest-api-contract/src/org.rs= — role and person spend fields
     - =webui/app/src/components/org-chart/SpendBreakerGauge.tsx= — the gauge
     - =webui/app/src/components/org-chart/OrgInspectionDrawer.tsx= — the drawer's utilization row
+
+** M9: Admission serialized by the database across server processes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   =specs/Task-Orchestration-SDK.md= § Spend budget and =specs/Spend-Circuit-Breakers.md=
+   § Boundary 2: admission reads spend and reservations and records the admitted
+   sub-session in one transaction that first takes the task's (then the
+   organization's) admission lock. Today =handlers::sdk::admission_lock= and
+   =spend_lock= (=crates/ah-rest-server/src/spend_dispatch.rs=) are process-local
+   mutexes, so two server processes serving one task or organization each admit
+   against the same snapshot.
+
+*** Deliverables
+    - [ ] Task admission in =create_sub_session= runs its read and the sub-session insert in one transaction that first takes a transaction-scoped advisory lock keyed by the task on PostgreSQL, and starts with a write on SQLite.
+    - [ ] Hierarchical admission (=check_dispatch_admission=) does the same under the organization's lock, taken after the task's.
+
+*** Verification
+    - test_name: test_two_server_processes_admit_one_session_against_a_ceiling_with_room_for_one
+      description: Two ah-rest-server instances over one PostgreSQL database receive a spawnSession for the same task at once (released by a barrier) against a ceiling with room for exactly one reservation; one admits and the other answers 429 with reserved and available; the same with two tasks of one organization under an organization cap. Control: a ceiling with room for two admits both.
+      status: pending

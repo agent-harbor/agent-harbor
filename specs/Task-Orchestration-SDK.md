@@ -887,10 +887,14 @@ at an invented rate:
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
-the `429`. The lock is in-process: two daemons serving the same task can
-each admit against the same snapshot, over-admitting by at most one
-reservation per racing process. Nothing in flight is ever killed to make
-room in either case.
+the `429`, whichever server process receives them. The serialization is
+the database's: admission reads the spend and reservations and records the
+admitted sub-session, which holds the reservation, in one transaction that
+first takes the task's admission lock (on PostgreSQL a transaction-scoped
+advisory lock keyed by the task; on SQLite a write as the transaction's
+first statement, which takes the writer lock). Every process serving the
+task therefore admits against the same committed state. Nothing in flight
+is ever killed to make room.
 
 ### Context budget hints
 
