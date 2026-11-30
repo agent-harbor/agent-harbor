@@ -169,8 +169,35 @@ refused with 403. It is that tenant's data-encryption key that wraps
 the secrets above, so the parameter cannot be taken on trust.
 
 Expected response: `200 OK` with a JSON body
-`{"install_id": <id>, "validated_at": "<rfc3339>"}`. AH validated the
-IMAP LOGIN handshake + SMTP NOOP before persisting the row.
+`{"install_id": <id>, "validated_at": "<rfc3339>", "webhook_secret": "<secret>"}`.
+AH validated the IMAP LOGIN handshake + SMTP NOOP before persisting the
+row. The `webhook_secret` is returned once, in this response.
+
+A relay-mode install (§2.3), for a network that cannot reach IMAP,
+names its relay instead of an IMAP mailbox:
+
+```sh
+curl -X POST https://<ah-instance>/api/v1/chat/email/install \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ah-api-key>' \
+  -d '{
+    "org_id": "<tenant-uuid>",
+    "bot_email_address": "agent@<ah-domain>",
+    "transport": "relay",
+    "relay_provider": "sendgrid",
+    "relay_signing_secret": "<shared-secret>",
+    "smtp_host": "smtp.sendgrid.net",
+    "smtp_port": 587,
+    "smtp_username": "apikey",
+    "smtp_password": "<api-key>",
+    "smtp_plaintext": false
+  }'
+```
+
+It carries no IMAP fields and AH attempts no IMAP connection: it
+validates the SMTP NOOP only, persists the row, and returns the same
+response, whose `webhook_secret` goes into the relay's destination URL
+(§2.3).
 
 Verify the row appeared:
 
@@ -265,14 +292,12 @@ If the cutover surfaces a critical issue:
 To migrate a tenant from IMAP-pull to relay-mode (e.g. SendGrid):
 
 1. Provision the SendGrid Inbound Parse host per §2.3.
-2. Update the install row to flip the transport:
-   ```sql
-   UPDATE chat_org_installs
-   SET install_metadata = json_patch(
-       install_metadata,
-       '{"transport":"sendgrid","relay_provider":"sendgrid","relay_signing_secret":"<shared-secret>"}'
-   )
-   WHERE id = <install-id>;
+2. Switch the install's transport through the API:
+   ```sh
+   curl -X PATCH https://<ah-instance>/api/v1/chat/email/install/<install-id> \
+     -H 'Content-Type: application/json' \
+     -H 'Authorization: Bearer <ah-api-key>' \
+     -d '{"transport":"relay","relay_provider":"sendgrid","relay_signing_secret":"<shared-secret>"}'
    ```
 3. The supervisor sees the relay transport on its next reconcile pass
    and stops the IMAP poll worker for that install; the
