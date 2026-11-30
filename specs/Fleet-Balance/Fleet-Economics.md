@@ -101,8 +101,14 @@ cost_per_sh_h  = cost_h / delivered_h
   executors (charges over delivered session-hours) and for subscriptions (price
   and extra usage over the session-hours the account's quota served).
 - **Cost of waste.** For idle rented hours, it is their charges. For quota that
-  expired, it is the expired share of the window times the plan's price per
-  window ([Balance-Model.md → Perishable surplus](Balance-Model.md#perishable-surplus)).
+  expired, it is the expired share of the account's pricing window times its
+  price per window $P_w$, both as
+  [Credentials-Management.md → Plan cost](../Credentials-Management.md#mas-plan-cost)
+  defines them: the weekly window when the account has one, else its longest
+  window. The account's other windows (a 5-hour window beside the weekly one)
+  are limits on the same purchase: their expiry is reported in session-hours
+  ([Balance-Model.md → Perishable surplus](Balance-Model.md#perishable-surplus))
+  and is not priced, so a month of unused quota costs at most the plan's price.
   For idle owned hosts, it is their power and upkeep while idle. Idle owned
   hosts are reported separately because their purchase cost is already spent.
 - **Fleet total.** Total cost, total delivered session-hours and their ratio,
