@@ -225,3 +225,13 @@ reviewed again from a clean state. Each batch confirmed its ten best findings an
 
 The last gap record of the campaign (the fifth gap-record session, reprobuild-pm `d921de9c26`) was checked against the remote: the commit
 exists and is an ancestor of `latest`.
+
+### Round 10 and the last audit
+
+Round 10 re-reviewed the six clusters whose specs changed in round 9. Its confirmation held few findings (`r10ct`
+5 of 10, all duplicates of existing records; `r10rb` 1 in full; `r10rbq` 6 in full), and most others were already
+specified. The eighth audit (`experiment/gap-audit-8.md`) covers its six spec commits: five sound, one for the spec
+owner. `9bbae6a5` adds a known-gap entry (KG-11) to a ReproOS threat-model spec. The gap is planned (`b8adf766`) and
+its test is deferred because the code repository is public. Whether a spec may carry a register of known gaps, or must
+describe only the ideal design, is the owner's convention to settle; the campaign rule (ideal design only) and that
+register differ.
