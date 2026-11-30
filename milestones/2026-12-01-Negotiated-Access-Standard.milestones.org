@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Await the operator's approval of specs/Negotiated-Access-Standard.md (decisions NS1 to NS7). Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
   :last_updated: 2026-12-01
-  :current_milestone: N1
+  :current_milestone: NM1
   :executive_summary: A vendor-neutral open standard: services offer verb-and-resource scopes and narrowing by API; a broker holds the full credential and narrows it for a session and on request, negotiated like sudo; a service that does not conform is served by a broker-issued credential; a held, approve and resume exchange covers the per-call decisions. Agent Harbor's broker implements it.
   :status: planned
   :END:
@@ -16,14 +16,14 @@
   :END:
 
   Implementation tracker for specs/Negotiated-Access-Standard.md. Proposed
-  2026-12-01 from the operator's directions of that day (relayed by fm-mgr): a
+  2026-12-01 from the operator's directions of that day: a
   lightweight standard of granular scopes and attenuation, with our broker
   implementing it for a service that does not. Every Spec Changes entry is
-  approval: pending.
+  approval: pending. Milestone ids here are NM1 to NM5; N0 to N3 are the standard's levels.
 
 * Milestones
 
-** N1: Specification approved and schemas published
+** NM1: Specification approved and schemas published
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -47,10 +47,10 @@
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: pending
 
-** N2: Reference library, fixture service and fixture tool
+** NM2: Reference library, fixture service and fixture tool
    :PROPERTIES:
    :status: planned
-   :depends_on: N1
+   :depends_on: NM1
    :complexity: medium
    :END:
 
@@ -73,10 +73,10 @@
       description: With the endpoint variable unset or empty the fixture tool makes no call and its output and exit status are unchanged; set and unreachable, a write is refused and a read proceeds.
       status: pending, not written yet
 
-** N3: Conformance kits
+** NM3: Conformance kits
    :PROPERTIES:
    :status: planned
-   :depends_on: N2
+   :depends_on: NM2
    :complexity: medium
    :END:
 
@@ -94,10 +94,10 @@
       description: The reference broker passes; one that widens a request, holds a credential in the sandbox, re-sends an ambiguous call or answers an unmapped request as in scope fails the named rules.
       status: pending, not written yet
 
-** N4: Agent Harbor as the reference broker
+** NM4: Agent Harbor as the reference broker
    :PROPERTIES:
    :status: planned
-   :depends_on: N2, M15
+   :depends_on: NM2, M15
    :complexity: large
    :END:
 
@@ -115,10 +115,10 @@
       description: A tool declaring a lower class than the broker's own map is gated by the stricter, and the mismatch is recorded.
       status: pending, not written yet
 
-** N5: First adopters and a neutral home
+** NM5: First adopters and a neutral home
    :PROPERTIES:
    :status: planned
-   :depends_on: N3
+   :depends_on: NM3
    :complexity: medium
    :END:
 

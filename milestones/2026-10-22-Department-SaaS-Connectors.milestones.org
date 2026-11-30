@@ -4583,7 +4583,7 @@
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's directions of that day (relayed by fm-mgr): the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. Approval pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
+   Proposed 2026-12-01 from the operator's directions of that day: the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. approval: pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
 
 *** Deliverables
     - [ ] The scope entry (actions, resources, limits, mode) and the broker-issued credential (an opaque handle, decision NS2) placed in the stock tool's variable or file in the shape the service's profile declares, expiring, revoked at session end.
@@ -4605,9 +4605,25 @@
       file: crates/ah-cli/tests/request_access.rs
       description: A request beyond the vendor credential's authority, the organization's ceiling or the deny list is denied without raising an approval.
       status: pending, not written yet
+    - test_name: test_scope_check_refuses_extraction_differentials
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: A resource named in the path and another in the body, an undeclared selecting parameter or header, an alias of a resource, an array that names one resource outside scope, a GraphQL document or batch with one field outside an allow entry, and a request no route matches are each refused (the last as unmapped, with no request-access hint); the 403 body names only what this request lacked.
+      status: pending, not written yet
+    - test_name: test_in_scope_write_settles_as_unattended_with_the_executor_credential
+      file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
+      description: An in-scope write is recorded as a proposal settled by policy, runs with the executor credential and a zero cancel window, evaluates limits and escalate conditions on that call, and returns the vendor response; the session credential never makes a write.
+      status: pending, not written yet
+    - test_name: test_access_request_identity_and_approval_rules
+      file: crates/ah-cli/tests/request_access.rs
+      description: A connector or tool process cannot obtain a wider credential than the agent or reach the decision channel; the same request id with another body is refused; an approval after cancel, expiry or session end is void; the approver must hold the decide right for every reached operation; AllowPersist{User} is not offered for pay, send, publish, delete, admin or hold entries; existing approval settings stay per call.
+      status: pending, not written yet
+    - test_name: test_third_party_session_gets_no_credential_on_either_path
+      file: crates/ah-cli/tests/scoped_credential_launch.rs
+      description: A third_party_no_store launch gives the agent no handle and no minted credential and holds its gated calls as before.
+      status: pending, not written yet
     - test_name: test_broker_credential_is_useless_outside_the_broker_and_revoked_at_session_end
       file: crates/ah-cli/tests/scoped_credential_launch.rs
-      description: The handle sent directly to the fixture vendor is rejected; after the session ends, through the broker it is refused at once.
+      description: The handle sent directly to the fixture vendor is rejected; it works only on its session's listener, never in a URL or body, never in a log, proposal or model request; an expiry or revocation wins over a request in flight; after the session ends it is refused at once.
       status: pending, not written yet
 
 *** Spec Changes
@@ -4634,7 +4650,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 (relayed by fm-mgr), approval pending. Estimate 3 to 4 engineer-weeks. For the services at the standard's level N3 the broker mints a narrowed vendor credential instead of issuing its own.
+   Proposed 2026-12-01, approval: pending. Estimate 3 to 4 engineer-weeks. For the services at the standard's level N3 the broker mints a narrowed vendor credential instead of issuing its own.
 
 *** Deliverables
     - [ ] The minter interface and minters for GitHub (installation tokens), AWS (session policy) and Google (`generateAccessToken`), selected by `[[credential_tiers]]`, with the session's mint, refresh, placement and revocation of the lineage at session end.

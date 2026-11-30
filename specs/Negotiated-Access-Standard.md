@@ -110,39 +110,44 @@ NAS composes these. Versions are the ones read for this draft.
 
 ## The vendor side: granular scopes and attenuation
 
-A service **conforms** at level N3 when it offers all of the following. The levels
-let a [matrix](Connector-Credential-Matrix.md#distance-to-the-standard) measure how
-far each service is.
+A service **conforms** at level N3 when it offers R1 to R3 below. The levels let a
+[matrix](Connector-Credential-Matrix.md#distance-to-the-standard) measure how far each
+service is. R4 to R6 are valued extras that a service may add; they do not change the
+level, but the broker states to the operator which a service lacks.
 
-| Level | Requirement                                                                                                                                                          |
-| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| N0    | Coarse scopes only (a scope that covers every object and every verb).                                                                                                |
-| N1    | **Verb-granular** scopes per resource **type** (`invoices:read` apart from `invoices:write`).                                                                        |
-| N2    | N1, and a credential can be pinned to specific resource **instances** (one repository, one property, one customer), at least by a person at consent or sharing time. |
-| N3    | N2, and a **narrower credential can be minted at run time through an API** (R1 to R5 below), with no person.                                                         |
+| Level | Requirement                                                                                                                                                                                           |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N0    | Coarse scopes only (a scope that covers every object and every verb).                                                                                                                                 |
+| N1    | **Verb-granular** scopes per resource **type** (`invoices:read` apart from `invoices:write`). Pinning a credential to one **tenant** (an organisation, a portal, an account) is not instance pinning. |
+| N2    | N1, and a credential can be pinned to resource **instances below the tenant** (one repository, one property, one site, one file), at least by a person at consent or sharing time.                    |
+| N3    | N2, and a **narrower credential can be minted at run time through an API** (R1 to R3 below), with no person.                                                                                          |
 
-The requirements of N3:
+The requirements:
 
 1. **R1, verb and resource scopes.** A permission is an **action** on a
    **resource**, expressed as an [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)
    `authorization_details` object (`type`, `actions`, `locations`, `identifier`) or an
-   equivalent scope string with a resource suffix. Resource patterns support an
-   exact identifier and a documented prefix or collection form; a wildcard that
-   crosses a trust boundary (every tenant) is not offered.
+   equivalent scope string with a resource suffix. Resources are named by an
+   **immutable identifier** where the service has one (a name that can be renamed,
+   transferred or case-folded is an alias, and a scope on an alias is not a scope
+   on the resource). A wildcard that crosses a trust boundary (every tenant) is
+   not offered.
 2. **R2, attenuation by API.** Given a credential, or a client credential with the
    full authority, the service mints a credential that is **a subset** (intersection
    semantics, as AWS session policies and Google's access boundaries): by
    [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html) token exchange with
    `authorization_details`, or by a documented equivalent. A request for more than
    the holder's authority fails; it never widens.
-3. **R3, short life.** A requested lifetime down to minutes; single-use where it
-   makes sense (a one-time payment authority).
-4. **R4, limits.** Optional caveats on the credential that the service enforces:
-   a maximum amount, a rate, an expiry, an allowed network origin.
-5. **R5, revocation by lineage.** A credential, and every credential derived from
-   it, is revocable by API, effective at once; revoking a parent revokes its children.
-6. **R6, discovery and audit.** The service publishes the action and resource types
-   it supports (the `authorization_details_types_supported` metadata of
+3. **R3, short life.** A requested lifetime of at most an hour, down to minutes;
+   single-use where it makes sense (a one-time payment authority).
+4. **R4, limits** (extra). Optional caveats on the credential that the service
+   enforces: a maximum amount per request, a rate, an expiry, an allowed network origin.
+5. **R5, revocation by lineage** (extra). A credential, and every credential derived
+   from it, is revocable by API, effective at once; revoking a parent revokes its
+   children. A service that can revoke only a whole role or application is said to
+   offer role-wide revocation, and the broker uses the lifetime as the bound.
+6. **R6, discovery and audit** (extra). The service publishes the action and resource
+   types it supports (the `authorization_details_types_supported` metadata of
    [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)), and records each
    attenuation (who narrowed what, for which session) in its audit log.
 
@@ -164,13 +169,13 @@ A scope entry is the NAS form of an authorization detail:
 }
 ```
 
-| Member      | Rule                                                                                                                                                                              |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `service`   | The service the credential is for.                                                                                                                                                |
-| `actions`   | One or more verbs of the vocabulary: `read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin` (decision NS4). A service's own verbs map onto these.                |
-| `resources` | `type:id` patterns; `*` matches within one type only; no pattern crosses a tenant or an account.                                                                                  |
-| `limits`    | Optional: `max_amount`, `max_requests`, `expires`.                                                                                                                                |
-| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`. |
+| Member      | Rule                                                                                                                                                                                                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service`   | The service the credential is for.                                                                                                                                                                                                                                           |
+| `actions`   | One or more verbs of the vocabulary: `read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin` (decision NS4). A service's own verbs map onto these.                                                                                                           |
+| `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**. |
+| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests`, `expires`.                                                                                                                                                           |
+| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                            |
 
 A grant is a list of scope entries. The effective authority of a credential is
 **always a subset** of the full credential's, of the organization's ceiling, and of
@@ -182,8 +187,7 @@ For a service at N3 the broker mints a narrowed vendor credential for the grant 
 the vendor's own attenuation API, places it where the stock tool reads it (an
 environment variable such as `GH_TOKEN`, a file, or a credential-process helper in
 the manner of [git credential helpers](https://git-scm.com/docs/gitcredentials)),
-and refreshes it before it expires. The vendor enforces it; the broker holds the
-parent and revokes the lineage at the end of the session. A vendor whose minting
+and refreshes it before it expires. The vendor enforces it; the broker holds the parent and, at the end of the session, revokes what the vendor lets it revoke (a token; a role, which ends every session of that role) and otherwise relies on the lifetime, which it sets to the vendor's minimum. Path V needs a delivery that can be replaced in a running tool (a file or a helper), because an environment variable cannot be refreshed. A vendor whose minting
 is real but not N3 (a longer minimum lifetime, a revocation by role) is used on this
 path with the limits stated to the operator in the approval.
 
@@ -206,18 +210,42 @@ vendor's behalf**:
    (for an MCP server) extracts the action and the resource identifiers from the
    method, the path, the query and the body. Each map entry therefore carries, besides
    an operation name, an `action` and a `resource` template
-   (`resource = "customer:{customer}"`).
-4. The broker checks the request against the credential's scope entries: inside
-   a scope entry in mode `allow`, it substitutes the **full vendor credential** and
-   makes the call; in mode `hold`, it holds the request (the core exchange);
-   **outside every entry** it refuses with `403`, `WWW-Authenticate: Bearer
-error="insufficient_scope"` (RFC 6750) and a body that names the missing action and
-   resource and how to [request access](#session-grants-and-access-requests-negotiated-like-sudo).
-   An unmapped request is outside every entry.
-5. A vendor credential is never in the sandbox; a broker handle is useless
-   outside the broker, expires, and is revoked at the end of the session at once.
+   (`resource = "customer:{customer}"`). **The map is closed**: a route declares
+   every query parameter, body member and header through which the service selects a
+   resource, and a request with an undeclared one is refused. A resource named in two
+   places (the path and the body) must agree or the request is refused. A template
+   that resolves to nothing is in no scope, and one that resolves to several
+   resources (an array) is in scope only if **every** one is. A request that carries
+   several operations (a GraphQL document, a batch) is in scope only if every field or
+   item is inside an `allow` entry; a resource-scoped entry matches a GraphQL field only
+   if the map marks the field `closed` (its result cannot reach another resource).
+4. The broker checks the request against the credential's scope entries, with the
+   **entry snapshot taken when the request is forwarded** (an expiry or a revocation
+   wins over a request already in flight). Inside an entry in mode `allow` it
+   **settles the call as the capability model's `unattended` effect does**: it records
+   it (a settled proposal, with the call in the audit), evaluates the capability's
+   limits and `escalate` conditions on this call, runs it with the credential that
+   tier uses (the connector's executor credential for a write-tier operation, the
+   session credential for a read-tier one; the full vendor credential never enters the
+   session) with a cancel window of zero, and returns the vendor's response. In mode
+   `hold` it holds the request (the core exchange). **Outside every entry** it refuses
+   with `403`, `WWW-Authenticate: Bearer error="insufficient_scope"` (RFC 6750) and a
+   body that names only the action and resource this request lacked and how to
+   [request access](#session-grants-and-access-requests-negotiated-like-sudo); it
+   never lists other entries, the ceiling or the deny list, and the check never
+   depends on data from the vendor. A request **no map entry matches** is not an
+   access question: it is refused as unmapped, with no request-access hint, because
+   more scope cannot fix it.
+5. A vendor credential is never in the sandbox. A broker handle works **only on its
+   session's listener**, only for its scope and lifetime, is substituted by the
+   broker's header-only rule (so it is refused in a URL or a body), is redacted from
+   logs, proposals and the model's traffic (it appears in an audit record as an id),
+   expires, and is revoked at the end of the session at once.
 
-Path B needs no change at the vendor and no change in the stock tool.
+Path B needs no change at the vendor and no change in the stock tool. It needs a client
+that can use a proxy (or a steered connection) and a certificate bundle, and a
+credential in a header; a client that cannot (certificate pinning, gRPC over HTTP/2, a
+request-signing scheme, a key carried in a URL) cannot use Path B for that service.
 
 ### Which path a service takes
 
@@ -231,15 +259,15 @@ operator.
 The mechanism is Agent Harbor's [Sudo Broker](Sandboxing/Sudo-Broker.md), applied to
 credentials:
 
-| Sudo broker                                                                                                    | Here                                                                                                                                                                                             |
-| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--allowed-sudo-commands`: commands that run without prompting                                                 | `--allow-access`: the **session grant**, the scope entries pre-approved at launch; the launch narrows each service's credential to them.                                                         |
-| `--allow-dynamic-sudo`: the agent may request more at runtime                                                  | `--allow-dynamic-access`: the agent may **request** more scope at runtime.                                                                                                                       |
-| `ah agent request-sudo --command ... --reason ...`: blocks, grants permission, the agent then runs the command | `ah agent request-access --service ... --actions ... --resources ... --reason ...`: blocks until decided; on approval the broker widens the credential and the agent **retries the stock tool**. |
-| The policy engine and its decision values                                                                      | The same: `Allow` (this request, for its lifetime), `AllowPersist{Session}`, `AllowPersist{User}`, `Deny`, `DenyPersist{Session}`.                                                               |
-| The approval bus shared with the sandbox's access requests                                                     | The same bus: the approver sees a structured request.                                                                                                                                            |
-| Prompt augmentation telling the agent how to ask                                                               | The same: the agent's preamble names the services, the pre-approved scope and the request command.                                                                                               |
-| The audit log                                                                                                  | The same, with the service, the scope entries, the reason, the decision and the lifetime.                                                                                                        |
+| Sudo broker                                                                                                    | Here                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--allowed-sudo-commands`: commands that run without prompting                                                 | an access-allow option: the **session grant**, the scope entries pre-approved at launch; the launch narrows each service's credential to them.                                                                                                                                                                                                                                        |
+| `--allow-dynamic-sudo`: the agent may request more at runtime                                                  | a dynamic-access option: the agent may **request** more scope at runtime.                                                                                                                                                                                                                                                                                                             |
+| `ah agent request-sudo --command ... --reason ...`: blocks, grants permission, the agent then runs the command | an access-request command (`--service`, `--actions`, `--resources`, `--reason`): blocks, to a bound, until decided; on approval the broker widens the credential and the agent **retries the stock tool**.                                                                                                                                                                            |
+| The policy engine and its decision values                                                                      | The same values: `Allow` (this request for its stated lifetime only), `AllowPersist{Session}` (the same scope again for the rest of the session), `AllowPersist{User}`, `Deny`, `DenyPersist{Session}`. `AllowPersist{User}` is not offered for `pay`, `send`, `publish`, `delete`, `admin` or a `hold` entry, and a user grant is checked against the ceiling again at every launch. |
+| The approval bus shared with the sandbox's access requests                                                     | The same bus: the approver sees a structured request.                                                                                                                                                                                                                                                                                                                                 |
+| Prompt augmentation telling the agent how to ask                                                               | The same: the agent's preamble names the services, the pre-approved scope and the request command.                                                                                                                                                                                                                                                                                    |
+| The audit log                                                                                                  | The same, with the service, the scope entries, the reason, the decision, the lifetime, the verified requesting process and, for every in-scope call, the call itself.                                                                                                                                                                                                                 |
 
 **The access request.** `POST /negotiated-access/v1/requests` on the broker's
 endpoint ([discovery](#tool-side-declarations-and-discovery)), or the command above:
@@ -256,18 +284,28 @@ endpoint ([discovery](#tool-side-declarations-and-discovery)), or the command ab
 
 The answer is `allow` (with what was granted, which may be narrower, and the new
 expiry), `deny` (a code and reason), or `held` (the operator has not decided: a
-`proposal` id, `retry_after`). The call blocks for the bounded wait the broker allows
-and then answers `held`; the agent asks again with the same `request_id` and gets the
+`proposal` id, `retry_after`). The command blocks for the bounded wait the broker allows (at most 25 seconds by
+default) and then answers `held`; the agent asks again with the same `request_id` and gets the
 decision ([the re-send of the core exchange](#the-hold-approve-and-resume-exchange);
 GNAP's pending state and continuation are the model). On `allow` the credential the
 stock tool already uses is **widened in place** (Path B: the broker's handle) or
 **replaced** (Path V: a new narrowed vendor credential written where the tool reads
 it); the agent runs the stock command again.
 
+**Who may ask, and who decides.** The decision channel is unreachable from the sandbox and
+needs a credential the session never holds. The broker verifies the **requesting
+process** (as the sudo broker verifies its peer) and records it; a tool or connector
+process never obtains a wider credential than the agent has, and only the agent's own
+processes receive the discovery token. The `request_id` is the agent's, so the same
+`request_id` with a different body is refused, and an approval that arrives after a
+cancel, an expiry, the end of the session or a superseding request is void. The approver
+must hold the right to decide **every operation** the requested scope entries reach.
+
 **Monotonic ceilings.** A request can only ask for scope inside, in this order, the
-**vendor's** full authority, the organization's **ceiling** for the session, and the
+**service profile's** declared ceiling (the broker cannot introspect a restricted key's authority), the organization's **ceiling** for the session, and the
 operator's **standing deny list**; a request beyond a ceiling is denied without
-asking. A `deny` for a scope is not retried within the request's lifetime.
+asking. The organization's policy is read again at every check, so a grant never
+outlives a capability that has become `denied`. A `deny` for a scope is not retried within the request's lifetime.
 
 **What the operator sees.** A structured request: the service, the actions, the
 resources, the limits, the lifetime, the agent session and the agent's reason (shown
@@ -292,9 +330,9 @@ stated here once for any host:
 1. **Held.** The held request gets, at once, status `428 Precondition Required`
    ([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html)) with a proposal id, a
    `Retry-After`, and a body that tells the agent to send **the identical request
-   again** after it is decided. A bounded `wait` (the `Prefer: wait` idea of
-   [RFC 7240](https://www.rfc-editor.org/rfc/rfc7240#section-4.3), at most 25
-   seconds by default) lets a request approved while the client waits be released
+   again** after it is decided. A bounded wait (the client asks with the `Prefer: wait` of
+   [RFC 7240](https://www.rfc-editor.org/rfc/rfc7240#section-4.3); the broker caps it at
+   its own limit, 25 seconds at most, and defaults to none) lets a request approved while the client waits be released
    without a second request. The held response is never a `2xx` and never a status
    clients retry.
 2. **The re-send collects the result.** The identical request (same method, host,
@@ -389,8 +427,9 @@ not consent under NAS.
 Three parties are tested, each with language-neutral vectors and a test kit:
 
 - **A service** (N0 to N3): against a sandbox account, the kit checks that an
-  attenuated credential cannot exceed its parent, that a short life is honoured, that
-  limits are enforced, that revoking a parent revokes its children at once, and that
+  attenuated credential cannot exceed its parent over the sampled requests, that a short
+  life is honoured, that limits are enforced, that revoking a parent revokes its children
+  within a stated bound, and that
   the discovery metadata lists the action and resource types.
 - **A broker**: scope subset on every issuance, the access-request exchange (allow,
   deny, held, re-send, expiry), widening in place, the `insufficient_scope` refusal,

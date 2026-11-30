@@ -41,11 +41,11 @@ on-demand approval answers.
 | Vendor-side caps | Spending, amount or action limits enforced by the vendor on the credential (rate limits alone do not count).        |
 | Revoke by API    | Whether our software can revoke a credential through an API, and how fast.                                          |
 
-"Tier" is defined in the credential strategy: **A1** a short-lived minted or
-refreshed narrow credential in the workspace; **A2** a standing narrow
-credential in the workspace; **B** an approval mints a narrow short-lived
-credential for the approved action; **C** the broker holds the credential and
-the HTTP gate or wrapped MCP holds each write.
+"Level" and "Path" are defined in the
+[Negotiated Access Standard](Negotiated-Access-Standard.md): the level says how far a
+service is from granular, narrowable credentials, and the path says whether the agent's
+stock tool presents a narrowed vendor credential (**Path V**) or a credential issued by
+our broker (**Path B**).
 
 ## The matrix
 
@@ -98,36 +98,37 @@ The [Negotiated Access Standard](Negotiated-Access-Standard.md#the-vendor-side-g
 asks a service for verb-and-resource scopes and for narrowing by API. Its levels:
 **N0** coarse scopes only; **N1** verb scopes per resource type; **N2** N1 and
 credentials pinned to instances (by a person); **N3** N2 and a narrower credential
-minted by API at run time, with a short life and revocation. The level below is the
+minted by API at run time, with a short life (revocation by lineage, limits and metadata are valued extras). The level below is the
 agent-written judgment from the matrix above, not a vendor statement, and it moves as
 the "not verified" cells are checked. A service at N3 takes **Path V** (a narrowed
 vendor credential); every other service takes **Path B** (a credential issued by our
 broker, enforced by the route maps), so the agent uses the stock tool either way.
 
-| Service                | Level | Distance to N3 | Path | What is missing for N3                                                                                   |
-| ---------------------- | ----- | -------------- | ---- | -------------------------------------------------------------------------------------------------------- |
-| QuickBooks Online      | N0    | 3              | B    | one scope for every entity; no read-only; no minting by API.                                             |
-| WordPress.com          | N0    | 3              | B    | no read/write split on the main scope; no minting; no revoke endpoint found.                             |
-| DocuSign               | N0    | 3              | B    | `signature` is the only functional scope; no per-envelope limit.                                         |
-| PandaDoc               | N0    | 3              | B    | no documented scopes for the API key; no per-resource limit; a one-year token.                           |
-| Stripe                 | N1    | 2              | B    | restricted keys per resource type, but no instance pin, no runtime minting, no TTL.                      |
-| Xero                   | N1    | 2              | B    | granular scopes per organisation connection; no runtime narrowing.                                       |
-| Mercury                | N1    | 2              | B    | token types and custom scopes; no runtime minting; no TTL.                                               |
-| Brex                   | N1    | 2              | B    | `*.readonly` scopes and short OAuth tokens; no runtime narrowing.                                        |
-| HubSpot                | N1    | 2              | B    | per-object scopes; no runtime narrowing; delete is part of write.                                        |
-| Salesforce             | N2    | 1              | B    | per-user permissions give instance-level control, set by an admin; no runtime narrowing.                 |
-| GA4 and Search Console | N2    | 1              | B    | per-property binding by an admin; a service-account scope subset, but no resource narrowing at run time. |
-| Webflow                | N2    | 1              | B    | per-site tokens and verb scopes; no minting by API; no stated TTL.                                       |
-| Notion                 | N2    | 1              | B    | pages shared by a person; no narrowing API.                                                              |
-| Google Workspace       | N3    | 0              | V    | (the narrowest gaps: whether a service account can be a file's grantee; a minimum lifetime.)             |
-| GitHub                 | N3    | 0              | V    | installation tokens narrow by permission and repository; a one-hour minimum is not verified shorter.     |
-| AWS                    | N3    | 0              | V    | session policies narrow by action and resource; revocation is per role, not per session.                 |
-| GCP                    | N3    | 0              | V    | narrowing only for Cloud Storage; no token revocation found; other services inherit the account's roles. |
+| Service                | Level            | Distance to N3 | Path | What is missing for N3                                                                                                                 |
+| ---------------------- | ---------------- | -------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| QuickBooks Online      | N0               | 3              | B    | one scope for every entity; no read-only; no minting by API.                                                                           |
+| WordPress.com          | N0               | 3              | B    | no read/write split on the main scope; no minting; no revoke endpoint found.                                                           |
+| DocuSign               | N0               | 3              | B    | `signature` is the only functional scope; no per-envelope limit.                                                                       |
+| PandaDoc               | N0               | 3              | B    | no documented scopes for the API key; no per-resource limit; a one-year token.                                                         |
+| Stripe                 | N1               | 2              | B    | restricted keys per resource type, but no instance pin, no runtime minting, no TTL.                                                    |
+| Xero                   | N1               | 2              | B    | granular scopes per organisation connection; no runtime narrowing.                                                                     |
+| Mercury                | N1               | 2              | B    | token types and custom scopes; no runtime minting; no TTL.                                                                             |
+| Brex                   | N1               | 2              | B    | `*.readonly` scopes and short OAuth tokens; no runtime narrowing.                                                                      |
+| HubSpot                | N1               | 2              | B    | per-object scopes; no runtime narrowing; delete is part of write.                                                                      |
+| Salesforce             | N2               | 1              | B    | per-user permissions give instance-level control, set by an admin; no runtime narrowing.                                               |
+| GA4 and Search Console | N2               | 1              | B    | per-property binding by an admin; a service-account scope subset, but no resource narrowing at run time.                               |
+| Webflow                | N2               | 1              | B    | per-site tokens and verb scopes; no minting by API; no stated TTL.                                                                     |
+| Notion                 | N2               | 1              | B    | pages shared by a person; no narrowing API.                                                                                            |
+| Google Workspace       | N3 (provisional) | 0              | V    | whether a service account can be a file's grantee (not verified); a minimum lifetime.                                                  |
+| GitHub                 | N3               | 0              | V    | installation tokens narrow by permission and repository; a one-hour minimum is not verified shorter.                                   |
+| AWS                    | N3               | 0              | V    | session policies narrow by action and resource; revocation is per role, not per session.                                               |
+| GCP                    | N2               | 1              | B    | narrowing only for Cloud Storage (Path V for those operations); no token revocation found; other services inherit the account's roles. |
 
-By level, of the 17 services: **4** at N0, **5** at N1, **4** at N2, **4** at N3. Of
+By level, of the 17 services: **4** at N0, **5** at N1, **5** at N2, **3** at N3 (Google Workspace provisionally). Of
 the 14 services of the built-in connectors (the first 13 rows above plus Google
 Workspace, without GitHub, AWS and GCP): **4** at N0, **5** at N1, **4** at N2 and
-**1** at N3, so **13 of 14** take Path B and **1 of 14** takes Path V. The standard is
+**1** at N3 (provisionally), so **13 of 14** take Path B and **1 of 14** takes Path V; if
+the grantee cell fails, all 14 take Path B. The standard is
 therefore far from the vendors we serve today, which is why the broker implements it for
 them: a connector's path says only whether the credential the agent holds is the
 vendor's or ours. The actions that no scope can express stay held per call (the next

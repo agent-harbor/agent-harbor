@@ -5135,6 +5135,17 @@ already answers its refusals):
    replay, under the same limit. Chunked bodies are de-chunked by the
    broker, which then sends its own framing, as it does today.
 
+**Closed maps.** A route that carries a `resource` template also declares every query
+parameter, body member and header through which the service selects a resource; a request
+with an undeclared one is refused. A resource named twice (the path and the body) must
+agree. A template that resolves to nothing is in no scope; one that resolves to several
+resources is in scope only if every one is. Resources are named by immutable identifiers
+where the service has them. A GraphQL document or a batch is in scope only if every root
+field or item is inside an `allow` entry, and a resource-scoped entry matches a GraphQL
+field only if its map entry is marked `closed` (its result cannot reach another resource).
+A request no route matches is refused as unmapped (`gate_unmapped_route`), with no hint
+to request access, because more scope cannot fix it.
+
 **GraphQL.** A GraphQL endpoint is one path, so the route map names it
 `graphql = true` and a second table maps root fields:
 
@@ -5653,17 +5664,19 @@ from the capabilities whose effect for the session is `unattended`.
 broker narrows each service's credential to the session's pre-approved scope (the
 capabilities that are `unattended` for the session, or named on the launch line). When
 the agent needs more, it asks (`ah agent request-access`, or the standard's request
-endpoint) and **blocks until an operator approves**, exactly as `ah agent request-sudo`
-blocks for a privileged command ([Sudo Broker](Sandboxing/Sudo-Broker.md)); on approval
+endpoint) and **waits, to a bound, for an operator to approve** (then answers `held` and the
+agent asks again), as `ah agent request-sudo` waits for a privileged command ([Sudo Broker](Sandboxing/Sudo-Broker.md)); on approval
 the broker widens the session's credential in place (Path B) or mints a wider vendor
 credential (Path V), and the agent **retries the stock command**. The approval uses the
 proposal store, the approver chain and the approval bus; the request shows the verbs,
 the resources, the limits and the lifetime in structured form, and the agent's reason
 as its claim.
 
-**Approval has two granularities**, a new setting on a capability whose effect is
-`approval` (for the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-to settle, decision DI7):
+**Approval has two granularities.** Today an `approval` effect means a person decides
+**each call**, and every existing setting keeps that meaning. **Per scope** is a new,
+explicit value (for the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+to settle, decision DI7), and the approver of an access request must hold the right to
+decide every operation the requested scope reaches:
 
 - **per scope**: the operator approves an access request, and the agent then uses the
   stock tool inside the approved scope until it expires. Suited to reads and ordinary
@@ -5679,13 +5692,15 @@ undone, and why a broker-issued credential, which can carry a resource and a lim
 vendor cannot, is the standard's answer for the rest.
 
 **Where the vendors are.** The matrix measures each service against the standard's
-levels (N0 coarse scopes, N1 verb scopes by resource type, N2 pinned to instances by
-a person, N3 narrowed by API at run time). Of the 17 services researched, **4** are at
-N3 and take Path V (Google Workspace, GitHub, AWS, GCP); **5** are at N1 and **4** at
-N2 (the vendors have the scopes but not the runtime narrowing); **4** are at N0
-(QuickBooks Online, WordPress.com, DocuSign, PandaDoc). Of the **14** services of the
-built-in connectors, **1** takes Path V and **13** take Path B. Every service has a
-path: Path B needs nothing from the vendor.
+levels (N0 coarse scopes, N1 verb scopes by resource type, N2 pinned to instances below
+the tenant by a person, N3 narrowed by API at run time). Of the 17 services researched,
+**3** are at N3 and take Path V (GitHub, AWS and, provisionally, Google Workspace);
+**5** are at N2 (including GCP, whose narrowing covers one service) and **5** at N1 (the
+vendors have the scopes but not the runtime narrowing); **4** are at N0 (QuickBooks
+Online, WordPress.com, DocuSign, PandaDoc). Of the **14** services of the built-in
+connectors, **1** (provisionally) takes Path V and **13** take Path B. Every service has
+a path: Path B needs nothing from the vendor. These are judgments from the matrix's
+rows, which still hold "not verified" cells, and they are re-derived in M16.
 
 **What Path V costs.** A narrowed vendor credential in the workspace is a real
 credential, so a prompt-injected agent can send it anywhere it can reach. The
@@ -5693,12 +5708,31 @@ mitigations, all required where they exist: the narrowest verbs and resources th
 vendor can express; the shortest lifetime (at most an hour, refreshed by the broker,
 never a refresh credential in the workspace); an egress allowlist to the vendor's
 hosts in a restricted sandbox; the vendor's own network restriction where it has one;
-and revocation of the lineage at the end of the session. In a trusted-local session
+and, at the end of the session, revocation of what the vendor lets the broker revoke (a
+token; a role, which ends every session of that role) with the lifetime, set to the
+vendor's minimum, as the only bound where it cannot. Path V needs a delivery that can
+be replaced in a running tool (a file or a helper), because an environment variable
+cannot be refreshed. In a trusted-local session
 with an open network the egress mitigation is absent and the operator is told at
 launch. Where the stock tool can be proxied, **Path B is the safer choice** (the
 vendor's credential never enters the sandbox) and Path V is used where it cannot (a
 request-signing scheme such as AWS Signature Version 4, a gRPC client, a certificate
 pinning client).
+
+**Neither path in a third-party session.** A `third_party_no_store` session holds no
+connector credential at all, so neither path is available in it: a broker handle is
+under the same refusal as a placeholder, and the session's gated calls are held as
+before.
+
+**An in-scope call is the `unattended` effect.** A request inside an `allow` entry is
+settled as [What each effect does](#what-each-effect-does-to-a-connector-call) says for
+an `unattended` capability: it is recorded as a proposal settled by policy, the
+capability's limits and `escalate` conditions are evaluated on that call, a write runs
+with the connector's `[[executor_credentials]]` (a read with the session
+`[[credentials]]`) with a cancel window of zero, and the answer is the vendor's response
+(`proposal_executed`). The tier rule that a write never runs in the session is
+unchanged: the broker, not the session, makes the call. A `max_amount` limit is per call;
+a cumulative cap is the capability model's limit.
 
 **Declaring it.** A connector declares, per capability, what each path needs:
 
@@ -5719,7 +5753,7 @@ returns a credential and its expiry); it is code, so a third party's minter is a
 ### Decisions (drop-in)
 
 The operator ruled on DI1 to DI5 on 2026-12-01; the section as a whole, and
-milestones M9 to M14, are still **approval: pending**.
+milestones M9 to M16, are still **approval: pending** (DI6 and DI7 are open).
 
 - **DI1: what an HTTP client gets while its write waits.** An immediate `428`
   with the proposal id; the identical re-send collects the result; exactly-once
@@ -5739,11 +5773,12 @@ milestones M9 to M14, are still **approval: pending**.
 - **DI5: who may declare a service's family name.** Only the built-in Extension
   of that name, or the namespace's existing publisher. _Approved 2026-12-01 by
   ZK (DI5)._
-- **DI7: the granularity of `approval`.** A capability whose effect is `approval` is
-  approved **per scope** (an access request widens the session's credential for a
-  time) or **per call** (each request is held). Agent-proposed default: per scope for
-  reads and ordinary writes, per call for money, send, publish and delete. Settled
-  by the owner of the capability section with the operator; approval pending.
+- **DI7: the granularity of `approval`.** Existing `approval` settings keep meaning
+  **per call**. **Per scope** (an access request widens the session's credential for a
+  time) is a new explicit value that an administrator sets per capability. Agent-proposed
+  default for new settings: per scope for reads and ordinary writes, per call for money,
+  send, publish and delete. For the owner of the capability section to settle with the
+  operator; approval: pending.
 - **DI6: money.** The vendor's amount is in minor units and a currency, while the
   existing `amount_field` is a JSON number in USD. This is for the owner of
   [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
