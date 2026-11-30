@@ -545,9 +545,8 @@ dashboard groups, not what a linguist distinguishes.
 
 Signatures are **parsed, not verified**: the daemon runs no `gpg` or
 `ssh-keygen` (no external program, no keyring, no prompt). An unverified
-signature's key id is a claim of the same strength as an email. VAM-M3
-never verifies; whether to verify once the forge import supplies public
-keys is decided with VAM-M4 ([Q4](#q4), decided 2026-11-26). The author
+signature's key id is a claim of the same strength as an email, and no
+signature is ever verified ([Q4](#q4)). The author
 name (`%an`) is not a feature: names collide (two "Alex"es) and one person
 writes theirs several ways. Committer email and `Co-authored-by:` trailers
 are not features of the author in this version: only the author is
@@ -663,8 +662,10 @@ As implemented (amended in VAM-M3, approved 2026-11-29 by operator, relayed by f
 
 **Resolution.** A commit's features are looked up in the order `ssh_key`,
 `openpgp_key`, `forge_account`, `email`; the first that belongs to an author
-decides. A key outranks an email because an email is free text in the
-commit, while a key needs the private key to sign with. When two features of
+decides. Every feature is an unchecked claim, so the order breaks ties
+between claims of equal strength and does not rank their trust: a key id
+names the holder of one key, while one email can be shared by several
+people (a team address) and is typed by hand. When two features of
 one commit belong to different authors, the first decides and the commit is
 counted in `ah_vcs_activity_identity_conflicts`; `ah vcs-activity authors
 conflicts` lists them. A feature that two sources assign to different authors

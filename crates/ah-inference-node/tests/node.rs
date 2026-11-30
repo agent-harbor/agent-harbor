@@ -205,6 +205,88 @@ async fn the_supervisor_starts_an_engine_with_its_command_and_restarts_it_when_i
     );
 }
 
+/// A serving engine whose health check starts failing after the readiness
+/// limit has passed is reported as starting, and keeps running: the limit
+/// covers only the first start. In IN11's window of 2026-11-30, SGLang's
+/// `/health` queued behind a long prefill, missed the 5 s client timeout
+/// 31 minutes after the engine started, and the supervisor killed it as
+/// "never ready" in the middle of the benchmark. The fixture stops
+/// answering by removing its health file (`http.server` then answers 404).
+#[tokio::test]
+async fn a_ready_engine_whose_health_check_fails_later_is_reported_not_restarted() {
+    let n = node("", None);
+    let sup = Arc::new(
+        Supervisor::new(
+            n.node.clone(),
+            n.catalog.clone(),
+            n.manager.clone(),
+            GpuTool::default(),
+        )
+        .with_ready_timeout(Duration::from_secs(2)),
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(sup.clone().run(rx));
+
+    wait_for_state(&sup, |s| *s == EngineState::Ready, "ready").await;
+    let pid = sup.statuses().read().await["llm"].pid;
+    // Well past the 2 s limit, the engine stops answering its health check.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    std::fs::remove_file(n.dir.join("www/health")).unwrap();
+    wait_for_state(&sup, |s| *s == EngineState::Starting, "starting").await;
+    // Several failed checks, each after the limit: still the same process.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let status = sup.statuses().read().await["llm"].clone();
+    assert_eq!(status.state, EngineState::Starting, "{status:?}");
+    assert_eq!(status.restarts, 0, "{status:?}");
+    assert_eq!(status.pid, pid, "{status:?}");
+
+    // It answers again: ready, without a restart.
+    std::fs::write(n.dir.join("www/health"), "ok\n").unwrap();
+    wait_for_state(&sup, |s| *s == EngineState::Ready, "ready again").await;
+    assert_eq!(sup.statuses().read().await["llm"].restarts, 0);
+
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
+}
+
+/// The other side of the limit: an engine that never answers its health
+/// check is stopped once the readiness limit passes, and started again.
+#[tokio::test]
+async fn an_engine_that_never_becomes_ready_is_stopped_after_the_limit() {
+    let n = node("", None);
+    // The same fixture, minus its health file.
+    let engine = std::fs::read_to_string(n.dir.join("fake-llama-server")).unwrap();
+    let silent = engine.replace(
+        r#"mkdir -p "$here/www"; echo ok > "$here/www/health""#,
+        r#"mkdir -p "$here/www"; rm -f "$here/www/health""#,
+    );
+    assert_ne!(engine, silent, "the fixture's health line moved");
+    write_exec(&n.dir.join("fake-llama-server"), &silent);
+    let sup = Arc::new(
+        Supervisor::new(
+            n.node.clone(),
+            n.catalog.clone(),
+            n.manager.clone(),
+            GpuTool::default(),
+        )
+        .with_ready_timeout(Duration::from_secs(2)),
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(sup.clone().run(rx));
+
+    let state = wait_for_state(&sup, |s| matches!(s, EngineState::Failed { .. }), "failed").await;
+    match state {
+        EngineState::Failed { reason } => {
+            assert!(reason.contains("no healthy answer"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(sup.statuses().read().await["llm"].restarts >= 1);
+
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_corrupted_model_keeps_its_engine_from_starting() {
     // IN-AREQ2: a file whose digest does not match is never served.

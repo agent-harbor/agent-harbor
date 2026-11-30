@@ -724,3 +724,107 @@ See each Q file for the owner and the evidence.
 - Drafted wording, verbatim from `Q-995.md`:
 
   **Drafted wording.** Schedule G § 4.1, second sentence: "Every target runs from the ticket's receipt; a reclassification under § 4.2 changes which severity's targets apply, not when they started." New § 9.3: "An SLA miss is a ticket that missed at least one of its targets; a ticket counts once toward § 9.2 however many of its targets it missed." PA § 9.2 points at Schedule G § 4 instead of restating the clock.
+
+### Q-934 — Bind the target (2026-11-30)
+
+- Decision: an approval binds the exact target it approved (integration action, Extension, credential), recorded on the proposal at creation; a proposal whose target changed is not executed under the old approval.
+- Applies to: `questions/inbox/d028.md` Q1 (specs/Department-SaaS-Connectors.md § Approval Proposals; specs/REST-Service/API.md § Proposals). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-934.md`:
+
+  **Drafted wording for option 1** (to append to § Approval Proposals,
+  "Execution"):
+
+  > A proposal records its **target** when it is held: the integration action
+  > registered under the tool's name (its name and a digest of its URL and
+  > headers), or the connector Extension's id and manifest digest, and the name
+  > and vault version of each executor credential the call would use. `ah
+proposals show` prints the target, and an approval approves that target.
+  > Before every send the server compares the target with what its store and
+  > vault hold; a difference refuses the send before anything is claimed (`409`,
+  > receipt `dispatch_failed`, reason naming what changed), and the proposal
+  > can only be rejected.
+
+### Q-935 — Bound session and deciders (2026-11-30)
+
+- Decision: a proposal's receipt is readable only by the session the proposal is bound to and by its deciders, not by any caller of the tenant.
+- Applies to: `questions/inbox/d028.md` Q2 (specs/REST-Service/API.md § Proposals; specs/CLI/proposals.md). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-935.md`:
+
+  **Drafted wording for option 1** (to append to
+  `specs/REST-Service/API.md` § Proposals, with a pointer from
+  `specs/CLI/proposals.md` § `ah proposals show`):
+
+  > A proposal, its receipt included, is readable by the session it is bound to
+  > and by the people who may decide it (the category's escalation chain and its
+  > grant holders). Any other session's `GET` answers `404`, and `list` omits
+  > the proposal.
+
+### Q-937 — Real PITR (2026-11-30)
+
+- Decision: the PostgreSQL deployment promises real point-in-time recovery: physical base backups plus archived WAL.
+- Applies to: `questions/inbox/d032.md` Q1 (deploy/postgres/BACKUP-SETUP.md; docs/PostgreSQL-Backup-Recovery.md § PITR). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, from `Q-937.md` (`deploy/postgres/BACKUP-SETUP.md`, a new section "Base backups and WAL"):
+
+  > Point-in-time recovery starts from a physical base backup and replays archived WAL up to a recovery target. A
+  > base backup is taken with `pg_basebackup -D - -Ft -X none` daily, and its label, start and stop LSN and timeline
+  > are stored beside it. WAL is kept from the start LSN of the oldest retained base backup; deleting a base backup
+  > releases the WAL before the next one, never by age alone. SQL dumps (`pg-backup.sh --type=full|tenant`) are
+  > exports: they restore a database as of the dump and cannot be the base for WAL replay. A restore test unpacks
+  > the newest base backup into an empty data directory with `restore_command` and `recovery_target_time` set to a
+  > time after the base backup, and checks a row written after it.
+
+  and in `docs/PostgreSQL-Backup-Recovery.md` § PITR step 4: "Restore the newest base backup taken before the target
+  time (`tar -xf` into the empty `PGDATA`); never a SQL dump."
+
+### Q-941 — Confine, with an audited opt-out (2026-11-30)
+
+- Decision: granting a source restricted to some LLM accounts confines the session's other egress to match by default; the user may accept open egress explicitly for that grant, and the acknowledgement is audited.
+- Applies to: `questions/inbox/d034.md` Q2 (specs/Sensitive-Data-Sources.md (SDS-AREQ3, SDS-AREQ4)). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-941.md`:
+
+  **Drafted wording (for (c)),** a new paragraph in § "Session availability: three conditions, all required":
+
+  > **Egress of a governed source.** A source whose `allowed-accounts` or `allowed-providers` narrows the LLMs that may read it is granted only to a session whose sandbox profile confines network egress to those LLMs' endpoints and an explicit allowlist. A grant to a session with wider egress is refused, naming the source and the profile, unless the grant carries `accept-open-egress = true`. That flag is shown at the grant and audited with it, and it says that the session can send the source's content outside its allowed LLMs.
+
+  The example comment would read: `# only the self-hosted model may read it; the session's egress is confined to match`.
+
+### Q-943 — Snapshot is optional (2026-11-30)
+
+- Decision: a snapshot is an opportunity, not an obligation: a barrier that some live thread cannot reach without running past its next ordered point is not taken; the recorder releases it at once and records the snapshot as unavailable.
+- Applies to: `questions/inbox/d035.md` Q1 (MCR-Snapshot-Lockstep-Soundness.md §2.2). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-943.md`:
+
+  **Recommendation:** option 1. **Drafted wording** (replace the last sentence of §2.2 step 2 and add to step 3):
+
+  > A barrier is taken only where every live thread can reach it without leaving a recorded position. When turn T comes and a live thread is inside a syscall, or has no ordered point before T, the barrier at T is released at once and the run records `snapshot unavailable at T`; the comparison at T then has no verdict, and a gate counts it as not run, never as equal. No wall-clock timeout is involved: whether a thread is inside a syscall is known from the recorder's own syscall-entry and -exit points.
+
+  Gap record if accepted: the scheme is unbuilt and its §2 barrier is out of scope for SLS-1 (§6); the ledger draft `F17` in `ledger-waiting.json` becomes the issue to file when a provisional place frees, or the line goes into the SLS milestone that builds §2.
+
+### Q-948 — History survives departure (2026-11-30)
+
+- Decision: a departed member's public badge keeps counting their work in the organization they left; the organization's existing opt-out covers organizations that object.
+- Applies to: `questions/inbox/d037.md` Q1 (specs/Public-Telemetry-Badges.md § Badge Scope Across Organizations). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-948.md`:
+  - **Drafted wording (option 1)**, to replace the last two sentences of § "Badge Scope Across Organizations":
+    > To serve a badge there, the service reads the owner's sessions in every organization the owner has had a session in (recorded in the owner's badge projection while they are a member, and kept after they leave), each in that organization's signed request transaction. A former member's sessions keep feeding their badge until the organization opts out or the owner hides it. No attribution row grants a session read by itself.
+
+### Q-945 — write an MCR spec on recording shared memory (2026-11-30)
+
+- Decision (the operator's words): "We need to write a spec that covers these techniques and provides guidelines for
+  the agents working on MCR. We have also developed some techniques on our own as well". No option of Q-945 is
+  applied yet; the new spec settles it.
+- Work item for a spec-writing session in codetracer-specs (`spec/Recording-Backends/Multi-Core-Recorder/`):
+  - Scope: one spec on recording and replaying shared memory under MCR: which objects can be recorded soundly and
+    how (private, recorded-writer and served classes), how an unrecorded writer is detected and what follows, and
+    guidelines for agents working on MCR (which technique applies to which object kind: memfd, `/dev/shm`, file
+    mappings, device mappings, Windows sections).
+  - Sources: the rr paper, O'Callahan et al., "Engineering Record And Replay For Deployability", USENIX ATC 2017
+    (<https://www.usenix.org/conference/atc17/technical-sessions/presentation/ocallahan>), its shared-memory section;
+    CodeTracer's own techniques in `MCR-Joint-Replay.md` § 2.3 (P/R/X classes, promotion) and § 4-5 (the backstop,
+    shared turns), `MCR-Linux-Instruction0.md` XW-3 (lease and watch rule); the record
+    `issues/2026-11-26-a-shared-memory-object-another-process-writes-records-without-a-refusal.md` and its probes.
+  - The conflict to reconcile: `MCR-Joint-Replay.md` § 2.3 ("P or R → X. Something shows an unrecorded writer:
+    another opener of the file, by the XW-3 lease and inotify rule; ...") keeps recording, while
+    `MCR-Linux-Instruction0.md` XW-3 ("the recording is refused by name at the next check") refuses for the same event,
+    and both detect it only after the fact. The finding's three options (`Q-945.md`) are the inputs.
+  - The existing specs then point to the new one; no text in them duplicates it.

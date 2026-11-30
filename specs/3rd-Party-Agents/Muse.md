@@ -1090,10 +1090,16 @@ can be settled by an implementing agent offline or with the LLM mock.
 # Version
 muse --version            # Muse Code 1.4.8 (1.4.8-R6256.1)
 
-# Offline smoke in a synthetic HOME (no account, no network)
+# Offline smoke in a synthetic HOME (no account, no network). On macOS a
+# synthetic HOME does not hide the account's Library/Application Support/Muse
+# (see "Where are chat sessions stored?"), so the smoke runs under the same
+# Seatbelt denial as the real-binary tests; elsewhere MUSE_CONFINE is empty.
 H=$(mktemp -d); mkdir -p "$H/ws" && cd "$H/ws" && git init -q
+MUSE_CONFINE=()
+[ "$(uname)" = Darwin ] && MUSE_CONFINE=(/usr/bin/sandbox-exec -p \
+  "(version 1)(allow default)(deny file-read* file-write* (subpath \"$(cd ~ && pwd -P)/Library/Application Support/Muse\"))")
 env -i PATH=/usr/bin:/bin HOME="$H" TBH_CREDENTIAL_BACKEND=file TBH_DISABLE_TELEMETRY=1 \
-  muse exec --provider echo --json --approval-mode never "say hello"
+  "${MUSE_CONFINE[@]}" muse exec --provider echo --json --approval-mode never "say hello"
 
 # Offline MSP handshake
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"ah_probe","version":"0"}}}' \
