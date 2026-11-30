@@ -141,7 +141,8 @@ For each account in rotation, from its limit windows
 ([Fleet-Capacity.md → Signal 2](../Fleet-Capacity.md#signal-2-token-surplus)):
 
 ```text
-sessions_w = remaining_w / (burn_per_session_w × min(H, resets_in_w))
+sessions_w = min over the periods k of window w that overlap the horizon of
+               quota_k / (burn_per_session_w × overlap_k)
 I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
 ```
 
@@ -152,9 +153,12 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
-- A window that resets before the horizon ends limits only the time until its
-  reset, which is why `resets_in_w` enters the formula. After the reset the
-  account's capacity is unbounded until the next window binds.
+- The current period has `quota_k = remaining_w` and `overlap_k =
+  min(H, resets_in_w)`; each later period that starts before the horizon ends
+  has `quota_k = 1` and the hours of it inside the horizon. A session counts
+  only if it can run for the whole horizon, so every period it crosses must
+  hold it. A period with no overlap (a window resetting at the evaluation
+  instant) is skipped (☐ Proposed 2026-11-30).
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes
