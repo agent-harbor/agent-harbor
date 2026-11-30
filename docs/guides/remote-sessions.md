@@ -59,10 +59,12 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   directory unless `--remote-workdir` is given). The daemon's per-session
   scratch directory holds only its sockets, binary and logs, and is the only
   thing teardown removes.
-- The `ah-remote-session-daemon` binary available locally (it is deployed to the
-  remote automatically and checksum-verified). Set
-  `AH_REMOTE_SESSION_DAEMON_BIN` to point at it explicitly if it is not next to
-  the `ah` binary or in the workspace `target/` directory.
+- An `ah-remote-session-daemon` binary for the remote's OS and architecture,
+  available locally (it is deployed to the remote automatically and
+  checksum-verified). A packaged `ah` probes the remote (`uname -sm`) and
+  deploys the daemon it bundles for that platform. Otherwise set
+  `AH_REMOTE_SESSION_DAEMON_BIN` to a binary built for the remote, if it is not
+  next to the `ah` binary or in the workspace `target/` directory.
 - The AgentHarborFS interpose shim built locally (required: in remote mode there is no
   local mount to fall back to). `ah ssh` / `ah task --remote` error clearly if it
   is missing.
