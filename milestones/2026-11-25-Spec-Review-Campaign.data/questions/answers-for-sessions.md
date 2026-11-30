@@ -928,3 +928,15 @@ proposals show` prints the target, and an approval approves that target.
   > aggregation) lives in scripts the workflow checks out at its `lane-revision` input, which defaults to the commit
   > the workflow itself resolved to. A manual rerun (`workflow_dispatch`) may set `lane-revision` to a recorded
   > `lane_workflow_revision`, so a failed tuple is rerun against the same gate.
+
+### Q-966 — Save, then approve (2026-11-30)
+
+- Decision: Approve clicked during an inline edit of an AREQ card saves the edit first and then approves the card as edited; if the save fails or conflicts, nothing is approved.
+- Applies to: `questions/inbox/d045.md` Q3 (specs/Design-System/WebUI/right-sidebar.md RSB-16; specs/Task-Details-Review-Sidebar.md RS-AREQ11). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-966.md`:
+
+  **Recommendation:** 1. A reviewer who edits and then clicks Approve means to approve the edit, which is what "the card, as edited" in Manager-Agent.md suggests. Drafted wording for RSB-16, after "stay visible and enabled while editing.":
+
+  > Approve clicked while the field holds an unsaved edit approves the card as edited: the edit is saved first, and the approval carries the saved card as its expected value; if the save fails or conflicts, nothing is approved and the failure shows on the card (RSB-17). Reject clicked while editing discards the edit.
+
+  Gap plan once answered: a WBG milestone with the test "approve_during_an_edit_approves_the_edited_text" (control: approve with no edit).

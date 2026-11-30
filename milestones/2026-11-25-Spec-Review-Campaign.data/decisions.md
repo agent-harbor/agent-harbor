@@ -122,6 +122,16 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
 - **Heavy-build lock rule updated** (main-manager, 2026-11-30, dotfiles `26fc3dc`): one step per hold, at most 90 minutes (`flock ~/.promote-heavy.lock timeout 90m <one step>`); changed-file-only commits and pushes take no lock; whole-workspace hooks do and are never made light with `--no-verify`. Added to the confirmation brief; the running session (`r10mc`, docs only) was told.
 
+## 2026-11-30: confirm the whole deferred backlog, most severe first (operator)
+
+The operator: confirming only 10 findings per batch is wasteful; the full backlog is in scope, ordered
+by severity. The filing bound (10 unconfirmed issues per project) limits records, not checks or spec edits.
+`tools/make_deferred_batches.py` builds 118 batches of at most 30 findings (2,860 unchecked findings, newest
+round per cluster, duplicates of checked findings dropped) under `~/spec-review-run-deferred`, ordered
+CRITICAL and HIGH (64 batches), MEDIUM (41), then the rest (13). `tools/deferred_driver.py` launches them on
+the three bare hosts (at most 9 sessions at once, 2 per project) and collects reports. Holds get their spec
+edit and gap plan eagerly; policy choices go to the question broker (`experiment/filing-briefs/question-broker.md`).
+
 ## 2026-11-30: operator answers through the question broker (`questions/`)
 
 - 2026-11-30 — Q-001: the bound of unconfirmed provisional issues is tracked **per reviewed bundle**; it stops a further review of a bundle while that bundle's earlier findings are being addressed, and does not cap filing (operator: "they should be tracked per bundle, because this is what ends up being reviewed"). Supersedes the per-tracker readings (D5; Q-008 and Q-010 reopened).
@@ -190,3 +200,16 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-957: an undecodable correlation marker is skipped (and recorded); the index does not freeze.
 - 2026-11-30 — Q-959: RunQuota measures memory on the most accurate basis each platform offers (cgroup or PSS on Linux, `phys_footprint` on macOS, Windows chosen by the implementer); never RSS sums.
 - 2026-11-30 — Q-961: lane workflows stay at `@dev`; runs record the resolved workflow commit; a manual rerun can pin the lane revision.
+
+## 2026-11-30: the closed pipeline (operator)
+
+The operator: answers lead to spec edits; spec edits gradually clear a bundle's status, so no work is pending
+and the bundle is ready for the next review. Built as `tools/pipeline.py` (state: `~/spec-review-run-pipeline`,
+ledger: `ledgers/finding-states.tsv`): every finding has a state (unchecked, checked, awaiting-decision,
+edit-pending, provisional, resolved); sessions record outcomes in `resolutions.json`; answered questions are
+cut into edit batches (`experiment/filing-briefs/apply-decisions.md`); findings checked without a recorded
+outcome go to reconcile sessions (`reconcile.md`); a bundle is ready when nothing is owed and its provisional
+count is under the bound (per bundle, Q-001); ready bundles whose text changed form the next round, which is
+reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop repeats.
+
+- 2026-11-30 — Q-966: Approve during an inline AREQ edit saves the edit first and approves the card as edited; a failed save approves nothing.
