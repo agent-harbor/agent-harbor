@@ -688,6 +688,14 @@ pub(crate) async fn session_team_scope_middleware(
     // among the candidates it may address, as the resolve route decides:
     // none is not found (under the reference as sent), one is that session,
     // several are `409` listing them.
+    // Session-Handles.md SH-AREQ9: a `responsibility:<label>` `{id}` that
+    // names no one session, answered only now that the caller is
+    // authenticated.
+    if let Some(refused) =
+        req.extensions().get::<crate::session_handles::RefusedSessionPath>().cloned()
+    {
+        return crate::session_handles::responsibility_refusal_response(refused.0);
+    }
     if let Some(ambiguous) =
         req.extensions().get::<crate::session_handles::AmbiguousSessionPath>().cloned()
     {
@@ -6391,7 +6399,7 @@ pub async fn resolve_session_reference(
     State(state): State<AppState>,
     Query(query): Query<ResolveSessionQuery>,
 ) -> ServerResult<Response> {
-    use crate::session_handles::{SessionResolution, resolve_reference};
+    use crate::session_handles::{SessionResolution, resolve_reference_with};
     let principal = principal.map(|Extension(principal)| principal).unwrap_or_default();
     let request_principal =
         request_principal.map(|Extension(principal)| principal).unwrap_or_default();
@@ -6403,7 +6411,8 @@ pub async fn resolve_session_reference(
                 .await
         }
     };
-    let resolution = resolve_reference(&state.db, &tenant_ctx, &query.reference)
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    let resolution = resolve_reference_with(&state.db, &tenant_ctx, &query.reference, &context)
         .await
         .map_err(ServerError::Database)?;
     let (session_id, superseded) = match resolution {
@@ -6434,6 +6443,12 @@ pub async fn resolve_session_reference(
         // server holds only in memory, or one of a connected server's
         // (Self-Hosted-Fleet M15), which `get_session` serves by its id.
         SessionResolution::NotFound => (query.reference.clone(), false),
+        // SH-AREQ9: a responsibility that names no one session.
+        SessionResolution::ResponsibilityRefused(refusal) => {
+            return Ok(crate::session_handles::responsibility_refusal_response(
+                *refusal,
+            ));
+        }
     };
     if !may_address(session_id.clone()).await? {
         return Err(ServerError::SessionNotFound(query.reference));
@@ -6616,7 +6631,21 @@ pub async fn session_view(
         .as_ref()
         .and_then(|stored| stored.manager_request.clone())
         .or(internal_session.manager_request);
-    let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    let mut view =
+        SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    // The responsibilities it holds (Session-Handles.md SH-AREQ9). A store
+    // that cannot answer leaves them out rather than failing the read.
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    match crate::session_handles::responsibilities_of(&state.db, &tenant_ctx, &context, &session_id)
+        .await
+    {
+        Ok(labels) => view.responsibilities = labels,
+        Err(error) => tracing::warn!(
+            %error,
+            session_id,
+            "the responsibilities a session holds could not be read"
+        ),
+    }
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
@@ -14409,9 +14438,45 @@ pub async fn stream_session_events(
         // lifecycle index.
         Err(ServerError::SessionNotFound(missing)) => {
             return match fleet_session_of(&state, &session_id) {
-                Some((upstream, entry)) => Ok(
-                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
-                ),
+                // FES-AREQ9 (the daemon federation issue, item 7): the
+                // session's own stream from its server, with its ids, so a
+                // follower resumes after the last id it read; the lifecycle
+                // index's status when the server cannot be read now.
+                Some((upstream, entry)) => {
+                    let raw_query = (!query.is_empty()).then(|| {
+                        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                        for (key, value) in &query {
+                            serializer.append_pair(key, value);
+                        }
+                        serializer.finish()
+                    });
+                    let last_event_id =
+                        headers.get("last-event-id").and_then(|value| value.to_str().ok());
+                    match upstream
+                        .session_events(
+                            &entry.server,
+                            &entry.session_id,
+                            raw_query.as_deref(),
+                            last_event_id,
+                        )
+                        .await
+                    {
+                        Ok(frames) => Ok(crate::handlers::fleet_sessions::relayed_session_events(
+                            frames,
+                        )),
+                        Err(error) => {
+                            tracing::debug!(
+                                server = %entry.server,
+                                session_id = %entry.session_id,
+                                error = ?error,
+                                "serving a fleet session's events from the lifecycle index"
+                            );
+                            Ok(crate::handlers::fleet_sessions::fleet_session_events(
+                                upstream, entry,
+                            ))
+                        }
+                    }
+                }
                 // LRC-AREQ1: a session this hub holds no row for, which a
                 // remote proxy of the caller's organization bound to the
                 // caller, is served the proxy's usage records alone.
