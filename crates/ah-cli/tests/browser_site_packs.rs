@@ -276,7 +276,7 @@ impl World {
             &paths,
             EXTENSION,
             Some(src),
-            ah_extensions::manage::ExtrasScope::User,
+            ah_extensions::manage::ExtensionsScope::User,
             &ah_extensions::manage::TrustPolicy {
                 unsigned: ah_extensions::manage::UnsignedDisposition::Allow,
                 require_signature: false,

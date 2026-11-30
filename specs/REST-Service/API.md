@@ -1045,6 +1045,7 @@ Notes:
   }
   ```
 
+  - The field was `extras` before the Extensions rebrand. A request that still sends a top-level `extras` is refused with `400`, naming `extensions`, rather than having the key dropped silently, and a scheduled task or an Extension's schedule template whose task payload still carries it is refused the same way when it fires or is materialized. Stored requests (a session's request for its relaunches, a scheduled task's payload) were rewritten to the new key by the `20261128000300_task_request_extensions_key` migration, on SQLite and PostgreSQL.
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extensions are eligible per-role.
   - The server resolves the effective set from the merged `extensions.*.enabled` keys (the union of the tenant / team / workspace / repo enabled Extensions by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extension whose merged `extensions.<name>.disabled` key is `true` is excluded and surfaced with its remediation (`extensions.<name>.remediation-file` markdown when set, else the inline `extensions.<name>.remediation` string) rather than injected.
@@ -1383,11 +1384,11 @@ the workspace was refused, `Bash` answered "No such tool available", and the
 report was written.
 
 **MCP tools on the list come from the task's Extensions.** An Extension's MCP
-servers (`extras.with`) reach a Claude Code session through the session's own
+servers (`extensions.with`) reach a Claude Code session through the session's own
 MCP configuration: the server writes them into an owner-only file in the
 session's private directory, passes it to the launch as `--mcp-config`, and the
 launcher merges it with Agent Harbor's own servers into the `--mcp-config` file
-it writes under the agent's home. The task's `extras` are stored with the
+it writes under the agent's home. The task's `extensions` are stored with the
 session, and every launch builds that file from them: the first launch, and a
 relaunch after the session was parked (a rate-limit wait parks it and removes
 the file) or after the server restarted. A relaunch whose Extensions cannot be
@@ -1398,7 +1399,7 @@ holds one installed copy of each Extension and a request resolves to it by name
 (`load_resolved`), so a relaunch loads whatever copy is installed then: an
 Extension updated between a session's launches is relaunched at its new
 version, and one removed refuses the relaunch. A session recorded before its
-task's `extras` were stored with it has no stored request and relaunches without
+task's `extensions` were stored with it has no stored request and relaunches without
 Extensions. A branch or fork of a session does not inherit its parent's
 Extensions (`issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org`).
 Nothing is written into the workspace, so a repository's own `.mcp.json` is never
@@ -1416,7 +1417,7 @@ servers out alone (removing either one left the result unchanged; removing both
 let the user configuration's and the repository's servers start and be offered).
 
 **A task's Extensions are delivered or the task is refused.** A task whose
-`extras` name an Extension that cannot be resolved, loaded or materialized is
+`extensions` name an Extension that cannot be resolved, loaded or materialized is
 not started: the session fails with that reason (`failure_reason`, and an
 `error` event), and its agent never runs. The server no longer starts such a
 task without the Extension.
@@ -8612,7 +8613,8 @@ by an admin removal), surfaced here from the merged configuration.
   }
   ```
 
-  - `state` is `enabled` or `disabled`. A `disabled` entry carries
+  - `state` is `enabled`, `disabled`, or `available` (offered, enabled
+    nowhere). A `disabled` entry carries
     `disabledReason` plus the remediation pair — an inline `remediation` message
     string and/or a `remediationFile` file reference (an `ah-db://$org|$team/<name>`
     virtual file, an `ah-lib://<path>` asset, or a repo-relative path). The disabled
@@ -8623,9 +8625,13 @@ by an admin removal), surfaced here from the merged configuration.
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
     always-on for that workspace's surfaces.
 
-  _Implementation status (2026-11-05):_ the unfiltered listing above is **not
-  implemented yet**. Only the category-filtered form below is served; the
-  Extension store is currently exposed through `GET /api/v1/extras`.
+  - `scopes` names the scopes whose `extensions` fragment enables the
+    Extension for the caller (`tenant`, `team`), and `host` when the server's
+    own configuration does.
+  - The listing names every Extension the server offers (its installed store
+    and the built-ins) and every one the organization's configuration names.
+    The response also carries the server's own effective `default` set,
+    `installed` store and `clamped` diagnostics. Any authenticated caller.
 
 - `GET /api/v1/extensions?category=workspace-template` → the installed and
   built-in Workspace Templates ([Workspace Templates](../Workspace-Templates.md)),
@@ -8926,8 +8932,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   effective default for a task is `UNION(tenant, workspace, repo)`.
   `workspaceId` is the workspace's `ws_<ULID>` catalog identity and must name a
   workspace of the caller's team (`404` otherwise): the DB workspace scope is
-  keyed by identity, never by the catalog's internal integer id. (The server
-  serves this pair as `/api/v1/extras/defaults` today.)
+  keyed by identity, never by the catalog's internal integer id.
 
 - `POST /api/v1/extensions/install/plan` → what installing an Extension would
   request, without installing it. Body `{ "name": "<name>[@<version>]",
@@ -9003,8 +9008,7 @@ partId, approved }] }`: each listed part's approval becomes exactly its
 /api/v1/extensions/publish` (gated by `publication.approve`) — add an unsigned
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
-  plugin: only an install through `POST /api/v1/extensions/install` does. (The
-  server serves these as `/api/v1/extras` and `/api/v1/extras/publish` today.)
+  plugin: only an install through `POST /api/v1/extensions/install` does.
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):
@@ -9182,6 +9186,17 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog
   (signed registry + admin-managed offered set), each entry surfacing its
   declared capabilities and credential scopes (the audit surface).
+
+  _Aliases kept for deployed clients (manager, 2026-11-27):_ the old names of the
+  Extension routes are gone, with two exceptions, each kept only until its
+  client moves:
+  - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
+    for the deployed agent-harbor.com website, whose marketplace browser calls
+    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+  - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
+    platform serves (the `platform` workspace), keeps its name for the deployed
+    platform clients
+    (issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org).
 
 The offered catalog is **refreshed by the general config reload** (below),
 not a marketplace-specific RPC.

@@ -3719,7 +3719,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
 
     let mut internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
@@ -4906,7 +4906,7 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -5216,7 +5216,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         // The consent the evaluation scheduler enforces, as for a task.
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -7153,7 +7153,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -7209,7 +7209,7 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -7699,7 +7699,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -18418,7 +18418,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: parent_session,
@@ -20169,7 +20169,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -20322,7 +20322,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -21491,7 +21491,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: test_session(

@@ -273,7 +273,7 @@ export const UsageCore: Story = {
   ),
 };
 
-/** The marketplace: the OSS framework, then the paid Extras for the organization. */
+/** The marketplace: the OSS framework, then the paid Extensions for the organization. */
 export const Marketplace: Story = {
   render: () => (
     <PortalPageLayout activeNav="Marketplace">

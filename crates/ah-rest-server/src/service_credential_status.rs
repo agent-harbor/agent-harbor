@@ -161,7 +161,7 @@ impl VaultServiceCredentialFacts {
 /// Open every sealed service credential of an unlocked `vault` and keep its
 /// facts. Any object that does not open or parse makes the whole read
 /// unreadable, as it makes a launch fail
-/// (`extras_launch::open_service_secret_by_name`).
+/// (`extensions_launch::open_service_secret_by_name`).
 fn sealed_facts(vault: &mut ah_vault::Vault) -> VaultFacts {
     let ids = match vault.service_credential_ids() {
         Ok(ids) => ids,
