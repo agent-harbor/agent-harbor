@@ -1954,10 +1954,11 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         ranking returns each hit's id, score, tier and phrase flag, read
         from the index. The details (snippet, matched turn and kind,
         metadata) need the entry's payload, so they are read only for the
-        hits shown: `GET /api/v1/search/sessions` ranks four times its
-        limit, drops the hits its caller may not address, and reads the
-        details of the `limit` it returns, decoding those entries on up to
-        8 threads.
+        hits shown: `GET /api/v1/search/sessions` ranks only the sessions
+        its caller may address (the team admission filters the candidates
+        before the ranking, so hits the caller may not see neither take a
+        place nor set `truncated`), and reads the details of the `limit` it
+        returns, decoding those entries on up to 8 threads.
       - **Text classes.** The ranking's tiers become classes of indexed
         text: _created_ (pull-request calls and the linked pull requests),
         _authored_ (the title, the metadata turn, messages, thinking, tool
