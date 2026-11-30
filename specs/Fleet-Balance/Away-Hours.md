@@ -490,6 +490,11 @@ policy is disabled (☐ Proposed 2026-11-30).
   condition may start again in the same window no sooner than
   `fleet.balance.away.restart-after` (default `1h`) and at most
   `fleet.balance.away.max-starts-per-window` (default `3`) times.
+- **Durable state.** The hub stores the condition's state (the open window's
+  id and start, its starts and last clear, and whether its morning report was
+  started) before it publishes the event that changes it. After a restart it
+  resumes an open window under the same id, publishes no new `started` for it,
+  and keeps its counts (☐ Proposed 2026-11-30).
 - **Never a page.** It reaches no person's routes. It wakes the fleet
   manager and feeds trigger bindings only.
 
