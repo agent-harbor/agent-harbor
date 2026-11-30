@@ -154,22 +154,23 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 
 ### 3.1 Proportions per size (defaults; the user's resized widths win)
 
-| Width | Today (L / C / R) | Required default                                                                                                    |
-| ----- | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
-| 1920  | 288 / 812 / 812   | L 288; C 760–860; R the rest (≥ 720). Prose in C capped at 75 ch.                                                   |
-| 1600  | 288 / 652 / 652   | L 288; C ≥ 640; R ≥ 560.                                                                                            |
-| 1280  | 288 / 492 / 492   | L 264–288; C ≥ 560 so the card's indicator group shows; R ≥ 400.                                                    |
-| 900   | 288 / 352 / 252   | Opens with the right sidebar collapsed (toggle visible) so C ≥ 560; opening it overlays or yields C ≥ 360, R ≥ 320. |
-| ≤ 600 | (`narrow`)        | One column; sidebars behind their toggles; the title still visible (second row or truncated).                       |
+| Width | Default (L / C / R)                                                                                                                                                                              |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1920  | L 288; C and R an even split ([RS-AREQ19](../../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it), ≈ 812 each). Prose in C capped at 75 ch.    |
+| 1600  | L 288; C and R an even split (≈ 652 each).                                                                                                                                                       |
+| 1280  | L 264–288; C and R an even split (≈ 492 each); the card's indicator group shows at that width (CARD-10 in [instruction-card.md](instruction-card.md)).                                           |
+| 900   | L 288; the right sidebar opens collapsed (toggle visible). Opened, it takes what the centre leaves above its 360 px minimum (≈ 244), down to its own minimum; below that it overlays the centre. |
+| ≤ 600 | One column; sidebars behind their toggles; the title still visible (second row or truncated).                                                                                                    |
 
-- **TDP-17** The defaults of the table hold (current 1280: the centre is
-  492 px and the card's indicator group is not rendered; current 900: the
-  right sidebar's tab bar wraps to three rows, against
-  [RS-AREQ19](../../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it),
-  and the search placeholder is clipped — both fail).
+The two gutters take 4 px each (TDP-24).
+
+- **TDP-17** The defaults of the table hold: at each size the right
+  sidebar's tab bar is one row (RS-AREQ19) and the search placeholder is
+  not clipped.
 - **TDP-18** No region is narrower than its own minimum: left 240 px, centre
-  360 px, right 320 px; below that a region collapses to its toggle rather
-  than wrapping its chrome.
+  360 px, right 220 px; below that a region collapses to its toggle (the
+  right sidebar overlays the centre, as at 900) rather than wrapping its
+  chrome.
 - **TDP-19** At every size the top bar keeps one row, the status bar one
   line, the right sidebar's tab bar one row, and the card's bottom row one
   line (each surface's brief says how it sheds content).
