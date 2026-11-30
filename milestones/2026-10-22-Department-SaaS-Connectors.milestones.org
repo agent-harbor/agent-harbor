@@ -4313,7 +4313,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    First because the existing machinery nearly supports it (decision DI3): the unclassified-tool rule, the gateway and the M7e executor already gate a connector's stdio MCP server. Estimate 2.5 to 3.5 engineer-weeks with the schema.
 
 
@@ -4351,12 +4351,13 @@
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
-   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Steering through the netns resolver is not in this milestone (decision DI2).
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Resolver steering with the in-netns relay is in this milestone (steering approved 2026-12-01 by ZK (DI2); the relay design agent-proposed, approval pending), which raises its estimate to 7.5 to 10.5 engineer-weeks. It also fixes the connector servers' secret being readable by the agent.
 
 
 *** Deliverables
-    - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session only (decision DI2), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
+    - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session (decision DI2, approved 2026-12-01 by ZK), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
+    - [ ] Resolver steering on a restricted Linux session (approved 2026-12-01 by ZK (DI2); relay design agent-proposed, approval pending): the filtering resolver answers gated hosts with the netns loopback, `ah-gate-relay` reads the server name, connects through the broker with the gate secret and holds it out of the agent's reach, and closes connections with no or an unlisted server name.
     - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5 with the strict framing, header allowlist and duplicate-key refusals, canonical re-serialization, argument normalization, the `[AH_TKN_...]` refusal, the decision through `POST /api/v1/proposals`.
     - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
     - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
@@ -4375,6 +4376,26 @@
     - test_name: test_gate_session_never_holds_a_write_credential
       file: crates/ah-cli/tests/http_gate_launch.rs
       description: In the real sandbox the agent's environment holds placeholders only; a direct call to the fixture carries the placeholder and a write through the gate is held.
+      status: pending, not written yet
+    - test_name: test_gate_resolver_steering_reaches_a_client_that_ignores_the_proxy
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A restricted Linux session: a client with no proxy setting reaches the gated host through the relay and the broker; another name does not resolve; the gated host's real address by IP is dropped.
+      status: pending, not written yet
+    - test_name: test_gate_connector_listener_secret_is_not_readable_by_the_agent
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The connector servers start non-dumpable with no secret in a readable `environ`; the agent cannot obtain the connector listener's secret and so cannot reach a bound host around the gate stage.
+      status: pending, not written yet
+    - test_name: test_gate_relay_survives_split_hellos_and_fails_closed
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A ClientHello split across records and segments is reassembled; slow clients and connection floods hit the deadline and the cap; AAAA, HTTPS-RR and UDP/443 get no data; the relay killed mid-session aborts the session and a failed start aborts the launch; SNI against Host mismatch is refused.
+      status: pending, not written yet
+    - test_name: test_gate_uplink_is_admitted_only_for_the_relays_marked_socket
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The agent's own connection to the uplink host address and the broker port is dropped by the mark rule; the relay's marked connection passes; a netns with no uplink leaves gated hosts unreachable.
+      status: pending, not written yet
+    - test_name: test_gate_relay_holds_the_secret_out_of_the_agents_reach
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The agent cannot signal, trace or read the relay or find the gate secret in its own environment or files; a connection with no, an IP-literal or an unlisted server name is closed; a request to the broker's port without the secret gets 407.
       status: pending, not written yet
     - test_name: test_gate_pending_response_and_bounded_wait
       file: crates/llm-api-proxy/tests/http_gate.rs
@@ -4419,7 +4440,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks, on the HTTP gate's hold and replay.
 
 
@@ -4451,7 +4472,7 @@
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    Mode P (the real CLI under the HTTP gate) is 1 engineer-week plus 0.5 per CLI; mode S (shim, gate service, runners) is 4 to 5 (decision DI4).
 
 
@@ -4491,7 +4512,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks. Lifts the refusal of `http` and `sse` connector servers for a wrapped server that has a tool map.
 
 
@@ -4519,7 +4540,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks. Needs the Marketplace's audit view and per-plugin update authorization of Extensions.md.
 
 

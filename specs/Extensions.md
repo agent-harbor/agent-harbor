@@ -2176,6 +2176,17 @@ shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
 
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approval pending.)_
+
 ## Cross-References
 
 - [2026-09-25-Extensions.milestones.org](../milestones/2026-09-25-Extensions.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).

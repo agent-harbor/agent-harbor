@@ -6,7 +6,7 @@ last_updated: 2026-11-17
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis -->
+<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -4959,7 +4959,11 @@ clients read (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`,
 vendor's client reads through `inject_as`, which the manifest already declares.
 Today only the connector servers get the proxy and the agent does not
 ([Delivered by M2](#delivered-by-m2-and-what-is-not), item 1); this section
-gives it to the agent. A `CONNECT` to a host no connector binds is
+gives it to the agent. A sandbox that has the egress
+firewall of [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
+reaches the gated hosts by **resolver steering** (below) instead, so that no
+client needs a proxy setting, and it is given neither `HTTPS_PROXY` nor the
+gate listener's secret. _Approved 2026-12-01 by ZK (DI2)._ A `CONNECT` to a host no connector binds is
 blind-tunnelled, never inspected and never given a credential, when the
 launch's sandbox leaves the network open (a trusted-local launch with no
 egress firewall); where the sandbox restricts the network, the listener
@@ -4968,15 +4972,23 @@ around the sandbox's own allowlist.
 
 A broker has three roles, and only the first applies the gate stage:
 
-| Listener                                      | Used by                                   | Gate stage                                                                                                            |
-| --------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| the **gate listener** (new, its own secret)   | the agent and its tool processes          | applies the route map: forward a read, hold a write, refuse the rest                                                  |
-| the connector servers' listener (today's)     | the connector's and wrapped server's HTTP | none: the MCP gateway has already classified the call, and the connector's own requests are not the agent's           |
-| a call's broker (M7e, `http-replay`, runners) | an approved call; the mode-S read runner  | none for an approved call (it is the approved path); the read runner's broker forwards only routes of read operations |
+| Listener                                      | Used by                                              | Gate stage                                                                                                            |
+| --------------------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| the **gate listener** (new, its own secret)   | the agent and its tool processes; the in-netns relay | applies the route map: forward a read, hold a write, refuse the rest                                                  |
+| the connector servers' listener (today's)     | the connector's and wrapped server's HTTP            | none: the MCP gateway has already classified the call, and the connector's own requests are not the agent's           |
+| a call's broker (M7e, `http-replay`, runners) | an approved call; the mode-S read runner             | none for an approved call (it is the approved path); the read runner's broker forwards only routes of read operations |
 
-The gate listener's secret is given to the agent and to no connector server,
-so a connector server cannot use it to reach the gate stage, and the agent
-cannot use the connector servers' listener to skip it.
+Under the proxy environment the gate listener's secret is given to the agent
+and to no connector server (under steering, to the relay alone), so a
+connector server cannot use it to reach the gate stage. **The agent must not
+be able to use the connector servers' listener to skip the gate stage**, which
+needs the connector servers' own secret out of the agent's reach: a connector
+server starts non-dumpable, with no readable `environ`, and receives the secret
+on an inherited descriptor rather than in `HTTPS_PROXY`'s environment value. Today
+the secret is in that environment and a same-uid agent can read it (the issue
+recorded in `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`),
+so the gate's boundary depends on fixing it, and M10 does. The two listeners have
+two secrets and two ports, and the launch names both to the sandbox.
 
 **Third-party sessions.** A `third_party_no_store` session gets no proxy, no CA,
 no placeholder and no gate listener, because the session holds no connector
@@ -4987,16 +4999,69 @@ In every session of that class a `[AH_TKN_<12 hex>]` token in the arguments of a
 call (a path, a query, a body, an `argv` word) refuses it, as the gateway
 refuses it for an MCP call.
 
+**Resolver steering** (restricted Linux sessions; steering _approved 2026-12-01
+by ZK (DI2)_, the relay design below agent-proposed, approval pending). A
+session whose sandbox runs the filtering resolver and the
+deny-by-default ruleset of
+[Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
+reaches a gated host without any proxy setting:
+
+1. **The resolver answers a gated host with the netns's own loopback address**
+   (and still `NXDOMAIN` for every other name outside the allowlist). It
+   answers `AAAA` and `HTTPS`/`SVCB` queries for a gated host with an empty
+   answer (no data), because the latter carry address hints and ECH keys, and a
+   gated host never enters the allowed-IP set, even when the same name is also
+   an MCP host of the session. UDP port 443 is not served, so a client that
+   speaks only HTTP/3 fails closed. The gated hosts are those of the session's
+   gated connectors' `allowed_egress_hosts`; the session CA is installed in the
+   trust variables as above, and the placeholder in the vendor's variable.
+2. **An in-netns relay** (`ah-gate-relay`) listens on that loopback address,
+   port 443. **The launcher spawns it** in the host's user and process
+   namespaces and moves it into the sandbox's network namespace only, never
+   from the sandbox's child, and it binds before the agent starts, so the agent
+   cannot take the port first. For each connection it reads the TLS ClientHello's
+   server name (and nothing else of it; a hello split across records is
+   reassembled up to 16 KiB, under a read deadline and a cap on concurrent
+   connections), normalizes the name by the rules of the
+   [destination lock](#destination-lock), opens a connection to the session's
+   broker at the uplink's host address and the gate listener's port, sends
+   `CONNECT <server name>:443` with the **gate listener's proxy secret**, and,
+   on a `200`, replays the bytes it buffered and splices; any other status
+   closes the connection. A connection with no server name, an IP-literal
+   name, a name that is not a gated host (an encrypted or cover server name
+   included) or a hello that does not parse is closed. The relay terminates no
+   TLS, so the broker alone presents the session CA's leaf and applies the
+   tunnel gate, the destination lock (which also refuses a request whose `Host`
+   names another host than the server name) and the gate stage, as for a proxied
+   client.
+3. **The secret never enters the agent's reach.** The launcher passes it to the
+   relay on an inherited descriptor, never in an argument or the environment.
+   The relay is a process of the host's namespaces, which the agent cannot
+   signal, trace or read, and the sandbox's seccomp profile denies `ptrace`.
+   So an agent in a steered session cannot send the broker a request outside
+   the relay.
+4. **The ruleset admits the relay's uplink and not the agent's.** The relay
+   marks its uplink socket (`SO_MARK`), and the rule that admits the uplink
+   host address for the named ports accepts only marked packets; the agent has
+   no `CAP_NET_ADMIN` and cannot set the mark, the pattern the resolver's own
+   upstream already uses. No address of a gated host is added to the
+   allowed-IP set, so a request to such a host's real address, by IP, is
+   dropped as any other. A network namespace with no uplink leaves the gated
+   hosts unreachable, which fails closed.
+5. **The relay's life is the session's.** A relay that cannot start, or is not
+   ready, aborts the launch, as the resolver does; a relay that dies before the
+   session ends aborts the session. The agent has no other path to a gated
+   host, so a dead relay is a closed gate, not an open one.
+
 A client that cannot use a proxy and a CA bundle (certificate pinning, a
 vendor client with its own trust store, gRPC over HTTP/2: the broker
 negotiates HTTP/1.1 only) cannot reach a gated host, and fails closed rather
-than around the gate. A vendor whose SDK signs requests with the secret (a
-request-signing scheme such as AWS Signature Version 4) cannot use a
-placeholder at all and is out of scope for this surface. Steering a client that
-ignores the proxy through the netns resolver is not part of this revision: the
-resolver of [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
-only forwards and fills an allowlist, and an in-netns relay would need its own
-design and its own authentication (decision DI2).
+than around the gate, with or without steering. A vendor whose SDK signs
+requests with the secret (a request-signing scheme such as AWS Signature
+Version 4) cannot use a placeholder at all and is out of scope for this
+surface. macOS has no per-host egress primitive (the restricted posture
+clamps the network off and admits the broker's loopback port), so there the
+proxy environment is the only mechanism; Windows is not supported.
 
 **The route map.** An Extension lists the routes of each gated host. A request is
 matched on the validated `CONNECT` host, then:
@@ -5496,9 +5561,10 @@ signed, versioned and content-addressed, with these additions:
   entries ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
 - **Names.** An operation's first segment is its family. A built-in family
   (`stripe`, `quickbooks`, ...) is reserved to the built-in Extension of that
-  name and to an Extension signed by the same publisher identity; any other
-  Extension uses a family it declares and no one else has declared at install
-  time, and an install that would collide is refused (decision DI5).
+  name; a family another Extension has declared is reserved to that Extension's
+  publisher identity. Any other Extension uses a family it declares and no one
+  else has declared, and an install that would collide is refused (decision
+  DI5, _approved 2026-12-01 by ZK_).
 - **Built-in connectors may adopt maps.** A built-in connector keeps its custom
   MCP tools and gains route and command maps beside them (Stripe first), so the same
   operations are reachable by the agent's SDK, its CLI and its MCP tool, and the
@@ -5527,39 +5593,35 @@ signed, versioned and content-addressed, with these additions:
 | The shim made to read a file the agent cannot                | the shim reads it in the agent's own view; the gate service opens no agent-named path          |
 | A gate used from a third-party session                       | no gate listener, no placeholder and no proxy there                                            |
 
-### Open questions for the operator (drop-in)
+### Decisions (drop-in)
 
-Each is agent-proposed, **approval pending**.
+The operator ruled on DI1 to DI5 on 2026-12-01; the section as a whole, and
+milestones M9 to M14, are still **approval: pending**.
 
-- **DI1: what an HTTP client gets while its write waits.** (a) At once, `428`
-  with a retry-collects contract, and an optional bounded wait up to 25 seconds
-  (proposed). (b) Block until decided: the SDK times out, retries and fills the
-  gate with duplicates, and an unattended agent hangs. (c) A synthetic `202`: the SDK reports success for an
-  effect that has not happened.
-- **DI2: how the agent reaches the gate.** (a) Proxy environment and CA
-  variables on a trusted-local session, and nothing else in this revision
-  (proposed): a client that ignores them cannot reach a gated host and fails
-  closed. (b) Also steer the gated hosts to the broker through the netns
-  resolver of restricted sessions: transparent to every client, but Linux-only
-  and it needs an in-netns relay with its own authentication, which is a design
-  of its own.
-- **DI3: which surface is built first.** (a) The manifest schema and the wrapped
-  stdio MCP server, which the existing machinery nearly supports (proposed
-  first, for its cost). (b) The HTTP gate first, which covers SDK, CLI and
-  `curl` at once but is the largest piece.
-- **DI4: how CLIs are dropped in.** (a) The real CLI under the HTTP gate by default,
-  shims only where a tool cannot be proxied (proposed). (b) Shims for every
-  CLI, which classify before any network use and need the runners.
-- **DI5: who may use a service's family name.** (a) The built-in Extension of that
-  name and the same publisher only (proposed). (b) First publisher to register
-  it. (c) Any, with the user choosing between same-named Extensions.
-- **DI6: money.** The vendor's amount is in its minor units and its currency,
-  while the existing `amount_field` is a JSON number in USD. Whether the
-  capability model's limits take minor units with a currency (as
-  `maxPerStepMinor` does) or convert is for the owner of
+- **DI1: what an HTTP client gets while its write waits.** An immediate `428`
+  with the proposal id; the identical re-send collects the result; exactly-once
+  replay; an optional bounded wait of up to 25 seconds. (Rejected: blocking
+  until decided, which times out SDKs and fills the gate with duplicates; a
+  synthetic `202`, which reports success for an effect that has not happened.)
+  _Approved 2026-12-01 by ZK (DI1)._
+- **DI2: how the agent reaches the gate.** Proxy settings on trusted-local
+  sessions, and DNS steering with the in-netns relay on restricted Linux
+  sessions. _Approved 2026-12-01 by ZK (DI2)._ The relay design under "Resolver
+  steering" is agent-proposed within that ruling, approval pending.
+- **DI3: which surface is built first.** The manifest and the wrapped upstream
+  MCP server, then the HTTP gate. _Approved 2026-12-01 by ZK (DI3)._
+- **DI4: how CLIs are dropped in.** The real CLI runs under the HTTP gate;
+  same-named shims only where a tool cannot be proxied. _Approved 2026-12-01 by
+  ZK (DI4)._
+- **DI5: who may declare a service's family name.** Only the built-in Extension
+  of that name, or the namespace's existing publisher. _Approved 2026-12-01 by
+  ZK (DI5)._
+- **DI6: money.** The vendor's amount is in minor units and a currency, while the
+  existing `amount_field` is a JSON number in USD. This is for the owner of
   [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-  to settle. This section declares only `amount_unit` and `currency_field` on the
-  rule and refuses a call that is not in USD until then.
+  (saas-connectors), not a ruling of this section. Until it is settled this
+  section declares only `amount_unit` and `currency_field` on the rule, and a call
+  whose currency is not USD is refused.
 
 ### Cost and plan
 
@@ -5572,13 +5634,15 @@ executor code, and exclude review and landing. They are estimates, not commitmen
 | Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                    | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor            |
 | HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof | 5 to 7       | the broker, the destination lock, the proposal store, the effect log |
 | GraphQL and batch classification                                                                                               | 2 to 3       | the HTTP gate's hold and replay                                      |
+| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns               | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress        |
 | CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                       | 1 + 0.5 each | the HTTP gate                                                        |
 | CLI mode S: shim, gate service, command map, file copies, runners, installation                                                | 4 to 5       | the M7e sandbox and call broker                                      |
 | Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                | 2 to 3       | the registered-integration-action path                               |
 | Marketplace audit view, update authorization, namespace rule                                                                   | 2 to 3       | the Extensions Marketplace and per-plugin update authorization       |
 
-The sum is 19 to 26 engineer-weeks if all of it is built; the first two rows and
-the HTTP gate give the largest part of the benefit for about 8 to 10.
+The sum is 21 to 29 engineer-weeks if all of it is built; the first two rows and
+the HTTP gate give the largest part of the benefit for about 8 to 10 (10 to 14
+with steering).
 
 **Phasing**, cheapest high-value surface first (the milestones are in the plan
 file; decision DI3):
@@ -5587,7 +5651,7 @@ file; decision DI3):
    requests, and the wrapped-server rules, proven on the vendor's own MCP server of one
    built-in service.
 2. **M10: the HTTP gate for REST.** The broker's gate stage, the agent's access
-   to it, hold, `428` and replay, `http-replay`, Basic and bearer substitution.
+   to it (proxy settings, and resolver steering with the relay), hold, `428` and replay, `http-replay`, Basic and bearer substitution.
    Proof: a real Stripe SDK call and `curl`, held, approved and collected.
 3. **M11: GraphQL and batch.**
 4. **M12: CLI drop-ins.** Mode P with a conformance table of CLIs, then mode S.
@@ -5618,7 +5682,10 @@ agent-proposed, approval pending)_ and takes effect only when this section is ap
   stdio server; the receipt of an HTTP call has its own shape; `http-replay` and
   `cli-exec` are the fourth and fifth dispatches.
 - [Extensions](Extensions.md#capability-bearing-parts-and-grants): the request
-  name `gate.operations`.
+  name `gate.operations`; and
+  [Network egress](Extensions.md#network-egress-for-third-party-extensions): a
+  gated host's name resolves to the netns loopback and the in-netns relay carries
+  the connection to the broker (the tier-3 hop of that section, for gated hosts).
 
 It does not change [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (operations of a map are registry entries by the existing rules), the proposal
