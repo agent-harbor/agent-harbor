@@ -238,12 +238,17 @@ remedy, `operator.away_work`, specified in [Away-Hours.md](Away-Hours.md).
 stateDiagram-v2
   [*] --> proposed
   proposed --> offered: ranked into the top offers
+  offered --> proposed: ranked out of the top offers
+  proposed --> expired: its condition clears
   offered --> accepted: a person accepts, or a policy admits it
   offered --> dismissed: a person dismisses it
   offered --> expired: its condition clears
   accepted --> in_progress
   in_progress --> waiting_on_person: a step only a person can take
   waiting_on_person --> in_progress: the request completes
+  in_progress --> dismissed: the person declines it
+  waiting_on_person --> dismissed: the person declines it
+  waiting_on_person --> failed: the request is cancelled or expires
   in_progress --> done: every step finished
   in_progress --> failed
   done --> verified: the pool's supply moved
@@ -259,7 +264,14 @@ stateDiagram-v2
   raises a durable request in the inbox and parks the remedy, as a
   `LoginRequest` parks its requester
   ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)).
-  The remedy resumes when the request completes and fails when it is cancelled.
+  The remedy resumes when the request completes and fails when it is cancelled
+  or expires. A person who declines the decision, in the request or in the
+  conversation the remedy runs in, dismisses the remedy, with the same snooze
+  as a dismissal of the offer.
+- **Ranking out.** An offered remedy that falls out of the top offers while its
+  condition holds goes back to `proposed`, keeping its id, and its
+  notification is retracted; it is offered again under the same id when it
+  ranks back in (☐ Proposed 2026-11-30).
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
