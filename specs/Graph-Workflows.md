@@ -933,6 +933,17 @@ of these:
   (outermost first) and `depth`. A `script` execution is given no SDK
   credential: a script asset is a definition's content, a registered command
   a program the executor's operator registered.
+- **a nested run is bounded by every run in its lineage.** Its operations
+  take slots in each ancestor's `maxConcurrency`, its sessions' tokens and
+  its elapsed time count against each ancestor's `maxCostTokens` and
+  `maxDurationSeconds`, and admission reserves them against every ancestor
+  before the run is recorded (`limit_exceeded` naming the ancestor). The
+  workspace-isolation check of nodes that may run at once spans the whole
+  lineage: a nested run that writes the task's workspace while its ancestor
+  may run another writer is refused (`policy_violation`) unless that
+  ancestor is serial or the writers are isolated. Cancelling a run cancels
+  every run its executions started, and a run frozen by `budget_exhausted`
+  freezes its descendants.
 - **what an execution's token can do.** It is scoped to the task and carries
   the role its operation was created under — the run's starter's for a run's
   node, the creating caller's otherwise — so it acts with no more authority
