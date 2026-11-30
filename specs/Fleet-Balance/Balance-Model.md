@@ -193,6 +193,10 @@ O     = O_fit                                                  unless the verdic
 O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 ```
 
+`present_latency_p50` is the verdict's median present latency. When the verdict
+is `overwhelmed` without one (fewer than 3 responses in the last 2 h, or a
+median that is not positive), no cap applies and `O = O_fit`.
+
 - `a` is the operator's handling time plus the active time in surfaces
   attributed to a session ([Operator-Capacity.md → S3, S4](Operator-Capacity.md#s3-handling-time)),
   summed over `fleet.balance.footprint-window` and divided by the session-hours
