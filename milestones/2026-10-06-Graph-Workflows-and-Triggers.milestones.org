@@ -330,3 +330,21 @@
     - test_name: test_gw_integration_gateway_timeout_is_recovered_not_failed
       description: A fake receiver commits the effect and its gateway answers =504=; the operation is recovered through its idempotent re-send or its lookup (which reports performed) and ends with exactly one effect, not =execution_failed=. Control: a =400= answer stays =execution_failed= and is not re-sent.
       status: pending
+
+** GW16: External text is never expanded as workflow commands
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW8
+   :complexity: small
+   :END:
+
+   =specs/Workflows.md= § Syntax and § Resolution Rules: only author-written task text is processed for =/= commands and =@agents-setup=; a command name is a single allowlisted path component, and a repository script or text file is used only if the file opened lies inside =.agents/workflows/= after resolving symbolic links. Today =crates/ah-workflows/src/lib.rs= checks the allowlist first but =resolve_repo_script_path= follows a symbolic link without a containment check, and task creation carries no marker that separates literal external text from author text.
+
+*** Deliverables
+    - [ ] Task prompts and follow-ups carry literal external segments marked as such through task creation, follow-ups and prompt rendering; =WorkflowProcessor= skips them.
+    - [ ] =process_workflow_command= refuses a name that is not a single path component, and =resolve_repo_script_path= refuses a file whose canonical path leaves =.agents/workflows/=.
+
+*** Verification
+    - test_name: test_workflows_literal_external_text_is_not_expanded
+      description: A task whose prompt holds an external segment with a line =/front-end-task= (an allowlisted command with a script in =.agents/workflows/=) renders the line verbatim and runs no script; a symbolic link =.agents/workflows/x= pointing outside the directory is refused. Control: the same line written by the author runs the script.
+      status: pending
