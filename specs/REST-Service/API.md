@@ -2824,8 +2824,7 @@ and `project_id` query filters.
   (`manager` on [`GET /api/v1/sessions/{id}`](#get-session)). A Manager's scheduler on another server
   reads them
   ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
-- ☐ `managerDisposition` (approved by the operator (Zahary Karadjov,
-  2026-11-27); not built): what the Manager did with the item, present once
+- ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
   `sources` and, for `reframed`, `reframedRequestId`
@@ -4582,7 +4581,7 @@ A feedback request flows through four stages:
     asked together, each `{header, question, multiSelect?, options}`, whose
     options may name the choices they need with `requires`
     ([Agent-Feedback.md → Related options](../Agent-Feedback.md#related-options);
-    approved by the operator (Zahary Karadjov, 2026-11-27); not built). A set
+    approved 2026-11-27 by ZK (ah-manager-questions q2); not built). A set
     of `requires` that leaves an option impossible to choose is refused with
     `400`, naming the option.
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
@@ -4601,7 +4600,7 @@ A feedback request flows through four stages:
     `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
     sends `reframes` naming any other item is refused with `400`
     ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-    approved by the operator (Zahary Karadjov, 2026-11-27); not built).
+    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded

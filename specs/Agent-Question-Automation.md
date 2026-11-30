@@ -491,7 +491,7 @@ timeline, measured from the moment it entered the inbox:
   the question or pass it on (FM-AREQ55). See
   [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
   The operator removed the `manager.drafter` choice between a campaign-manager fork and a
-  fresh agent (approved by the operator (Zahary Karadjov, 2026-11-27)).
+  fresh agent (approved 2026-11-27 by ZK (ah-manager-questions q2)).
 - **The answer step is the existing decision.** At `time-to-answer` the Manager runs
   [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
   with the draft injected as its recommendation; `--auto-answer` remains the hard
@@ -568,7 +568,7 @@ rationale and confidence, and a **Send draft** button beside **Submit**.
 which takes the original's place in the inbox, and a question it passed on reaches them
 as the agent's own, with the Manager's note and its proposal when it wrote them
 ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow);
-approved by the operator (Zahary Karadjov, 2026-11-27); not built).
+approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's

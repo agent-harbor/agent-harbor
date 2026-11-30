@@ -1555,7 +1555,7 @@ that every feed uses.
 
 ### TDP-AREQ26: Next shows the question's form first, and the top bar pairs the Manager with the agent it asks for
 
-☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built.
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
 The operator: "what I see on my screen immediately after clicking the next in inbox button is
 the special HTML form prepared for the particular question (the one that shows when I expand
 the feedback-request or question item)", and "draw in a special way the attached manager next
@@ -1577,14 +1577,23 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   usual switch betwen GUI, TUI and LLM - just embedded somehow within the reframed question
   popup)").
   - It is the task page's own viewer, with the same GUI / TUI / LLM switch (TDP-AREQ11): the
-    GUI feed, the session's terminal (one xterm and one socket, attached with `mode=auto`, an
-    inactive viewer that never sizes the agent's PTY until it has focus, TSIZE), or the LLM
-    view. Its links open in the files sidebar.
+    GUI feed, the session's terminal (attached with `mode=auto`), or the LLM view. Its links
+    open in the files sidebar. The form mounts the same viewer component the central column
+    uses, with a property for its embedded size; there is no second feed or terminal wrapper.
+  - A session's terminal has one xterm on the page. When the embedded view shows the TUI of
+    the session the central column also shows, the xterm moves into the form and the central
+    column shows "Terminal shown in the question"; it moves back when the form closes. Only
+    the focused one of the two sizes the PTY (TSIZE).
+  - The embedded view has a fixed height, the larger of 320 px and 40% of the form's height,
+    and scrolls inside. The wheel passes to the form when the view reaches its end. The view
+    is one Tab stop: Enter goes into it, and Esc leaves it back to the form. Below 600 px it
+    starts collapsed to a "Show <session>" row, so the question stays in view.
   - It opens on the view the operator last used, the GUI feed at first, scrolled to the
     asking question. It shows the session live, and the operator can talk to the agent there
     when the terminal view has input.
   - It can be enlarged to the form's full height or full screen, as the form's other content
     can ([Agent-Feedback.md → WebUI presentation](Agent-Feedback.md#webui-presentation)).
+    Enlarging follows `ui.motion`, and Esc returns from full screen.
   - This is in addition to the top bar's pairing below.
 - **The Manager beside the asker.** For a reframed question, the live-agents pill
   ([WebUI-PRD.md → Session Breadcrumbs](WebUI-PRD.md)) draws the Manager's event fork as a
@@ -1594,8 +1603,11 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   (feed, terminal or LLM view) to that session, and the Instructions Card follows it. The
   glyph whose transcript is shown has the selected fill; both glyphs are toggle buttons
   (`aria-pressed`), reachable by Tab, named "Show the Manager's transcript" and "Show
-  <session>'s transcript". The asking agent's terminal is that session's TUI view (TDP-AREQ11). Under the form the
-  asking agent's transcript is shown first (operator, 2026-11-27).
+  <session>'s transcript". The asking agent's terminal is that session's TUI view (TDP-AREQ11). While the form shows
+  the embedded session view, the central column shows the Manager's transcript, and its glyph in
+  the pair is selected. When the form is collapsed or closed, the central column returns to the
+  asking agent's transcript (operator, 2026-11-27). _Approved 2026-11-30 by ZK
+  (ah-manager-questions, ux-home A)._
 - **Composing.** While the Manager composes a reframed question, the original item's row shows
   "Manager composing" with a stop button, and the operator can answer the original meanwhile.
   The indicator, like the revealed follow-up questions below, follows `ui.motion` and

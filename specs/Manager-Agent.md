@@ -1166,7 +1166,7 @@ Manager-only application of C, keyed on the signed claim): the reads `ah session
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes and the consent-guarded acts above; ☐ creating a feedback
 request (`POST /tasks/{id}/feedback` and its content upload), whose `reframes` the server stamps
-from the item the Manager evaluates (approved by the operator (Zahary Karadjov, 2026-11-27): "The
+from the item the Manager evaluates (approved 2026-11-27 by ZK (ah-manager-questions q2): "The
 manager should be able to create feedback requests", FM-AREQ55); no secret-bearing read, no
 terminal, no stop or delete, no message to a session outside the consent check. General scoped
 JWTs for any credential stay the later issue
@@ -1234,7 +1234,7 @@ still decides what a Manager may answer without the operator.
 
 ### FM-AREQ55: The Manager answers, reframes or passes on a sub-agent's question, as the answering modes allow
 
-☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built. A waiting item (a blocking question, a permission gate, an
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built. A waiting item (a blocking question, a permission gate, an
 ended turn that asks, an async feedback request) reaches the Manager only when its category is
 in `auto-answer` or in `auto-draft`
 ([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)).
@@ -3293,7 +3293,7 @@ delivered, and the question stays open for the operator
 
 ### A sub-agent's question: answer, reframe or pass on (`FM-AREQ55`)
 
-☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built.
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
 
 **The reframed question** is a feedback request the Manager's event fork creates
 ([Agent-Feedback.md](Agent-Feedback.md); a Manager may create feedback requests, § The

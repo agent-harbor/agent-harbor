@@ -591,8 +591,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
-  ☐ An async feedback request is an item of kind `async_feedback` (approved by the
-  operator (Zahary Karadjov, 2026-11-27); not built): every `pending` feedback request
+  ☐ An async feedback request is an item of kind `async_feedback` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): every `pending` feedback request
   whose task the caller may list. Its agent keeps working, so it gets no cache-warmth
   boost. Its id is `<sessionId>@<createdAt ms>` under the item-identity rules of FM25 S1b,
   and `requestId` names the request. It leaves the inbox when the request is `answered`,

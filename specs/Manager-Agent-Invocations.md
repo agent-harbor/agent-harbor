@@ -262,8 +262,7 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
 ### ☐ Draft answer
 
 - **Where it runs.** In the Manager's event fork (FM-AREQ25), which takes the campaign's
-  context from the journal and the specs (approved by the operator (Zahary Karadjov,
-  2026-11-27), removing `manager.drafter`).
+  context from the journal and the specs (approved 2026-11-27 by ZK (ah-manager-questions q2), removing `manager.drafter`).
 - **Injected context.** The waiting item (question and options, or the ended turn's
   last message, or the feedback request); the asking session's
   `ah session status`; its plan path and milestone; `{{SPEC_ROOT}}` with the

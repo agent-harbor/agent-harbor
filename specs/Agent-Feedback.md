@@ -86,7 +86,7 @@ controls. `custom_form` REQUIRES a content directory with at minimum an
 
 ### Related options
 
-☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built.
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
 [milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
 MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
 own UI may be more sophisticated to what is currently being implemneted in the terminal agent
@@ -1022,7 +1022,7 @@ answered another way, or disappeared, before the reframed one was answered: the 
 answered it in the agent's session or through **Ask the agent's question instead**, or the
 agent moved on or its session ended
 ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-approved by the operator (Zahary Karadjov, 2026-11-27); not built).
+approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 (`responded` and `answered` are synonyms; the implementation uses
 `answered`. The spec uses `answered` consistently. WebUI components
