@@ -2669,7 +2669,10 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `AREQ` spec section, Manager behavior
      file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. The next spawned Manager session's seed carries both
+     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     edit is its own commit made on the head the session read; when the file has
+     changed since, the session re-reads it and redoes the edit, never overwriting a
+     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
      (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)

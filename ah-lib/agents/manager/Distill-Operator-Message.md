@@ -85,6 +85,9 @@ Check the developer's message against these three destinations **in strict order
    Output `NO_DISTILLATION_NEEDED` and exit immediately.
 2. **Read before editing (`FM-AREQ26`)**: Before modifying any spec or behavior file, read the
    relevant section of that file to preserve its structure, numbering, and surrounding context.
+   Other distillation sessions may edit the same file at the same time: land each edit as its
+   own commit on the current head, and if the file changed after you read it, read it again and
+   redo the edit on the new text; never write back a copy older than the head.
 3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)** for edits to
    Manager and workspace behavior files and host memory (Destinations 2 and 3); an AREQ follows
    the approval policy above instead:
