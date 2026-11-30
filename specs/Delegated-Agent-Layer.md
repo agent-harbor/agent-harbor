@@ -144,7 +144,7 @@ talks to Discord via an API or to Mastodon via UI automation.
 ```rust
 pub struct DelegatedAgent {
     pub id: DelegatedAgentId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub purpose: String,
@@ -322,7 +322,7 @@ This is a deliberate simplification:
 ```rust
 pub struct WorkspaceTemplate {
     pub id: WorkspaceTemplateId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub name: String,
     pub description: Option<String>,
     pub components: Vec<WorkspaceTemplateComponent>,
@@ -875,7 +875,12 @@ schema and resolution algorithm.
 
 ## REST surface
 
-All endpoints are tenant-scoped. Authorization: the delegated
+All endpoints are tenant-scoped. A delegated agent's sessions, pending drafts
+and audit-log rows carry no organization of their own and are reached only
+through their agent: every read or write of one resolves its agent first, which
+must be in the caller's organization, and the child must belong to that agent, or
+the answer is `404`.
+Authorization: the delegated
 agent's `created_by_ah_user_id` plus any user with the
 `delegated_agent.admin` role in the tenant can CRUD; users with
 `delegated_agent.read` see configuration without secrets.
@@ -1039,7 +1044,7 @@ register their own tool families against this registry — see
 ```sql
 CREATE TABLE delegated_agents (
     id                      TEXT PRIMARY KEY,         -- UUIDv7
-    tenant_id               TEXT NOT NULL,
+    org_id                  TEXT NOT NULL,
     workspace_id            TEXT NOT NULL,
     name                    TEXT NOT NULL,
     purpose                 TEXT NOT NULL,
@@ -1088,12 +1093,12 @@ CREATE TABLE delegated_agents (
     allow_lower_tier_sandbox INTEGER NOT NULL DEFAULT 0,
     allow_wildcard_egress    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX delegated_agents_tenant ON delegated_agents (tenant_id, status);
+CREATE INDEX delegated_agents_tenant ON delegated_agents (org_id, status);
 CREATE INDEX delegated_agents_workspace ON delegated_agents (workspace_id);
 
 CREATE TABLE delegated_agent_workspace_templates (
     id                  TEXT PRIMARY KEY,
-    tenant_id           TEXT NOT NULL,
+    org_id              TEXT NOT NULL,
     name                TEXT NOT NULL,
     description         TEXT,
     components          BLOB NOT NULL,                -- postcard Vec<WorkspaceTemplateComponent>
@@ -1102,7 +1107,7 @@ CREATE TABLE delegated_agent_workspace_templates (
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
-CREATE INDEX delegated_agent_workspace_templates_tenant ON delegated_agent_workspace_templates (tenant_id);
+CREATE INDEX delegated_agent_workspace_templates_tenant ON delegated_agent_workspace_templates (org_id);
 
 CREATE TABLE delegated_agent_sessions (
     id                  TEXT PRIMARY KEY,

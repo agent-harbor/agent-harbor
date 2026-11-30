@@ -206,15 +206,22 @@ interface PullRequest {
   closedAt?: Iso8601;
   reviewDecision: ReviewDecision;
   requestedReviewers: UserRef[];
-  reviewRequestedAt?: Iso8601; // first review request — anchors the "waiting for review" series
-  firstReviewAt?: Iso8601; // first human review — closes the waiting span
+  reviewRequestedAt?: Iso8601; // first review request
+  firstReviewAt?: Iso8601; // first human review
+  reviewRequests?: ReviewRequest[]; // 1.2: every request, oldest first — present iff capabilities.reviewRequests
+}
+
+interface ReviewRequest {
+  reviewer: UserRef;
+  requestedAt: Iso8601; // a re-request of the same reviewer is a new entry
 }
 
 interface Review {
   prNumber: number;
   reviewer: UserRef;
   decision: ReviewDecision;
-  submittedAt: Iso8601; // review latency = submittedAt − reviewRequestedAt
+  submittedAt: Iso8601;
+  requestedAt?: Iso8601; // 1.2: the reviewer's latest request before submittedAt; absent for an unrequested review
 }
 ```
 
@@ -504,17 +511,24 @@ interface CiProvider {
 Every `repo-stats` panel metric derives from the contract above, which is the
 test that the interfaces are complete:
 
-| repo-stats metric                  | Derived from                                                                                                               |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Merged commits                     | `listCommits` (count `mergedAt` in range)                                                                                  |
-| Merged PRs                         | `listPullRequests({ states: ['merged'] })`                                                                                 |
-| PRs-waiting-for-review time series | `PullRequest.reviewRequestedAt` → `firstReviewAt` spans, kept live by `pr.review_requested` / `pr.review_submitted` events |
-| Human reviewer stats               | `listReviews` filtered to `reviewer.kind === 'human'`; latency = `submittedAt − reviewRequestedAt`                         |
-| Current CI status                  | `currentStatus`                                                                                                            |
-| CI-status time series              | `listRuns` conclusions bucketed over time                                                                                  |
-| Average CI job time per project    | `listRuns` / `listJobs` `durationMs` grouped by `project`                                                                  |
-| CI job-time time series            | `listRuns.durationMs` over time                                                                                            |
-| Custom per-file metric series      | `fetchMetrics` → `timeseries/append` keyed by `(project, file, metric)`                                                    |
+| repo-stats metric                  | Derived from                                                                                                                          |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Merged commits                     | `listCommits` (count `mergedAt` in range)                                                                                             |
+| Merged PRs                         | `listPullRequests({ states: ['merged'] })`                                                                                            |
+| PRs-waiting-for-review time series | `PullRequest.reviewRequests` → `Review.requestedAt` spans, kept live by `pr.review_requested` / `pr.review_submitted` events          |
+| Human reviewer stats               | `listReviews` filtered to `reviewer.kind === 'human'`; latency = `submittedAt − requestedAt`, none for a review without `requestedAt` |
+| Current CI status                  | `currentStatus`                                                                                                                       |
+| CI-status time series              | `listRuns` conclusions bucketed over time                                                                                             |
+| Average CI job time per project    | `listRuns` / `listJobs` durations grouped by `project`                                                                                |
+| CI job-time time series            | `listRuns` durations over time                                                                                                        |
+| Custom per-file metric series      | `fetchMetrics` → `timeseries/append` keyed by `(project, file, metric)`                                                               |
+
+A PR waits once per `reviewRequests` entry, from its `requestedAt` until the
+requested reviewer's next human review, the `Review` that carries that
+`requestedAt`. A re-request after a review therefore opens a new span. A run's
+or job's duration is its `durationMs`, or `completedAt − startedAt` when the
+provider leaves `durationMs` out; one without `completedAt` has no duration yet
+and is left out of both job-time metrics.
 
 The promotion monitor (PMON-M4) is the second consumer, of the 1.1 reads only:
 its phase of a repository comes from `getBranches(["agents"])`,
