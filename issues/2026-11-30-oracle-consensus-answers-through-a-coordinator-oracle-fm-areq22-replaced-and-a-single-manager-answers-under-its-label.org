@@ -104,3 +104,14 @@
   Proposed: it stays held. A mode chosen for its quorum guarantee should
   not answer without one. The documents do not settle it: the mode's text
   names no failure behaviour.
+
+* Update, 2026-11-30: the mode's definition is corrected
+
+  =specs/Agent-Question-Automation.md= § "Question automation mode: who
+  answers" now forms the consensus from forks of the Manager session
+  (FM-AREQ22) and no longer describes the single-Manager fallback (commit
+  "docs(question-automation): form oracle consensus from Manager
+  forks"); =milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+  M8's deliverable was rewritten to match. What remains: the decision
+  below, the code constant =ORACLE_CONSENSUS_ORACLES=, and the same oracle
+  pair in =specs/Workspace-Templates.md= and =specs/Persistent-Agents.md=.
