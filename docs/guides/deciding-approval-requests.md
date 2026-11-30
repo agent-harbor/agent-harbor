@@ -41,7 +41,7 @@ Each needs two things together:
    ends when the request is decided, withdrawn or expires, and when the daemon
    restarts. It is kept in the daemon's memory only. The remote view and the
    heartbeat never ask; they work only after the page was opened with a
-   confirmation.
+   confirmation, and an open remote view closes when the confirmation ends.
 
 Every refused attempt names APR-AREQ6. A refused decision or page opening is
 recorded in the request's audit trail; a refused remote-view connection or
@@ -135,8 +135,10 @@ it. An agent's actions reach the page only through the guarded
 `POST /api/v1/approval-requests/<id>/surface/actions`, which never types into
 payment, identity or address fields.
 
-If the browser window is closed or the daemon restarts, the daemon no longer
-holds the pipe; the next heartbeat from your open page replaces the surface.
+If the browser window is closed, the daemon no longer holds the pipe; the
+next heartbeat from your open page replaces the surface. A daemon restart also
+ends the confirmation, so the heartbeat is refused: open the page again from
+the UI, which asks for the confirmation again.
 
 The remote view has no port either. The surface's VNC server (`wayvnc
 --unix-socket`) and its noVNC bridge (`websockify --unix-listen`) listen on
