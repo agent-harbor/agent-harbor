@@ -38,3 +38,7 @@ printf '%s\t%s\t%s\t%s\t%s\n' "$slug" "$host" "$(python3 -c 'import sys,time; pr
 fleet-campaign landcheck "$host" "~/$d"
 fleet-campaign close "$host" "confirm-$slug@spec-review"
 echo "collected $slug: $(((done_at - born) / 60)) minutes"
+# The session is closed and its results are copied: remove its work directory (the clones are 1-4 GB each) and
+# its Claude scratchpad, unless a clone holds work that exists nowhere else (clean_session_dirs.sh keeps those
+# and says why; the landcheck above names them too).
+ssh -o BatchMode=yes "$host" "bash -s -- --apply $slug" <"$here/tools/clean_session_dirs.sh" || true
