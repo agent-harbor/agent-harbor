@@ -40,6 +40,10 @@ Procedure:
 Pick the answer that best advances the goals while honoring any choice the user has already
 expressed in preferences or the instructions inbox.
 
+When you put the question to the user instead, set out the stakes as a short situation: the
+personas or software components involved and what each option does to them. Put each option's
+implications in the option itself, and hand the user no file to read first.
+
 Interpret the `AUTONOMY_BIAS` value alongside `OPERATOR_RESPONSE_LATENCY` and
 `CONCURRENT_USER_SESSIONS` (`FM-AREQ30`). Worked examples:
 
