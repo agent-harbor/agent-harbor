@@ -2661,8 +2661,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
-beside the event id `ah inbox watch --since` takes.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
 
 ---
 
