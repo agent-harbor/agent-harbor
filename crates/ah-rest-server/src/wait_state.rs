@@ -2044,6 +2044,9 @@ pub struct BackfillPass {
     /// Sessions whose history could not be read now: left for the next idle
     /// period (`skipped`).
     pub unreadable: usize,
+    /// The rests it took ([`crate::background_pace::Pace`]): one after each
+    /// session it read, so the pass is paced like the recordings' backfill.
+    pub rested: usize,
 }
 
 impl BackfillPass {
@@ -2054,20 +2057,44 @@ impl BackfillPass {
 }
 
 /// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], newest first
-/// (the `sessions` table's, then the recording-only sessions'), each rebuilt
-/// from its history and written over the version it read
-/// ([`rebuild_row`], [`commit_rebuilt`]). Sessions in `skipped` (their history
-/// could not be read in an earlier pass) are passed over, and those this pass
-/// cannot read are added to it.
+/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`]: the active
+/// sessions first (their rows are the ones the inbox and the cards need),
+/// then the rest of the `sessions` table newest first, then the
+/// recording-only sessions. Each is rebuilt from its history and written over
+/// the version it read ([`rebuild_row`], [`commit_rebuilt`]). Sessions in
+/// `skipped` (their history could not be read in an earlier pass) are passed
+/// over, and those this pass cannot read are added to it.
+///
+/// Paced ([`crate::background_pace::Pace`]): one session at a time, with a
+/// rest after each of three times its work (longer while the pool is busy),
+/// so the pass takes about a quarter of a core and of the database. The
+/// first start of a server whose sessions have no rows yet (an upgrade to
+/// the persisted wait state: every session of a hub, ~29.5k on production)
+/// replayed every history back to back, unpaced, and with the recordings'
+/// refolds starved the hub (PIN 25.3, rolled back 2026-11-30).
 pub async fn backfill_pass(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     skipped: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<BackfillPass> {
     let limit = i64::try_from(BACKFILL_BATCH + skipped.len()).unwrap_or(i64::MAX);
-    let mut batch = SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+    let active = crate::roster::active_statuses()
+        .map(crate::models::DatabaseSessionStore::session_status_to_string)
+        .collect::<Vec<_>>();
+    let mut batch = SessionWaitStateStore::missing_or_stale_in_statuses(
+        pool,
+        &active,
+        limit,
+        WAIT_FOLD_VERSION,
+    )
+    .await?;
     batch.retain(|session_id| !skipped.contains(session_id));
+    if batch.len() < BACKFILL_BATCH {
+        let mut rest =
+            SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+        rest.retain(|session_id| !skipped.contains(session_id) && !batch.contains(session_id));
+        batch.extend(rest);
+    }
     if batch.len() < BACKFILL_BATCH {
         let mut recorded =
             SessionWaitStateStore::recording_only_missing_or_stale(pool, limit, WAIT_FOLD_VERSION)
@@ -2076,16 +2103,21 @@ pub async fn backfill_pass(
         batch.extend(recorded);
     }
     batch.truncate(BACKFILL_BATCH);
+    let pace = crate::background_pace::Pace::new(Some(pool.clone()));
     let mut pass = BackfillPass::default();
     for session_id in batch {
-        match rebuild_row(pool, source, &session_id).await? {
-            Some(rebuilt) => {
-                if commit_rebuilt(pool, &rebuilt).await? {
-                    pass.built += 1;
-                } else {
-                    pass.overtaken += 1;
-                }
-            }
+        let started = std::time::Instant::now();
+        // The work: the history's replay and the row's write. `None`: the
+        // history could not be read; `Some(written)`.
+        let outcome = match rebuild_row(pool, source, &session_id).await? {
+            Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
+            None => None,
+        };
+        pace.rest_after(started.elapsed()).await;
+        pass.rested += 1;
+        match outcome {
+            Some(true) => pass.built += 1,
+            Some(false) => pass.overtaken += 1,
             None => {
                 pass.unreadable += 1;
                 skipped.insert(session_id);
