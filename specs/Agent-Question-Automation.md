@@ -440,10 +440,10 @@ the session's prompt cache expires
 configuration key (`ah workspace init --template zero-human-*` writes it) and a
 per-task REST field (`manager.questionAutomation`), and it has two values:
 
-| Value              | Meaning                                                                                                                                                                                                                     |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                            |
-| `oracle-consensus` | The zero-human mode. The persistent oracles `@spec-index` and `@coordinator` answer from existing textual artifacts and at least `min_review_vendors` independent model families must agree. The human Inbox is never used. |
+| Value              | Meaning                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                     |
+| `oracle-consensus` | The zero-human mode. Forks of the Manager session, each seeded with its unified context ([FM-AREQ22](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)), answer from existing textual artifacts on at least `min_review_vendors` independent model families, and they must agree. The human Inbox is never used. |
 
 `oracle-consensus` is not subject to the `--auto-answer` set: it compiles
 `questions` into the effective set (`QuestionAutomationMode::apply_to`), so an
@@ -457,11 +457,6 @@ covers `questions`. `ah-cli` exposes the routing decision as
 explicit operator choice must not be silent, `ah task` logs a warning
 when the mode overrides an explicit `--auto-answer` set that did not cover
 `questions`.
-
-> [!NOTE]
-> Forking the persistent oracle sessions and tallying the vendor consensus is
-> not implemented: no persistent oracle session exists yet. Until it does, the
-> Manager Agent answers the question the mode has taken out of the human Inbox.
 
 ### The answering timeline
 
