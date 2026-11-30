@@ -558,7 +558,10 @@ than RSA).
 - **Remove member.** The hard case. Stopping future wraps is trivial, but the
   removed member already saw any plaintext they had access to and may have cached
   ciphertext + their key. Removal therefore **rotates the Team Key** and re-wraps
-  affected DEKs under the new Team Key:
+  affected DEKs under the new Team Key. Re-wrapping does not take back a
+  version the ex-member could already open with the old Team Key; it is
+  **re-encryption** under a fresh DEK, and upstream rotation, that leave them
+  nothing:
   - _Lazy re-encryption (default):_ mark affected secrets "must rotate"; rotate on
     next access/write, prioritizing high-value secrets.
   - _Eager / "panic" re-encryption:_ an admin action that rotates everything
@@ -570,7 +573,11 @@ than RSA).
 - **Versioning / epochs.** Every secret and every Team Key carries an epoch
   counter; ciphertext is tagged with its key version (à la Vault Transit's
   `vault:v1:` prefix) and a `min_decryption_version` lets retired versions be
-  archived. A client that cannot read a secret can still _rewrap_ it to a new key
+  archived. Every new version of a shared secret is sealed under a fresh DEK
+  wrapped to the team's current Team Key, and the sync server refuses a write
+  of a team object tagged with an older Team Key epoch, as it refuses a write
+  under an older `umk_epoch`, so nothing written after a removal is readable
+  with the retired key. A client that cannot read a secret can still _rewrap_ it to a new key
   version without seeing plaintext, which is what enables unprivileged
   removal-rekeys.
 
