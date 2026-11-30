@@ -40,7 +40,10 @@ execution receipt: `ah proposals show <proposal_id> --json` prints it whole
 `execution.state` is `executed`), and the `## Execution receipt` section of
 the file at `artifact_path` (under `departments/finance/inbox/quickbooks/reads/`)
 carries it too, cut at 16 KiB. A proposal still `pending` has not run; a
-`rejected` one never will.
+`rejected` one never will. One whose `execution.state` is `failed` or
+`ambiguous` returned no data: report that source as not read (propose the read again
+when the failure says it can be retried), never as empty. A pull that needs several
+reads is complete only when every one of them is `executed`.
 
 Lists page with `start_position` and `max_results`; continue from
 `page.next_start_position` while `page.has_more` is true. Reports come back
