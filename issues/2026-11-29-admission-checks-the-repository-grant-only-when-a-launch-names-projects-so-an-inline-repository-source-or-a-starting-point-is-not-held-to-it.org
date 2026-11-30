@@ -102,6 +102,22 @@
   records concern the same admission function but not the grant (see
   Related).
 
+  2026-11-29, round 3 (batch z4ah11): a deep-think review of the
+  workspaces-and-execution-profiles cluster raised the same defect at
+  =8b3c12e15= (=agents=), in its sharpest case: a profile sets
+  =repositories = []= (=Execution-Profiles.md= § "Merge and narrowing
+  rules": "`[]` grants nothing") and selects a repository-bearing working
+  copy or starting point without naming projects. § "Admission" step 2 is
+  unchanged ("when the contract names projects, the dependency closure ...
+  lies within the repository grant"), and =Workspace-Repositories.md= §
+  "Server-side preparation under the admitted contract" says "a contract
+  without a closure launches as before", so nothing requires the working
+  copy of such a launch to be empty. An independent reader upheld it at
+  =8b3c12e15= (gap, medium). The review proposes that the sealed contract
+  distinguish a repository-free launch (an empty root), a launch with an
+  authorized repository view, and an unresolved one, and that an absent
+  closure never permit an ambient checkout. Nothing was run.
+
 * Related
 
   - Resolved, related: =issues/2026-11-21-a-launch-from-a-named-starting-point-that-also-selects-another-starting-point-runs-outside-its-contracted-view.org= and =issues/2026-11-20-a-launch-from-a-named-starting-point-widens-its-own-view-by-not-reporting-its-accounts.org= (both on =named_starting_point_contraction=).

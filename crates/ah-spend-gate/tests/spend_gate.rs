@@ -534,7 +534,11 @@ async fn an_approval_raises_each_ancestor_ceiling_with_its_own_top_up() {
             reason: None,
             created_at_ms: at,
         };
-    let top_up = |level, unit, delta| BudgetAncestorTopUp { level, unit, delta };
+    let top_up = |level, unit, delta| BudgetAncestorTopUp {
+        level,
+        unit,
+        amount: ah_local_db::BudgetTopUpAmount::Add(delta),
+    };
     // What every refusal must leave as it was: no top-up of either window.
     let untouched = || async {
         assert_eq!(
@@ -558,7 +562,13 @@ async fn an_approval_raises_each_ancestor_ceiling_with_its_own_top_up() {
                 level: SpendScopeKind::Org,
                 unit: SpendApprovalUnit::Usd,
                 minimum: Some(50_001),
-            }]
+            }],
+            ceilings: vec![ah_local_db::BudgetCeilingGap {
+                level: SpendScopeKind::Org,
+                key: org.clone(),
+                unit: SpendApprovalUnit::Usd,
+                minimum: Some(50_001),
+            }],
         }
     );
     // One microdollar short of the minimum is refused the same way.

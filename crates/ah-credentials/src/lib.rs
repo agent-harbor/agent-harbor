@@ -24,6 +24,8 @@ pub mod cdp_login;
 pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
+pub mod claude_full_login;
+pub mod claude_full_relogin;
 pub mod claude_rotation;
 pub mod config;
 pub mod copilot_login;
@@ -55,10 +57,15 @@ pub mod login_sender_profiles;
 // same gate as the replay reader it reads.
 #[cfg(any(test, feature = "test-support"))]
 pub mod loss_backtest;
+// The window meter's weight fit over the recorded series (milestone M6c):
+// an offline analysis, same gate as the replay reader it reads.
+#[cfg(any(test, feature = "test-support"))]
+pub mod meter_fit;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
 pub mod passkey;
+pub mod passphrase_change;
 pub mod pool_admission;
 pub mod pool_claim;
 pub mod profile_safe;

@@ -1,0 +1,31 @@
+id	kind	text
+s01	bg	Добро утро, днес ще прегледаме какво остана от вчера.
+s02	bg	Обади ми се след обяд, ако нещо се обърка.
+s03	bg	Не съм сигурен, че това е правилното решение.
+s04	bg	Нека изчакаме до утре и тогава да решим.
+s05	bg	Всичко мина добре, няма нужда да правиш нищо повече.
+s06	bg	Кажи ми накратко докъде стигна и какво те спира.
+s07	mix	Implementation Agent-ът е приключил, но Auditor-ът още не е пуснат.
+s08	mix	Провери дали сесията е в статус Finished или вече е Reclaimed.
+s09	mix	Manager Agent-ът трябва да прочете Call Brief-а преди обаждането.
+s10	mix	Shell Execution-ът е с три Pipeline Segment-а и вторият е паднал.
+s11	mix	Пусни Reviewer-а върху последния milestone и ми кажи какво намери.
+s12	mix	Landing queue-то пак е спряло, затова нищо не е влязло в agents.
+s13	mix	Направи merge на agents в branch-а, не прави rebase.
+s14	mix	CI-ят на pull request-а е червен заради eval-matrix.
+s15	mix	Read-Back-ът трябва да повтори решението, преди да го запишем.
+s16	mix	Voice Channel-ът звъни, когато има Urgent Call.
+s17	mix	Transcription-ът на Voice Memo-то има грешки в имената на компонентите.
+s18	mix	Domain Error Correction трябва да оправи термините от речника.
+s19	mix	Semantic Index-ът и Agent Memory се обновяват по време на Dreaming Session.
+s20	mix	Добави го като Rough Note и ще го разгледаме в Manager Journal-а.
+s21	mix	Supervisor-ът реши да продължи към следващия milestone.
+s22	mix	Talker-ът на GPU сървъра е спрян, а каскадата работи.
+s23	mix	Сложи Persistent Agent-а в Workspace Feed-а, за да го виждам.
+s24	mix	Activity Card-ът за Tool Invocation-а не показва резултата.
+s25	mix	Fleet Manager-ът и Campaign Manager-ът си разменят съобщения.
+s26	mix	Heartbeat-ът на Coordinator-а закъснява с няколко минути.
+s27	mix	Статусът е Terminal, но Terminal Outcome-ът още липсва.
+s28	mix	Отвори Hero Card-а и виж какъв Question чака отговор.
+s29	mix	Мисля, че Anti-Halting-ът спря агента твърде рано.
+s30	mix	Пусни Short-Lived Fork и провери Session Handle-а.

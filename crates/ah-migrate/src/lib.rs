@@ -864,6 +864,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `vcs_forge_lookups`: what that consumer's forge import asked each forge
 ///   (migration `20261127000200_vcs_activity_forge_import`).
 ///
+/// Each organization's owner grants record (Extensions.md "Capability-bearing
+/// parts and grants"; migration `20261127000300_extension_owner_grants`),
+/// which the server's Extension install, approve and revoke routes write.
+/// Installing an Extension on a multi-tenant server is not offered yet, so no
+/// hosted path reads or writes it:
+///
+/// * `extension_owner_grants`: one organization's approvals and install
+///   records.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -871,7 +880,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 50] = [
+const UNSERVED_TENANT_TABLES: [&str; 51] = [
     "agents",
     "runtimes",
     "operations",
@@ -922,6 +931,7 @@ const UNSERVED_TENANT_TABLES: [&str; 50] = [
     "vcs_authors",
     "vcs_author_features",
     "vcs_forge_lookups",
+    "extension_owner_grants",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

@@ -2785,6 +2785,17 @@ impl ApiKeySources {
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
 /// server's start. A key anyone else can read is not a credential.
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    read_private_secret_file(path, "API key file")
+}
+
+/// [`read_private_key_file`] for any secret file, its errors naming the file
+/// as `what` (e.g. "API key file", "GitHub token file"): the plugin forge
+/// provider's token file is checked the same way
+/// ([`crate::plugin_forge_github::GithubTokenSource`]).
+pub(crate) fn read_private_secret_file(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<String, String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2795,15 +2806,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     let metadata = file
         .metadata()
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     if !metadata.is_file() {
-        return Err(format!(
-            "API key file {} is not a regular file",
-            path.display()
-        ));
+        return Err(format!("{what} {} is not a regular file", path.display()));
     }
     #[cfg(unix)]
     {
@@ -2827,12 +2835,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
             unsafe { libc::geteuid() },
             in_credentials_dir,
         ) {
-            return Err(format!("API key file {} {problem}", path.display()));
+            return Err(format!("{what} {} {problem}", path.display()));
         }
     }
     let mut raw = String::new();
     file.read_to_string(&mut raw)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     Ok(raw)
 }
 

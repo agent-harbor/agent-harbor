@@ -65,6 +65,27 @@
   they are recognised by their narrowed contracts. Dropping the parentage half
   of the rule would prepare such a task from its own contract.
 
+  2026-11-29, round 3 (batch z4ah11): a deep-think review of the
+  workspaces-and-execution-profiles cluster, at =8b3c12e15= (=agents=),
+  raised the same defect independently (rated critical): a task authorized
+  for repository A alone that names a parent working in A and B only for
+  event fan-out counts as a sub-session, so nothing requires its directory
+  to match its own contract. An independent reader upheld it (gap, medium)
+  at =8b3c12e15=. The spec still marks the case open (=Workspace-Repositories.md=
+  § "Server-side preparation under the admitted contract": "A task admitted
+  with a contract of its own and a `parent_session_id` for event fan-out
+  still counts as a sub-session by its parent; whether it should be
+  prepared from its own contract is open.") and the code is unchanged
+  (=crates/ah-rest-server/src/executor.rs= =is_sub_session_for_preparation=:
+  =contract.is_narrowed_from_parent() || !session.parent_session_ids.is_empty()=).
+  The review proposes the first answer above, put as a rule: event
+  parentage, transcript inheritance and filesystem inheritance are
+  separate; a session reuses its parent's view only when that view's
+  repositories, commits and isolation satisfy the session's own contract,
+  and is otherwise prepared from its contract or refused. Its test drives
+  the event-parent-only case and reads repository B from inside the task,
+  not only a comparison of serialized grants. Nothing was run.
+
 * Workaround in place
 
   None. The behaviour is as the spec's wording reads today.

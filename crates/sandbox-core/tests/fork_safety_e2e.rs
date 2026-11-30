@@ -66,6 +66,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write;
@@ -280,6 +283,8 @@ impl Subscriber for LockedAtForkSubscriber {
 /// launch never returned (the bound below turned that into a failure).
 #[test]
 fn launch_survives_a_subscriber_lock_held_at_fork_time() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let log = TestLog::new("launch_survives_a_subscriber_lock_held_at_fork_time");
     if !host_supports_unprivileged_sandboxes(&log) {
         return;
@@ -370,6 +375,8 @@ impl Subscriber for SlowWriterSubscriber {
 /// any launch hangs.
 #[test]
 fn concurrent_sessions_survive_threads_hammering_a_slow_subscriber() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     const SESSIONS: usize = 12;
     const HAMMERS: usize = 4;
 
@@ -468,6 +475,8 @@ fn concurrent_sessions_survive_threads_hammering_a_slow_subscriber() {
 /// (the `ProcessManager` default), which still gets the inherited `PATH`.
 #[test]
 fn the_setup_runs_in_a_freshly_executed_helper() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let log = TestLog::new("the_setup_runs_in_a_freshly_executed_helper");
     if !host_supports_unprivileged_sandboxes(&log) {
         return;
@@ -594,6 +603,8 @@ impl Subscriber for RecordingSubscriber {
 /// (`static-mode overlay skipped`) and otherwise runs normally.
 #[test]
 fn a_setup_warning_reaches_the_supervisors_subscriber() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_core::FilesystemConfig;
 
     let log = TestLog::new("a_setup_warning_reaches_the_supervisors_subscriber");
@@ -730,6 +741,8 @@ fn inheritable_targets_of_this_process() -> Vec<String> {
 /// workload.
 #[test]
 fn no_setup_descriptor_reaches_the_workload() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use std::os::fd::AsRawFd as _;
 
     let log = TestLog::new("no_setup_descriptor_reaches_the_workload");
@@ -847,6 +860,8 @@ fn no_setup_descriptor_reaches_the_workload() {
 /// way with `--list`, which would otherwise list the tests and succeed.
 #[test]
 fn a_stray_setup_request_is_refused_before_main() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let log = TestLog::new("a_stray_setup_request_is_refused_before_main");
     let exe = std::env::current_exe().expect("the test binary");
     for (value, reason) in [
@@ -891,6 +906,8 @@ fn a_stray_setup_request_is_refused_before_main() {
 /// exactly this PID to leave the waited-for child alone.
 #[test]
 fn the_observed_child_is_the_one_waited_for() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let log = TestLog::new("the_observed_child_is_the_one_waited_for");
     if !host_supports_unprivileged_sandboxes(&log) {
         return;

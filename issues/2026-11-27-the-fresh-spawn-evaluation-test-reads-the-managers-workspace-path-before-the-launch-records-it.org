@@ -1,0 +1,63 @@
+#+TITLE: The fresh-spawn evaluation test reads the Manager session's workspace path before the launch records it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 69d42be58d5 (spend-otel, on agents dc368387c1c), high-mem-server (load 200-300)
+  :area: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs (=e2e_a_fresh_spawn_launches_the_managers_session_as_a_task=, =Fixture::role_sessions_within=)
+  :END:
+
+* Observed
+
+  The test fails intermittently on a loaded host, on clean HEAD and on a tree
+  with unrelated changes alike:
+
+  - Clean =69d42be58d5=, the test alone ten times
+    (=just test-rust-package-focused ah-rest-server --test evaluation_scheduler_rest
+    -E 'test(e2e_a_fresh_spawn_launches_the_managers_session_as_a_task)'=):
+    7 passed, 3 failed.
+  - The same, ten times on the Spend-Circuit-Breakers round G1 tree, which does
+    not touch the Manager's launch: 10 passed. In three earlier whole-binary
+    runs of that tree (before an unrelated stack fix) it failed twice, and in
+    three later ones once; three whole-binary runs on clean HEAD did not fail
+    it. The rate follows the host's load, not the tree.
+
+  Each failure is the same assertion (line 2547):
+
+  #+begin_example
+  assertion `left == right` failed: the session runs in the Manager's directory:
+  SessionRecord { ..., status: "queued", workspace_path: None, ...,
+    runtime_config: Some("{... \"mountPath\":\"<tmp>/manager\" ...}"), ... }
+    left: None
+   right: Some("<tmp>/manager")
+  #+end_example
+
+  The record is still =queued=, and its =runtime_config= already names the
+  Manager's directory as the mount path; only =workspace_path= is not yet
+  written.
+
+  The test waits for the launched session with =Fixture::manager_sessions_within=,
+  which lists sessions through the server's =SessionStore=. That store holds a
+  session as soon as the evaluation creates its task, before the launch has
+  provisioned the workspace and written the database row's =workspace_path=.
+  The test then reads the row through =ah_local_db::SessionStore::get= once,
+  straight away. When the launch is slower than the test's next few requests
+  (the contract read in between), the row has no workspace path yet.
+
+* Expected
+
+  =specs/Manager-Agent.md= § The seed ("the fresh spawn host"): the Manager's
+  session is launched as an ordinary task in the Manager's directory, outside
+  any repository. The test should prove that however slowly the host runs: wait
+  (with a deadline) until the session's record carries its workspace path, or
+  until the session has left =queued=, before asserting the directory, rather
+  than reading the record once.
+
+* Found by
+
+  The Spend-Circuit-Breakers round G1 implementer and reviewer (2026-11-26/27),
+  classifying the full =ah-rest-server= run's new failures against clean HEAD
+  (logs on high-mem-server, =~/ah/fixes/spend-otel-hm/scratch/g1/v3-eval-*.log=,
+  =v4-eval-g1-*.log= and =v5-*.log=). Not a Spend-Circuit-Breakers defect; the
+  Manager-Agent / Inbox Prioritization owner should fix the test.

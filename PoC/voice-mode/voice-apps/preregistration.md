@@ -6,8 +6,10 @@ Plan: VA-P1 of
 [2026-11-27-Voice-Apps](../../../milestones/2026-11-27-Voice-Apps.milestones.org).
 Spec: [Voice-Apps.md](../../../specs/Voice-Apps.md) → Trigger kinds, The Trigger Pipeline.
 The operator asked for this bench to start on 2026-11-27 (voice-apps answers to question 2,
-"Next", relayed by voice-mgr). **The thresholds below are proposed, not approved:** no measured
-run happens before he approves them, which voice-apps question 3 asks for.
+"Next", relayed by voice-mgr). **The thresholds below were approved as a ranking on 2026-11-29 by
+Zahary Karadjov** (voice-apps question 3 answers, relayed by voice-mgr): a candidate that meets them
+ranks as viable, and deployment is decided by a longer neutral set or his voice in the room, not by
+this bench alone.
 
 ## Question
 
@@ -49,7 +51,7 @@ Chinese/English):
 
 | # | Candidate | Where it could run | Licence |
 | --- | --- | --- | --- |
-| C1 | sherpa-onnx KWS `kws-zipformer-zh-en-3M-2025-12-20`, "пансион" spelled in its English phones (`P AH N S IY OW N`, plus up to 3 variants fixed before the run) | the phone, a Pi | Apache-2.0 |
+| C1 | sherpa-onnx KWS `kws-zipformer-zh-en-3M-2025-12-20`, "пансион" spelled in its English phones (the four keyword lines fixed below) | the phone, a Pi | Apache-2.0 |
 | C2 | VAD (Silero, as the PoC) + sherpa-onnx `nemo-parakeet-tdt-0.6b-v3-int8` (Bulgarian FLEURS WER 12.64) + a text match on the stem `панси` | m1-mini, a recent phone | CC-BY-4.0 (to recheck against NVIDIA's page) |
 | C3 | VAD + whisper.cpp `small` (multilingual, `language=bg`) + the same text match | m1-mini | MIT |
 | C4 | VAD + voice-stt large-v3 `language=bg` on gpu-server-002 (under the gpu2 lock) + the text match: the **privacy-cost baseline**, since every VAD segment leaves the device | the hub | – |
@@ -57,6 +59,16 @@ Chinese/English):
 
 C5 needs a training run and fits fixed phrases only. It is measured only if C1 fails its
 thresholds.
+
+**C1's keyword lines, fixed 2026-11-29 before any measured run** (the model's ARPAbet tokens with
+stress digits; one line per variant, all reported as the single keyword ПАНСИОН):
+
+```text
+P AH0 N S IY0 OW1 N @PANSION
+P AA0 N S IY0 AO1 N @PANSION
+P AH0 N S Y AO1 N @PANSION
+P AE0 N S IY0 OW1 N @PANSION
+```
 
 ## Measures
 
@@ -87,6 +99,19 @@ A candidate is **viable for an endpoint** when all of these hold:
 
 C4 is a baseline and is not judged viable or not. Its figures set the bar for what an on-device
 detector loses against sending every segment to the hub.
+
+## Method notes, fixed 2026-11-29 before the run
+
+- **Where:** recall, false accepts and false alarms are computed on nixos-ci-bare-001; they do not
+  depend on the host. C4 and the forced alignment for latency run against voice-stt only while this
+  track holds the gpu2 lock.
+- **Cost** is CPU seconds (user + system) per second of audio, with the peak resident memory, over
+  all of U processed as a stream from the file. That share of one core is what real-time streaming
+  needs; it replaces streaming 49 minutes per candidate in real time. On m4 as pre-registered, and
+  on the OSMC Pi for C1 (done 2026-11-29 with the operator's approval: results/pi2-cost-2026-11-29.json,
+  60 s of U).
+- **Versions:** sherpa-onnx 1.12 or later from PyPI for C1 and C2 (the exact version is recorded),
+  whisper.cpp from nixpkgs with ggml `small` for C3.
 
 ## What is not done
 

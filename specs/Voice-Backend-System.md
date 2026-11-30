@@ -717,7 +717,7 @@ virtual_audio = "pipewire"
 id = "gpu-stt"
 kind = "openai-audio-http"
 url = "http://gpu-server-002.home.arpa:8771"
-api-key-file = "~/.config/agent-harbor/inference-node-key"
+api_key_file = "~/.config/agent-harbor/inference-node-key"
 model = "deepdml/faster-whisper-large-v3-turbo-ct2"
 languages = ["en", "bg"]          # optional; discovery fills what is unset
 
@@ -731,7 +731,7 @@ voice = "af_heart"
 id = "gpu-talker"
 kind = "realtime-ws"
 url = "ws://gpu-server-002.home.arpa:8770/v1/realtime"
-context-tokens = 4000
+context_tokens = 4000
 
 [voice.tts]
 provider = "system"            # "system" | "openai" | "elevenlabs"
@@ -739,10 +739,13 @@ voice = "default"
 speed = 1.0
 ```
 
-The `openai-audio-http` and `realtime-ws` kinds take `url`, the `api-key-*` keys of
-`[[llm-provider]]` ([Configuration.md](Configuration.md)), and optionally any field of the
-inference node's manifest (`capabilities`, `models`, `languages`, `voices`,
-`sample-rate`, `context-tokens`), which then overrides discovery.
+The `openai-audio-http` and `realtime-ws` kinds take `url` and a bearer key from
+`api_key_env` (an environment variable) or `api_key_file` (a file), the same two
+sources `[[llm-provider]]` offers ([Configuration.md](Configuration.md)), in this
+file's snake_case. They also take, optionally, the inference node's manifest fields
+that apply: `languages` (ASR), `voice_names` (TTS; `voices` is already the sherpa
+backends' voices file), `sample_rate_hz` and `context_tokens` (dialogue). A field set
+here overrides discovery.
 
 `[voice.transcription]` and `[voice.correction]` are in Voice-Transcription.md; `[voice.readback]`
 in Voice-Read-Back.md.

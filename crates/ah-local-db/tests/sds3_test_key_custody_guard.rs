@@ -221,8 +221,17 @@ fn custody_resolution() {
                 .map(|(_, value)| OsString::from(value))
         }
     };
+    // An absolute path on whichever platform runs this test: `/keys` is not
+    // absolute on Windows (no drive letter), which `TestKeyCustody::resolve`
+    // would otherwise read as `InvalidInjection`. A `const` (not `let`), so
+    // the `injected` array below stays a constant expression eligible for
+    // `'static` rvalue promotion, as `env`'s signature requires.
+    #[cfg(windows)]
+    const ABS_KEYS_DIR: &str = r"C:\keys";
+    #[cfg(not(windows))]
+    const ABS_KEYS_DIR: &str = "/keys";
     let injected: &[(&str, &str)] = &[
-        (TEST_INJECTED_KEYS_DIR_ENV, "/keys"),
+        (TEST_INJECTED_KEYS_DIR_ENV, ABS_KEYS_DIR),
         ("NEXTEST_RUN_ID", "run"),
     ];
     assert_eq!(
@@ -232,7 +241,7 @@ fn custody_resolution() {
     );
     assert_eq!(
         TestKeyCustody::resolve(true, env(injected)),
-        TestKeyCustody::Injected("/keys".into())
+        TestKeyCustody::Injected(ABS_KEYS_DIR.into())
     );
     assert_eq!(
         TestKeyCustody::resolve(true, env(&[(TEST_INJECTED_KEYS_DIR_ENV, "keys")])),
