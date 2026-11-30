@@ -187,3 +187,6 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-952: a multi-tenant Manager's long-lived ACP host runs on the tenant's executor with a server relay, built now; never on a multi-tenant server.
 - 2026-11-30 — Q-954: an add-on agent that lost its sequence floor re-establishes it before applying anything.
 - 2026-11-30 — Q-955: a push that relaxes policy is rejected when the gateway cannot refresh its ratchet anchor.
+- 2026-11-30 — Q-957: an undecodable correlation marker is skipped (and recorded); the index does not freeze.
+- 2026-11-30 — Q-959: RunQuota measures memory on the most accurate basis each platform offers (cgroup or PSS on Linux, `phys_footprint` on macOS, Windows chosen by the implementer); never RSS sums.
+- 2026-11-30 — Q-961: lane workflows stay at `@dev`; runs record the resolved workflow commit; a manual rerun can pin the lane revision.
