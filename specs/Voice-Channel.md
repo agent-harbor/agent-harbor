@@ -17,7 +17,7 @@ The Voice Channel is the [Communication Channel](Communication-Channels.md) for 
 - Let an agent call the user about a specific situation: through a call request the user accepts, or, when the matter is urgent, by an urgent call the Manager places.
 - Prime the live responder and the thinking assistant with the same call brief, prepared before the call is offered, so the call's questions are answered from facts.
 - Keep urgent calls rare, justified, declinable and accountable: a closed list of reasons, a per-situation and per-day budget, and a record of every call and its outcome.
-- Keep the live responder's first audible reply within the measured 1-3 s, and let a finding reach the user without waiting behind a long holding reply.
+- Keep the live responder's first audible reply within the first-reply budget (`[voice.call] first_reply_budget_s`, default 3 s; the prototypes measured 1-3 s), and let a finding reach the user without waiting behind a long holding reply.
 - Confirm every decision made in a call by reading it back before it is recorded.
 - Support a backend registry for the live responder (local, browser-driven, official API, fixtures); the detailed backend design is tracked in [Voice Backend System](Voice-Backend-System.md).
 
@@ -124,7 +124,8 @@ for a call request a session may draft it. The same brief goes to both layers:
 
 - **The live responder** gets a summary of it as a conversation item, sent while the user is
   silent ([Live Responder Prompt Contract](#live-responder-prompt-contract)). It must fit the live
-  responder's context: about 4000 tokens for MiniCPM-o 4.5 on a 24 GB GPU in the prototypes.
+  responder's context budget, `[voice.call] talker_context_tokens`, whose default comes from the
+  talker backend (for example, about 4000 tokens for MiniCPM-o 4.5 on a 24 GB GPU in the prototypes).
 - **The thinking assistant** gets the full brief as its first prompt. This generalises the
   pre-fetched workspace facts, which took workspace questions from 29.3 / 33.7 s to 2.6 / 3.8 s
   with one model request and no tool call
@@ -133,7 +134,7 @@ for a call request a session may draft it. The same brief goes to both layers:
 That a brief written for one situation covers most of that call's questions is still to be
 measured.
 
-**Which layers run.** The turn end (a VAD stop at 0.6 s, with a semantic turn-end model as a
+**Which layers run.** The turn end (a VAD stop after `[voice.call] turn_end_silence_ms` of silence, 600 ms by default, with a semantic turn-end model as a
 veto); the speech-to-speech talker; ASR with the brief's identifiers as its prompt, and domain
 correction ([Voice Transcription](Voice-Transcription.md)), whose corrected transcript the thinking
 assistant reads; the thinking assistant; and the conductor. The talker may answer from the brief,
@@ -222,9 +223,13 @@ The transport contract is:
 3. Streaming VAD proposes the end of an utterance once speech is followed by
    the configured silence, or at the max-duration limit. A semantic turn-end
    model may retract that end (a veto) while the user's turn could still
-   continue; a retraction must land before any reply audio is audible, and
-   the reply it cancels is not heard. When the model holds the turn open, a
-   silence fallback ends it.
+   continue. The reply may be generated from a provisional end, but none of
+   its audio is played until the model confirms the end or the silence
+   fallback ends the turn, so the reply a retraction cancels is never heard,
+   however late the verdict comes. A retraction cancels that reply by its id
+   and discards its audio and its text; nothing of it enters the
+   conversation record. When the model holds the turn open, a silence
+   fallback ends it.
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
@@ -239,15 +244,23 @@ The transport contract is:
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
 
-_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK. The call origins and step 5's read-back: approved 2026-11-21 by ZK._
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK. The call origins and step 5's read-back: approved 2026-11-21 by ZK. Step 3's rule that no reply audio plays before the end is confirmed: Proposed._
 
-Always-on listening does not start a call: a call starts only from a call request or an
-urgent call. What a wake phrase starts is specified in
+An accepted Manager wake does not start a call. A call starts from a call request, an urgent
+call, or a voice app whose mode is `call`, once its trigger is verified
+([Voice Apps](Voice-Apps.md)). What a wake phrase starts is specified in
 [Voice Activation](Voice-Activation.md#always-on-listening). During a call, follow-up
 utterances need no leader phrase, and the call ends on an end phrase ("end call", "hang
 up", "goodbye", "that's all"), when the caller marks the situation decided, or by the idle
-or maximum-duration policy. Every origin uses the same ASR/TTS backends and
-artifact-retention policy.
+or maximum-duration policy. A whole, verified trigger of another voice app, heard on the
+call's endpoint, pauses the call: its speech stops and its brain stops receiving audio until it
+resumes ([Voice Apps → Nested triggers and task switching](Voice-Apps.md#nested-triggers-and-task-switching)).
+An endpoint that carries a call must have working echo cancellation. During a child-audience
+call, only the apps a parent listed can interrupt it. Every origin uses the same ASR/TTS backends
+and artifact-retention policy.
+
+_Voice-app calls, nested triggers and the child-session rule: approved 2026-11-27 and 2026-11-29
+by ZK (voice-apps questions 2, 3 and 5, D6, D18, D19; relayed by voice-mgr)._
 
 Initial implementation lives in `ah_voice::VoiceCallSession`. It is deliberately
 transport-neutral: adapters push WAV chunks into the session and consume
@@ -256,10 +269,11 @@ adapters, and the desktop always-on listener should be thin bridges around this
 session rather than separate voice pipelines.
 
 **The call engine of the product's calls.** A call answered on the WebUI, the
-Agent Harbor app or the launcher runs on the **call engine**: the conductor of
-the voice prototypes, with the live talker and the thinking assistant
-(`PoC/voice-mode/conductor`, `talker`, `brain`), the pipeline the operator's
-calls were taken on. The hub reaches it at `[voice.call] engine_url`, one
+Agent Harbor app or the launcher runs on the **call engine**: a service that
+implements the engine contract below, with the live talker and the thinking
+assistant. Its reference implementation is the conductor of the voice prototypes
+(`PoC/voice-mode/conductor`, `talker`, `brain`), on which the first calls were
+taken (the engine as a contract: approved 2026-11-30 by ZK, specs-are-general audit). The hub reaches it at `[voice.call] engine_url`, one
 WebSocket per call. It asks the engine to prepare the call with its brief when
 the call starts ringing, relays the call's audio between the surface and the
 engine after the answer, and turns the engine's events into the call's event
@@ -332,9 +346,9 @@ talker, a brain and a conductor, and measured it:
   hears the user's audio and answers in audio, with no separate ASR or TTS
   on its path. It must accept text inserted into its conversation (the
   thinking assistants' findings) and report the text of what it said.
-  MiniCPM-o reports that text only after it has generated all of its audio (VUC-C9's nudging
-  study). So its words cannot be checked before the user hears them. A check before speech needs
-  a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
+  A talker that reports that text only after it has generated all of its audio cannot have its
+  words checked before the user hears them; MiniCPM-o is one (VUC-C9's nudging study). A check
+  before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -406,12 +420,16 @@ The prompt must contain:
   consent policy, and audio/TTS backend ids.
 - The call brief and the current task/project/session/page/channel snapshot
   summary, so the first answer does not require a tool call for critical
-  context. Together they must fit the live responder's context limit; for a
-  speech-to-speech talker, the brief's summary and the screen summary go in as
+  context. Together they must fit the live responder's context limit, and the limit holds for
+  the whole call, not only its start: the instructions, the brief's summary, the screen summary,
+  the turns so far and the findings inserted, with room left for the reply. As the call grows,
+  the oldest turns leave the conversation first; the brief's summary and the newest screen item
+  stay. For a speech-to-speech talker, the brief's summary and the screen summary go in as
   conversation items while the user is silent and the talker idle, not in the
   instructions, where each 1000 tokens delayed the first reply by about 0.4 s in
   the prototypes. (MiniCPM-o 4.5 on a 24 GB GPU answered reliably with up to
-  about 4000 tokens of context.)
+  about 4000 tokens of context.) _(The limit over the whole call, and the oldest turns leaving
+  first: Proposed.)_
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -444,14 +462,15 @@ The prompt must contain:
   task discovery, project/session discovery, or context gathering to asynchronous Manager
   Thinking Assistants instead of blocking the spoken turn. The live responder may answer
   from the call brief, including its Expected questions. The live responder's prompt carries
-  the brief's Expected questions with their answers, within the talker summary's 4000 tokens.
+  the brief's Expected questions with their answers, within the talker's context budget (`talker_context_tokens`).
   Anything beyond the brief's Facts,
   or anything that needs analysis, research or verification, it hands to the thinking
   assistant. It may still say something at once:
   - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
     think it failed on the clippy step, but let me check." It hands the question on all the
     same, and if the finding differs it corrects itself: "I checked: it was the test step,
-    not clippy."
+    not clippy." From then on the finding stands in place of the brief's fact it contradicts:
+    the live responder does not state the brief's version again in that call.
   - **When the brief gives no evidence**, only an acknowledgement in the caller's own voice: "Let me
     check." or "Let me think about this." The call is one mind to the user: the live responder never
     mentions a thinking assistant, another agent or handing a question on, and it tells a finding as
@@ -485,8 +504,9 @@ The prompt must contain:
   - one the brief does not cover: an acknowledgement only, with no stated fact.
 
   The tests check what the responder states, not whether it mentions the brief.
-  _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
-  ZK, from VUC-C9. Expected questions carried in the prompt: approved
+  _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
+
+  _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by ZK, from VUC-C9. Expected questions carried in the prompt: approved
   2026-11-24 by ZK, from VUC-C9's re-run.)_
 
   _Approved 2026-11-24 by ZK._
@@ -512,7 +532,7 @@ The prompt must contain:
 - A decision contract: when the user decides one of the brief's questions, or
   anything that changes work, the live responder asks for the read-back and
   records the decision only after the user's OK.
-- The live responder speaks first, within about a second of the user answering or accepting, without
+- The live responder speaks first, within `[voice.call] opening_deadline_ms` (1000 ms by default) of the user answering or accepting, without
   waiting for the user to speak. The first reply has this shape, in plain words and naming no
   identifier:
   1. who is calling and what about, from the brief's **In plain words** (or its Situation), with no
@@ -921,17 +941,19 @@ or answers the session itself. No other agent can ring the user.
 2. **Ring:** it is delivered through the presence-aware sink's reach order
    ([Notification-Routing.md](Notification-Routing.md) § Presence-Aware Resolution), which rings
    one target at a time in the order the user set in their preferences. The default order is the
-   screen the user is at (the one Agent Harbor client with the most recent input within the last
-   2 minutes: the desktop launcher's incoming-call overlay, the desktop app, the WebUI, or the PWA
+   screen the user is at (the one Agent Harbor client the presence tracker counts the user at,
+   within its input window ([Notification Routing → Whereabouts](Notification-Routing.md#whereabouts)): the desktop launcher's incoming-call overlay, the desktop app, the WebUI, or the PWA
    in the foreground); then the phone (the Agent Harbor app as a real incoming call, else the PWA
    as a push notification whose tap opens the call); then the chat channel the user last wrote
    from (Telegram, Slack, …), as a message with the plain situation and an **Open the call** link.
 3. **Escalation:** each target rings for its own timeout (by default `ring_timeout_s`, 45 s)
    before the next is tried, and a target that is not available (no screen, no app or PWA, no
-   channel) is skipped at once. A Critical call walks the same order with 20 s per target instead
+   channel) is skipped at once. A Critical call walks the same order with `critical_ring_timeout_s` (20 s by default) per target instead
    of ringing everything at once. Earlier targets stay answerable, and the first answer or decline
    on any of them retracts every other notified target within 1 s. After the last target, the
    route's failover chain continues, up to `max_escalations` (default 2).
+   _"At the screen" by the presence tracker, and the Critical timeout as an option: approved
+   2026-11-30 by ZK (specs-are-general audit)._
 4. **Quiet hours:** only urgency at or above `override_for` rings during quiet hours, which is
    Critical by default. A High call waits for the end of quiet hours as a call request.
 5. **End of the chain:** an unanswered call becomes a call request in the inbox, and the brief is
@@ -966,8 +988,9 @@ the transcript, the decisions and the verdict, and no audio. _Approved 2026-11-3
   situations.
 - **Over budget:** the call becomes a call request, and the Manager's next report says that the
   budget held it back.
-- **Learning from the marks:** a reason class marked "not urgent" twice in 7 days needs Critical
-  urgency to ring for the next 7 days.
+- **Learning from the marks:** a reason class marked "not urgent" `mark_learning_count` times
+  (2 by default) within `mark_learning_days` (7 by default) needs Critical urgency to ring for the
+  next `mark_learning_days`.
 
 The defaults are in [Configuration](#configuration) (2 per hour, 4 per day, a 240-minute cooldown,
 a 45-second ring). The defaults are initial values, to be tuned from the call records.
@@ -1121,6 +1144,13 @@ silence_timeout_ms = 2000
 accept_call_requests = "ask"          # "ask" | "off"
 urgent_calls = "on"                   # "on" | "critical_only" | "off" (off: urgent calls become call requests)
 ring_timeout_s = 45                   # initial value; to be tuned from the call records
+critical_ring_timeout_s = 20          # per target, for a Critical call
+mark_learning_count = 2               # "not urgent" marks of one reason class ...
+mark_learning_days = 7                # ... within this many days make it need Critical, for as long
+first_reply_budget_s = 3              # the live responder's first audible reply
+opening_deadline_ms = 1000            # the prepared opening, after the user answers
+turn_end_silence_ms = 600             # a call's VAD turn end; dictation uses [voice.realtime]
+talker_context_tokens = 0             # 0: the talker backend's own budget (about 4000 for MiniCPM-o 4.5)
 max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides
@@ -1131,6 +1161,10 @@ advance = "both"                      # "auto" | "command" | "both" (Moving betw
 verdict_review = "per_item"           # "per_item" | "at_end"
 read_back_verdicts = "by_surface"     # "by_surface" (The verdict, by surface) | "always" | "never" (never: only where there is no screen)
 ```
+
+_The keys from `critical_ring_timeout_s` to `talker_context_tokens`, and a call's turn end as its
+own key (600 ms, apart from dictation's `silence_timeout_ms`): approved 2026-11-30 by ZK
+(specs-are-general audit)._
 
 Transcription and correction settings are in
 [Voice Transcription](Voice-Transcription.md#configuration); read-back in

@@ -6,16 +6,27 @@
 #
 # The connector's MCP server is the `notion` handler of `ah-mcp-connector`:
 # search, page properties, database rows (with an edited-after filter) and a
-# one-way mirror of a page into Markdown.
+# one-way mirror of a page into Markdown, plus, in `write-gated` mode, two
+# write tools (§ Legal and knowledge connector handlers, "The write-gated
+# mode" and "Write tools"; M6, approval pending). Every launch puts it behind
+# the Connector Tool Gateway, which enforces [connector_policy]: read tools
+# run, the writes are held as `knowledge.write` proposals (bundle
+# `publication.approve`), forbidden tools are refused.
 #
-# Read-only for now. The catalog's write capability ("propose page updates or
-# database row mutations synchronized from committed workspace specs") states
-# no approval category of its own: the catalog column offers
-# `legal.approve` / `publication.approve` for the whole group, and a
-# write-gated rule names exactly one. Until that is decided (the question of
-# operator decision O) `notion.pages.update` and `notion.databases.create_row`
-# are in no tier and the handler neither lists nor runs them. There is no
-# write tier, so the mode is fixed.
+# - `notion.pages.update` sets property values of one page and nothing else;
+#   it is idempotent (a resend sets the same values again).
+# - `notion.databases.create_row` adds one row to a database; it is not (a
+#   resend adds a second row).
+#
+# The session's `notion-integration-token` stays read-only (`read_content`).
+# An approved write runs with `notion-write-token`, a separate integration
+# configured with "update content" and "insert content", which only the
+# server's approved-call executor binds, into the same variable.
+#
+# Operator decision C as M7d left it: a launch path that brokers every
+# connector credential (a local launch, a REST task launch) launches this
+# connector; one that cannot broker refuses it, whatever `access_mode` says,
+# because the refusal is about the declared write tier.
 #
 # Not declared yet: the `last_edited_time` cursor poll into `departments/ops/`
 # (decision N). There is no
@@ -23,7 +34,7 @@
 name = "notion-knowledge"
 version = "1.0.0"
 title = "Notion Knowledge & Database Connector"
-description = "Read-only Notion search, page properties, database rows and one-way Markdown mirrors of pages for ops and compliance knowledge."
+description = "Read-only Notion search, page properties, database rows and Markdown mirrors of pages for ops and compliance knowledge, and write-gated page property updates and database rows."
 readme = "README.md"
 categories = ["saas-connector"]
 
@@ -34,7 +45,7 @@ path = "skills/notion-mirror.md"
 name = "notion"
 type = "stdio"
 command = "ah-mcp-connector"
-args = ["notion", "--mode", "read-only"]
+args = ["notion", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "notion-integration-token"
@@ -42,6 +53,26 @@ service = "notion"
 kind = "bearer_token"
 scopes = ["read_content"]
 inject_as = { env = "NOTION_ACCESS_TOKEN" }
+
+# The write capabilities of an approved page update or row: a Notion
+# integration's capabilities belong to the integration, so this is a second
+# integration configured with exactly these two and shared with the pages and
+# databases it may change. Only the server's approved-call executor receives
+# it, never the session (specs/Department-SaaS-Connectors.md, "The executor's
+# write credential"). `scopes` records that configuration; nothing checks it.
+[[executor_credentials]]
+name = "notion-write-token"
+service = "notion"
+kind = "bearer_token"
+scopes = ["update_content", "insert_content"]
+inject_as = { env = "NOTION_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
 
 [[options]]
 key = "artifact_inbox_dir"
@@ -58,6 +89,10 @@ read_only_tools = [
   { tool = "notion.pages.get", capability = "knowledge.read" },
   { tool = "notion.pages.markdown", capability = "knowledge.read" },
   { tool = "notion.databases.query", capability = "knowledge.read" },
+]
+write_gated_tools = [
+  { tool = "notion.pages.update", capability = "knowledge.write", artifact_dir = "departments/ops/outbox/notion-page-updates", idempotent = true },
+  { tool = "notion.databases.create_row", capability = "knowledge.write", artifact_dir = "departments/ops/outbox/notion-rows" },
 ]
 forbidden_tools = ["notion.pages.archive", "notion.blocks.delete"]
 

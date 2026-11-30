@@ -169,8 +169,35 @@ refused with 403. It is that tenant's data-encryption key that wraps
 the secrets above, so the parameter cannot be taken on trust.
 
 Expected response: `200 OK` with a JSON body
-`{"install_id": <id>, "validated_at": "<rfc3339>"}`. AH validated the
-IMAP LOGIN handshake + SMTP NOOP before persisting the row.
+`{"install_id": <id>, "validated_at": "<rfc3339>", "webhook_secret": "<secret>"}`.
+AH validated the IMAP LOGIN handshake + SMTP NOOP before persisting the
+row. The `webhook_secret` is returned once, in this response.
+
+A relay-mode install (§2.3), for a network that cannot reach IMAP,
+names its relay instead of an IMAP mailbox:
+
+```sh
+curl -X POST https://<ah-instance>/api/v1/chat/email/install \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ah-api-key>' \
+  -d '{
+    "org_id": "<tenant-uuid>",
+    "bot_email_address": "agent@<ah-domain>",
+    "transport": "relay",
+    "relay_provider": "sendgrid",
+    "relay_signing_secret": "<shared-secret>",
+    "smtp_host": "smtp.sendgrid.net",
+    "smtp_port": 587,
+    "smtp_username": "apikey",
+    "smtp_password": "<api-key>",
+    "smtp_plaintext": false
+  }'
+```
+
+It carries no IMAP fields and AH attempts no IMAP connection: it
+validates the SMTP NOOP only, persists the row, and returns the same
+response, whose `webhook_secret` goes into the relay's destination URL
+(§2.3).
 
 Verify the row appeared:
 
@@ -217,7 +244,10 @@ sqlite3 ah.db "SELECT platform_user_id, ah_user_id, revoked_at, delivery_failed_
 ```
 
 If absent, follow the user-binding flow (mint a `/bind <token>` via
-`POST /chat/start-tokens`, email it from the same address).
+`POST /chat/start-tokens`, email it from the same address). The
+binding and every later message from that address need an aligned
+DKIM pass (§7), so send from a mailbox whose provider signs with the
+From domain.
 
 ### 4.5 Revoke + verify shutdown
 
@@ -242,14 +272,14 @@ cancellation signal from `Server::stop_install` and exited within
 
 If the cutover surfaces a critical issue:
 
-1. **Stop the poll worker** by directly revoking the install row in
-   the DB:
-   ```sql
-   UPDATE chat_org_installs SET revoked_at = datetime('now') WHERE id = <install-id>;
-   ```
-   The supervisor's revoke handler stops the per-install worker; on
-   the next server restart the supervisor skips revoked rows so no
-   poll resumes.
+1. **Revoke the install** through the API, as in §4.5:
+   `DELETE /api/v1/chat/email/install/<install-id>`. The handler sets
+   `revoked_at` and stops the per-install poll worker; on the next
+   server restart the supervisor skips revoked rows so no poll
+   resumes. Do not set `revoked_at` in the database instead: nothing
+   signals the running worker, which keeps polling until the server
+   restarts. A revoked install sends nothing more
+   (`specs/External-Conversation-Routing.md` § Edge cases).
 2. **Reroute inbound** by updating the MTA's mailbox routing back to
    the previous destination (e.g. forwarding `agent@<ah-domain>` to
    a real human's inbox while you debug).
@@ -262,14 +292,12 @@ If the cutover surfaces a critical issue:
 To migrate a tenant from IMAP-pull to relay-mode (e.g. SendGrid):
 
 1. Provision the SendGrid Inbound Parse host per §2.3.
-2. Update the install row to flip the transport:
-   ```sql
-   UPDATE chat_org_installs
-   SET install_metadata = json_patch(
-       install_metadata,
-       '{"transport":"sendgrid","relay_provider":"sendgrid","relay_signing_secret":"<shared-secret>"}'
-   )
-   WHERE id = <install-id>;
+2. Switch the install's transport through the API:
+   ```sh
+   curl -X PATCH https://<ah-instance>/api/v1/chat/email/install/<install-id> \
+     -H 'Content-Type: application/json' \
+     -H 'Authorization: Bearer <ah-api-key>' \
+     -d '{"transport":"relay","relay_provider":"sendgrid","relay_signing_secret":"<shared-secret>"}'
    ```
 3. The supervisor sees the relay transport on its next reconcile pass
    and stops the IMAP poll worker for that install; the
@@ -286,28 +314,43 @@ public key — out of scope for M3).
 
 ## 7. DMARC enforcement notes
 
-AH enforces DMARC per the receiver-side semantics in RFC 7489:
+Two decisions are made separately for each inbound message.
 
-- **DKIM Pass:** message proceeds unconditionally.
+**Sender identity.** The From address names a sender only when the
+message carries an aligned DKIM pass: a verifying signature whose
+`d=` is the From domain (`DkimResult::Pass`). Only such a message is
+looked up in `chat_user_bindings` or project bindings, and only such a
+message may run `/bind` or `/unbind`. A message that is unsigned,
+signed only by another domain (`Neutral`), or failing DKIM is
+unauthenticated: it reaches no binding and invokes no agent, whatever
+the domain's DMARC policy and whatever the install's override. The
+override below changes what happens to the message, never whether its
+sender is trusted.
+
+**Disposition.** AH applies DMARC per the receiver-side semantics in
+RFC 7489:
+
+- **DKIM Pass:** delivered.
 - **DKIM Fail + DMARC `p=reject`:** message is dropped; the
   `chat_webhook_deliveries` table records the drop with
   `reason=dmarc_reject`; logs land at WARN.
-- **DKIM Fail + DMARC `p=quarantine`:** message is buffered in the
-  in-memory quarantine store (a follow-up milestone may promote this
-  to a `chat_quarantined_messages` table). Admin REST surface:
+- **DKIM Fail + DMARC `p=quarantine`:** the agent is not invoked, and
+  the message's headers are recorded in the in-memory quarantine store,
+  a review log that a restart clears. Nothing in it can be released:
+  a quarantined message never reaches an agent, and the message itself
+  stays in the mailbox (IMAP pull) or with the relay provider. List it:
   ```sh
   curl https://<ah-instance>/api/v1/chat/email/quarantine?tenant_id=<tenant-uuid>
   ```
-- **DKIM Fail + DMARC `p=none` or no record:** message proceeds (the
-  M2 behavior; DMARC has been advisory only).
+- **DKIM Fail, `Neutral` or unsigned, with DMARC `p=none` or no
+  record:** delivered as unauthenticated (no binding, no agent).
 
 Per-tenant override on the install row:
 
 - `dmarc_policy_override=enforce` (default) → use the domain's policy.
 - `dmarc_policy_override=monitor` → log the verdict but never drop.
   Useful while staging.
-- `dmarc_policy_override=off` → skip DMARC enforcement entirely (the
-  M1/M2 behavior).
+- `dmarc_policy_override=off` → skip DMARC enforcement entirely.
 
 To switch a tenant to `monitor`:
 
@@ -337,14 +380,16 @@ list the analogous channels):
 - `email_dispatcher_outbound_total{result}` — counter of outbound
   reply attempts per result (`success`, `suppressed_bounce`,
   `smtp_error`).
-- `email_dmarc_quarantine_depth` — gauge of in-memory quarantined
-  messages waiting for admin review.
+- `email_dmarc_quarantine_depth` — gauge of the entries in the
+  in-memory quarantine log.
 
 Alerts:
 
 - `email_supervisor_consecutive_failures > 3 for 5 minutes` →
   page operator.
-- `email_dmarc_quarantine_depth > 100` → review the quarantine.
+- `email_dmarc_quarantine_depth > 100` → list the quarantine: a
+  sender failing DKIM in volume is spoofing the domain or has a broken
+  signing setup.
 - `email_dispatcher_outbound_total{result="smtp_error"} > 10/min` →
   MTA outage.
 

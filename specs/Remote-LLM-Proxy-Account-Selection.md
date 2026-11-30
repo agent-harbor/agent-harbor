@@ -85,8 +85,8 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
 opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
-only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
-the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+with its listing only to an `entitlement_aware` device; what an older device receives is in
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement). A host that does not advertise the capability does not gate.
 
 ## Which account a session gets
 
@@ -147,8 +147,11 @@ In order; the first that applies wins:
    - each candidate's `concurrent_sessions` is its **live load**: the open
      capture sessions of every device bound to it and used within the last
      30 minutes, the session being opened excluded. Unnamed openings are
-     serialized from their selection to their issue, so concurrent openings
-     count each other and the cap holds under concurrency;
+     serialized from their selection to their issue, and every move of a
+     live session (a runtime switch's choice of alternate and its re-bind, a
+     lost-account move, an operator switch) takes the same turn, so
+     concurrent openings and moves count each other and neither the cap nor
+     the alternates' admission is overrun under concurrency;
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the

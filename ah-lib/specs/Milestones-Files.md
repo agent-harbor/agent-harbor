@@ -907,6 +907,11 @@ calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
 `who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
 `approved 2026-11-04 by operator (relayed by fm-mgr)`.
 
+An approval covers the change the operator was shown: the commits the entry lists
+when the approval is given. A later commit that changes the entry's spec is added to
+`commits`, and the entry returns to `approval: pending` until the operator approves
+it again; an approval is never carried over to content the operator has not seen.
+
 `[milestones] spec-approval = "required"` is the default, including when the
 section is absent. `"advisory"` is the only other value. Unknown keys, modes and
 malformed configuration values are rejected through ordinary configuration
@@ -939,7 +944,8 @@ the file with `git diff <REV>..HEAD`:
 
 1. Every changed file under the project's spec roots (default `specs/`) has a
    `*** Spec Changes` entry in this milestone, and every entry names a changed file.
-2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`.
+2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`, and every
+   commit in `<REV>..HEAD` that touches an entry's `spec` is in its `commits`.
 3. The per-entry approval gate above is satisfied.
 4. Every test file the diff adds is the `file` of at least one Verification entry of
    this milestone.

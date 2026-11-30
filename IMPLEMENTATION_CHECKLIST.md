@@ -248,7 +248,7 @@ These require actual cloud service access and should be tested manually:
 - [x] **External Requirements** (documented)
   - [x] Node.js (documented in installation)
   - [x] npx (documented in installation)
-  - [x] tsx (installed via npx)
+  - [x] tsx (a root devDependency, pinned in `yarn.lock`)
   - [x] jules CLI (documented, optional)
   - [x] Playwright (documented, optional)
 

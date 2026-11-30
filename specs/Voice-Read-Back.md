@@ -75,7 +75,7 @@ what is being said:
 
 - **Calls and other short inputs** (a call's decisions, an answer to a read-back, a spoken
   command): the surface's explicit end, or a silence of `end_silence_ms`, whichever comes
-  first. `end_silence_ms` is 1500 ms: in VUC-R2 (m1-mini, 2026-11-22) it was the smallest
+  first. `end_silence_ms` is 1500 ms: in VUC-R2 (an Apple M1 Pro laptop under everyday load, 2026-11-22) it was the smallest
   value at which none of the 44 mid-sentence pauses of the call corpus ended the input (11
   of 44 did at 1000 and 1250 ms), for a wait of 1.53 s after a true end (median).
 - **Dictation** (review feedback for a waiting session; a task, project or spec): no
@@ -117,7 +117,7 @@ they need no precedence. The phrase lists are checked on load: no
 phrase may appear in two lists. A phrase that starts another one is allowed, because the
 longest match settles it.
 
-The pause and the hold come from VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5
+The pause and the hold come from VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5
 re-checks on the operator's speech. VUC-R6 counted false ends on dictations whose text
 contains these words ("go", "go ahead", "right away", "without confirmation", "ask for
 confirmation", "before sending"), and missed ends: 200 / 1200 ms had none of either in 70
@@ -178,6 +178,11 @@ While a read-back is pending, an utterance is parsed as an answer, not as new co
 When an answer changes the text, a mark outside the changed words stays on its word, and a mark
 inside them is dropped: those words are now the user's. After a model's correction, a mark stays
 only if its word is still in the text exactly once.
+
+A replacement whose new words are the words it replaces changes nothing: it is asked about once,
+as an answer that does not apply, never taken as a change. When an answer does change the text,
+the next read-back's `understood` sentence names the change ("LedgerReader instead of
+LedgerWriter"), so a misheard replacement is heard, not only shown, before the OK. _Proposed._
 
 An answer no pattern matches goes to a model, which reads it as OK, cancel or a correction.
 Approval with any change ("yes, but with 256") is a correction, never OK. When the model is
@@ -249,7 +254,7 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
   sample: the first 20 ms of its audio with an RMS above 300, as in VUC-R2. With voice-tts this
   is its first audio sample (VUC-R1), with a per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
   context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
-  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (m1-mini, synthetic
+  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
   after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
@@ -266,8 +271,8 @@ end_silence_ms = 1500          # calls and short inputs only (VUC-R2); no silenc
 end_commands = ["go", "go ahead", "done", "that's it"]
 immediate_phrases = ["go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm"]
 review_phrases = ["ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first"]
-end_command_pause_ms = 200     # VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5 re-checks
-end_command_hold_ms = 1200     # VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5 re-checks
+end_command_pause_ms = 200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5 re-checks
+end_command_hold_ms = 1200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5 re-checks
 auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once
 override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit
 ```

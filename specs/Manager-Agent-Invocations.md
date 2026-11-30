@@ -181,6 +181,8 @@ and an implementer question for a question. Its prompt tells the Manager the fol
   context the operator needs, at the depth the operator's memory of the session calls for: a
   session the operator was in recently needs little, one they have not touched for a while needs
   more ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+- **The stakes, as a situation** (operator, 2026-11-30). The context names the personas or
+  software components involved and shows what each option does to them.
 - **The full power of Agent Harbor's feedback collection.** To frame a decision the Manager may
   use related specs, implementation files, screenshots, videos and mockups, and it may build
   interactive material: **HTML pages and rich forms** that the operator answers in place
@@ -227,9 +229,12 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   agent role) this "can't be the same handler" — the Manager may have to **disambiguate which
   workspace** and then dispatch a sub-prompt into it.
 - **Injected context.** Everything above, **minus** the single pinned workspace, **plus**
-  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces + recent activity) and
-  `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and the
-  list-workspaces + dispatch-sub-prompt tools.
+  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces, each with its spec root and recent
+  activity) and `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and
+  the list-workspaces + dispatch-sub-prompt tools. `{{SPEC_ROOT}}` is the pinned workspace's
+  spec root, empty when none is pinned; the Manager reads the authoritative requirements of the
+  workspace it acts in. The reachable set is loaded on every inbound, and a pin counts only
+  while its workspace is in it.
 - **Desired outcome.** Resolve/ask which workspace, pin it for the DM session, then act or
   dispatch into it.
 - **Context sufficiency.** Disambiguation needs the reachable-workspaces list + the (possibly
@@ -370,15 +375,17 @@ executive-summary publish` after `ah agent executive-summary check`
 
 ### ☐ Operator message distillation (`Fork-to-Distill`)
 
-- **Where it runs.** Forked from the Manager session immediately after an operator message turn
-  (`FM-AREQ28`), reusing 100% of the Manager's warm prompt cache.
-- **Injected context.** `{{OPERATOR_MESSAGE}}` and `{{RECENT_CONVERSATION_TURNS}}`;
+- **Where it runs.** A Manager session spawned from the journal seed immediately after an
+  operator message turn (`Spawn-to-Distill`, `FM-AREQ28`), reading the seed from the prompt cache.
+- **Injected context.** `{{OPERATOR_MESSAGE}}`, its author `{{MESSAGE_AUTHOR}}` (person, role
+  and the role's grants per governed project) and `{{CONVERSATION_ID}}`, and
+  `{{RECENT_CONVERSATION_TURNS}}`;
   `{{GOVERNED_REPOS}}` and `{{SPEC_ROOT}}`; the workspace Manager behavior paths (`AGENTS.md`,
   `.ah/manager/*.md`, `.ah/autonomy.md`); the current host identifier `{{HOSTNAME}}` and
   `.ah/host-memory/{{HOSTNAME}}.md` path; the distillation governance policy
   (`post-hoc-review` vs. `require-approval`), and, for AREQs, the approval
   policy (`[areq-ledger] approval`), the user's expertise profile
-  (`.ah/memory/expertise.md`) and the org roles, which together decide each
+  (`{{EXPERTISE_PROFILE_PATH}}`, default `.ah/memory/expertise.md`) and the org roles, which together decide each
   card's status, provenance and approver
   ([Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)).
 - **Desired outcome.** Evaluate whether the operator's message contains durable statements not
@@ -392,8 +399,18 @@ executive-summary publish` after `ah agent executive-summary check`
      the target file, apply the minimal edit (or stage a pending approval card when `approval =
 "require-approval"`), record a short Manager Journal entry citing the file path, and notify the
      Manager session (`ah agent command message` + automatic `ah agent monitor` file delta).
-- **Context sufficiency.** The fork inherits the Manager's full conversation, Workspace Index,
-  and behavior files, and is given the exact paths for all three destinations. ✔
+- **Context sufficiency.** The session is spawned from the journal seed (Workspace Index,
+  behavior files, journal; `FM-AREQ28`), so it holds no conversation of its own: the message,
+  its author and grants, and the conversation id arrive injected, and an invocation missing any
+  of them is not started. It is given the exact paths for all three destinations. ✔
+
+### ☐ Conversation summary
+
+- **Injected context.** The conversation's id, title, origin, earlier summary, AREQs and turns,
+  and the id of the last turn the summary covers.
+- **Desired outcome.** A 4–12 line summary (asked, decided, open) of the conversation up to that
+  turn. The server stores it only if the conversation is still settled and its last turn is
+  still that one; otherwise it discards the summary, and the next settling summarizes again.
 
 ### ☐ Stale conversation resumption
 

@@ -124,9 +124,9 @@ outside `UsageBreakdown` and outside this spec.
   Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
   replayed or not. An answer the proxy makes itself in place of an upstream fault (a switch's local answer) is
   not an upstream response and is not counted; the fault it replaced is. A Gemini answer whose last chunk has no
-  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. _Not yet counted:_ the
-  Codex overload retries (`send_upstream_absorbing_overload`) are upstream responses the proxy does not count
-  (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org).
+  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. An answer the proxy
+  absorbs and retries without the agent seeing it (an overload answer, or a stream that failed before any output)
+  is an upstream response too, counted under the account it was sent on.
 - _Measure_: [RUM-T-2](#rum-tests): a cut stream counts `estimated` and adds no estimated output; a 429 counts
   `absent`.
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every

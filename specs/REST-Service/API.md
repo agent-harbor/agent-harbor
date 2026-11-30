@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL Referer -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -2578,6 +2578,12 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
   through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
   which serves `listen 443 ssl http2` and proxies each request to the hub over
   HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+- `ah-load-balancer`'s access log records time, method, the path without its
+  query string (`$uri`), status, sizes and duration, and no referrer: a share
+  token travels in the query string (`?st=`), and nginx's default `combined`
+  format would write the request line with it, and the `Referer` of the next
+  page, to disk. Its error log is held to the same rule as the breakage-ingest
+  origin's ([Breakage-Ingestion-API.md § Deployment](../Breakage-Ingestion-API.md#deployment)).
 - The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
   enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
   dev root CA. Once it deploys the WebUI is served at
@@ -2617,6 +2623,13 @@ bounds the sockets of each worker, two per stream.
   `429` with `Retry-After`.
 - The client caps its own streams at **64** per page, the same as the credential
   limit, below the 128 an HTTP/2 connection allows.
+- nginx's per-address cap (`limit_conn`, which counts each HTTP/2 request) is only
+  a pre-authentication abuse guard, never the tenant boundary: many principals
+  can share one address behind a NAT or a corporate egress. It is configurable in
+  `ah-load-balancer` (`rateLimit.connectionsPerAddress`) and defaults to **256**,
+  four times the per-credential budget, so one page's streams and a few
+  principals behind one address stay below it. Isolation between principals is
+  the per-credential and per-session budgets above.
 
 **Head-of-line blocking.** HTTP/2 flow control is per stream: a slow reader of one
 stream does not stop the others at the HTTP level. TCP is not per stream, so
@@ -10122,6 +10135,40 @@ _Rationale:_ today `GET /api/v1/version` and the registration's daemon
 version are informational: no client reads the server's version to decide
 anything, and the server's view of client versions covers the daemons of
 registered sessions only.
+
+_Proposed amendment 2026-11-30 (issue
+`2026-11-29-builds-reporting-the-same-version-serve-different-api-routes-so-clients-cannot-tell-what-a-server-supports`):_
+
+- **The first capabilities: the routes builds of one version differ by.**
+  Builds that all report `0.6.16-dev` or `0.6.17-dev` were measured to differ
+  in these routes and fields. A client probed for them and read a `404` as
+  "not supported", which it cannot tell apart from "no such session" on a
+  route that names one. `api.capabilities` lists each one that the server
+  serves:
+
+  | Capability                  | The server serves                                                                                |
+  | --------------------------- | ------------------------------------------------------------------------------------------------ |
+  | `inbox.list`                | `GET /api/v1/inbox`                                                                              |
+  | `inbox.events`              | `GET /api/v1/inbox/events`, the inbox's change stream                                            |
+  | `inbox.cursors`             | the inbox's server-side cursors (Next and Prev)                                                  |
+  | `sessions.events.ids`       | an `id` on every frame of a session's event stream, live and in replay, and a resume after it    |
+  | `sessions.events.fleet`     | a connected server's session events, relayed by the daemon on `GET /api/v1/sessions/{id}/events` |
+  | `sessions.roster`           | the roster of active sessions                                                                    |
+  | `session-lifecycle.host`    | the `host` field on lifecycle frames                                                             |
+  | `session-lifecycle.display` | the display fields on lifecycle frames (`title`, `description`, `handle`, `branch`, `withheld`)  |
+  | `session-lifecycle.fleet`   | the daemon's federated fleet on its own lifecycle feed                                           |
+
+  A later change that adds an optional route or field to these areas adds
+  its capability to this table in the same change.
+
+- **A development build always names its revision.** `version` names a
+  development build's source revision even when the build embeds no Git
+  metadata, as a Nix build of a source tree without `.git` does. Such a
+  build is given the revision it was built from: the flake's `self.rev`, or
+  `self.dirtyShortRev` for a dirty tree. It reports
+  `0.6.17-dev+<revision>`. A build that cannot learn its revision reports
+  `0.6.17-dev+unknown`, never a bare `0.6.17-dev`. So two builds that
+  report the same `version` were built from the same revision.
 
 _Observed by:_ a client against a server without a capability does not call
 the routes behind it; `ah hubs origins <NAME>` lists every connected client

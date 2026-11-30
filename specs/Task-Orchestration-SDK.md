@@ -597,6 +597,15 @@ implementation/reviewer sub-sessions may append only
 `deliverable_marked_done` and localized notes. This prevents a
 prompt-injected implementer from forging a human/supervisor approval.
 
+**`milestone_completed` follows the completion gate, never replaces it.**
+Every orchestrator closes a milestone through `ah milestone complete`
+([Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)), so the
+append accepts `milestone_completed` only for a milestone whose file records
+`:status: completed`, which only that gate sets. Otherwise it answers `409`
+`milestone-not-completed`, naming the gate, and appends nothing. A user's or
+supervisor's approval to merge is a `supervisor_decision`; it does not
+complete the milestone.
+
 ### Context files
 
 The Manager has full access to the [Context Files API](REST-Service/API.md#task-context-files).
@@ -878,10 +887,14 @@ at an invented rate:
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
-the `429`. The lock is in-process: two daemons serving the same task can
-each admit against the same snapshot, over-admitting by at most one
-reservation per racing process. Nothing in flight is ever killed to make
-room in either case.
+the `429`, whichever server process receives them. The serialization is
+the database's: admission reads the spend and reservations and records the
+admitted sub-session, which holds the reservation, in one transaction that
+first takes the task's admission lock (on PostgreSQL a transaction-scoped
+advisory lock keyed by the task; on SQLite a write as the transaction's
+first statement, which takes the writer lock). Every process serving the
+task therefore admits against the same committed state. Nothing in flight
+is ever killed to make room.
 
 ### Context budget hints
 
@@ -1167,9 +1180,7 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Complete milestone M2: OAuth2 refresh-token rotation.",
       "dependsOn": [],
       "outputSchema": { "$ref": "#/schemas/ImplReport" },
-      "onFailure": "retry",
-      "maxAttempts": 2,
-      "onExhausted": "fail",
+      "onFailure": "fail", // acts on the world: the Manager decides, never a blind re-run
     },
     {
       "id": "review-correctness",
@@ -1177,7 +1188,9 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Review {{ inputs.impl.summary }} for correctness.",
       "dependsOn": ["impl-M2"],
       "outputSchema": { "$ref": "#/schemas/Findings" },
-      "onFailure": "skip",
+      "onFailure": "retry", // its only output is its result
+      "maxAttempts": 2,
+      "onExhausted": "skip",
     },
     {
       "id": "review-security",
@@ -1513,14 +1526,13 @@ const { confirmed } = await sdk.feedback.ask({
   attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
 });
 
-// Persist the decision: a rejected merge completes nothing.
-if (confirmed) {
-  await sdk.appendMilestoneEntry({
-    type: 'milestone_completed',
-    milestoneId: 'M2',
-    payload: { mergedBy: 'manager', userApproved: true },
-  });
-}
+// Persist the decision. Approval is not completion: the Manager's session then
+// closes M2 through `ah milestone complete M2`, and a rejected merge closes nothing.
+await sdk.appendMilestoneEntry({
+  type: 'supervisor_decision',
+  milestoneId: 'M2',
+  payload: { decision: confirmed ? 'merge' : 'reject', userApproved: confirmed },
+});
 
 // Record the decision for the next manager session.
 await sdk.memory.append(
@@ -1571,8 +1583,7 @@ const graph = sdk.pipeline(
     id: `impl-${m.id}`,
     role: 'implementation',
     prompt: `Complete milestone ${m.id}: ${m.title}`,
-    onFailure: 'retry',
-    maxAttempts: 2,
+    onFailure: 'fail', // commits and pushes: never re-run blindly
   }),
   (prev, m) => ({
     id: `review-${m.id}`,
@@ -1624,13 +1635,15 @@ confirmation = await sdk.feedback.ask(
     attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
 )
 
-# A rejected merge completes nothing.
+# Approval is not completion: `ah milestone complete M2` closes M2 afterwards,
+# and a rejected merge closes nothing.
+await sdk.append_milestone_entry(
+    type='supervisor_decision',
+    milestone_id='M2',
+    payload={'decision': 'merge' if confirmation['confirmed'] else 'reject',
+             'userApproved': confirmation['confirmed']},
+)
 if confirmation['confirmed']:
-    await sdk.append_milestone_entry(
-        type='milestone_completed',
-        milestone_id='M2',
-        payload={'mergedBy': 'manager', 'userApproved': True},
-    )
     await sdk.memory.append('decisions.md',
         '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
 else:

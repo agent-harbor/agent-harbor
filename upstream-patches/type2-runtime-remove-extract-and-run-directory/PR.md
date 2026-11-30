@@ -138,6 +138,13 @@ one level down and `tree` fails.
   `rm_recursive()` does not add write permission before it removes a
   directory's entries. That is not a problem on `main`, where every extracted
   directory is `0700`, so this PR does not handle it.
+- Two runs of the same image with the same `$TMPDIR` share one directory, and
+  the first to exit removes it while the other may still read from it. That
+  was already the glibc runtime's behaviour (AppImageKit) and is what `main()`
+  intends; with this fix it applies to musl builds too. Callers that may
+  overlap set `NO_CLEANUP=1` or give each run its own `$TMPDIR`. The six tests
+  above run one invocation at a time. Per-run directories or reference
+  counting would change the extract-and-run design and are out of scope here.
 
 ## How it was found
 

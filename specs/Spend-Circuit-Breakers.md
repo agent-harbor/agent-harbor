@@ -53,7 +53,7 @@ coding-agent fleet**:
 
 - **Declarative multi-tier budgets**: Organization, department/team, role
   (`implementer`, `reviewer`, `manager`, `researcher`, `verifier`), campaign/task,
-  and branch/session budgets over rolling windows (**daily**, **weekly**,
+  and branch/session budgets over UTC calendar windows (**daily**, **weekly**,
   **monthly**) and lifecycle scopes (**per-campaign**, **per-branch**), expressed in
   both **USD** and **tokens** (plus subscription quota equivalents) in
   `.agents/config.toml` and the layered org/team database configuration.
@@ -146,7 +146,7 @@ coding-agent fleet**:
 | Subsystem                                                                         | Current Implementation                                                                                                                | Gap Closed by This Spec                                                                                                                                             |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Cost & token calculation (`crates/ah-llm-cost`)                                   | Complete leaf crate: `UsageBreakdown`, `CostBreakdown`, `PriceTable` (`data/price-table.toml`), `CacheClassifier`, `PlanQuota`.       | Reused directly as the pricing engine for real-time proxy and manager circuit-breaker evaluation.                                                                   |
-| Task admission budget (`crates/ah-rest-server/src/budget.rs`)                     | `TaskBudget` (`tokens` or `usd`) checked at `spawnSession` and `ask` against derived session event totals plus static role estimates. | Extended from static admission-only checks to live per-turn proxy enforcement, hierarchical scopes (org/department/role/campaign/branch), and rolling time windows. |
+| Task admission budget (`crates/ah-rest-server/src/budget.rs`)                     | `TaskBudget` (`tokens` or `usd`) checked at `spawnSession` and `ask` against derived session event totals plus static role estimates. | Extended from static admission-only checks to live per-turn proxy enforcement, hierarchical scopes (org/department/role/campaign/branch), and UTC calendar windows. |
 | Org spend authority (`crates/ah-org-context/src/lib.rs`)                          | Parses `[org.spend]` per-role monthly USD envelopes and resolves `spend.approve` grants and `[org.escalation]` chains.                | Connected to live budget-override approvals (`--approve-budget`) and Smart Inbox escalation items.                                                                  |
 | Delegated-agent cost gate (`crates/ah-delegated-agent-session/src/quota_gate.rs`) | Monthly cent ledger (`delegated_agent_cost_ledger`) and `paused_due_to_cost_budget` flag for outbound AMPA bots.                      | Unified with the fleet-wide spend ledger so coding sessions, Manager loops, and delegated agents share one hierarchical budget model.                               |
 | Session lifecycle (`crates/ah-rest-api-contract`)                                 | `SessionStatus` covers `Starting`, `Running`, `AwaitingInput`, `Completed`, `Failed`, `Cancelled`.                                    | Adds `SessionStatus::PausedByBudget` (`paused_by_budget`) and `SessionEvent::BudgetCircuitBreakerTripped` / `SessionEvent::SpendWarning`.                           |
@@ -175,7 +175,7 @@ layers) and in the org/team database configuration layers
 
 ```toml
 [spend]
-# Rolling window caps for the workspace / organization scope (USD and/or tokens).
+# UTC calendar window caps for the workspace / organization scope (USD and/or tokens).
 daily_usd = 150.00
 weekly_usd = 600.00
 monthly_usd = 2000.00
@@ -287,8 +287,10 @@ product-owner = { monthly_usd = 500 }
    resolution rather than falling back to unlimited spend.
 
    **Normalisation.** A USD cap is authored as decimal dollars and stored as
-   `round(usd × 1,000,000)` integer microdollars. A negative, non-finite, or
-   `>= 1.8 × 10^13` USD value is refused rather than clamped, and so is a
+   `round(usd × 1,000,000)` integer microdollars. A negative or non-finite
+   value, or one whose microdollars exceed `9223372036854775807` (the ledger's
+   signed 64-bit integer, about `9.22 × 10^12` USD), is refused rather than
+   clamped, and so is a
    percentage outside `0..=100`, or a `soft_warn_percent` above
    `hard_limit_percent`.
 
@@ -552,9 +554,11 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
    no reservation while they run: an ask is recorded as a finished session once
    it is answered, and a Manager turn is not a sub-session. Their spend, too,
    counts once the ledger commits it. Hierarchical
-   admission is serialized per organization by an in-process lock. Like the
-   task-level lock, two daemons serving one organization can each over-admit by
-   one reservation.
+   admission is serialized per organization the way task admission is serialized
+   per task ([Task-Orchestration-SDK.md § Spend budget](Task-Orchestration-SDK.md#spend-budget)),
+   under the organization's admission lock, taken after the task's when both
+   apply, in the transaction that records the admission, so no server process
+   over-admits.
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn
    before the Manager is asked. The turn is a dispatch of the `manager` role into
@@ -857,10 +861,13 @@ SSZ tag enum and spelled `paused_by_budget`. It is not terminal, its liveness is
 `dormant`, and it projects onto `TaskState::Paused`. `BudgetPauseState` is
 serialized in camelCase (`trippedAtMs`, `scope`, `window`, `unit`, `limitValue`,
 `spentValue`, `suggestedTopUp`). Amounts are the unit's integer, as in the ledger
-(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the overshoot
-plus a quarter of the cap, rounded up and at least one unit:
-`max(spent - limit, 0) + ceil(limit / 4)`. Approving it leaves the window a
-quarter of its cap of headroom instead of re-tripping on the next turn.
+(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the smallest
+top-up the approval accepts, the minimum `m` with
+`spent * 100 < (limit + m) * hard_limit_percent` that the round D approval
+below defines, plus a quarter of the cap, rounded up. Approving it leaves the
+window headroom instead of re-tripping on the next turn. A ceiling whose
+`hard_limit_percent` is 0 has no suggestion (`suggestedTopUp` is absent): no
+top-up lifts it, only a policy change.
 
 The pause is persisted in the session's event log. The recorder writes
 `SessionEvent::BudgetCircuitBreakerTripped` from the proxy's breaker signal

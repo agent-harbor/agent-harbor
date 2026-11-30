@@ -101,7 +101,8 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 2 — `MetadataOnlyFd` + cached passthrough fds
 
-**Status:** DONE
+**Status:** OPEN (the single-open criterion and test (d) are not met:
+`issues/2026-11-30-agentharborfs-caches-its-metadata-fd-by-a-second-open-of-the-path-so-a-rename-between-the-opens-binds-it-to-another-file.org`)
 
 **Goal.** Daemon caches a `MetadataOnlyFd` on workspace-passthrough File
 nodes so `lstat`/`stat`/`fstat` answer from the cached fd via `fstat(2)`
@@ -118,10 +119,13 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
   carries the "never add `read`/`write`/`lseek`/`pread`/`pwrite`/
   `readv`/`writev`/`sendfile`" invariant.
 - `fd_open` create branch (interpose + HostFs backstore) opens the
-  workspace file twice: one fd shipped to the caller via SCM_RIGHTS,
-  one `MetadataOnlyFd` retained on the upper VFS node. (`dup(2)` on the
-  shipped fd works too — same OFD, shared offset; daemon must not
-  `lseek` it. See memory note on shared offset.)
+  workspace file once: that fd is shipped to the caller via SCM_RIGHTS,
+  and the `MetadataOnlyFd` retained on the upper VFS node is `dup(2)` of
+  it (same OFD, shared offset; the daemon never `lseek`s it). Both
+  therefore name the same inode. A second open by path is not used: a
+  rename or replace of the path between two opens would cache a
+  different file, and the daemon's `fstat`, `fchmod` and `futimens`
+  would then report or change that file for the rest of the session.
 - `lstat`/`stat` for nodes with a cached `MetadataOnlyFd` answer from
   the cached fd. Existing `overlay_workspace_size_if_passthrough` (from
   commit `7e94b3a4a`) becomes a no-op for these nodes — kept as the
@@ -132,7 +136,10 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
   verifies: (a) cached fd answers stat correctly after the app writes
   via the SCM_RIGHTS'd fd, (b) daemon's fd doesn't shift the shared
   offset, (c) close-session evicts the fd and frees the inode (umount
-  succeeds).
+  succeeds), (d) a file renamed away and replaced at the same path right
+  after the create leaves the cached fd's `(st_dev, st_ino)` equal to the
+  shipped fd's, and a `chmod` through the daemon changes the shipped
+  file, not the replacement.
 - Bench-nim full matrix still passes 11/11.
 
 **Commits:** `5f4d44eb5`

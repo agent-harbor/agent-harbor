@@ -1290,23 +1290,17 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
-    /// How often the workspace feed's commit sweep runs
-    /// (`specs/Coordinator-Agent.md` §"What it is fed";
-    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
-    /// tracked branches of every enrolled workspace's repositories and records
-    /// what changed. The first sweep runs when the server starts, so this
-    /// bounds how late a push reaches the workspace log.
-    pub workspace_feed_sweep_interval: std::time::Duration,
-
-    /// The non-global hosts and networks a multi-tenant server's workspace
-    /// feed sweep may fetch from (`[workspace-feed] fetch-allow`,
-    /// `specs/Configuration.md`; `specs/Hosted-Tenant-Isolation.md` § "The
-    /// server's network position"). A multi-tenant sweep resolves every
-    /// tenant repository's host and refuses it when any address is not
-    /// globally routable (loopback, private, link-local and the cloud
-    /// metadata address, unique-local, CGNAT, …) unless it is listed here —
-    /// an operator's own internal forge. Empty by default. A single-tenant
-    /// server does not vet its operator's repositories, so it ignores this.
+    /// The non-global hosts and networks a multi-tenant server's repository
+    /// state fetcher, which the workspace feed consumes, may fetch from
+    /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
+    /// `specs/Hosted-Tenant-Isolation.md` § "The server's network position";
+    /// [`crate::repository_fetcher::server_fetcher_parts`]). A multi-tenant
+    /// fetcher resolves every tenant repository's host and refuses it when
+    /// any address is not globally routable (loopback, private, link-local
+    /// and the cloud metadata address, unique-local, CGNAT, …) unless it is
+    /// listed here — an operator's own internal forge. Empty by default. A
+    /// single-tenant server does not vet its operator's repositories, so it
+    /// ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
     /// `[repository-fetcher]`: the repository state fetcher's settings
@@ -1465,10 +1459,37 @@ pub struct ServerConfig {
     pub feedback_respond_probe:
         Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
 
+    /// The responsibility bindings declared in the server's configuration,
+    /// `[session-directory.responsibilities]` (`specs/Session-Handles.md`
+    /// SH-AREQ9): each label to the full handle `<qualifier>:<name>` it is
+    /// bound to, validated when the configuration is read. They bind in the
+    /// default tenant (a single-user hub's only one), beside the bindings
+    /// `ah session responsibility bind` stores, which may not take a label
+    /// declared here.
+    pub responsibility_bindings: std::collections::BTreeMap<String, String>,
+
+    /// Test-support seam: the sources other than the operator's binding a
+    /// `responsibility:<label>` reference is looked up in (a Delegated
+    /// Agent's purpose, a Scheduled-Task's owner role, `org.toml` people;
+    /// `specs/Cross-Agent-Messaging.md` § The Recipient Directory). `None`
+    /// outside the tests of a label found in several sources: the live
+    /// directory sources are used.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub responsibility_sources: Option<crate::session_handles::ResponsibilitySources>,
+
     /// The `[inbox]` options the next-item selector orders with
     /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
+
+    /// The embedding provider semantic searches rank with
+    /// (`specs/Semantic-Index.md` § Configuration), resolved by the embedding
+    /// daemon from the host's own configuration layers: the daemon serves
+    /// every repository, so no repository's configuration chooses where its
+    /// text is sent (SI-AREQ6). `None` ranks by keywords, and the response
+    /// says so.
+    pub semantic_index_embedding: Option<ah_semantic_index::EmbeddingSettings>,
 
     /// The environment the OpenTelemetry health endpoints read
     /// (`GET /api/v1/telemetry/otel/status`, `POST
@@ -1809,7 +1830,6 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
-            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1830,7 +1850,11 @@ impl Default for ServerConfig {
             workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
+            responsibility_bindings: std::collections::BTreeMap::new(),
+            #[cfg(feature = "test-support")]
+            responsibility_sources: None,
             inbox: crate::inbox::InboxSettings::default(),
+            semantic_index_embedding: None,
             telemetry_environment: None,
         }
     }
@@ -1881,12 +1905,6 @@ impl NamedStartingPointsConfig {
 /// The environment of [`NamedStartingPointsConfig::environment`] when none is
 /// configured: the server's own executor.
 pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
-
-/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
-/// reaches the workspace log within a minute, and an idle repository costs
-/// one `git ls-remote` a minute.
-pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
 /// deadline or timeout fires, and an interrupted run or abandoned dispatch is
@@ -2669,6 +2687,11 @@ pub struct TomlConfig {
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
 
+    /// `[session-directory]`: responsibility bindings declared in
+    /// configuration (`specs/Session-Handles.md` SH-AREQ9).
+    #[serde(default, rename = "session-directory")]
+    pub session_directory: TomlSessionDirectoryConfig,
+
     /// `[usage-summary]`: the usage-summary stream's keep-alive period.
     #[serde(default, rename = "usage-summary")]
     pub usage_summary: TomlUsageSummaryConfig,
@@ -2681,6 +2704,44 @@ pub struct TomlConfig {
     /// and the operation execution and wait-event limits.
     #[serde(default)]
     pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
+}
+
+/// `[session-directory]` section of the server's TOML config
+/// (`specs/Session-Handles.md` SH-AREQ9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlSessionDirectoryConfig {
+    /// `[session-directory.responsibilities]`: `<label> = "<qualifier>:<name>"`
+    /// ([`ServerConfig::responsibility_bindings`]).
+    #[serde(default)]
+    pub responsibilities: std::collections::BTreeMap<String, String>,
+}
+
+/// Validate `[session-directory.responsibilities]`: each key a
+/// responsibility label and each value a full handle, whose qualifier is
+/// folded as a typed one is. The first entry that is neither is the error,
+/// as `(key, message)`.
+pub fn responsibility_bindings_from_toml(
+    entries: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, (String, String)> {
+    use ah_domain_types::session_handle::{
+        ResponsibilityLabel, SessionRef, qualifier_from_device_name,
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (label, handle) in entries {
+        ResponsibilityLabel::parse(label).map_err(|error| (label.clone(), error.to_string()))?;
+        let SessionRef::Full { qualifier, name } = SessionRef::parse(handle) else {
+            return Err((
+                label.clone(),
+                "a responsibility is bound to a full handle `<qualifier>:<name>`".to_string(),
+            ));
+        };
+        out.insert(
+            label.clone(),
+            format!("{}:{name}", qualifier_from_device_name(&qualifier)),
+        );
+    }
+    Ok(out)
 }
 
 /// `[llm-proxy]` section of the server's TOML config
@@ -3329,6 +3390,15 @@ impl ServerConfig {
                     message: "watch.keep-alive-millis is too large".to_string(),
                 })?;
         }
+        // A binding that does not read would name no session, or another
+        // one: the server does not start on it.
+        config.responsibility_bindings =
+            responsibility_bindings_from_toml(&toml_config.session_directory.responsibilities)
+                .map_err(|(key, message)| ConfigError::InvalidValue {
+                    path: path.to_string(),
+                    key: format!("session-directory.responsibilities.{key}"),
+                    message,
+                })?;
         if let Some(named) = &toml_config.named_starting_points {
             config.named_starting_points =
                 Some(Box::new(named_starting_points_from_toml(named).map_err(

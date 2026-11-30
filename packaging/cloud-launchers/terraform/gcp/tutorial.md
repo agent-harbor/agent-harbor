@@ -67,5 +67,7 @@ To run the module as an Infrastructure Manager deployment with
 
 ## Data safety
 
-The data disk has `prevent_destroy`, so `terraform destroy` refuses until you
-remove the disk from state on purpose.
+The data disk has `prevent_destroy`, so `terraform destroy` refuses while the
+disk's resource is in the configuration. Removing the disk from state, or
+applying a configuration without it, destroys or orphans it: before applying a
+changed module, run `terraform plan` and confirm the disk is not destroyed.

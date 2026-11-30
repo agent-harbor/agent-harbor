@@ -20,7 +20,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
   `git rebase --rebase-merges origin/main` (preserve merges).
 - Keep signing off: add `--gpg-no-sign` to any fixup commits if your setup signs by default.
 - Need to drop or move a commit without an editor? Use non-interactive patterns:
-  - **Skip one commit:** `git rebase --onto origin/main <commit-to-skip>^`
+  - **Drop one commit** (linear branch): `git rebase --onto <commit-to-drop>^ <commit-to-drop>` removes only that commit from the current branch; then rebase onto `origin/main` as usual.
   - **Reorder/squash a few commits:** make a temporary branch and cherry-pick in the desired order:  
     `git switch -c tmp-reorder origin/main && git cherry-pick <hash1> <hash2> ...` then fast‑forward your feature branch to `tmp-reorder`.
 

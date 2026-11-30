@@ -502,8 +502,15 @@ pub(crate) async fn session_launchers_in_org(
     let topic_of = |id: &str| topics.as_ref().and_then(|topics| topics.get(id));
     let mut launchers = HashMap::new();
     let mut unknown = Vec::with_capacity(session_ids.len());
+    // HHP-M3: an ended session the hub holds no topic for keeps its
+    // launcher with its cached card (`crate::ended_cards`), so its watch
+    // card's checks read none either.
+    let db_scope = Arc::as_ptr(&state.db) as usize;
     for id in session_ids.iter().copied() {
-        match topic_of(id).and_then(|topic| topic.launcher_in(org_id)) {
+        let known = topic_of(id)
+            .and_then(|topic| topic.launcher_in(org_id))
+            .or_else(|| crate::ended_cards::launcher(db_scope, org_id, id));
+        match known {
             Some(launcher) => {
                 launchers.insert(id.to_string(), launcher);
             }
@@ -529,6 +536,7 @@ pub(crate) async fn session_launchers_in_org(
         if let Some(topic) = topic_of(id) {
             topic.remember_launcher(org_id, launcher.clone());
         }
+        crate::ended_cards::remember_launcher(db_scope, org_id, id, launcher.clone());
     }
     launchers.extend(read);
     let without_row: Vec<&str> =
@@ -688,6 +696,14 @@ pub(crate) async fn session_team_scope_middleware(
     // among the candidates it may address, as the resolve route decides:
     // none is not found (under the reference as sent), one is that session,
     // several are `409` listing them.
+    // Session-Handles.md SH-AREQ9: a `responsibility:<label>` `{id}` that
+    // names no one session, answered only now that the caller is
+    // authenticated.
+    if let Some(refused) =
+        req.extensions().get::<crate::session_handles::RefusedSessionPath>().cloned()
+    {
+        return crate::session_handles::responsibility_refusal_response(refused.0);
+    }
     if let Some(ambiguous) =
         req.extensions().get::<crate::session_handles::AmbiguousSessionPath>().cloned()
     {
@@ -6323,20 +6339,31 @@ fn latest_execution_start(events: &[SessionEvent]) -> Option<DateTime<Utc>> {
         .max()
 }
 
-/// The `outcome:` word a settled session's stored report carries, validated
-/// against the closed vocabulary (`ReportedOutcome`) so nothing else a report
-/// file holds can reach a session listing.
-async fn local_report_outcome(database: &FsPath, session_id: &str) -> Option<String> {
-    let report = local_report(database, session_id).await?;
-    let word = report.get("reportedOutcome")?.as_str()?;
-    ah_notification_routing::ReportedOutcome::from_word(word).map(|outcome| outcome.as_str().into())
-}
-
-/// Fill each local session's reported outcome from its stored report.
+/// Fill each local session's reported outcome from its stored report: the
+/// `outcome:` word, validated against the closed vocabulary
+/// (`ReportedOutcome`) so nothing else a report file holds can reach a
+/// session listing. Read from the in-memory index of the reports
+/// (`crate::report_outcomes`, Hub Hot-Path Performance L5): a page costs no
+/// file access while its directory watcher runs, and a `stat` per session
+/// otherwise.
 async fn attach_local_report_outcomes(database: &FsPath, sessions: &mut [Session]) {
+    let Some(index) = crate::report_outcomes::ReportOutcomes::for_database(database) else {
+        return;
+    };
+    let mut outcomes = {
+        let wanted = sessions
+            .iter()
+            .filter(|session| session.activity.reported_outcome.is_none())
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        index.outcomes(&wanted).await
+    };
     for session in sessions {
         if session.activity.reported_outcome.is_none() {
-            session.activity.reported_outcome = local_report_outcome(database, &session.id).await;
+            session.activity.reported_outcome = outcomes.remove(&session.id);
         }
     }
 }
@@ -6380,7 +6407,7 @@ pub async fn resolve_session_reference(
     State(state): State<AppState>,
     Query(query): Query<ResolveSessionQuery>,
 ) -> ServerResult<Response> {
-    use crate::session_handles::{SessionResolution, resolve_reference};
+    use crate::session_handles::{SessionResolution, resolve_reference_with};
     let principal = principal.map(|Extension(principal)| principal).unwrap_or_default();
     let request_principal =
         request_principal.map(|Extension(principal)| principal).unwrap_or_default();
@@ -6392,7 +6419,8 @@ pub async fn resolve_session_reference(
                 .await
         }
     };
-    let resolution = resolve_reference(&state.db, &tenant_ctx, &query.reference)
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    let resolution = resolve_reference_with(&state.db, &tenant_ctx, &query.reference, &context)
         .await
         .map_err(ServerError::Database)?;
     let (session_id, superseded) = match resolution {
@@ -6423,6 +6451,12 @@ pub async fn resolve_session_reference(
         // server holds only in memory, or one of a connected server's
         // (Self-Hosted-Fleet M15), which `get_session` serves by its id.
         SessionResolution::NotFound => (query.reference.clone(), false),
+        // SH-AREQ9: a responsibility that names no one session.
+        SessionResolution::ResponsibilityRefused(refusal) => {
+            return Ok(crate::session_handles::responsibility_refusal_response(
+                *refusal,
+            ));
+        }
     };
     if !may_address(session_id.clone()).await? {
         return Err(ServerError::SessionNotFound(query.reference));
@@ -6605,7 +6639,21 @@ pub async fn session_view(
         .as_ref()
         .and_then(|stored| stored.manager_request.clone())
         .or(internal_session.manager_request);
-    let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    let mut view =
+        SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    // The responsibilities it holds (Session-Handles.md SH-AREQ9). A store
+    // that cannot answer leaves them out rather than failing the read.
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    match crate::session_handles::responsibilities_of(&state.db, &tenant_ctx, &context, &session_id)
+        .await
+    {
+        Ok(labels) => view.responsibilities = labels,
+        Err(error) => tracing::warn!(
+            %error,
+            session_id,
+            "the responsibilities a session holds could not be read"
+        ),
+    }
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
@@ -14398,9 +14446,45 @@ pub async fn stream_session_events(
         // lifecycle index.
         Err(ServerError::SessionNotFound(missing)) => {
             return match fleet_session_of(&state, &session_id) {
-                Some((upstream, entry)) => Ok(
-                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
-                ),
+                // FES-AREQ9 (the daemon federation issue, item 7): the
+                // session's own stream from its server, with its ids, so a
+                // follower resumes after the last id it read; the lifecycle
+                // index's status when the server cannot be read now.
+                Some((upstream, entry)) => {
+                    let raw_query = (!query.is_empty()).then(|| {
+                        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                        for (key, value) in &query {
+                            serializer.append_pair(key, value);
+                        }
+                        serializer.finish()
+                    });
+                    let last_event_id =
+                        headers.get("last-event-id").and_then(|value| value.to_str().ok());
+                    match upstream
+                        .session_events(
+                            &entry.server,
+                            &entry.session_id,
+                            raw_query.as_deref(),
+                            last_event_id,
+                        )
+                        .await
+                    {
+                        Ok(frames) => Ok(crate::handlers::fleet_sessions::relayed_session_events(
+                            frames,
+                        )),
+                        Err(error) => {
+                            tracing::debug!(
+                                server = %entry.server,
+                                session_id = %entry.session_id,
+                                error = ?error,
+                                "serving a fleet session's events from the lifecycle index"
+                            );
+                            Ok(crate::handlers::fleet_sessions::fleet_session_events(
+                                upstream, entry,
+                            ))
+                        }
+                    }
+                }
                 // LRC-AREQ1: a session this hub holds no row for, which a
                 // remote proxy of the caller's organization bound to the
                 // caller, is served the proxy's usage records alone.

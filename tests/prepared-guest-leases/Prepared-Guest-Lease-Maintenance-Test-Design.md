@@ -75,18 +75,24 @@ The evidence file must be structured JSON with:
 - `guest_id`
 - `resource_id`
 - `base_artifact_id`
+- `run_id`
 - `action`
 - `status: "passed"`
 - `evidence_dir`
 
 The script validates that `guest_id`, `resource_id`, and `base_artifact_id`
 match both the blocking state record and the pool record when the pool record is
-present. `evidence_dir` must name an existing directory so the JSON is a pointer
+present, and that `run_id` matches the `run_id` of the blocking active lease or
+quarantine record. The run ID binds the evidence to the lease generation that
+left the guest dirty: evidence of an earlier run's cleanup of the same resource
+names a different run and is refused. `evidence_dir` must name an existing directory so the JSON is a pointer
 to retained restore or cleanup proof, not an empty token.
 
 Stale lease clearing accepts restore-style actions. Quarantine clearing accepts
 cleanup, restore, or combined cleanup/restore actions. Both actions take the
-prepared guest helper lock before archiving state. If the lock is held by a live
+prepared guest helper lock first, and validate the evidence against the blocking
+record and archive it while holding that lock, so the record that was validated
+is the one that is cleared. If the lock is held by a live
 helper or cleanup process, stale clearing is refused even when the active lease
 file looks old.
 
@@ -116,6 +122,8 @@ state directory and proves:
 - stale clearing without restore evidence fails closed and leaves the active
   lease blocking reacquisition;
 - stale clearing with evidence for the wrong resource fails closed;
+- stale and quarantine clearing with evidence from an earlier run of the same
+  guest and resource (another `run_id`) fail closed;
 - stale clearing with matching restore evidence archives the active lease and
   allows the helper to acquire the guest again;
 - quarantine clearing without restore or cleanup evidence fails closed;

@@ -570,9 +570,12 @@ jules remote connect --repo username/repo-name
 
 ### Task Timeout
 
-**Error**: `Jules CLI command timed out`
+**Error**: `SUBMISSION_UNKNOWN` for `jules remote new` (the session may exist; see
+[Cloud-Coding-CLI.md § When the outcome is unknown](Cloud-Coding-CLI.md#when-the-outcome-is-unknown)),
+`Jules CLI command timed out` for other commands
 
-**Solution**:
+**Solution**: for a submit, look for the session before submitting again. To give slow
+commands more time:
 
 ```typescript
 // Increase timeout
@@ -583,7 +586,9 @@ const jules = new JulesCloudAdapter({
 
 ### Parsing Errors
 
-**Error**: `PARSE_ERROR: Failed to parse session ID`
+**Error**: `PARSE_ERROR: Failed to parse session ID`. After `jules remote new` exited
+successfully the session was probably created, so a submit reports this as
+`SUBMISSION_UNKNOWN`.
 
 **Solution**:
 
