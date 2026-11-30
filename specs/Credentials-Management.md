@@ -1773,8 +1773,9 @@ recommendation.
 
 ### Model Access and Reserve Planning (requirements approved 2026-11-14, design 🚧 proposed)
 
-_Status:_ 🚧 Design only. Nothing here is implemented, and nothing in it changes the shipped
-`SelectionStrategy::Auto` until the operator approves it. It extends the capacity planner of
+_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission), which is implemented (its own
+status names the sites). Nothing else here changes the shipped `SelectionStrategy::Auto` until the
+operator approves it. It extends the capacity planner of
 [Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
 which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
 store ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Every account, model and
