@@ -230,6 +230,11 @@ move-aside procedure and by `ah db import`.
   repeated import of the same source therefore changes nothing.
 - **One transaction per table**, so a table that fails (a constraint the
   source rows violate) is rolled back and reported, and the others still land.
+- **Parents first, foreign keys enforced.** Tables are imported in the order
+  of their foreign keys, a referenced table before the tables that reference
+  it. A row whose remapped parent is not in the target is not inserted and is
+  counted as failed with that reason, so a table that failed leaves no row of
+  another table pointing at a row that is not there.
 - **Result:** per table, rows read, inserted, kept on conflict, failed; plus
   the source tables and columns not imported. It is printed and recorded in
   `ah_store_imports`.

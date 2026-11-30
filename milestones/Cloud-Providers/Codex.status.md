@@ -221,7 +221,7 @@ TASK SUBMISSION:
 
 - [ ] Detect logged-in state
 - [ ] Detect login required state
-- [ ] Promote window for user login
+- [ ] Raise a login request and park the automation; resume after the verified carry ([Interactive-Login-Requests.md](../../specs/Interactive-Login-Requests.md))
 - [ ] Detect session expiration
 - [ ] Handle MFA challenges
 
@@ -230,9 +230,9 @@ TASK SUBMISSION:
 | State           | Indicator                | Action                  |
 | --------------- | ------------------------ | ----------------------- |
 | Logged in       | User avatar/menu visible | Proceed with automation |
-| Login required  | Login form visible       | Promote window          |
-| Session expired | Redirect to login        | Promote window          |
-| MFA required    | MFA input visible        | Promote window          |
+| Login required  | Login form visible       | Raise a login request   |
+| Session expired | Redirect to login        | Raise a login request   |
+| MFA required    | MFA input visible        | Raise a login request   |
 
 ---
 
@@ -318,9 +318,9 @@ Users need to create a browser profile with ChatGPT login expectations:
 **First-time setup:**
 
 1. Create profile directory manually or via `ah profile create chatgpt-work`
-2. Run automation with `--show` flag to complete initial login
-3. Complete OAuth/MFA in the visible browser window
-4. Authentication state persists in profile
+2. Run automation; the missing login raises a login request
+3. Complete OAuth/MFA on the request's system-Chromium surface (`ah desktop login-session`)
+4. The session is carried into the profile and verified there
 
 ---
 

@@ -102,6 +102,13 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
               : w().state === 'ready'
                 ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
                 : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
+            {w().opening === 'preparing'
+              ? ' Making the opening…'
+              : w().opening === 'ready'
+                ? ` Its opening is ready (made in ${(w().opening_secs ?? 0).toFixed(1)} s).`
+                : w().opening === 'failed'
+                  ? ' Its opening could not be made ahead; it opens live.'
+                  : ''}
           </p>
         )}
       </Show>

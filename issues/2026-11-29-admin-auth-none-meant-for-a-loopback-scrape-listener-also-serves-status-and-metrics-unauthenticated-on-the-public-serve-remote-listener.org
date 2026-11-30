@@ -1,0 +1,113 @@
+#+TITLE: --admin-auth none, meant for a loopback scrape listener, also serves status and metrics unauthenticated on the public serve-remote listener
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Remote-LLM-Proxy.md, crates/llm-api-proxy/src/admin.rs, crates/llm-api-proxy/src/remote/server.rs
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 4 (deep-think review of the remote-llm-proxy cluster, batch r4ah1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Found by reading the spec and code. Nothing was run.
+
+  =specs/Remote-LLM-Proxy.md= § "Observability: the admin surface",
+  "Authentication, separate from session credentials", the mode table:
+
+  #+begin_quote
+  `none` | No authentication. Only when asked for by name; meant for a
+  loopback `--admin-listen` scraped by a local collector. A warning is
+  logged on a non-loopback listener.
+  #+end_quote
+
+  The same section:
+
+  #+begin_quote
+  `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
+  configuration) adds a plain-HTTP socket serving the admin routes, in both
+  spellings, and nothing else (`404` for every other path). It needs an
+  enabled mode: `--admin-listen` with the surface disabled is a start
+  failure. The routes are served on the main listener too whenever the mode
+  is not `disabled`.
+  #+end_quote
+
+  and: "`--admin-listen` with `--admin-auth none` is the unauthenticated
+  scrape target that a Prometheus server scraping plain HTTP without
+  credentials needs". § "Routes": "On `serve-remote` the routes are
+  answered **before** the device-token check and instead of it, inside the
+  listener's TLS."
+
+  Read together: the configuration the spec recommends for a local scrape
+  (=--admin-auth none --admin-listen 127.0.0.1:<port>=) also answers
+  =/.well-known/agent-harbor/status= and =/metrics= on =serve-remote='s
+  main listener, which faces the network, with no authentication. The
+  status document carries every account's health, limits and utilization,
+  session counts and the build. It carries no credential: the admin-surface
+  test of § "Key Integration Tests" asserts that "neither document carries
+  a token, a token digest, a device id or a capture session id".
+
+  Code: =crates/llm-api-proxy/src/admin.rs= =warn_if_exposed= only logs
+  ("--admin-auth none serves the proxy's inner state and metrics without
+  authentication on a non-loopback address; prefer a loopback
+  --admin-listen or token authentication"); its callers in
+  =remote/server.rs= and =main.rs= neither refuse to start nor confine the
+  routes to the admin listener.
+
+* Expected
+
+  Not specified. Proposed: the authentication mode is per listener, and
+  =none= applies only to a loopback =--admin-listen= socket; the main
+  listener then answers the admin routes only under a token mode, or not at
+  all. Alternatively, =none= with a non-loopback main listener is a start
+  failure rather than a warning. The mode table's "meant for a loopback
+  `--admin-listen`" becomes what the software enforces.
+
+* Evidence
+
+  Inferred from reading at agent-harbor =8b3c12e15= (the review snapshot):
+  =specs/Remote-LLM-Proxy.md=, =crates/llm-api-proxy/src/admin.rs=,
+  =crates/llm-api-proxy/src/remote/server.rs=, =crates/llm-api-proxy/src/main.rs=.
+  Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld it in part. The composition is specified and the code
+  matches it, so this is a design defect, not a divergence; exposure needs
+  =none= asked for by name (the default is =disabled=); and the status
+  document carries no credential. What remains is that the recommended
+  loopback-scrape configuration also exposes operational state on the
+  public listener, guarded only by a log line. Kind =design=, severity
+  =medium=.
+
+  Searched =issues/= at =8b3c12e15= for =admin-auth=, =admin-listen= and
+  =warn_if_exposed=, and the names of deleted records. Related, different:
+  =2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=.
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § "Observability: the admin surface".
+  - =2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  An attack-shaped integration test of =llm-api-proxy serve-remote=, with
+  the admin-surface tests (=crates/llm-api-proxy/tests/admin_surface.rs=):
+
+  1. Start =serve-remote= with its main listener on a non-loopback address
+     of the test host, =--admin-auth none= and =--admin-listen
+     127.0.0.1:0=.
+  2. Assertion (the exposure claim): =GET /.well-known/agent-harbor/status=
+     and =GET /.well-known/agent-harbor/metrics= on the main listener, with
+     no credential, are refused (=401= or =404=). Today they answer =200=
+     with the status document.
+  3. Control: the same requests on the loopback admin listener answer
+     =200=, and pass today.
+
+  Exact comparison of status codes. Platform-independent; Linux is enough.
+  The test shows what an outsider can read, so it stays in a branch that is
+  not public until the fix ships.

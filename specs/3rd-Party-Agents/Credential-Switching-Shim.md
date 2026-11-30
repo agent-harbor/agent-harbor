@@ -102,9 +102,13 @@ One JSON object per line. The proxy sends:
 and the shim answers with `{"type": "switched", "session", "generation",
 "written": [{"path", "sha256"}]}` once every file is in place, or
 `{"type": "failed", "session", "generation", "reason"}`. `generation`
-increases with every order of the session; the shim refuses an order that is
+increases with every order on the channel; the shim refuses an order that is
 not newer than the newest it applied (`stale_generation`), so a delayed order
-never undoes a newer switch. `path` is relative to the agent's configuration
+never undoes a newer switch. A channel's orders are applied one at a time,
+each finished before the next is read, and a new channel of the session is
+opened only after the old one has ended
+([§ Remote-mode link](#remote-mode-link)), so no order of an old channel is
+still being written when a newer channel's first order arrives. `path` is relative to the agent's configuration
 root the launch chose (the session home, `CODEX_HOME`, `GROK_HOME`,
 `GOOSE_PATH_ROOT`); the shim refuses an absolute path, a `.` or `..`
 component, and a path with a symbolic link among its existing directories

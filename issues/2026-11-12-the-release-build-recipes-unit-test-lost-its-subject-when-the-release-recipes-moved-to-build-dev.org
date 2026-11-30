@@ -41,3 +41,11 @@
   release recipe that builds in =electron-app/= runs =build:dev= or =build=, or
   =build:libs= before any bare =vite build=) rather than look for a command
   the recipes no longer run, so the =unit= project can pass on the mainline.
+
+* Observed again on agents tip 061ffb0a03 (2026-11-28)
+
+  The same test fails on the current agents tip =061ffb0a03=, and on
+  status-bar-m9e (its full Electron run, log =~/m9e-ts-full.log= on arch,
+  =[unit] release-build-recipes.test.ts:55=) with =Expected: >= 2 / Received: 0=.
+  =git show 061ffb0a03:Justfile | grep -c 'yarn vite build'= is 0. Verified by
+  reading the Justfile at that tip; the test was not run on an agents checkout.

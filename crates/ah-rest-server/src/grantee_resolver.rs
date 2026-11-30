@@ -168,29 +168,72 @@ impl DefaultGranteeResolver {
     pub fn new(db: Arc<Database>) -> Self {
         Self { db }
     }
+}
 
-    /// The principal's active chat bindings as `(channel_type, platform_user_id)`
-    /// pairs, scoped to the request's tenant. A lookup failure logs and yields an
-    /// empty set (fail-closed: no binding match rather than an error).
-    async fn binding_pairs(&self, sub: &str, tenant: &TenantContext) -> Vec<(String, String)> {
-        // This resolver runs in the authenticated request path. In hosted
-        // PostgreSQL, using the background/raw constructor here would bypass
-        // the only hook that establishes the signed transaction-local org
-        // context and would make every legitimate binding lookup fail closed.
-        let store = ah_bot_manager::ChatBindingStore::for_database(self.db.clone());
-        match store.list_for_user(sub, None, Some(tenant.org_id().as_str())).await {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|b| b.is_active())
-                .map(|b| (b.channel_type, b.platform_user_id))
-                .collect(),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "grantee resolver: chat-binding lookup failed; treating as no binding"
-                );
-                Vec::new()
-            }
+/// The org person an authenticated principal is, by the identity chain of
+/// `specs/Organizational-Context.md` § Identity-resolution chain: the person
+/// whose `ah_user_ids` lists `sub` first; failing that, the person whose
+/// `[[people]].chat` entry equals one of the principal's **active** chat
+/// bindings recorded in `tenant` ([`OrgContext::person_for_bindings`], an exact
+/// string match, so the spec's Telegram-handle caveat applies). `None` when
+/// neither matches.
+///
+/// This is the one implementation of the chain. [`DefaultGranteeResolver`]
+/// (session-sharing authority) and the connector proposal decision path
+/// (`handlers::proposals`, who may approve or reject a write-gated call) both
+/// call it, so the two cannot disagree about who a principal is
+/// (`specs/Department-SaaS-Connectors.md` § Approval Proposals, "Which person a
+/// signed-in principal is"). The account match is tried first and wins even
+/// when a binding names someone else: it does not depend on chat resolution,
+/// and the binding table is only consulted when it misses.
+///
+/// The proposal path's use is not reachable by any server today: a
+/// multi-tenant server answers `404` to every proposal route, and a single-user
+/// server's decisions carry no JWT principal. It goes through this function
+/// anyway (operator decision J, 2026-11-27) so that the day a proposal-serving
+/// server authenticates principals, it resolves them exactly as the grantee
+/// resolver does.
+///
+/// [`OrgContext::person_for_bindings`]: ah_org_context::OrgContext::person_for_bindings
+pub async fn person_for_principal(
+    db: &Arc<Database>,
+    org: &ah_org_context::OrgContext,
+    sub: &str,
+    tenant: &TenantContext,
+) -> Option<String> {
+    if let Some(person) = org.person_for_account(sub) {
+        return Some(person.to_string());
+    }
+    let pairs = active_chat_binding_pairs(db, sub, tenant).await;
+    org.person_for_bindings(&pairs).map(str::to_string)
+}
+
+/// The principal's active chat bindings as `(channel_type, platform_user_id)`
+/// pairs, scoped to the request's tenant: a revoked binding, or one recorded for
+/// another tenant, is not returned. A lookup failure logs and yields an empty
+/// set (fail-closed: no binding match rather than an error).
+async fn active_chat_binding_pairs(
+    db: &Arc<Database>,
+    sub: &str,
+    tenant: &TenantContext,
+) -> Vec<(String, String)> {
+    // This runs in the authenticated request path. In hosted PostgreSQL, using
+    // the background/raw constructor here would bypass the only hook that
+    // establishes the signed transaction-local org context and would make every
+    // legitimate binding lookup fail closed.
+    let store = ah_bot_manager::ChatBindingStore::for_database(Arc::clone(db));
+    match store.list_for_user(sub, None, Some(tenant.org_id().as_str())).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|b| b.is_active())
+            .map(|b| (b.channel_type, b.platform_user_id))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "identity chain: chat-binding lookup failed; treating as no binding"
+            );
+            Vec::new()
         }
     }
 }
@@ -318,16 +361,9 @@ impl DefaultGranteeResolver {
 
         match loaded {
             Some(org) => {
-                // Primary identity match by account, then the chat-binding fallback.
-                let person: Option<String> =
-                    org.person_for_account(&claims.sub).map(str::to_string);
-                let person = match person {
-                    Some(p) => Some(p),
-                    None => {
-                        let pairs = self.binding_pairs(&claims.sub, tenant).await;
-                        org.person_for_bindings(&pairs).map(str::to_string)
-                    }
-                };
+                // The identity chain (account match, then the chat-binding
+                // fallback), shared with the proposal decision path.
+                let person = person_for_principal(&self.db, &org, &claims.sub, tenant).await;
                 let project = project.or(claims.project_id.as_deref());
                 // An unresolved person yields the unknown-person Viewer/unbound
                 // authority from `resolve`.
@@ -707,8 +743,7 @@ mod tests {
             .await
             .expect("seed binding outside the request path");
 
-        let pairs =
-            DefaultGranteeResolver::new(db).binding_pairs("acct-sam", &tenant(org_id)).await;
+        let pairs = active_chat_binding_pairs(&db, "acct-sam", &tenant(org_id)).await;
         log.record(&format!(
             "pairs={} tenant_context_establishments={}",
             pairs.len(),

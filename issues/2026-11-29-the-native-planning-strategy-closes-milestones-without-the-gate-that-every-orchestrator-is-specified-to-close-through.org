@@ -1,0 +1,171 @@
+#+TITLE: The native planning strategy closes milestones without the gate that every orchestrator is specified to close through
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 7243c538f
+  :area: specs/Long-Horizon-Task-Execution.md, specs/CLI/milestone.md, specs/Task-Orchestration-SDK.md, packages/loop-driver/src/strategies/planning.ts
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the long-horizon-and-task-orchestration cluster, batch r2bah-b1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Two specifications say that completion goes through one gate, and a third
+  documents an orchestrator that completes milestones without it.
+
+  =specs/Long-Horizon-Task-Execution.md= § "The Enforced Boundary Gate:
+  =ah milestone complete=":
+
+  #+begin_quote
+  Every orchestrator — at any point on Axis A and with either Axis-B inner strategy
+  — closes a milestone through the **`ah milestone complete <id>`** command rather
+  than by trusting an agent to hand-edit `:status:`.
+  #+end_quote
+
+  =specs/CLI/milestone.md= § "ah milestone complete": "Use this as the
+  boundary gate in every orchestrator instead of trusting an agent to
+  hand-edit =:status:=".
+
+  =specs/CLI/milestone.md= § "ah milestone announce":
+
+  #+begin_quote
+  this is for a workflow that records a milestone's completion without that
+  gate — the native loop driver's planning strategy runs it for every
+  milestone its supervisor accepts.
+  #+end_quote
+
+  The code does what the announce text says.
+  =packages/loop-driver/src/strategies/planning.ts=,
+  =persistAcceptedMilestone=, calls
+  =setMilestoneStatusInFile(statusFilePath, acceptedMilestoneId, 'completed', nextMilestoneId)=
+  when the supervisor accepts a milestone. It does not run =ah milestone
+  check= or =ah milestone complete=. It then calls =announceLandedMilestone=.
+
+  The SDK's own example records completion whatever the user answered.
+  =specs/Task-Orchestration-SDK.md= § "Language wrappers", TypeScript (the
+  Python example is the same):
+
+  #+begin_src typescript
+  const { confirmed } = await sdk.feedback.ask({ type: 'confirmation', question: 'Merge M2? Diff attached.', ... });
+  await sdk.appendMilestoneEntry({ type: 'milestone_completed', milestoneId: 'M2', payload: { mergedBy: 'manager', userApproved: confirmed } });
+  await sdk.memory.append('decisions.md', '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n');
+  #+end_src
+
+  § =appendMilestoneEntry= calls =milestone_completed= one of the
+  "authoritative loop-driver signals". When the user answers no, the example
+  still appends that signal and writes "User approved" to the next manager's
+  memory.
+
+* Expected
+
+  The documents state one rule for who may mark a milestone completed.
+  Long-Horizon-Task-Execution.md and =ah milestone complete= state it as
+  "every orchestrator", and Long-Horizon-Task-Execution.md gives the reason:
+  "agents given only prompt instructions routinely forget to correctly update
+  the milestone file". The announce text documents an exception that no
+  document decides. Which one governs is the owner's choice (see
+  * Decision needed).
+
+  The SDK example records the decision the user made: it appends
+  =milestone_completed=, and writes "User approved", only when =confirmed= is
+  true. Fixed in =a23fd53cf=; what this record still asks is the decision
+  below.
+
+* Evidence
+
+  Measured by a search over the documents and the code at agent-harbor
+  =7243c538f= (branch =agents=). None of the cited files changed between the
+  review snapshot =f75b7d7ab6= and =7243c538f=.
+
+  #+begin_example
+  $ grep -n -E "Every orchestrator|closes a milestone through" specs/Long-Horizon-Task-Execution.md
+  1231:Every orchestrator — at any point on Axis A and with either Axis-B inner strategy
+  1232:— closes a milestone through the **`ah milestone complete <id>`** command rather
+  $ grep -n -E "boundary gate in every orchestrator|without that gate|native loop driver's planning strategy runs it" specs/CLI/milestone.md
+  117:  Use this as the boundary gate in every orchestrator instead of trusting an
+  172:  for a workflow that records a milestone's completion without that gate — the
+  173:  native loop driver's planning strategy runs it for every milestone its
+  $ grep -n -E "setMilestoneStatusInFile|persistAcceptedMilestone|milestone (check|complete)" packages/loop-driver/src/strategies/planning.ts
+  36:  setMilestoneStatusInFile,
+  766:      // milestone complete before supervisor acceptance.
+  1168:            await this.persistAcceptedMilestone(
+  1202:            await this.persistAcceptedMilestone(
+  1229:          await this.persistAcceptedMilestone(
+  1752:  private async persistAcceptedMilestone(
+  1762:      await setMilestoneStatusInFile(
+  2200:- Ensure all verification tests pass before considering the milestone complete
+  $ grep -n -E "confirmed|User approved|milestone_completed" specs/Task-Orchestration-SDK.md
+  1510:const { confirmed } = await sdk.feedback.ask({
+  1518:  type: 'milestone_completed',
+  1520:  payload: { mergedBy: 'manager', userApproved: confirmed },
+  1526:  '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
+  1624:    type='milestone_completed',
+  1626:    payload={'mergedBy': 'manager', 'userApproved': confirmation['confirmed']},
+  1630:    '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
+  #+end_example
+
+  How far it reaches, from an independent reader's reading of the code
+  (not run). =crates/ah-cli/src/implement.rs=, =stays_on_the_native_driver=,
+  keeps the native loop driver only for =--mode transparent= and the backlog
+  inner strategy. The backlog strategy maps to CUSTOM, not PLANNING. Every
+  other loop mode runs on the engine, which closes milestones through =ah
+  review milestone=, the same gate. =ah milestone announce= writes nothing:
+  =crates/ah-cli/tests/milestone_landed.rs= shows it refusing a milestone
+  that is not recorded as completed.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim with corrections. The review had named
+  =announce= as a writer that bypasses the gate; the writer is the planning
+  strategy, and announce only publishes. The example does record
+  =userApproved: confirmed=. The reader rated it =contradiction=, medium,
+  not the HIGH the review gave it.
+
+  2026-11-29: =a23fd53cf= makes both SDK wrapper examples branch on
+  =confirmed=. The examples have no counterpart in code: =grep -rln -E
+  'Merge M2|User approved refresh-token' crates packages webui tests= prints
+  nothing at =7243c538f=.
+
+  2026-11-30 (spec-review batch d026): a further reader found the SDK's own
+  append path to be a third writer: =appendMilestoneEntry= accepted
+  =milestone_completed= from a manager for a milestone the gate had not
+  closed, and both wrapper examples completed on the user's approval alone.
+  =specs/Task-Orchestration-SDK.md= § =appendMilestoneEntry= now accepts
+  =milestone_completed= only for a milestone the file records completed
+  (=409 milestone-not-completed= otherwise), and the examples record the
+  approval as a =supervisor_decision=; the server change is planned in
+  =milestones/ah-workflow-commands.milestones.org= M44. The decision below
+  is unaffected: it concerns the planning strategy, which writes the status
+  itself.
+
+  Searched =issues/= at =7243c538f= and its history (=git log origin/agents
+  -i -S= over =issues/= for =milestone announce=, =milestone complete=,
+  =appendMilestoneEntry=, =milestone_completed=). The only hits are
+  unrelated (=ah milestone check= on pre-gate records, FC4 host-home launch
+  gaps).
+
+* Related
+
+  - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] § "The Enforced Boundary Gate: =ah milestone complete=".
+  - [[file:../specs/CLI/milestone.md][CLI/milestone.md]] § "ah milestone complete", § "ah milestone announce".
+  - [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § =appendMilestoneEntry=, § "Language wrappers".
+  - =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= (the milestone that added =announce= for the planning strategy).
+
+* Decision needed
+
+  Is the native planning strategy allowed to mark a milestone completed on
+  its supervisor's acceptance, without the gate?
+
+  - *No (proposed).* Long-Horizon-Task-Execution.md and =ah milestone
+    complete= already say "every orchestrator". The planning strategy then
+    closes an accepted milestone through =ah milestone complete=. The
+    announce text loses its example, and =announce= stays for a milestone
+    that a person closed by hand. Code change: =persistAcceptedMilestone=.
+  - *Yes.* The exception is written into Long-Horizon-Task-Execution.md §
+    "The Enforced Boundary Gate" as a stated exception with its reason, and
+    =ah milestone complete= drops "every orchestrator". No code change.
+
+  The project's order of authority does not settle it: neither statement is
+  an authoritative requirement, and no dated decision is recorded.

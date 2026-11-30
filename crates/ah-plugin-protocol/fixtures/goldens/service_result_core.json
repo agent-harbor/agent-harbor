@@ -1,0 +1,11 @@
+{
+  "method": "service/result",
+  "params": {
+    "requestId": "promotion-monitor:t1:3",
+    "plugin": "promotion-monitor",
+    "value": {
+      "aheadBy": 4,
+      "behindBy": 0
+    }
+  }
+}

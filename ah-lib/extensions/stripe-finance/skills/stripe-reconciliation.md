@@ -33,8 +33,8 @@ Page with `starting_after` set to the previous `page.next_cursor` until
 page it returned (`page_metrics`): sum the pages yourself.
 
 Save what you ingest as JSON under `${options.artifact_inbox_dir}/`, one file
-per pull, named by object kind and period (for example
-`balance-transactions-2026-10.json`), keeping the records exactly as the tool
+per pull, named by account, object kind, period and the pull's UTC time (for
+example `acct_1Nq-balance-transactions-2026-10-20261101T0900Z.json`), keeping the records exactly as the tool
 returned them. Never edit an ingested file; a correction is a new file.
 
 ## Reconcile
@@ -42,7 +42,12 @@ returned them. Never edit an ingested file; a correction is a new file.
 Match each payout's balance transactions against the bank deposit that
 `mercury-brex-treasury` (or the bank statement in `departments/finance/inbox/`)
 shows, and post the result to the ledger under `departments/finance/ledgers/`.
-Every ledger line cites the `source_id` it came from. Flag a payout without a
+Every ledger line cites the `source_id` it came from. Post each effect once,
+from the record the books rules name for it (accounting-operations,
+Reconcile): unless they say otherwise, the balance transactions post revenue
+and fees to the Stripe clearing account, the payout moves the clearing
+balance to the bank, and the deposit is matched to the payout, never posted
+as income. A rerun skips every `source_id` already in the ledger. Flag a payout without a
 matching deposit, a deposit without a payout, and fees that do not match the
 balance transactions.
 
