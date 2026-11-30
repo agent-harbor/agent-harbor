@@ -4062,7 +4062,7 @@ empty), by launch class:
   event. Requests are served in the order of their class (mandatory scheduled work, which names a model
   it cannot replace, then other scheduled work, then automated work) and, inside a class, of their
   `deferral_age_ms` (oldest first, so no request waits forever behind newer ones). A smaller
-  request of the same class may start ahead of a blocked larger one (backfill) at most 10 times; a request of a lower class may likewise start ahead of a blocked request of a higher class (backfill across classes, operator, 2026-11-14, OD-12; the earlier rule was strict class order), and each such start counts as one of the 10 bypasses. After the
+  request of the same class may start ahead of a blocked larger one (backfill) at most 10 times; a request of a lower class may likewise start ahead of a blocked request of a higher class (backfill across classes, operator, 2026-11-14, OD-12), and each such start counts as one of the 10 bypasses. After the
   10 bypasses the blocked request reserves the account with the earliest eta; the reservation
   is dropped, and the request re-targeted, when that account is removed, disabled or expired.
   The waiting set holds at most `queue-max-depth` requests (default 1000); beyond it a new request
