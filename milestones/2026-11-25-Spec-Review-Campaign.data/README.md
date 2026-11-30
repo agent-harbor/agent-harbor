@@ -190,12 +190,12 @@ reports in `experiment/`.
 - Landing: 32 commits held by the landing hold are on `origin/agents` (`pending-push.md`).
 - Failing-test pass (operator rule, 2026-11-29): pilots and two further stages added strict expected-failure
   tests in io-mon, the shared-memory set library, reprobuild and the CodeTracer repositories (`experiment/pilot-report-*.md`,
-  `test-report-*.md`). `tests-misc` (reproos, agent-harbor, metacraft, nim-shm-lease) was the last session open.
+  `test-report-*.md`). The third stage (`experiment/test-report-tests-ct.md`, `test-report-tests-misc.md`) added strict tests in reproos, agent-harbor (three, as a pinned `should_panic`), two Python and NixOS tests in the devops modules, one in nim-shm-lease and the four CodeTracer tests; every test was shown green while the defect stands and red once a disposable mutation removes it.
 - The guide for other workspaces is `ah-lib/guides/Spec-Review-Loop.md` (campaign branch, not yet landed).
 
 Open:
 
-- `tests-misc` report.
+- Nothing is running. The campaign's own work is complete.
 - The campaign branch `campaign/spec-review-fleet` is local; D1 (publishing the campaign data) is the operator's.
 - `bundle-m6@spec-review` and `attach-feature@spec-review` (ask attachments, bundle splitting) stay unregistered
   until independently verified.

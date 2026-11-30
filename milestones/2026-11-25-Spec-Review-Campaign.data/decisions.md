@@ -115,3 +115,8 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   difference for the Nim fork, and one test landed. Of the 15 testable reprobuild-pm records most belong to other
   repositories (io-mon, the shared-memory set library, nim-shm-lease, reproos); one reprobuild record waits on an owner decision.
 - **Fleet-wide hold on the reprobuild agents branch** (main-manager, 2026-11-30 00:11 to 00:56 m4 time): no session pushes to the `agents` branch of the reprobuild repository so that a macOS binding can land its fast-forward. The seven running campaign sessions were told; they commit locally and list SHAs under `pending push to reprobuild agents`. Agent Harbor and other repositories are not affected.
+- **Failing-test pass, stage 3 done** (2026-11-30, `experiment/test-report-tests-misc.md`): strict expected-failure
+  tests exist for the testable records of reproos (Python `expectedFailure`), agent-harbor (Rust `should_panic`
+  with the failure reason pinned), the devops modules (Python and a NixOS VM test) and nim-shm-lease (the Nim
+  marker). One record got `no test` because the fix must add the interface a test would assert on. The ros-b1 test
+  was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
