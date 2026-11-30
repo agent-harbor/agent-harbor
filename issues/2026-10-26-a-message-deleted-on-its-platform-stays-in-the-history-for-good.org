@@ -69,3 +69,17 @@
   incremental sync after a re-add starts clean rather than resuming. Not
   traced: whether removing an entry from the history-account configuration
   already deletes its partition's rows.
+
+* Addendum 2026-11-30: removing an account deletes nothing (traced)
+
+  A second spec-review batch (d080, deep-think review of the user guides)
+  raised the account side again, and an independent reader traced the open
+  question above at agent-harbor =957d8bd22=: nothing deletes a partition's
+  rows when its account leaves =[history-accounts]=. In
+  =crates/ah-local-db/src/history/adapter_store.rs= the only =DELETE= is
+  =DELETE FROM history_blind_index WHERE conversation_id = ?=, run while a
+  conversation is re-written; there is no delete of =history_conversations=
+  and no =forget= or purge command. A session granted the source therefore
+  keeps reading the removed account's history.
+  =docs/guides/connecting-communication-history.md= § Limitations now says so.
+

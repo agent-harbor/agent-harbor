@@ -209,12 +209,13 @@ Serves: HD-AREQ2.
 
 ### Classifying silence
 
-The proxy tracks each session's last LLM exchange. When no new request has
-arrived for `threshold`, it classifies the silence by how that exchange ended:
+The proxy tracks each session's last LLM exchange. When nothing has passed for
+`threshold` (no new request, and no response byte of a request in flight), it
+classifies the silence by how that exchange ended:
 
 | Class               | Last exchange                                         | Usual meaning                                                                    |
 | ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `awaiting_upstream` | a request is still in flight, with no response bytes  | the provider or the network hung                                                 |
+| `awaiting_upstream` | a request is still in flight, its response unfinished | the provider or the network hung                                                 |
 | `awaiting_tool`     | the response ended by asking for a tool call          | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
 | `error_returned`    | the proxy returned an error status or a failed stream | the agent gave up after an error (Codex's "at capacity" is one)                  |
 | `turn_ended`        | the response ended the turn normally                  | the agent is waiting for input                                                   |

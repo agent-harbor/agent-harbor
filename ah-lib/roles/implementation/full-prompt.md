@@ -11,7 +11,7 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 ## 2. Testing & Mock Prohibitions
 
 - **Real Boundaries**: Execute tests against actual filesystem directories, SQLite/PostgreSQL instances, and HTTP endpoints.
-- **Mock Policy**: Mocking is forbidden except for:
+- **Mock Policy**: Mock only where real execution cannot give safe, deterministic, bounded evidence, and declare each mock in `allowed_mocks` with its reason (`ah-lib/specs/Milestones-Files.md` § "Mocking Guidance"). Typical cases:
   1. Third-party external APIs with cost, rate limits, or quota controls (LLMs, Stripe).
   2. Uncontrollable external services (GitHub webhooks, OAuth identity providers).
   3. Non-deterministic physical inputs (system clock, crypto PRNG).

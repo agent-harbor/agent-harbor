@@ -40,19 +40,25 @@ execution receipt: `ah proposals show <proposal_id> --json` prints it whole
 `execution.state` is `executed`), and the `## Execution receipt` section of
 the file at `artifact_path` (under `departments/finance/inbox/quickbooks/reads/`)
 carries it too, cut at 16 KiB. A proposal still `pending` has not run; a
-`rejected` one never will.
+`rejected` one never will. One whose `execution.state` is `failed` or
+`ambiguous` returned no data: report that source as not read (propose the read again
+when the failure says it can be retried), never as empty. A pull that needs several
+reads is complete only when every one of them is `executed`.
 
 Lists page with `start_position` and `max_results`; continue from
 `page.next_start_position` while `page.has_more` is true. Reports come back
 flattened: `columns`, and `rows` that each carry their `section` path, a
 `type` (`data` or `summary`) and `cells` (an account cell carries its `id`).
+Take figures from `data` rows; a `summary` row is the subtotal of its section, used to check
+the sum of that section's `data` rows and never added to them. Cite a report figure by its pull
+file, `section` path, row (the account `id` of a `data` row, or `summary`) and column title.
 
 Save what you ingest (the `structuredContent` of each executed read) as JSON under `${options.artifact_inbox_dir}/` (one file
 per pull, named by `realm_id`, report, period and the pull's UTC time, for example
 `9130-balance-sheet-2026-10-31-20261101T0900Z.json`) exactly as returned, never
 replacing an earlier pull, and post the reconciled
-figures to `departments/finance/ledgers/`, each citing its `source_id` or
-report cell id.
+figures to `departments/finance/ledgers/`, each citing its `source_id` or,
+for a report figure, its citation as above.
 
 ## Reconcile
 

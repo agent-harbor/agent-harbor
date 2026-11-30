@@ -933,13 +933,18 @@ that AREQ overrides the approval. A person outranks the approver when their
 role holds `requirements.change` for the AREQ's project and the approver's did
 not, or when both hold it and the expertise profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)) shows
-them more expert in the AREQ's domain. The distilling agent writes the
+them more expert in the AREQ's domain. A policy approver holds no role, so a
+person whose role holds `requirements.change` for the AREQ's project outranks
+`policy:<value>`. An override is the overriding person's act, which the
+distilling agent writes for them, so it applies whatever the card's origin: the
+change rules' "never changed by an agent" governs what an agent changes of its
+own accord. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
 when, and the message, so the card keeps its history. The line reads
-`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+`Overridden: <person>/<role> over <approver>, <YYYY-MM-DD>: <message>`
 (the overriding person first, then the approver overridden, both spelled as in
-`[approved-by:…]`); a card overridden more than once has one such line per
+`[approved-by:…]`, so `<approver>` is `<person>/<role>` or `policy:<value>`); a card overridden more than once has one such line per
 override, oldest first. A reader that finds another form shows the text after
 `Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
@@ -2590,7 +2595,10 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
        (`<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`) so single directories never
        accumulate thousands of files over long-running workspace lifetimes, and use
        Org-mode with a required `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`,
-       `:REPOS:`, `:REFS:`) validated by `ah lint`.
+       `:REPOS:`, `:REFS:`) validated by `ah lint`. An entry never replaces another: when
+       its file name is taken (two entries with one slug in one second), the new entry
+       is created with a numeric suffix (`-2`, `-3`, …), and created exclusively, so a
+       concurrent writer gets the next suffix.
      - **Short and coalesced**: 2–6 lines of body text per entry (enforced by `ah lint`).
        One investigation or wake cycle produces at most 1–2 entries coalescing what
        happened and what was decided.
@@ -2646,7 +2654,7 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 #### Dual Mechanism: System Prompt Guidance + Post-Message `Fork-to-Distill` (`FM-AREQ28`)
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
-(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both"`,
+(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
 default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
@@ -2664,7 +2672,10 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `AREQ` spec section, Manager behavior
      file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. The next spawned Manager session's seed carries both
+     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     edit is its own commit made on the head the session read; when the file has
+     changed since, the session re-reads it and redoes the edit, never overwriting a
+     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
      (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
@@ -2692,7 +2703,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
      operator rejected it) and a **[Request Changes]** button (which spawns a Manager
-     session with the operator's correction to refine the wording).
+     session with the operator's correction to refine the wording). The Manager
+     session that the notice reaches also undoes what was built on the change: it
+     looks up the sessions and milestones tracked against the AREQ
+     (`ah agent areq show <ID>`) and redirects each one to the restored text, and
+     tells the developer about any it cannot redirect and any landed work that
+     still implements the reverted text.
 
 <a id="the-areq-ledger"></a>
 
@@ -2829,9 +2845,9 @@ development lines in the Manager Journal and milestones plans are progressing, s
 or diverging from product goals).
 
 1. **Scheduled Graph Workflows for Executive / CEO Reviews**:
-   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a visually defined
-     [Graph Workflow](Graph-Workflows.md) (e.g.,
-     `.ah/workflows/ceo-trajectory-review.workflow.toml`), which can include arbitrary
+   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a registered revision
+     of a visually defined [Graph Workflow](Graph-Workflows.md) (e.g.,
+     `ceo-trajectory-review`), which can include arbitrary
      human, metric, or CI gates (`gate:human_approval`, `gate:metric_threshold`).
    - When triggered (on schedule or by an external webhook batch), the workflow spawns
      a fleet Manager session from the journal with the
@@ -3355,7 +3371,7 @@ signals measured by the server and injected into every spawned Manager decision 
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
    - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
-   - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
+   - **3 or fewer concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
    - **4–19 concurrent sessions**: Balanced delegation — the Manager autonomously
      settles spec-covered questions and routine blockers, escalating genuine product

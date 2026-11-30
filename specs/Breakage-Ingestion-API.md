@@ -2,19 +2,9 @@
 
 # Breakage Ingestion API
 
-> **Status:** ✓ Implemented: the report contract in
-> `crates/ah-breakage-report` (BI1: closed types, registry, validator,
-> detectors; BI1b: field path builder, event builder, fingerprint, hourly
-> aggregation); the ingest service in `platform/crates/ah-breakage-ingest`
-> (BI2: registration, authentication, storage, grouping; BI2b: the ingest
-> rate limits and the `ah-auth` keyed limiter); BI3 (the operator triage
-> REST and the `ah-breakage-triage` CLI); BI4 (retention, epoch key
-> destruction, the regression rule, metrics); BI5 (the client runtime behind
-> the `client` feature); BI5b (the daemon's outbox routes and
-> `ah breakage-reports`, implemented and reviewed on `agents` @ `88eb4d8e0`;
-> its test binaries pass there); BI6 (the admin WebUI triage page,
-> implemented, reviewed and landed as platform `agents` @ `50a7ef9`, pinned
-> here) | ☐ Planned: BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> **Status:** ⚠ Partial: per component in
+> [Implementation Status](#implementation-status). Milestones BI1-BI7 (with
+> BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and

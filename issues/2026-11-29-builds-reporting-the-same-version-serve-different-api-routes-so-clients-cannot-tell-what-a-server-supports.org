@@ -41,3 +41,23 @@
   - home-pc's daemon (=0.6.17-dev=, release build started 2026-11-25)
     against current =agents=, measured by the FES-M2 driver while working on
     =issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org=.
+
+* Proposed fix (spec first, 2026-11-30)
+
+  =specs/REST-Service/API.md= § HCC-AREQ2 already decides (operator,
+  2026-11-18) a capabilities list: an =api.capabilities= array in
+  =GET /api/v1/version=, with an =AH-Api-Revision= header. That is the
+  capabilities endpoint this issue asks for, under the version route the
+  spec already defines. A development build's =version= is already
+  =0.6.17-dev+<sha>.<branch>= when the build embeds its Git metadata.
+
+  A proposed amendment to HCC-AREQ2 adds two things:
+  - the first capability names, one for each route and field that builds
+    of one version were measured to differ by (the inbox, its stream and
+    cursors; event ids; the daemon's fleet relays; the roster; the
+    lifecycle frames' =host= and display fields);
+  - a development build without Git metadata (a Nix build) still names its
+    revision, from the flake's =self.rev=, or reports =+unknown=, never a
+    bare =-dev=.
+
+  The implementation follows once the amendment is accepted.
