@@ -502,8 +502,15 @@ pub(crate) async fn session_launchers_in_org(
     let topic_of = |id: &str| topics.as_ref().and_then(|topics| topics.get(id));
     let mut launchers = HashMap::new();
     let mut unknown = Vec::with_capacity(session_ids.len());
+    // HHP-M3: an ended session the hub holds no topic for keeps its
+    // launcher with its cached card (`crate::ended_cards`), so its watch
+    // card's checks read none either.
+    let db_scope = Arc::as_ptr(&state.db) as usize;
     for id in session_ids.iter().copied() {
-        match topic_of(id).and_then(|topic| topic.launcher_in(org_id)) {
+        let known = topic_of(id)
+            .and_then(|topic| topic.launcher_in(org_id))
+            .or_else(|| crate::ended_cards::launcher(db_scope, org_id, id));
+        match known {
             Some(launcher) => {
                 launchers.insert(id.to_string(), launcher);
             }
@@ -529,6 +536,7 @@ pub(crate) async fn session_launchers_in_org(
         if let Some(topic) = topic_of(id) {
             topic.remember_launcher(org_id, launcher.clone());
         }
+        crate::ended_cards::remember_launcher(db_scope, org_id, id, launcher.clone());
     }
     launchers.extend(read);
     let without_row: Vec<&str> =
@@ -3711,7 +3719,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
 
     let mut internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
@@ -4898,7 +4906,7 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -5208,7 +5216,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         // The consent the evaluation scheduler enforces, as for a task.
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -7145,7 +7153,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -7201,7 +7209,7 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -7691,7 +7699,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -9894,12 +9902,19 @@ pub async fn get_session_file_metadata(
     let diff = state
         .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
-    let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in snapshot '{}'",
-            session_id, requested_path, context.snapshot.id
-        ))
-    })?;
+    let unchanged;
+    let stat = match find_session_diff_file(&diff.files, &requested_path) {
+        Some(stat) => stat,
+        None => {
+            // A file unchanged between the base and the viewed snapshot is
+            // described from that snapshot; a path not in it stays 404.
+            unchanged = unchanged_session_file_stat(&requested_path)?;
+            state
+                .agentharborfs_snapshots
+                .read_snapshot_file(&context.snapshot.id, &unchanged.path)?;
+            &unchanged
+        }
+    };
 
     Ok(Json(session_file_metadata(&state, &context, stat)?).into_response())
 }
@@ -10624,13 +10639,26 @@ fn get_git_worktree_session_file_metadata(
     requested_path: &str,
 ) -> ServerResult<SessionFileMetadata> {
     let diff = git_worktree_session_diff(inspection, session)?;
-    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in git worktree",
-            session.id, requested_path
-        ))
-    })?;
-    git_worktree_session_file_metadata(session, &diff, stat)
+    if let Some(stat) = find_session_diff_file(&diff.files, requested_path) {
+        return git_worktree_session_file_metadata(session, &diff, stat);
+    }
+    // A file the session did not change: read it strictly, so a missing file
+    // stays 404 and a symlink stays refused, then describe it as `unchanged`.
+    let stat = unchanged_session_file_stat(requested_path)?;
+    let bytes = read_git_worktree_unchanged_file(session, &diff, &stat.path)?;
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: None,
+        status: stat.status.clone(),
+        lines_added: 0,
+        lines_removed: 0,
+        binary: std::str::from_utf8(&bytes).is_err(),
+        size_bytes: Some(bytes.len() as u64),
+        content_type: Some(content_type_for_bytes(&bytes)),
+        session_id: session.id.clone(),
+        base_snapshot: diff.base_snapshot.clone(),
+        snapshot: diff.snapshot.clone(),
+    })
 }
 
 fn read_git_worktree_session_file_content(
@@ -10641,27 +10669,34 @@ fn read_git_worktree_session_file_content(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let diff = git_worktree_session_diff(inspection, session)?;
-    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in git worktree",
-            session.id, requested_path
-        ))
-    })?;
-    if stat.status == "deleted" {
-        return Err(ServerError::NotFound(format!(
-            "session '{}' file '{}' was deleted in git worktree",
-            session.id, requested_path
-        )));
-    }
-
     let workspace = git_worktree_workspace(session)?;
-    let raw = if session.status.is_terminal() {
-        diff.inspection
-            .terminal_content(&stat.path)
-            .map_err(|error| ServerError::Internal(error.to_string()))?
-            .ok_or_else(|| ServerError::BadRequest("session file is not a regular file".into()))?
-    } else {
-        read_git_worktree_regular_file(session, &workspace, &stat.path)?
+    let (file_path, raw) = match find_session_diff_file(&diff.files, requested_path) {
+        Some(stat) => {
+            if stat.status == "deleted" {
+                return Err(ServerError::NotFound(format!(
+                    "session '{}' file '{}' was deleted in git worktree",
+                    session.id, requested_path
+                )));
+            }
+            let raw = if session.status.is_terminal() {
+                diff.inspection
+                    .terminal_content(&stat.path)
+                    .map_err(|error| ServerError::Internal(error.to_string()))?
+                    .ok_or_else(|| {
+                        ServerError::BadRequest("session file is not a regular file".into())
+                    })?
+            } else {
+                read_git_worktree_regular_file(session, &workspace, &stat.path)?
+            };
+            (stat.path.clone(), raw)
+        }
+        None => {
+            // Clickable-Identifiers.md § WebUI: an unmodified file is shown
+            // read-only, so its content is served from the workspace too.
+            let stat = unchanged_session_file_stat(requested_path)?;
+            let raw = read_git_worktree_unchanged_file(session, &diff, &stat.path)?;
+            (stat.path, raw)
+        }
     };
     // A5: never expose an un-redacted body to an external audience. `None`
     // (owner) is byte-identical; a redacting policy scrubs secrets / honors the
@@ -10676,7 +10711,7 @@ fn read_git_worktree_session_file_content(
         &[
             ("x-ah-session-id", session.id.clone()),
             ("x-ah-snapshot-id", diff.snapshot.id),
-            ("x-ah-file-path", stat.path.clone()),
+            ("x-ah-file-path", file_path),
         ],
     )
 }
@@ -11014,6 +11049,52 @@ fn session_file_metadata(
         base_snapshot: context.base_snapshot.clone(),
         snapshot: context.snapshot.clone(),
     })
+}
+
+/// The status the file routes give a file the session did not change.
+const UNCHANGED_FILE_STATUS: &str = "unchanged";
+
+/// The stat of a file the session did not change, opened by path
+/// (Clickable-Identifiers.md § WebUI: "if it is an unmodified file, its content
+/// is fetched and shown read-only"; § Transport: the content route resolves
+/// against the session's workspace). The path is checked for containment here
+/// (no absolute path, no `..`); the read that follows refuses symlinks, so a
+/// link out of the workspace is never followed.
+fn unchanged_session_file_stat(requested_path: &str) -> ServerResult<SnapshotDiffFileStat> {
+    let relative = safe_agentharborfs_snapshot_relative_path(requested_path)?;
+    Ok(SnapshotDiffFileStat {
+        path: relative.to_string_lossy().replace('\\', "/"),
+        old_path: None,
+        status: UNCHANGED_FILE_STATUS.to_string(),
+        lines_added: 0,
+        lines_removed: 0,
+        binary: false,
+    })
+}
+
+/// Read a file the session did not change from its git worktree: the frozen
+/// ending tree of a finished session, the live workspace otherwise. Both reads
+/// refuse a symlink; a path that is not a regular file there is 404. Like a
+/// changed file's read, it first requires the workspace to be available.
+fn read_git_worktree_unchanged_file(
+    session: &Session,
+    diff: &GitWorktreeDiff,
+    path: &str,
+) -> ServerResult<Vec<u8>> {
+    let workspace = git_worktree_workspace(session)?;
+    if session.status.is_terminal() {
+        diff.inspection
+            .terminal_content(path)
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "session '{}' file '{}' is not a regular file in the session's ending snapshot",
+                    session.id, path
+                ))
+            })
+    } else {
+        read_git_worktree_regular_file(session, &workspace, path)
+    }
 }
 
 fn find_session_diff_file<'a>(
@@ -18337,7 +18418,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: parent_session,
@@ -20088,7 +20169,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -20241,7 +20322,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -21410,7 +21491,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: test_session(

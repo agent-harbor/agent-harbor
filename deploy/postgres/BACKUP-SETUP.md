@@ -160,14 +160,20 @@ kubectl create namespace agent-harbor
 
 ### 2. Create Secrets
 
+Run steps 2 and 3 in the same shell: the backup user's password is generated
+once, stored in the Secret here and given to the database role in step 3.
+
 ```bash
+# One password for the Secret and the database role (step 3)
+BACKUP_PASSWORD="$(openssl rand -base64 32)"
+
 # PostgreSQL backup credentials
 kubectl create secret generic postgres-backup-credentials \
     --from-literal=PGHOST=postgres \
     --from-literal=PGPORT=5432 \
     --from-literal=PGDATABASE=agent_harbor \
     --from-literal=PGUSER=backup_user \
-    --from-literal=PGPASSWORD="$(openssl rand -base64 32)" \
+    --from-literal=PGPASSWORD="$BACKUP_PASSWORD" \
     -n agent-harbor
 
 # AWS S3 credentials
@@ -187,17 +193,18 @@ kubectl patch secret postgres-backup-credentials \
 ### 3. Create Backup User in PostgreSQL
 
 ```bash
-# Connect to PostgreSQL
-kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -d agent_harbor
-
-# Create backup user
-CREATE USER backup_user WITH PASSWORD 'secure_password';
+# Create the backup user with the password stored in the Secret (step 2)
+kubectl exec -i postgres-0 -n agent-harbor -- \
+    psql -U postgres -d agent_harbor -v ON_ERROR_STOP=1 \
+    -v backup_password="$BACKUP_PASSWORD" <<'SQL'
+CREATE USER backup_user WITH PASSWORD :'backup_password';
 GRANT CONNECT ON DATABASE agent_harbor TO backup_user;
 GRANT USAGE ON SCHEMA public TO backup_user;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO backup_user;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO backup_user;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO backup_user;
-\q
+SQL
+unset BACKUP_PASSWORD
 ```
 
 ### 4. Create S3 Bucket

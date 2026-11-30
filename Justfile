@@ -232,7 +232,7 @@ CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
 # `target/debug`; nextest builds the test harness under `target/debug/deps`
 # but does not materialize the standalone binary at the path the E2E cells use.
 CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
-# The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
+# The Extras E2E tests spawn `extensions_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
 CARGO_BUILD_AH_AGENTS := "-p ah-agents"
@@ -667,6 +667,18 @@ test-devcontainer-entrypoint-docker:
     target="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug"
     bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh \
       --image-tar "$image" --bin-dir "$target"
+
+# The hub's container form (M7) against a real Docker daemon: a stock Debian
+# container as uid 65532 with one volume, the health check, the token by
+# `docker exec`, `ah login` over the published HTTPS port, a restart of a
+# claimed hub, and the refusal of all interfaces without TLS. The tests are
+# `#[ignore]`d in the ordinary suite because they need Docker; this recipe runs
+# only them (`--run-ignored only`) and FAILS, never passes, when the daemon or
+# the `debian:bookworm` image is missing.
+test-server-container-form-docker:
+    @docker version --format '{{ "{{.Server.Version}}" }}' >/dev/null 2>&1 || { echo "test-server-container-form-docker: no reachable Docker daemon; this test cannot be skipped" >&2; exit 1; }
+    @docker image inspect debian:bookworm >/dev/null 2>&1 || { echo "test-server-container-form-docker: debian:bookworm is not present locally (docker pull debian:bookworm)" >&2; exit 1; }
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-cli --test server_container_form --run-ignored only
 
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
@@ -5688,7 +5700,7 @@ test-milestone-hook-target-contract:
 
 # Keep public-library Extras integration tests inside required Unix CI.
 test-extras-ci-coverage-contract:
-    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+    @bash "{{root-dir}}/tests/extensions-ci-coverage-contract-test" "{{just_executable()}}"
 
 # CI runs on `agents`, and the Linux integration suites run where their
 # capabilities are (ci.yml `test` and `sandbox-isolation`).

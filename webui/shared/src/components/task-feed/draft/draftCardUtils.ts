@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
+import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtensionsRequest } from '../../../api.js';
 import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
 import { accountChoiceSettings } from '../../../viewmodel/account-picker-vm.js';
 import type { LaunchAccountChoice } from './LaunchOptionsModal.js';
@@ -93,14 +93,14 @@ export const buildDraftTaskRequest = (input: {
   branch: string;
   agents: DraftTask['agents'];
   /**
-   * The per-task Extra overrides assembled from the launch dialog's EX13/EX17
-   * Extras toggles. Threaded straight onto {@link CreateTaskRequest.extras} so a
-   * task launched with per-task Extras selected carries them to the server. Only
+   * The per-task Extension overrides assembled from the launch dialog's EX13/EX17
+   * Extensions toggles. Threaded straight onto {@link CreateTaskRequest.extensions} so a
+   * task launched with per-task Extensions selected carries them to the server. Only
    * attached when it actually deviates from the layered `[extensions] default` set
    * (i.e. carries a `with` or `without` entry) — an empty request stays absent so
    * the server falls through to the layered defaults exactly as before.
    */
-  extras?: ExtrasRequest;
+  extensions?: ExtensionsRequest;
   /**
    * The fleet target chosen in the launch dialog (Self-Hosted-Fleet M14): the
    * local daemon creates the task on `server`, which places it on `executor`
@@ -157,8 +157,8 @@ export const buildDraftTaskRequest = (input: {
     },
   };
 
-  if (extrasRequestHasEntries(input.extras)) {
-    request.extras = input.extras;
+  if (extrasRequestHasEntries(input.extensions)) {
+    request.extensions = input.extensions;
   }
 
   const fleet = input.fleet;
@@ -209,11 +209,12 @@ export const requiredFeature = (text: string): { feature: string; versionReq?: s
 };
 
 /**
- * Whether a {@link ExtrasRequest} actually carries a per-task override — a `with`
+ * Whether a {@link ExtensionsRequest} actually carries a per-task override — a `with`
  * selector or a `without` removal. An empty request (the default when no offered
- * Extra deviates from its default) contributes nothing and is left off the
+ * Extension deviates from its default) contributes nothing and is left off the
  * task-create request so the server keeps using the layered `[extensions] default`.
  */
 export const extrasRequestHasEntries = (
-  extras: ExtrasRequest | undefined,
-): extras is ExtrasRequest => (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;
+  extras: ExtensionsRequest | undefined,
+): extras is ExtensionsRequest =>
+  (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;

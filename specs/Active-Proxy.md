@@ -1395,7 +1395,8 @@ warm call carries what a forwarded request would.
   requests with adaptive thinking (measured 2026-11-16), so its Manager
   baselines are warmed; with `claude-sonnet-4-5` it sends a budget
   (`budget_tokens: 31999`), and such a baseline is not. Warming is Anthropic-only: OpenAI caches every
-  request's prefix itself and charges no cache write.
+  request's prefix itself and reads any of its many earlier breakpoints
+  ([§ OpenAI](#openai)), so it has no lookback to keep warm.
 - **Long-lived host (role `host`).** A host that runs several sessions in
   one agent process behind one capture wrapper (claude-code-acp under
   [Manager Agent → The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy))

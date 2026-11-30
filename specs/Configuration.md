@@ -121,7 +121,7 @@ configuration:
 
 - `ah task` loads `<VcsRepo root>/.agents/…` (`VcsRepo::new(cwd)`, the same walk);
 - `ah agent start` — its third-party-grant policy-floor gate **and** every
-  resolution the session itself makes (Extras, role Extras, credential
+  resolution the session itself makes (Extensions, role Extensions, credential
   projection, the role prompt — where a local launch assembles it and where a
   remote `--server` launch checks the role before dispatch) — resolves from
   `--cwd` (else the working directory) by this rule, falling back to the
@@ -193,7 +193,7 @@ checked by the name the loader reads it as (`general.multiplexer` is
 - `POST /api/onboard/select-tools` refuses a pinned selection with
   `409 Conflict` carrying the same message, and writes nothing.
 - `ah servers add|remove` refuse `servers.<name>`, `ah extensions
-add|remove` (alias `ah extras`) refuse `extensions.default`,
+add|remove` (alias `ah extensions`) refuse `extensions.default`,
   `ah extensions enable|disable` refuse `extensions.<NAME>.enabled` — a pin on
   the key, on `[extensions.<NAME>]` or on `[extensions]`, and `--clear` too
   (`Cannot delete …`) — and `ah workspace import-legacy-config` refuses an
@@ -460,7 +460,7 @@ publishes nothing. This applies to every writer of a configuration layer and
 the workspace file, at every scope: `ah config set` and `ah config --delete`,
 `ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
 remote-tasks`, the always-on voice toggle, `ah extensions enable/disable`, the
-Extras store (`ah extras add/remove/install`) and `ah workspace
+Extensions store (`ah extensions add/remove/install`) and `ah workspace
 import-legacy-config`. (The `.ah-workspace` marker is a declaration written
 whole by `ah workspace create/enroll`, not a configuration layer.)
 
@@ -741,7 +741,7 @@ classification lives in exactly one declaration —
 added without stating all four, and it cannot be added to the enum without appearing in
 `ALL`. Scope trust is likewise a single wildcard-free `match`
 (`config_core::Scope::trust_tier`), so a new configuration scope is a **compile error**
-until somebody states its tier rather than being silently trusted; the Extras
+until somebody states its tier rather than being silently trusted; the Extensions
 layered-default floor consumes that same mapping.
 
 Three sections exist primarily so the floor has keys to constrain:
@@ -754,7 +754,7 @@ Three sections exist primarily so the floor has keys to constrain:
 scopes (`repo`, `repo-user`, and the workspace file at any revision other than the
 enrolled one) may narrow and never relax. The workspace file is the one scope whose
 tier is carried **per loaded layer** rather than by the scope: the resolved
-provenance records each loaded layer's tier, and the floor, the Extras floor and
+provenance records each loaded layer's tier, and the floor, the Extensions floor and
 `--explain-security` read it from there, so a scope-only answer cannot trust a
 revision nobody enrolled. The invoking user's own input
 (`ENV`, `--config`, flags) may relax for their own session but **not** under a
@@ -797,10 +797,10 @@ grant) to the enforced floor or a refused launch — never to the relaxed repo v
 ### Key scopes: daemon-wide and task-scoped keys
 
 > **Status:** ☐ Planned. Direction approved 2026-11-24 by operator (relayed
-> by fm-mgr); this text: approval pending. Only the statements marked
-> _(direction)_ restate the direction. Everything else in this section is a
-> proposal awaiting review, including the scope names, the layer sets, the
-> reporting format and the migration rule.
+> by fm-mgr); this text, including the scope names, the layer sets, the
+> reporting format and the migration rule: _Approved 2026-12-01 by ZK
+> (per-key configuration scopes)._ The statements marked _(direction)_ restate the
+> direction. The open questions below stay open until answered.
 >
 > **Milestones:** [2026-11-24-Configuration-Key-Scopes](../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org)
 > (CKS-M0 to CKS-M3). Triggering defect:
@@ -876,7 +876,7 @@ Each key has exactly one scope:
 | Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
-| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extras scope, its credential projection)                                                                     | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution-proposed)).                                                                                                                                               |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution-proposed)).                                                                                                                                               |
 | `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
 
 Why a third scope: these keys are neither daemon-wide (a workspace may choose
@@ -1948,7 +1948,15 @@ any other key.
 Review roles carry their own Extension sets via the `extensions` / `with` / `without`
 fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task
 session-affecting set, role set)` minus the role's `without`. Only
-`affects_sessions = true` Extensions are eligible per-role.
+`affects_sessions = true` Extensions are eligible per-role. A `[roles.<role>]`
+table carries the same three fields for a session-loop role.
+
+The role's own set was the key `extras` before the Extensions rebrand. A
+configuration file that still names it `extras` keeps loading, the key read
+as `extensions`, and `ah config` warns of each one, naming the file and the
+key and saying to rename it; an entry that sets both keys is a fault of its
+layer. The old key is read for one release
+(`issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org`).
 
 ### `[manager]` Section
 
@@ -2227,7 +2235,7 @@ the operator asked for the hide delay and the summary knob and accepted
   `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
 - **Precedence and validation** as for `event-forking-ttl`.
 
-☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
+☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
 ```toml
@@ -2235,7 +2243,6 @@ the operator asked for the hide delay and the summary knob and accepted
 auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
 time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
-drafter = "campaign-manager"       # campaign-manager | fresh-agent
 ```
 
 ### `[voice.desktop]` Section: the Manager's name
@@ -2564,13 +2571,11 @@ config = { membership-path = "workspace/projects.toml" }  # validated against th
 | `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
 | `config`                | table       | Sent with every request                                                                               |
 
-Registering a descriptor lets `ah` start a process, so an entry is honoured only
-when **every** key of it comes from a layer of the configured trust tier: System,
-User, the database layers, or the workspace file at its enrolled revision
-([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
-An entry any other layer declared or changed — repository scopes, an unenrolled
-workspace file, `AH_*` environment variables, `--config`, flags — is not
-registered, and `ah workspace materialize` reports it with the offending scopes.
+Registering a descriptor lets `ah` start a process, so which layers may set an
+entry, and which of its keys, is restricted as
+[Project materializer protocol](Workspace-Repositories.md#project-materializer-protocol)
+("Trusted configuration") states; `ah workspace materialize` reports an entry it
+did not register with the offending scopes.
 `plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
@@ -2710,12 +2715,11 @@ mirror-location = "reprobuild-clones"
   loaded and again at boot.
 - On the server, `interval` replaced the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2; amended in RSF-M2,
-  approval pending operator review): the feed's commit producer, a consumer
+  _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the feed's commit producer, a consumer
   of the fetcher, records at once, on each change notification of the
   fetcher and every `interval`. With `enabled = false` it records no commits,
   since nothing else fetches.
-- On a multi-tenant server (amended in RSF-M2, approval pending operator
-  review) the fetcher runs in its `NetworkOnly` mode with full mirrors
+- On a multi-tenant server (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._) the fetcher runs in its `NetworkOnly` mode with full mirrors
   whatever `filter` says, and fetches a tenant's private repository only with
   the credential reference its membership names
   ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials));
@@ -4193,7 +4197,7 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - A single-tenant server does not vet its operator's repositories and ignores the key.
 - The key kept its name and meaning when the sweep's fetching moved to the
   [repository state fetcher](Repository-State-Fetcher.md) (RSF-M2; amended
-  in RSF-M2, approval pending operator review): it governs the fetcher's
+  in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): it governs the fetcher's
   multi-tenant mode, which every multi-tenant fetch of a tenant repository
   goes through, a fetch with a tenant's own credential reference included.
 
@@ -4319,7 +4323,7 @@ The viewer reads them from the user file only.
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
 - On Windows, `~/.config` takes precedence over `%APPDATA%` only when both are present.
-- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
+- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extensions`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found. Repository configuration follows the same rule for every consumer — see [Repository discovery](#repository-discovery).

@@ -17,8 +17,8 @@ or return an error the caller must interpret. Instead it raises a **durable
 `request_user_input`, and blocking agent-questions. The requester **pauses
 durably** and **resumes** the instant the request completes. The user opens the
 Inbox, interacts with the login task, and completes the OAuth login in a **live
-browser surface owned by the request** — a surface that is alive for exactly as
-long as the request is open. When the existing `verifyLogin` detector observes
+browser surface owned by the request** — a surface that never outlives the
+request and is there whenever the user opens it while the request is open. When the existing `verifyLogin` detector observes
 an authenticated session, the request resolves to `Completed` and the paused
 process is unblocked.
 
@@ -45,9 +45,10 @@ user — is redefined here as a durable Inbox task.
 - Turn "a provider session is missing/expired" into a **durable, user-visible,
   resumable Inbox task**, reusing the feedback/agent-question request machinery
   end to end.
-- Guarantee the login **browser surface is alive for exactly as long as the
-  request is open** — no `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window
-  that expires while the login is still needed.
+- Guarantee the login **browser surface is bound to the request** — available
+  whenever the request is open and viewed, gone once it is terminal; no
+  `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window that expires while the
+  login is still needed.
 - Make the surface reachable by **whoever opens the Inbox item** (viewer-centric),
   not only by the process that raised it — the requirement that makes hosted and
   headless deployments work.
@@ -164,7 +165,7 @@ task and/or a session. Its status enum mirrors `FeedbackStatus`:
 
 | State       | Meaning                                                                                                                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Pending`   | Login is needed and not yet completed. **The browser surface is alive.** The requester is blocked.                                                                                        |
+| `Pending`   | Login is needed and not yet completed. **The browser surface is available** (spawned on view, see decision 3). The requester is blocked.                                                  |
 | `Completed` | `verifyLogin` observed an authenticated session (or the user confirmed completion). The surface is torn down and the requester resumes. This is the analog of `FeedbackStatus::Answered`. |
 | `Expired`   | A generous keep-alive elapsed with the requester still absent, or an explicit outer bound was reached. Surface torn down.                                                                 |
 | `Withdrawn` | The requester died, or the user cancelled from the card. Surface torn down; the requester (if alive) observes withdrawal and fails cleanly.                                               |
@@ -227,7 +228,14 @@ re-drive. It blocks, and it is unblocked by completion:
 
 Because the park and resume ride `Session::deliver`, the requester survives
 process death: a dormant, login-parked session is resumable by the standard
-resumer once the request completes, with no login-specific restart machinery.
+resumer once the request completes. The delivery survives the daemon's death
+too. The transition to `Completed` of a request that names a `session_id`
+records, in the same transaction, that its delivery is owed; the mark is
+cleared when `deliver` has released the session. At start the daemon delivers
+every completed request whose delivery is still owed. A delivery carries the
+request id, and a session already resumed for that request ignores a repeat,
+so a daemon that stops between the commit and the delivery leaves no session
+parked on a completed login and none resumed twice.
 
 ## Surface Provider Model
 
@@ -263,9 +271,11 @@ determine the surface — the viewer's does.
 
 ### Per-request ownership and lifetime
 
-**Normative decision 3 — browser lifetime = request lifetime.** The surface is
-**owned by the request** and is alive for exactly as long as the request is
-`Pending`. There is:
+**Normative decision 3 — the request bounds the browser's lifetime.** The
+surface is **owned by the request**: it exists only while the request is
+`Pending`, is torn down on every terminal transition, and in between is
+spawned when a viewer opens it and reaped when no viewer has watched it for a
+grace period, as [Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md) specifies. There is:
 
 - **no `AH_LOGIN_TIMEOUT_SECS`** governing when the window dies — the login
   window's lifetime is bound to the request, not a clock;
@@ -273,10 +283,8 @@ determine the surface — the viewer's does.
   teardown;
 - **no global state file** deciding a single active login.
 
-This is the explicit fix for the current failure mode where the browser window
-expired while the login was still needed. The surface is created when the
-request enters `Pending` and torn down on any terminal transition
-(`Completed` / `Expired` / `Withdrawn`).
+So no browser window expires while the login is still needed, and none
+outlives a terminal transition (`Completed` / `Expired` / `Withdrawn`).
 
 **Normative decision 4 — per-request, request-id-keyed registry.** The single
 global `ah-remote-view-state.json` (one session at a time) is replaced by a
@@ -344,7 +352,7 @@ it.
 ### Lifetime and expiry
 
 **Normative decision 8 — stay open while the requester waits.** A `LoginRequest`
-stays `Pending` (surface alive) while the requester is waiting. It transitions
+stays `Pending` (surface available) while the requester is waiting. It transitions
 to `Withdrawn` on requester death (the long-poll/heartbeat lapses) or explicit
 user cancel, and to `Expired` only after a **generous** keep-alive — never an
 arbitrary short timeout. The default is "alive while the requester waits";

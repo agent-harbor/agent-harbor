@@ -2483,6 +2483,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // standalone `ah-rest-server` binary reads, so a host configured once
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
+        // The call engine's settings (`[voice.call]`), the same way.
+        server_config.voice_call.apply_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
         // NSP10: the task executor's `cloud-vm-image` route launches through a

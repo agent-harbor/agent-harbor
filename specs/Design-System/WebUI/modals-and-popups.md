@@ -258,7 +258,7 @@ modals are where they configure something larger. Top workflows:
   AREQ4; absent on the dashboard's draft cards), Sandbox & Environment,
   Agent Configuration, Desktop, Account, Fleet (Run on: This machine /
   executors, required features), Task Management (delivery), Scheduling,
-  Extras (this task). Segmented controls show the selected option with a
+  Extensions (this task). Segmented controls show the selected option with a
   fill **and** a weight change; toggles are recognizable switches ≥ 32 × 18
   px; a choice made applies to the next message and shows as a chip above
   the input until cleared. Footer: Cancel, Apply (or "Schedule" when

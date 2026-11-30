@@ -297,7 +297,7 @@ dependency (unlike option B).
   materializer directory, and one with an in-memory database only under a
   project materializer directory configured for it, else it runs no fetcher;
   a multi-tenant server runs it in its `NetworkOnly` mode (§ "Credentials";
-  amended in RSF-M2, approval pending operator review), with full mirrors
+  amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._), with full mirrors
   whatever `filter` says.
   Anonymous Git homes go under `repository-fetcher/.scratch`, which no
   organization id can name. An organization id that is not a run of ASCII letters, digits,
@@ -500,8 +500,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    blobs behind; it needs no lazy fetch either, because it asks for a pack
    that is not thin, and what the checkout cannot supply is fetched from
    `origin` blob-less, the filter declared as here (§ "Reading and
-   subscribing", the keep copy, amendment 37, amended in RSF-M1, approval
-   pending operator review). The source's `upload-pack` sets
+   subscribing", the keep copy, amendment 37, amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._). The source's `upload-pack` sets
    `GIT_NO_LAZY_FETCH` to 1 itself unless it is explicitly 0
    (<https://git-scm.com/docs/git-upload-pack#_environment>); the fetcher
    never sets it to 0.
@@ -522,7 +521,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    changes no ref and no configuration. A round's fetch of a blob-less pool
    declares the same option (rule 2, amendment 35), and so does a keep's
    fetch from the upstream of what a checkout could not supply (amendment
-   37, amended in RSF-M1, approval pending operator review). A lazy fetch asks for the
+   37, amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._). A lazy fetch asks for the
    missing objects by id and sends no "have" lines, so its pack has no delta
    against an object the pool lacks. These are objects Reprobuild's own
    refill would add for a reader of the same commits. Such a read is bounded
@@ -626,8 +625,7 @@ Linux) is a filed follow-up
 environment, https/http/git only, host vetting and address pinning,
 `workspace-feed.fetch-allow`;
 [Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)) is the fetcher's
-multi-tenant mode. As implemented (amended in RSF-M2, approval pending
-operator review): **every** Git process of a multi-tenant fetcher is
+multi-tenant mode. As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): **every** Git process of a multi-tenant fetcher is
 anonymous, not only its probes and fetches: its local reads and writes of a
 mirror (a mirror's creation, reading tips back, `keep`, a consumer's
 `MirrorReader`) start from the same empty environment with an isolated home,
@@ -642,9 +640,7 @@ session finalization does not nudge it, since a hosted session's workspace
 path is an executor's, not the server's.
 
 **Per-tenant credentials** (decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; planned wording of 2026-11-26 approval
-pending; implemented in RSF-M2, this description amended in RSF-M2, approval
-pending operator review). A multi-tenant server fetches a tenant's private
+promotions/main-manager/fm-mgr; planned wording of 2026-11-26 _Approved 2026-12-01 by ZK (the 2026-11-26 RSF-M2/M3 wording)._; implemented in RSF-M2, this description amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._). A multi-tenant server fetches a tenant's private
 repositories with that tenant's own credential, so private repositories work
 in `NetworkOnly` mode. It reuses the scoped repository credentials the server
 already keeps, not a second store
@@ -677,7 +673,12 @@ it could not serve followed by "fetched anonymously"; a refusal by the
 remote is `auth_required`. One organization's mirror is never fetched with
 another's credential: mirrors are per organization, and the reference is
 looked up in the remote's own organization's directory. The broker serves
-HTTP(S) Basic credentials only; SSH remotes stay refused.
+HTTP(S) Basic credentials only; SSH remotes stay refused. Any reference the
+store holds in the tenant's own organization may serve that tenant's
+remotes; no release through admission, the step that releases a credential
+to an agent session, is required, because the fetcher only reads branch
+tips and never hands a credential to an agent. _Approved 2026-12-01 by ZK
+(which credentials a tenant's private repository may use)._
 
 ## A round
 
@@ -802,7 +803,7 @@ repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
 current one minute. The workspace feed's commit producer, which since RSF-M2
 consumes the fetcher, records at the same interval (amended in RSF-M2,
-approval pending operator review).
+_Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._).
 
 As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by operator, relayed by fm-mgr):
 
@@ -958,7 +959,7 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   `<N>/keep/<consumer>/<commit>` stays while any key of that consumer holds
   the commit; the ref copied from the checkout is the first of its refs that
   contains the commit, else `HEAD` (as amended in RSF-M1 for the keep copy,
-  approval pending operator review, it is copied without a staging ref; see
+  _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._, it is copied without a staging ref; see
   below); a consumer is named by 1 to 64
   lowercase letters, digits, `-` and `_`; an interest is registered for a
   time-to-live and can be withdrawn (`release_interest`). `keep`, `release`
@@ -971,7 +972,7 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   The keep copy (amendment 37: decided 2026-11-29 by operator, relayed by
   fm-mgr, from
   `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`;
-  the details below amended in RSF-M1, approval pending operator review): a
+  the details below amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._): a
   keep is as robust as possible, works offline and spends no bandwidth where
   the checkout suffices, in three steps under the mirror's lock.
   1. **The checkout, whole.** `git fetch-pack` without `--thin`, in the
@@ -1025,6 +1026,11 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
      loose (a thin copy's `unpack-objects` wrote it as it went) is treated
      as absent: a keep naming a checkout copies it again, one naming none
      fails, and neither pins it.
+     Two cases stay open by design: a commit missing from both the upstream
+     and the checkout cannot be kept, and the keep reports it; and pins
+     made before this check are not re-verified on their own, only when a
+     later keep names the commit again. _Approved 2026-12-01 by ZK
+     (amendment 37's open cases)._
   4. **Outcome and re-pinning.** The outcome says which step held the
      commit (`Pinned`, already held; `CopiedFromCheckout`;
      `CompletedFromUpstream`). A round's re-pinning (§ "Reprobuild
@@ -1040,9 +1046,8 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   fetched yet" from "not contained". These are the Git-visible relations that
   badges, the feed and the promotion monitor need, computed once in the
   mirror. No consumer runs Git of its own for them. (Answered 2026-11-26 to
-  the promotion monitor; planned wording approval pending; implemented in
-  RSF-M2.) As implemented (amended in RSF-M2, approval pending operator
-  review): both answer `Ok(None)` for unknown, `Ok(Some(..))` for an answer
+  the promotion monitor; planned wording _Approved 2026-12-01 by ZK (the 2026-11-26 RSF-M2/M3 wording)._; implemented in
+  RSF-M2.) As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): both answer `Ok(None)` for unknown, `Ok(Some(..))` for an answer
   and an error only for a revision that is not one (empty, or starting with
   `-`) or a read that failed otherwise; a commit counts as held when the
   mirror, or the reader's transient checkout alternate, has it; neither
@@ -1195,7 +1200,7 @@ and keeps abandoned tips only while a ref holds them, the feed `keep`s every
 tip it records (the boundaries of its `rev-list --not`), replacing the
 "automatic gc off forever" rule of its own cache.
 
-As implemented (amended in RSF-M2, approval pending operator review):
+As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._):
 
 - **When it records.** The consumer task records every declared repository
   from the model at once, then the repositories of a remote whose

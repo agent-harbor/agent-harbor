@@ -1656,20 +1656,20 @@ host resolves it to the DOM node it was built from (Chrome DevTools Protocol
 <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/>), and `FormBrowser`
 resolves it from its markup for the hermetic tests.
 
-| Tool                                       | Kind                  | Result or effect                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `outline()`                                | read                  | The active page's path (origin and path; no query or fragment), its headings, and its landmarks and interactive elements: reference, role, accessible name (at most 120 characters), the value of a form control, checked, selected, expanded and disabled states, a select's options (at most 50), and `sensitive` (below). At most 400 elements and 48 KiB; `truncated` says when more exist. No static paragraph text. |
-| `read_text(ref)`                           | read                  | The text of one element, at most 2 KiB, with `truncated`.                                                                                                                                                                                                                                                                                                                                                                 |
-| `goto(path)`                               | mutating (navigation) | Loads a path on a confirmed origin.                                                                                                                                                                                                                                                                                                                                                                                       |
-| `click(ref)`, `press_enter(ref)`           | mutating              | As in Tier 1.                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `check(ref, checked)`                      | mutating              | Sets a checkbox or radio button.                                                                                                                                                                                                                                                                                                                                                                                          |
-| `select(ref, option)`                      | mutating              | Chooses an option that the outline listed.                                                                                                                                                                                                                                                                                                                                                                                |
-| `fill(ref, slot)`                          | mutating              | Types a **slot**, never free text: `login_address`, `sender_domain:<i>` (`mail.anthropic.com`), `sender_pattern:<i>` (`@mail.anthropic.com`) or `rule_name` ("Agent Harbor login mail"). The harness substitutes the value.                                                                                                                                                                                               |
-| `await_forwarding_confirmation(timeout_s)` | harness               | Waits on the `ForwardingSetupSession`. Returns `link-confirmed` (the `ConfirmationFollower` confirmed a link on a confirmed origin), `code-available`, `link-refused` (a link off the confirmed origins; never opened) or `timed-out`. Never the link or the code.                                                                                                                                                        |
-| `enter_confirmation_code(ref)`             | mutating              | Types the code the session returned. Allowed only after `code-available`, only once per code.                                                                                                                                                                                                                                                                                                                             |
-| `request_operator(kind, message)`          | harness               | `kind` is `step-up` or `guidance`; `message` is at most 300 characters. Pauses as a step-up (below). The operator's optional answer comes back as `operator_note`.                                                                                                                                                                                                                                                        |
-| `finish(claim)`                            | terminal              | Ends the agent's part. `claim` names the page path and the reference of the rule it created, and, when the page shows one, of the mailbox-wide forwarding control. The harness does not trust it; the gate reads the page itself.                                                                                                                                                                                         |
-| `give_up(reason)`                          | terminal              | One of `no-sender-scoped-forwarding`, `forwarding-needs-paid-plan`, `settings-not-found`, `other`.                                                                                                                                                                                                                                                                                                                        |
+| Tool                                       | Kind                  | Result or effect                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------ | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `outline()`                                | read                  | The active page's path (origin and path; no query or fragment), its headings, and its landmarks and interactive elements: reference, role, accessible name (at most 120 characters), the value of a form control, checked, selected, expanded and disabled states, a select's options (at most 50), and `sensitive` (below). At most 400 elements and 48 KiB; `truncated` says when more exist. No static paragraph text.                     |
+| `read_text(ref)`                           | read                  | The text of one element, at most 2 KiB, with `truncated`.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `goto(path)`                               | mutating (navigation) | Loads a path on a confirmed origin.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `click(ref)`, `press_enter(ref)`           | mutating              | As in Tier 1.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `check(ref, checked)`                      | mutating              | Sets a checkbox or radio button.                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `select(ref, option)`                      | mutating              | Chooses an option that the outline listed.                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `fill(ref, slot)`                          | mutating              | Types a **slot**, never free text: `login_address`, `sender_domain:<i>` (`mail.anthropic.com`), `sender_pattern:<i>` (`@mail.anthropic.com`) or `rule_name` ("Agent Harbor login mail"). The harness substitutes the value.                                                                                                                                                                                                                   |
+| `await_forwarding_confirmation(timeout_s)` | harness               | Waits on the `ForwardingSetupSession`. Returns `link-confirmed` (the `ConfirmationFollower` confirmed a link on a confirmed origin), `code-available`, `link-refused` (a link off the confirmed origins; never opened) or `timed-out`. Never the link or the code.                                                                                                                                                                            |
+| `enter_confirmation_code(ref)`             | mutating              | Types the code the session returned. Allowed only after `code-available`, only once per code.                                                                                                                                                                                                                                                                                                                                                 |
+| `request_operator(kind, message)`          | harness               | `kind` is `step-up` or `guidance`; `message` is at most 300 characters, shown to the operator as the model's words, unverified. Pauses as a step-up (below). A `step-up` returns only `completed` or `cancelled`: the operator acts in the window, never in an answer. A `guidance` answer comes back as `operator_note`, redacted like an observation; the prompt says the answer is sent to the model and must not hold a password or code. |
+| `finish(claim)`                            | terminal              | Ends the agent's part. `claim` names the page path and the reference of the rule it created, and, when the page shows one, of the mailbox-wide forwarding control. The harness does not trust it; the gate reads the page itself.                                                                                                                                                                                                             |
+| `give_up(reason)`                          | terminal              | One of `no-sender-scoped-forwarding`, `forwarding-needs-paid-plan`, `settings-not-found`, `other`.                                                                                                                                                                                                                                                                                                                                            |
 
 There is no tool that returns cookies, storage, screenshots, markup, network traffic or console
 output, and none that runs a script; the backend still has no such method
@@ -1700,10 +1700,11 @@ off the origins) is rejected, recorded as a policy violation, and counted agains
 4. **Approval of commits.** Before a mutating action that commits, the harness shows the operator
    what it is about to do, built from what the harness read, not from the model's words: the page
    path, the element's role and accessible name, and the form values the page shows (the login
-   address as `<login address>`). A commit is a `click` or `press_enter` on a button, link or menu
-   item whose name matches the commit lexicon (save, create, add, apply, confirm, OK, submit, done,
-   enable, forward, redirect, verify, send, continue, next), and every `check` or `select` on a
-   control whose name mentions forwarding or redirecting. The operator answers yes or no; a no is
+   address as `<login address>`). A commit is every `press_enter` (Enter in a field submits its
+   form); a `click` on a button, link or menu item whose name matches the commit lexicon (save,
+   create, add, update, change, apply, confirm, OK, submit, done, enable, forward, redirect, verify,
+   send, continue, next); and every `check`, `select`, or `click` on a control with a checked state,
+   whose name mentions forwarding or redirecting. The operator answers yes or no; a no is
    returned to the model as `declined`. `--approve every-action` asks for every mutating action.
    No option skips approval for a production target; hermetic tests approve through the
    `OperatorPrompter` they script.
@@ -1713,9 +1714,10 @@ off the origins) is rejected, recorded as a policy violation, and counted agains
 6. **Everything is recorded.** Each tool call becomes an `AgentActionRecord`: sequence number,
    tool, page path, the element's role and name, the slot name (never its value), whether it was
    approved, refused or declined, and its outcome. The record goes into the setup report
-   (`agent.actions` in the JSON) and the progress lines on stderr. Each committed action is an
-   applied change of kind `agent-committed-action`, whose undo is "remove what this action created
-   at `<page path>`".
+   (`agent.actions` in the JSON) and the progress lines on stderr. Each mutating action the page
+   accepted is an applied change of kind `agent-committed-action`, whose undo is "remove what this
+   action created or changed at `<page path>`": a commit, and also a `fill`, `check` or `select`,
+   because a page may apply a field change the moment its `input` or `change` event fires.
 
 #### Redaction
 
@@ -1727,7 +1729,9 @@ as a policy violation, because the model could only have got it from a redaction
 model's messages and the observations are kept in memory for the run and are not written to logs;
 the report holds the action records only. The page content that is sent to the model leaves the
 machine to the model provider behind the LLM proxy; setup says so before the window opens, and the
-operator chooses the model and consents once per run (operator decision 1).
+operator chooses the model and consents once per run (operator decision 1). The notice and the
+consent name the model and the origin of the endpoint it is reached through, and a non-loopback
+endpoint must be `https`.
 
 #### Prompt-injection defenses
 
@@ -1844,8 +1848,8 @@ this change, and by `--mode manual` and `--mode playbook`, are `active` as befor
 whether they move to the same gate is a follow-up (operator decision 4).
 
 **Failure.** A failed gate leaves the mailbox registered and `pending-verification`, so no login
-mail is consumed. The report lists the violations, the probe results, the agent's committed
-actions with their undo, the operator's options (`email-forwarding verify` after fixing the rule,
+mail is consumed. The report lists the violations, the probe results, the agent's applied changes
+with their undo (rule 6), the operator's options (`email-forwarding verify` after fixing the rule,
 `revoke`), and the fallbacks. Nothing is deleted at the provider.
 
 #### Tier-2 CLI
@@ -1952,11 +1956,8 @@ it:
 - **References** stay valid across `fill`, `check` and `select` on the same page (they do not
   navigate; the backend refuses a reference whose node is gone); a click, Enter, `goto`, a pause and
   the gate's read-back invalidate them. Both backends number an outline in document order.
-- **Commits.** `press_enter` is always a commit, because Enter in a field submits its form. The
-  commit lexicon also contains `update` and `change`, which settings pages use for their save
-  buttons. A `click` on a checkbox, radio button, switch or other control with a checked state whose
-  name mentions forwarding or redirecting is a commit, as `check` on it is (a click toggles it the
-  same way). `select` accepts an option named by its redacted form, so an option that names the
+- **Commits** are defined by rule 4 of [Rules the harness enforces](#rules-the-harness-enforces).
+  `select` accepts an option named by its redacted form, so an option that names the
   login address ("To `<login address>`") can be chosen without the model seeing the address.
 - **Outline names.** A row, list item or group without an accessible name is named by its text
   (capped at 120 characters), so the agent can tell records apart; Chromium names rows from their
@@ -2021,8 +2022,9 @@ open:
   proxy's placeholder (the proxy holds the provider credential), and the model from
   `--llm-model`, else `AH_DEFAULT_LLM_PROVIDER_MODEL` (`execution.default_model`). No URL is
   `no-llm-endpoint`; a URL that is not `http(s)`, or no model at all, is `invalid-request`; both
-  before anything is created. The resolved model is the one the data-egress notice and the
-  consent question name.
+  before anything is created. The resolved model and the endpoint's origin are what the
+  data-egress notice and the consent question name; a non-loopback endpoint that is not `https`
+  is `invalid-request`.
 - **Request.** `POST {base}/chat/completions`, non-streaming, with `model`, `messages` and exactly
   the Tier-2 tool schema in `tools`. The messages are the fixed system message, a fixed opening
   user message, then the transcript: each call as an assistant message with one `tool_calls`

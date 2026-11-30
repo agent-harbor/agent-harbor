@@ -333,8 +333,10 @@ login is its only member, with SET but without INHERIT, so an ordinary request s
 gets "permission denied" on every badge relation, and only the badge service's own pool,
 whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
 executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service lists a user's
-sessions per organization in that organization's signed transaction on the request login
+planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+sessions in the organizations
+[Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
+Organizations" names, each in that organization's signed transaction on the request login
 (the role holds nothing on `sessions` or `tasks`).
 
 ah-migrate converges the role (`badge_service_role_sql`) and the relations
@@ -967,7 +969,7 @@ through the same function (`crate::session_prompt`), records it in
 unchanged. Assembly happens once, when the session is placed
 (`hosted_placement::place_session`), before its row exists: from the request
 that creates it — a task request's Extension selection, its per-role
-selections (`extras.roles.<role>`) included, is consumed there and kept
+selections (`extensions.roles.<role>`) included, is consumed there and kept
 nowhere in memory — at the configuration scope the session will have (its
 organization, team, workspace and repository), or from its parent's recorded
 snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
@@ -1349,7 +1351,7 @@ The repository state fetcher's multi-tenant mode, which the workspace feed
 consumes, is the one such fetcher today
 ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
 [Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
-RSF-M2, approval pending operator review: before RSF-M2 the feed's commit
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: before RSF-M2 the feed's commit
 sweep fetched for itself, under the same rules). On a multi-tenant server it
 fetches the repository URLs tenants' workspace memberships declare, and every
 Git process it runs, its local reads of its mirrors included, starts from an
@@ -1367,8 +1369,7 @@ by `a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
 
 A tenant's private repository is reachable with that tenant's own credential
 (RSF-M2, decision (c) of 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; amended in RSF-M2, approval pending operator
-review): the credential reference the tenant's workspace membership names
+promotions/main-manager/fm-mgr; amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the credential reference the tenant's workspace membership names
 for the repository, whose secret the operator keeps in the organization's
 own directory of the server's repository credential store
 (`<project-materializer-dir>/credentials/<org-id>/`). The fetcher serves it
@@ -1378,7 +1379,9 @@ organization's remote ([Repository-State-Fetcher.md § Credentials](Repository-S
 "Per-tenant credentials"; tested by
 `a_tenants_private_remote_is_fetched_with_its_own_credential_only`). It is a
 credential the tenant's operator provisioned for that tenant, not the
-server's, so the rule above holds. A single-tenant server's repositories are
+server's, so the rule above holds. Any credential reference in the tenant's own
+organization may be used; it need not be released through admission.
+_Approved 2026-12-01 by ZK (which credentials a tenant's private repository may use)._ A single-tenant server's repositories are
 its operator's, and it fetches them with the operator's credentials.
 
 ### The server's network position
@@ -1396,7 +1399,9 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the egress proxy of the project materializers' fetches
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
 SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,
@@ -1420,7 +1425,7 @@ registries). Any other IPv6 address outside the global unicast space
 The repository state fetcher's multi-tenant mode, which the workspace feed
 consumes, applies the rule to tenant repository URLs
 ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
-RSF-M2, approval pending operator review: the feed's commit sweep, which did
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: the feed's commit sweep, which did
 this before RSF-M2, now runs no fetch of its own). Before a
 repository's network commands run, the fetcher resolves its host once and
 refuses the repository when **any** resolved address is not global and not

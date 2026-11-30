@@ -188,7 +188,7 @@ ah extensions site-pack history <EXTENSION> [--org-set <DIR>]
 
 DESCRIPTION
   `promote` adds the site-pack Extension at <DIR> (for example a pack an agent wrote
-  in the workspace's tools/) to the organization's set, <workspace>/.ah/org/extras by
+  in the workspace's tools/) to the organization's set, <workspace>/.ah/org/extensions by
   default, once a person holding `org.change` approved each pack's exact version for
   that set. Until then it raises the approval request (or names the pending one),
   writes nothing and exits non-zero; run it again after the approval.

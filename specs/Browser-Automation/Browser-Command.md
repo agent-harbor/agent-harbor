@@ -649,7 +649,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
   allows none). The launch can run the sandbox with less network than the
-  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  stored request: a third-party Extension set clamps it off, or, on Linux, an
   egress allowlist restricts it to named hosts, which the browser's
   `public`-or-`none` network cannot express, so it is none for the browser.
   A direct launch passes that narrowed value when it asks for its session.
@@ -685,13 +685,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
   link-local, multicast, broadcast and reserved addresses, their
   IPv4-mapped, compatible and NAT64 forms, and every address of this host's
-  own interfaces, unless the profile's own site modes name the site (an
-  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
-  the host; `default` does not count): an operator who means a profile for
-  an intranet or fixture site names it there, in the profile's
-  `metadata.json`, which no session can write. An entry names a whole
-  site: the site may be reached on any of its ports but the refused ones
-  below. Whatever the site modes say,
+  own interfaces, unless the profile's own site modes name the host itself
+  (an explicit `siteModes.sites` entry of mode `agent` or `read-only` whose
+  `site` is that host and which carries no `source`; `default` does not
+  count): an operator who means a profile for an intranet or fixture site
+  names each such host there, in the profile's `metadata.json`, which no
+  session can write. A mode is a permission to act on a site, not to reach
+  this host's networks: a domain entry gives its subdomains its mode, never
+  the exception, and an entry a site pack wrote (`source`) never carries it.
+  A host the exception admits may be reached on any of its ports but the
+  refused ones below. Whatever the site modes say,
   the daemon's own ports (its REST port, which takes the unauthenticated
   single-user path on loopback, and its session listener;
   `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
@@ -992,7 +995,9 @@ Content-Type: application/json
 A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 (`cost_minor` in the configured currency); any other is a failure,
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
-1 MiB, or without both fields, is a failure. The code is
+1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
+integer; a value that is not one counts as no report, so the whole
+reservation stays counted. The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
 `CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
 
@@ -1727,9 +1732,13 @@ script }` and an empty `script`).
   to a host outside the pack's domains, so a peer connection's TCP reaches
   no host outside them. The run has the profile's session to itself: it is
   refused (`PROFILE_BUSY`) while another instance is open on the session,
-  and no instance opens on the session (`PROFILE_BUSY`) until it ends. The
-  policy is cleared when the run ends, however it ends, and the run's timeout
-  covers its setup, so a hung page cannot keep the profile held.
+  and no instance opens on the session (`PROFILE_BUSY`) until it ends. When
+  the run ends, however it ends, the host first ends what the run left
+  running: every page and popup of the session is sent to `about:blank`
+  (popups are closed), which stops the page's timers, workers and pending
+  requests, and every service worker registered during the run is
+  unregistered. Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and
@@ -1748,8 +1757,8 @@ script }` and an empty `script`).
   (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
 - **Durable instances.** A pack's run on a durable instance carries the same
   option through the instance's host. The confinement belongs to the run, not
-  to the instance: the next command that is not a pack's run follows the
-  profile's modes again.
+  to the instance: the next command that is not a pack's run starts on
+  `about:blank` and follows the profile's modes again.
 
 ### Integration with the rest of the platform
 

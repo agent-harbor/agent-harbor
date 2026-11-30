@@ -324,6 +324,7 @@ impl MockServerDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -939,8 +940,8 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
-                        request.extras.as_ref(),
+                    extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+                        request.extensions.as_ref(),
                     ),
                     manager_request: None,
                     provisioned_workspace_cleanup: None,
@@ -1350,7 +1351,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
-                        extras_request: None,
+                        extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,
                         session: created.clone(),
@@ -2502,6 +2503,7 @@ impl RealAgentDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),

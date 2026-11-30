@@ -557,6 +557,36 @@ describe('renderHeartbeatDecisionPrompt', () => {
     // No unresolved placeholders remain
     expect(result).not.toContain('{{');
   });
+
+  // Expected failure: `renderHeartbeatDecisionPrompt` does not fill the
+  // operator bandwidth telemetry the shipped template declares
+  // (`{{OPERATOR_RESPONSE_LATENCY}}`, `{{CONCURRENT_USER_SESSIONS}}`), and
+  // replaces only the first occurrence of each placeholder, so the
+  // template's Variables section keeps them literal. The
+  // FM6 deliverable "The TypeScript heartbeat renderer fills the operator
+  // bandwidth telemetry" (milestones/2026-10-28-Fleet-and-Campaign-Manager)
+  // makes it pass; the fix removes `.fails`.
+  it.fails('fills every placeholder of the shipped ah-lib template', () => {
+    const shipped = readFileSync(
+      fileURLToPath(
+        new URL('../../../ah-lib/agents/manager/Heartbeat-Decision.md', import.meta.url),
+      ),
+      'utf8',
+    );
+    const result = renderHeartbeatDecisionPrompt(shipped, {
+      implementerRecentMessages: '',
+      implementerState: 'ended-turn',
+      currentPlan: '',
+      outstandingRequests: '(none)',
+      autonomyBias: '0.5',
+      specRoot: '/repo/specs',
+      userPreferences: '',
+      instructionsInbox: '',
+      availableCliTools: '',
+    });
+
+    expect(result.match(/\{\{[A-Z_]+\}\}/g) ?? []).toEqual([]);
+  });
 });
 
 // =============================================================================

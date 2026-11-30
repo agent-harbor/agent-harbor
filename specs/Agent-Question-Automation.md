@@ -487,12 +487,13 @@ timeline, measured from the moment it entered the inbox:
   has the item open (its task-details page shows it), the `time-to-answer` timer is
   held; it resumes, with the time already elapsed, when they navigate away. Drafting
   is not held: a draft appearing while they read is help, not a race.
-- **Who drafts** is `manager.drafter`: `campaign-manager` (the default) drafts in a
-  short-lived fork of the session's campaign manager, which already knows the
-  campaign; `fresh-agent` starts a new session told to read the specs and the
-  session's status. A session with no campaign manager, or whose manager's agent
-  cannot fork, is drafted by a fresh agent. See
+- **Who drafts** is the Manager's event fork
+  ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)),
+  which takes the campaign's context from the journal and the specs; it may also reframe
+  the question or pass it on (FM-AREQ55). See
   [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
+  The operator removed the `manager.drafter` choice between a campaign-manager fork and a
+  fresh agent (approved 2026-11-27 by ZK (ah-manager-questions q2)).
 - **The answer step is the existing decision.** At `time-to-answer` the Manager runs
   [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
   with the draft injected as its recommendation; `--auto-answer` remains the hard
@@ -510,16 +511,15 @@ timeline, measured from the moment it entered the inbox:
   `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
   `time-to-answer` to 10 minutes.
 
-| Key                             | CLI / env                                                         | Type                           | Default            |
-| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | ------------------ |
-| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived     |
-| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`               |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`              |
-| `manager.drafter`               | `--drafter <campaign-manager\|fresh-agent>` / `AH_DRAFTER`        | enum                           | `campaign-manager` |
+| Key                             | CLI / env                                                         | Type                           | Default        |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`          |
 
-All four are precedence-participating, with defaults applied after the layers merge,
+All three are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
-(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m", "drafter": "campaign-manager" } }`).
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m" } }`).
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved
@@ -565,6 +565,12 @@ answer it automatically), the question must reach a human:
 ☐ When a draft exists ([The answering timeline](Manager-Agent.md#the-answering-timeline)), the card
 shows it pre-selected or pre-filled, marked as the manager's draft with its
 rationale and confidence, and a **Send draft** button beside **Submit**.
+
+☐ A question the Manager reframed reaches the human as the Manager's reframed question,
+which takes the original's place in the inbox, and a question it passed on reaches them
+as the agent's own, with the Manager's note and its proposal when it wrote them
+([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow);
+approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's

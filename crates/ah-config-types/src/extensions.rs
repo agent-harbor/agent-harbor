@@ -103,6 +103,132 @@ pub fn reserved_name_faults(json: &serde_json::Value) -> Vec<(String, String)> {
     faults
 }
 
+/// The retired name of a configured Extension set, and its replacement.
+///
+/// Three kinds of configuration entry named an Extension set `extras` before
+/// the Extensions rebrand (`milestones/2026-09-25-Extensions.milestones.org`,
+/// M3 and M5): a `[[review_agents]]` entry and a `[roles.<role>]` table (the
+/// role's own base set), and an `[execution-profiles.<name>]` profile (the
+/// per-task overrides it launches with). The old key is still read, so a
+/// user's existing file keeps its Extensions, and `ah config` warns of it,
+/// naming the file and the key; only `extensions` is written and documented.
+/// Dropping the old key is
+/// `issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org`.
+pub const RETIRED_EXTENSIONS_KEY: (&str, &str) = ("extras", "extensions");
+
+/// An entry that still uses the retired key ([`RETIRED_EXTENSIONS_KEY`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredExtrasKey {
+    /// The dotted path of the retired key (`review_agents.0.extras`,
+    /// `roles.reviewer.extras`, `execution-profiles.web.extras`).
+    pub key: String,
+    /// The dotted path it is renamed to.
+    pub replacement: String,
+    /// Whether the entry sets the replacement as well, which is a fault: the
+    /// two cannot be merged without guessing which one the user meant.
+    pub conflicts: bool,
+}
+
+/// The dotted path of every entry that may carry the retired key in a
+/// configuration layer document, in document order: each `[[review_agents]]`
+/// entry, each `[roles.<role>]` table and each `[execution-profiles.<name>]`
+/// profile.
+fn extension_set_entries(json: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+    let mut entries = Vec::new();
+    if let Some(reviewers) = json.get("review_agents").and_then(|value| value.as_array()) {
+        for index in 0..reviewers.len() {
+            entries.push((
+                format!("review_agents.{index}"),
+                vec!["review_agents".to_string(), index.to_string()],
+            ));
+        }
+    }
+    for table in ["roles", "execution-profiles"] {
+        if let Some(map) = json.get(table).and_then(|value| value.as_object()) {
+            for name in map.keys() {
+                entries.push((
+                    format!("{table}.{name}"),
+                    vec![table.to_string(), name.clone()],
+                ));
+            }
+        }
+    }
+    entries
+}
+
+/// The entry at `path` (object keys and array indices) in `json`.
+fn entry<'a>(json: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    path.iter().try_fold(json, |value, step| match value {
+        serde_json::Value::Array(items) => step.parse::<usize>().ok().and_then(|i| items.get(i)),
+        serde_json::Value::Object(map) => map.get(step),
+        _ => None,
+    })
+}
+
+/// [`entry`], mutably.
+fn entry_mut<'a>(
+    json: &'a mut serde_json::Value,
+    path: &[String],
+) -> Option<&'a mut serde_json::Value> {
+    path.iter().try_fold(json, |value, step| match value {
+        serde_json::Value::Array(items) => {
+            step.parse::<usize>().ok().and_then(|i| items.get_mut(i))
+        }
+        serde_json::Value::Object(map) => map.get_mut(step),
+        _ => None,
+    })
+}
+
+/// Every entry in a configuration layer document (`json`) that uses the
+/// retired `extras` key (see [`RETIRED_EXTENSIONS_KEY`] for which entries).
+pub fn retired_extras_keys(json: &serde_json::Value) -> Vec<RetiredExtrasKey> {
+    let (retired, replacement) = RETIRED_EXTENSIONS_KEY;
+    let mut found = Vec::new();
+    for (prefix, path) in extension_set_entries(json) {
+        let Some(entry) = entry(json, &path).and_then(|entry| entry.as_object()) else {
+            continue;
+        };
+        if entry.contains_key(retired) {
+            found.push(RetiredExtrasKey {
+                key: format!("{prefix}.{retired}"),
+                replacement: format!("{prefix}.{replacement}"),
+                conflicts: entry.contains_key(replacement),
+            });
+        }
+    }
+    found
+}
+
+/// Rename the retired `extras` key of every entry in `json` to `extensions`,
+/// in place, and return the faults: an entry that sets both keys is left as
+/// it is and reported, naming the key.
+pub fn rename_retired_extras_keys(json: &mut serde_json::Value) -> Vec<(String, String)> {
+    let (retired, replacement) = RETIRED_EXTENSIONS_KEY;
+    let mut faults = Vec::new();
+    for (prefix, path) in extension_set_entries(json) {
+        let Some(entry) = entry_mut(json, &path).and_then(|entry| entry.as_object_mut()) else {
+            continue;
+        };
+        if !entry.contains_key(retired) {
+            continue;
+        }
+        if entry.contains_key(replacement) {
+            faults.push((
+                format!("{prefix}.{retired}"),
+                format!(
+                    "retired key, set together with {prefix}.{replacement}; keep only \
+                     {replacement}"
+                ),
+            ));
+            continue;
+        }
+        if let Some(value) = entry.remove(retired) {
+            entry.insert(replacement.to_string(), value);
+        }
+    }
+    faults
+}
+
 /// Canonical filename for an Extension manifest (`specs/Extensions.md`
 /// §"The Extension Model").
 pub const EXTENSION_MANIFEST_FILENAME: &str = "extension.toml";
@@ -373,6 +499,87 @@ require-signature = true
             ]
         );
         assert!(reserved_name_faults(&serde_json::json!({})).is_empty());
+    }
+
+    /// A role's retired `extras` key is found in `[[review_agents]]` entries
+    /// and `[roles.<role>]` tables, renamed in place to `extensions` with its
+    /// value, and an entry setting both keys is left alone and reported.
+    #[test]
+    fn test_retired_extras_keys_are_found_and_renamed() {
+        let mut json = serde_json::json!({
+            "review_agents": [
+                { "name": "migrations", "extras": ["schema-lint"], "with": ["spec-review"] },
+                { "name": "current", "extensions": ["kept"] },
+                { "name": "both", "extras": ["a"], "extensions": ["b"] }
+            ],
+            "roles": { "reviewer": { "extras": ["r"], "without": ["x"] }, "planning": { "with": ["p"] } },
+            "execution-profiles": { "web": { "extras": { "with": ["figma"] }, "model": "opus" } },
+            "extensions": { "extras": { "enabled": true } }
+        });
+
+        let found = retired_extras_keys(&json);
+        assert_eq!(
+            found,
+            vec![
+                RetiredExtrasKey {
+                    key: "review_agents.0.extras".to_string(),
+                    replacement: "review_agents.0.extensions".to_string(),
+                    conflicts: false,
+                },
+                RetiredExtrasKey {
+                    key: "review_agents.2.extras".to_string(),
+                    replacement: "review_agents.2.extensions".to_string(),
+                    conflicts: true,
+                },
+                RetiredExtrasKey {
+                    key: "roles.reviewer.extras".to_string(),
+                    replacement: "roles.reviewer.extensions".to_string(),
+                    conflicts: false,
+                },
+                RetiredExtrasKey {
+                    key: "execution-profiles.web.extras".to_string(),
+                    replacement: "execution-profiles.web.extensions".to_string(),
+                    conflicts: false,
+                },
+            ],
+            "an Extension named `extras` under [extensions] is not a role key"
+        );
+
+        let faults = rename_retired_extras_keys(&mut json);
+        assert_eq!(
+            faults.iter().map(|fault| fault.0.as_str()).collect::<Vec<_>>(),
+            vec!["review_agents.2.extras"]
+        );
+        assert_eq!(
+            json["review_agents"][0],
+            serde_json::json!({ "name": "migrations", "extensions": ["schema-lint"], "with": ["spec-review"] })
+        );
+        assert_eq!(
+            json["review_agents"][1],
+            serde_json::json!({ "name": "current", "extensions": ["kept"] })
+        );
+        assert_eq!(
+            json["review_agents"][2],
+            serde_json::json!({ "name": "both", "extras": ["a"], "extensions": ["b"] }),
+            "an entry with both keys is not merged"
+        );
+        assert_eq!(
+            json["roles"]["reviewer"],
+            serde_json::json!({ "extensions": ["r"], "without": ["x"] })
+        );
+        assert_eq!(
+            json["execution-profiles"]["web"],
+            serde_json::json!({ "extensions": { "with": ["figma"] }, "model": "opus" })
+        );
+        assert_eq!(
+            json["extensions"],
+            serde_json::json!({ "extras": { "enabled": true } })
+        );
+        assert_eq!(
+            retired_extras_keys(&json).len(),
+            1,
+            "only the conflicting entry is left"
+        );
     }
 
     #[test]

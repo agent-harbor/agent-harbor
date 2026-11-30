@@ -23,9 +23,9 @@ import { Switch } from '../../common/Switch.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
 import type {
   AccountPickerItems,
-  ExtraOptionSchema,
-  ExtrasRequest,
-  ExtrasWithEntry,
+  ExtensionOptionSchema,
+  ExtensionsRequest,
+  ExtensionsWithEntry,
   FleetExecutor,
   FleetServer,
 } from '@agent-harbor/rest-client';
@@ -94,29 +94,29 @@ export function parseRequiredFeatures(text: string): string[] {
 }
 
 /**
- * One Extra the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
+ * One Extension the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
  *
- * Only `affects_sessions = true` Extras are offered here — a `[[ui_plugins]]`-only
- * Extra (`affectsSessions === false`) is a workspace surface, not a per-task
+ * Only `affects_sessions = true` Extensions are offered here — a `[[ui_plugins]]`-only
+ * Extension (`affectsSessions === false`) is a workspace surface, not a per-task
  * session selection, so the dialog silently filters it out. The offered set is
- * sourced from the EX17 enablement list (`listExtras` / `getExtraDefaults`); each
+ * sourced from the EX17 enablement list (`listExtras` / `getExtensionDefaults`); each
  * entry carries its effective enablement (`enabledByDefault`) plus the EX13
  * `[[options]]` schema + resolved scope options, so the toggle can layer per-task
  * option overrides on top.
  */
-export interface LaunchExtraOption {
-  /** The Extra name (`extras.<name>`). */
+export interface LaunchExtensionOption {
+  /** The Extension name (`extras.<name>`). */
   name: string;
   /** Human-readable title (falls back to the name). */
   title?: string;
   /** The EX10 `affects_sessions` classification; only `true` is offered here. */
   affectsSessions?: boolean;
-  /** Whether the Extra is in the effective default set for this workspace/repo. */
+  /** Whether the Extension is in the effective default set for this workspace/repo. */
   enabledByDefault: boolean;
   /** An optional pinned version carried into the `with` selector. */
   version?: string;
-  /** The Extra's EX13 `[[options]]` schema (drives the per-task option form). */
-  optionsSchema?: ExtraOptionSchema[];
+  /** The Extension's EX13 `[[options]]` schema (drives the per-task option form). */
+  optionsSchema?: ExtensionOptionSchema[];
   /** The resolved scope option values (shown as placeholders / defaults). */
   storedOptions?: Record<string, string>;
 }
@@ -138,12 +138,12 @@ export interface LaunchOptionsModalProps {
    */
   onSchedule?: (options: LaunchOptions) => void | Promise<void>;
   /**
-   * Session-affecting Extras offered as per-task toggles (EX13/EX17). Absent /
-   * empty degrades gracefully — the Extras section is simply not rendered. The
+   * Session-affecting Extensions offered as per-task toggles (EX13/EX17). Absent /
+   * empty degrades gracefully — the Extensions section is simply not rendered. The
    * dialog filters out any `affectsSessions === false` (`[[ui_plugins]]`-only)
    * entry, since those are workspace surfaces rather than per-task selections.
    */
-  extras?: LaunchExtraOption[];
+  extras?: LaunchExtensionOption[];
   /**
    * The fleet targets the dialog offers (Self-Hosted-Fleet M14). Absent or
    * empty: the task runs on this machine and no Fleet section is shown.
@@ -242,12 +242,12 @@ export interface LaunchOptions {
   withDesktopName: string;
   allowDesktopSharing: boolean;
   /**
-   * The per-task Extra overrides assembled from the Extras toggles (EX13). This
-   * is exactly the shape carried on `CreateTaskRequest.extras`: structured `with`
+   * The per-task Extension overrides assembled from the Extensions toggles (EX13). This
+   * is exactly the shape carried on `CreateTaskRequest.extensions`: structured `with`
    * selectors (with optional per-task `options`) + `without` removals. Empty when
-   * no offered Extra deviates from its default.
+   * no offered Extension deviates from its default.
    */
-  extras: ExtrasRequest;
+  extensions: ExtensionsRequest;
   /**
    * The connected server to create the task on (Self-Hosted-Fleet M14); empty
    * for this machine.
@@ -279,7 +279,7 @@ const DEFAULT_OPTIONS: LaunchOptions = {
   withDesktop: false,
   withDesktopName: '',
   allowDesktopSharing: false,
-  extras: { with: [], without: [] },
+  extensions: { with: [], without: [] },
   fleetServer: '',
   fleetExecutor: '',
   fleetRequires: [],
@@ -287,32 +287,32 @@ const DEFAULT_OPTIONS: LaunchOptions = {
 };
 
 /**
- * The per-task enablement + option-override state the Extras section tracks for
- * one offered Extra. `options` holds ONLY the per-task overrides the user typed
+ * The per-task enablement + option-override state the Extensions section tracks for
+ * one offered Extension. `options` holds ONLY the per-task overrides the user typed
  * (deltas layered over the resolved scope options), never the full resolved map.
  */
-interface ExtraToggleState {
+interface ExtensionToggleState {
   enabled: boolean;
   options: Record<string, string>;
 }
 
 /**
- * Project the per-task Extras toggle state into the structured
- * {@link ExtrasRequest} carried on the task-create request (EX13):
+ * Project the per-task Extensions toggle state into the structured
+ * {@link ExtensionsRequest} carried on the task-create request (EX13):
  *
- * - a session-affecting Extra turned OFF relative to its default → `without`;
+ * - a session-affecting Extension turned OFF relative to its default → `without`;
  * - one turned ON (was off by default), OR one carrying per-task option
  *   overrides, OR one with a pinned version → a structured `with` entry;
- * - an Extra left at its default with no overrides contributes nothing.
+ * - an Extension left at its default with no overrides contributes nothing.
  *
- * `[[ui_plugins]]`-only Extras (`affectsSessions === false`) are never projected —
+ * `[[ui_plugins]]`-only Extensions (`affectsSessions === false`) are never projected —
  * they are not per-task session toggles.
  */
-export function buildExtrasRequest(
-  offered: LaunchExtraOption[],
-  state: Record<string, ExtraToggleState>,
-): ExtrasRequest {
-  const withEntries: ExtrasWithEntry[] = [];
+export function buildExtensionsRequest(
+  offered: LaunchExtensionOption[],
+  state: Record<string, ExtensionToggleState>,
+): ExtensionsRequest {
+  const withEntries: ExtensionsWithEntry[] = [];
   const without: string[] = [];
 
   for (const extra of offered) {
@@ -325,8 +325,8 @@ export function buildExtrasRequest(
     const overrideKeys = Object.keys(overrides).filter(key => overrides[key] !== '');
 
     if (!enabled) {
-      // Only a DEFAULT-enabled Extra turned off needs an explicit `without`
-      // removal; a default-disabled Extra left off is already absent.
+      // Only a DEFAULT-enabled Extension turned off needs an explicit `without`
+      // removal; a default-disabled Extension left off is already absent.
       if (extra.enabledByDefault) {
         without.push(extra.name);
       }
@@ -335,7 +335,7 @@ export function buildExtrasRequest(
 
     const toggledOn = !extra.enabledByDefault;
     if (toggledOn || overrideKeys.length > 0 || extra.version !== undefined) {
-      const entry: ExtrasWithEntry = { name: extra.name };
+      const entry: ExtensionsWithEntry = { name: extra.name };
       if (extra.version !== undefined) {
         entry.version = extra.version;
       }
@@ -377,25 +377,25 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     setOptions(prev => ({ ...prev, [key]: value }));
   };
 
-  // Per-task Extras (EX13/EX17): only session-affecting Extras are offered.
+  // Per-task Extensions (EX13/EX17): only session-affecting Extensions are offered.
   const offeredExtras = () => (props.extras ?? []).filter(e => e.affectsSessions !== false);
-  const [extrasState, setExtrasState] = createSignal<Record<string, ExtraToggleState>>({});
+  const [extrasState, setExtensionsState] = createSignal<Record<string, ExtensionToggleState>>({});
 
-  const extraEnabled = (extra: LaunchExtraOption): boolean =>
+  const extraEnabled = (extra: LaunchExtensionOption): boolean =>
     extrasState()[extra.name]?.enabled ?? extra.enabledByDefault;
 
-  const extraOptionValue = (extra: LaunchExtraOption, key: string): string =>
+  const extraOptionValue = (extra: LaunchExtensionOption, key: string): string =>
     extrasState()[extra.name]?.options?.[key] ?? '';
 
-  const setExtraEnabled = (extra: LaunchExtraOption, enabled: boolean) => {
-    setExtrasState(prev => {
+  const setExtensionEnabled = (extra: LaunchExtensionOption, enabled: boolean) => {
+    setExtensionsState(prev => {
       const current = prev[extra.name] ?? { enabled: extra.enabledByDefault, options: {} };
       return { ...prev, [extra.name]: { ...current, enabled } };
     });
   };
 
-  const setExtraOption = (extra: LaunchExtraOption, key: string, value: string) => {
-    setExtrasState(prev => {
+  const setExtensionOption = (extra: LaunchExtensionOption, key: string, value: string) => {
+    setExtensionsState(prev => {
       const current = prev[extra.name] ?? { enabled: extra.enabledByDefault, options: {} };
       return {
         ...prev,
@@ -509,11 +509,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   const [scheduleBusy, setScheduleBusy] = createSignal(false);
 
   const handleApply = () => {
-    // Fold the per-task Extras toggle state into the structured `extras` request
+    // Fold the per-task Extensions toggle state into the structured `extensions` request
     // carried on the task-create request (EX13).
     const current: LaunchOptions = {
       ...options(),
-      extras: buildExtrasRequest(offeredExtras(), extrasState()),
+      extensions: buildExtensionsRequest(offeredExtras(), extrasState()),
       fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
       accountChoices: accountChoices(),
       ...(props.sendTo ? { sendTo: sendTo(), sendToModel: sendToModel() } : {}),
@@ -884,8 +884,8 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
           </Show>
 
           <Show when={offeredExtras().length > 0}>
-            {/* EX13/EX17: per-task session-affecting Extras toggles. */}
-            <OptionSection title="Extras (this task)">
+            {/* EX13/EX17: per-task session-affecting Extensions toggles. */}
+            <OptionSection title="Extensions (this task)">
               <div class="space-y-3" data-testid="launch-extras-section">
                 <For each={offeredExtras()}>
                   {extra => (
@@ -895,11 +895,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                           testId={`extra-toggle-${extra.name}`}
                           checked={extraEnabled(extra)}
                           label={extra.title ?? extra.name}
-                          onChange={on => setExtraEnabled(extra, on)}
+                          onChange={on => setExtensionEnabled(extra, on)}
                         />
                       </FieldRow>
                       {/* EX13 schema-driven per-task option overrides, shown
-                              only while the Extra is enabled for this task. */}
+                              only while the Extension is enabled for this task. */}
                       <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
                         <div class="space-y-2 border-l border-bdr pl-3">
                           <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
@@ -917,7 +917,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                         extra.storedOptions?.[field.key] ?? field.default ?? ''
                                       }
                                       onInput={e =>
-                                        setExtraOption(extra, field.key, e.currentTarget.value)
+                                        setExtensionOption(extra, field.key, e.currentTarget.value)
                                       }
                                       class={`w-36 ${INPUT_BASE}`}
                                     />
@@ -932,7 +932,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                       ''
                                     }
                                     onChange={e =>
-                                      setExtraOption(extra, field.key, e.currentTarget.value)
+                                      setExtensionOption(extra, field.key, e.currentTarget.value)
                                     }
                                     class="w-36 py-1.5 pl-3 text-sm"
                                   >

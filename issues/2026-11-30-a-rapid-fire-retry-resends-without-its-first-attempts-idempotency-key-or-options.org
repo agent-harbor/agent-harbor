@@ -1,0 +1,87 @@
+#+TITLE: A rapid-fire Retry resends without its first attempt's idempotency key, and with the dialog's current options
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 317574701
+  :area: webui/app/src/pages/home/home-page-vm.ts (=retryFired=, =fire=, =createCodingTask=), specs/WebUI-PRD.md WHOME-AREQ10
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the Design-System cluster, batch d049), checked 2026-11-30
+  :END:
+
+* Observed
+
+  Rapid fire (Ctrl+Enter on the new-conversation page) gives each message a
+  row with Retry. =retryFired(key)= calls =fire(key, item.text, kind)=:
+  - the first attempt and the retry send no =Idempotency-Key=, so a retry of
+    an attempt that reached the server but lost its answer starts a second
+    conversation or task;
+  - for a coding task, =fire= calls =createCodingTask(text)=, which reads the
+    dialog's current =codingTask()= (agent, repository, branch, account,
+    server, schedule). =FiredMessage= keeps only the text and kind, so a
+    message retried after the user changed the options for the next one is
+    sent with the new options.
+
+  A new strict expected-failure test,
+  =webui/app/src/pages/home/__tests__/home-page.test.tsx= "retries a failed
+  message under its first attempt's idempotency key", run with its =it.fails=
+  marker removed:
+
+  #+begin_example
+  FAIL  src/pages/home/__tests__/home-page.test.tsx > the new-conversation page (WHOME-AREQ1) > rapid fire (WHOME-AREQ10) > retries a failed message under its first attempt's idempotency key
+  AssertionError: the first attempt carries an idempotency key: expected undefined to be truthy
+  #+end_example
+
+* Expected
+
+  =specs/WebUI-PRD.md= WHOME-AREQ10 (Proposed 2026-11-30, campaign commit
+  =e0ac67d48=): "A message's destination and options are fixed when it is
+  sent: **Retry** resends the row's own message with the Send to choice,
+  agent, repository, branch, account, server and schedule it was sent with,
+  whatever the dialog holds by then, and under the same =Idempotency-Key= as
+  its first attempt". =specs/REST-Service/API.md=: "Idempotency: Supported
+  via =Idempotency-Key= header on POSTs."
+
+* Evidence
+
+  #+begin_example
+  $ cd webui/app && npx vitest run src/pages/home/__tests__/home-page.test.tsx -t "retr"
+   ✓ src/pages/home/__tests__/home-page.test.tsx (39 tests | 37 skipped)
+        Tests  2 passed | 37 skipped (39)
+  #+end_example
+
+  Node 22.23.3 from nixpkgs, Linux, vitest from the repository's
+  =yarn.lock= (Yarn 4.13.0, =--mode=skip-build=), at campaign branch
+  =campaign/spec-review-d049= (base =317574701=). The two tests are the
+  existing control "shows a failure with its reason and retries it in place"
+  (passes) and the new =it.fails= test (its inner assertion fails, so the
+  marker passes). Prettier and ESLint pass on the file.
+
+  The options half was read from the code (=retryFired= → =fire= →
+  =createCodingTask= → =codingTask()=); no test drives it yet. An independent
+  reader upheld the claim with corrections: WHOME-AREQ10 already separates
+  rapid fire from the ordinary failure rule (HOME-20), attachments do not
+  apply, and the "Send to web chat instead" reroute is not built. Searched
+  =issues/= (live, and the 544 deleted records by name) for =rapid=,
+  =retry=, =fired=, =WHOME-AREQ10=: nothing.
+
+* Suggested direction
+
+  Give =FiredMessage= the resolved destination and options and a key
+  generated at the first send; =fire= sends them and the key on every
+  attempt, and =HomeApi.startConversation= / the task create accept the key.
+
+* Related
+
+  - [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] WHOME-AREQ10; [[file:../specs/Design-System/WebUI/home.md][home.md]] HOME-48.
+
+* Confirmation
+
+  Demonstrated for the idempotency key by the test above; the fix flips it
+  (vitest then reports the =it.fails= test as an unexpected pass, and the
+  marker is removed). Not yet covered: a coding-task row retried after the
+  dialog's options changed must send its original options; that test drives
+  Advanced Launch with Send to = Coding task, fires, changes the repository,
+  and asserts the retry's =createTask= request names the first repository.

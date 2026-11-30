@@ -6077,6 +6077,7 @@ impl DefaultServerDependencies {
             db,
             background_db,
             badge_service_pool,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys,
             session_index: Default::default(),
@@ -6521,7 +6522,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
+    let entitlement_source = crate::extensions_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,

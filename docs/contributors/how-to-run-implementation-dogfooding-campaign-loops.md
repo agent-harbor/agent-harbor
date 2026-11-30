@@ -166,7 +166,7 @@ The milestone file is the inner loop's state, so there is no separate backlog to
 seed. Create only the outer-agent monitoring log:
 
 ```bash
-mkdir -p .ah target/implementation-campaign
+mkdir -p .ah/implementation-campaign
 cat > .ah/implementation-campaign-monitoring.md <<'MON'
 # Implementation Campaign Monitoring
 
@@ -184,7 +184,7 @@ The outer supervising agent appends to it after each check:
 - REST commands and outcomes
 - `ah task` / `ah session` commands and outcomes
 - WebUI URL checked
-- `ah browser` artifacts written under `target/implementation-campaign/`
+- `ah browser` artifacts written under `.ah/implementation-campaign/`
 - milestone `:status:` transitions observed in the plan file
 - any monitoring-layer or `ah implement` defect discovered
 
@@ -313,13 +313,13 @@ target/debug/ah browser screenshot \
   --new \
   --url "$WEBUI/tasks/$TASK_ID" \
   --wait-for "[data-testid='task-details']" \
-  --output "target/implementation-campaign/task-details.png"
+  --output ".ah/implementation-campaign/task-details.png"
 
 target/debug/ah browser dom \
   --profile default \
   --url "$WEBUI/tasks/$TASK_ID" \
   --accessibility \
-  --output "target/implementation-campaign/task-details.a11y.txt"
+  --output ".ah/implementation-campaign/task-details.a11y.txt"
 
 target/debug/ah browser eval \
   --profile default \
@@ -432,7 +432,7 @@ The campaign (for the targeted phase) is complete when:
   WebUI, lint, `prek`) are green.
 - REST, `ah session`, WebUI, and `ah browser` evidence for the campaign is
   recorded under `.ah/implementation-campaign-monitoring.md` or
-  `target/implementation-campaign/`.
+  `.ah/implementation-campaign/`.
 - Any remaining limitation is documented as a real open item in the plan with a
   failing command, not hidden by a skip, a faked checkbox, or a premature
   `completed` status.

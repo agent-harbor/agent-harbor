@@ -57,10 +57,9 @@ def vocab_path() -> Path:
 
 @lru_cache(maxsize=4)
 def _encoder(path: str):
-    try:
-        import tiktoken  # noqa: PLC0415 - mlx-whisper's dependency; only a Bulgarian call with brief terms needs it
-    except ImportError as e:
-        raise Unavailable(f"tiktoken is not installed: {e}") from e
+    # The file is checked against its pin before tiktoken is imported: the check needs only
+    # hashlib, so a wrong or unreadable vocabulary is refused for what it is on every host,
+    # including one without tiktoken (nixos-ci-bare-002's conductor venv has none).
     try:
         data = Path(path).read_bytes()
     except OSError as e:
@@ -68,6 +67,10 @@ def _encoder(path: str):
     digest = hashlib.sha256(data).hexdigest()
     if digest != VOCAB_SHA256:
         raise Unavailable(f"{path}: sha256 {digest} is not the pinned {VOCAB_SHA256}")
+    try:
+        import tiktoken  # noqa: PLC0415 - mlx-whisper's dependency; only a Bulgarian call with brief terms needs it
+    except ImportError as e:
+        raise Unavailable(f"tiktoken is not installed: {e}") from e
     ranks = {base64.b64decode(token): int(rank)
              for token, rank in (line.split() for line in data.decode("ascii").splitlines() if line)}
     return tiktoken.Encoding(name="whisper-multilingual", pat_str=_PAT, mergeable_ranks=ranks, special_tokens={})

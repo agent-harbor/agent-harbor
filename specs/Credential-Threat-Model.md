@@ -64,8 +64,8 @@ can read every file the user can, regardless of disk encryption.
   the Screen Recording permission, and on Wayland a portal consent, which
   malware can obtain by social engineering. Anything Agent Harbor displays is
   therefore extractable. Defense is not secrecy of the display but cost:
-  display charged to read budgets, per-item short-lived unmasking with its own
-  budget, audit of reveals and clipboard copies, and capture exclusion of
+  display charged to read budgets, masking lifted only for the life of a
+  step-up grant, audit of clipboard copies, and capture exclusion of
   secret-revealing windows as friction
   ([Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)).
 
@@ -126,10 +126,10 @@ rotating it everywhere.
     reaches no other route and no other session, and copying its token
     elsewhere is worth at most an hour of that (T4, T6, T7).
 11. **Display is disclosure.** The UIs charge displayed content to the read
-    budget, reveal secrets one at a time with a short timeout and a separate
-    unmask budget, audit reveals and clipboard copies, and exclude
-    secret-revealing windows from screen capture where the OS supports it
-    (T4c). The screen activity archive excludes Agent Harbor windows by default
+    budget, show secrets unmasked only while a step-up grant lives, audit
+    clipboard copies, and exclude secret-revealing windows from screen capture
+    where the OS supports it (T4c;
+    [Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)). The screen activity archive excludes Agent Harbor windows by default
     so it cannot carry their content past these controls.
 12. **Device enrollment through a relay that cannot approve.** A device joins the
     vault only when an already-enrolled device wraps the vault key to it after the
@@ -191,3 +191,14 @@ rotating it everywhere.
     too. The residual exposure is the key in the
     agent's environment for the run, as for every released token (T4b-4)
     ([Session-Lifecycle.md](Session-Lifecycle.md) § Resume / Continuation).
+
+15. **No child inherits Agent Harbor's own secrets.** A process that `ah` starts
+    for an agent, a browser, a tool or a plugin inherits no `AH_*` variable
+    whose name holds a secret word (`ah_proc_contain::server_secrets`), and
+    none of the other names that list keeps. This holds for every launch: one
+    a server or daemon makes, and a foreground `ah agent start` or `ah <agent>`
+    run from a shell that exported `AH_VAULT_PASSPHRASE` or
+    `AH_VAULT_PASSPHRASE_FILE` for unattended unlock. `ah` itself still reads
+    them; a launch that needs a value is handed it on a one-shot descriptor
+    ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) § What a server-launched `ah`
+    receives) (T4b-4, T5).

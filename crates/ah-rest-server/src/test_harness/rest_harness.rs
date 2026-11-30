@@ -328,6 +328,7 @@ impl RestHarness {
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
@@ -590,7 +591,7 @@ impl RestHarness {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
-            extras: None,
+            extensions: None,
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
