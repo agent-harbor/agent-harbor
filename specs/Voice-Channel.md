@@ -222,9 +222,13 @@ The transport contract is:
 3. Streaming VAD proposes the end of an utterance once speech is followed by
    the configured silence, or at the max-duration limit. A semantic turn-end
    model may retract that end (a veto) while the user's turn could still
-   continue; a retraction must land before any reply audio is audible, and
-   the reply it cancels is not heard. When the model holds the turn open, a
-   silence fallback ends it.
+   continue. The reply may be generated from a provisional end, but none of
+   its audio is played until the model confirms the end or the silence
+   fallback ends the turn, so the reply a retraction cancels is never heard,
+   however late the verdict comes. A retraction cancels that reply by its id
+   and discards its audio and its text; nothing of it enters the
+   conversation record. When the model holds the turn open, a silence
+   fallback ends it.
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
@@ -239,7 +243,7 @@ The transport contract is:
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
 
-_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov._
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov. Step 3's rule that no reply audio plays before the end is confirmed: Proposed._
 
 An accepted Manager wake does not start a call. A call starts from a call request, an urgent
 call, or a voice app whose mode is `call`, once its trigger is verified
@@ -410,12 +414,16 @@ The prompt must contain:
   consent policy, and audio/TTS backend ids.
 - The call brief and the current task/project/session/page/channel snapshot
   summary, so the first answer does not require a tool call for critical
-  context. Together they must fit the live responder's context limit; for a
-  speech-to-speech talker, the brief's summary and the screen summary go in as
+  context. Together they must fit the live responder's context limit, and the limit holds for
+  the whole call, not only its start: the instructions, the brief's summary, the screen summary,
+  the turns so far and the findings inserted, with room left for the reply. As the call grows,
+  the oldest turns leave the conversation first; the brief's summary and the newest screen item
+  stay. For a speech-to-speech talker, the brief's summary and the screen summary go in as
   conversation items while the user is silent and the talker idle, not in the
   instructions, where each 1000 tokens delayed the first reply by about 0.4 s in
   the prototypes. (MiniCPM-o 4.5 on a 24 GB GPU answered reliably with up to
-  about 4000 tokens of context.)
+  about 4000 tokens of context.) _(The limit over the whole call, and the oldest turns leaving
+  first: Proposed.)_
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -455,7 +463,8 @@ The prompt must contain:
   - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
     think it failed on the clippy step, but let me check." It hands the question on all the
     same, and if the finding differs it corrects itself: "I checked: it was the test step,
-    not clippy."
+    not clippy." From then on the finding stands in place of the brief's fact it contradicts:
+    the live responder does not state the brief's version again in that call.
   - **When the brief gives no evidence**, only an acknowledgement in the caller's own voice: "Let me
     check." or "Let me think about this." The call is one mind to the user: the live responder never
     mentions a thinking assistant, another agent or handing a question on, and it tells a finding as
@@ -489,6 +498,8 @@ The prompt must contain:
   - one the brief does not cover: an acknowledgement only, with no stated fact.
 
   The tests check what the responder states, not whether it mentions the brief.
+  _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
+
   _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
   Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
   2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
