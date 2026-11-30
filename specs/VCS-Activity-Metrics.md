@@ -918,10 +918,18 @@ daemon's resource carried only `service.name` and
 host's device id (`ah_device_id`, per host and OS user, so one per user's
 daemon, stable across restarts; a hash that names neither the host nor the
 user), and a daemon that cannot derive it exports without one (logged). The same series from two machines, or from
-two teammates' daemons mirroring the same repository, are equal or one is a
-lower bound of the other (one mirrors fewer remotes or is behind by a
-fetch), so `max` across instances is the deduplicated value. Then `sum` over
-any label is a total, because a change is in exactly one series per window.
+two teammates' daemons mirroring the same remotes, are equal or one is a
+lower bound of the other (one is behind by a fetch), so `max` across
+instances is the deduplicated value. Then `sum` over any label is a total,
+because a change is in exactly one series per window. A daemon that mirrors
+only some remotes of a family can choose another `repo` for the same change
+([§ Counting rules](#counting-rules): a fork-only daemon counts it under the
+fork, an upstream-only one under the upstream), and the `sum` then counts it
+once per `repo`. Both hold only among daemons that name authors alike: the same author table,
+and no daemon's `self` standing for a person another daemon names by key
+(each person configures their own identity under the shared key). Daemons
+that name one person differently export the same change under two `author`
+labels, and the `sum` counts it once per label.
 
 ```promql
 # Commits per author in the last 30 days, all repositories
