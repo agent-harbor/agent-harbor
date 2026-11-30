@@ -253,41 +253,15 @@ docker run --rm -it fedora:40 bash -c '
 
 ## How the CI Pipeline Uses the Key
 
-The release workflow (`.github/workflows/release.yml`) imports and uses the
-GPG key as follows:
-
-```yaml
-# Excerpt from release.yml
-build-and-upload-repos:
-  runs-on: [self-hosted, nixos, x86-64-v3]
-  steps:
-    - name: Import GPG signing key
-      env:
-        GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
-        GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-      run: |
-        # Decode and import the private key
-        echo "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
-
-        # Configure gpg-agent for non-interactive signing
-        echo "allow-preset-passphrase" >> ~/.gnupg/gpg-agent.conf
-        gpgconf --kill gpg-agent
-        gpgconf --launch gpg-agent
-
-        # Cache the passphrase for this session
-        echo "$GPG_PASSPHRASE" | /usr/lib/gnupg/gpg-preset-passphrase \
-          --preset $(gpg --list-secret-keys --with-keygrip | grep Keygrip | head -1 | awk '{print $3}')
-
-    - name: Build APT repository
-      env:
-        GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-      run: just build-apt-repo
-
-    - name: Build YUM repository
-      env:
-        GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-      run: just build-yum-repo
-```
+The `build-and-upload-repos` job of the release workflow
+(`.github/workflows/release.yml`) uses the key; read its steps there rather
+than a copy here. Its "Import GPG signing key" step imports
+`GPG_SIGNING_KEY` and presets `GPG_PASSPHRASE` in `gpg-agent` for each
+keygrip of the key that `GPG_KEY_ID` names, so another key on the runner is
+never selected. The repository builds sign with that key. Its "Clean up GPG
+keys" step runs whatever the job's outcome (`if: always()`, so also on failure
+and cancellation) and deletes the secret and public key and the agent
+configuration from the runner.
 
 ## Key Rotation
 
