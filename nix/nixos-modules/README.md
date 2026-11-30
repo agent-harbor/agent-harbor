@@ -442,6 +442,15 @@ scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
 
+Each listed replica has one physical replication slot, named after it. The
+list is the set of slots the module owns: the setup unit creates the slot of
+every listed replica, records the names it created, and drops each recorded
+slot whose replica has left the list. It never drops a slot it did not create.
+A slot retains at most `replication.maxSlotWalKeepSize` of WAL
+(`max_slot_wal_keep_size`, finite by default): a replica that falls further
+behind loses its slot and is re-seeded, instead of filling the primary's
+disk. The lag alerts fire well before that limit.
+
 ### `services.agent-harbor.access-point`
 
 | Option                    | Type    | Default                           | Description                                      |
