@@ -217,7 +217,10 @@ sqlite3 ah.db "SELECT platform_user_id, ah_user_id, revoked_at, delivery_failed_
 ```
 
 If absent, follow the user-binding flow (mint a `/bind <token>` via
-`POST /chat/start-tokens`, email it from the same address).
+`POST /chat/start-tokens`, email it from the same address). The
+binding and every later message from that address need an aligned
+DKIM pass (§7), so send from a mailbox whose provider signs with the
+From domain.
 
 ### 4.5 Revoke + verify shutdown
 
@@ -286,9 +289,23 @@ public key — out of scope for M3).
 
 ## 7. DMARC enforcement notes
 
-AH enforces DMARC per the receiver-side semantics in RFC 7489:
+Two decisions are made separately for each inbound message.
 
-- **DKIM Pass:** message proceeds unconditionally.
+**Sender identity.** The From address names a sender only when the
+message carries an aligned DKIM pass: a verifying signature whose
+`d=` is the From domain (`DkimResult::Pass`). Only such a message is
+looked up in `chat_user_bindings` or project bindings, and only such a
+message may run `/bind` or `/unbind`. A message that is unsigned,
+signed only by another domain (`Neutral`), or failing DKIM is
+unauthenticated: it reaches no binding and invokes no agent, whatever
+the domain's DMARC policy and whatever the install's override. The
+override below changes what happens to the message, never whether its
+sender is trusted.
+
+**Disposition.** AH applies DMARC per the receiver-side semantics in
+RFC 7489:
+
+- **DKIM Pass:** delivered.
 - **DKIM Fail + DMARC `p=reject`:** message is dropped; the
   `chat_webhook_deliveries` table records the drop with
   `reason=dmarc_reject`; logs land at WARN.
@@ -298,16 +315,15 @@ AH enforces DMARC per the receiver-side semantics in RFC 7489:
   ```sh
   curl https://<ah-instance>/api/v1/chat/email/quarantine?tenant_id=<tenant-uuid>
   ```
-- **DKIM Fail + DMARC `p=none` or no record:** message proceeds (the
-  M2 behavior; DMARC has been advisory only).
+- **DKIM Fail, `Neutral` or unsigned, with DMARC `p=none` or no
+  record:** delivered as unauthenticated (no binding, no agent).
 
 Per-tenant override on the install row:
 
 - `dmarc_policy_override=enforce` (default) → use the domain's policy.
 - `dmarc_policy_override=monitor` → log the verdict but never drop.
   Useful while staging.
-- `dmarc_policy_override=off` → skip DMARC enforcement entirely (the
-  M1/M2 behavior).
+- `dmarc_policy_override=off` → skip DMARC enforcement entirely.
 
 To switch a tenant to `monitor`:
 
