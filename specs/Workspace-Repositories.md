@@ -486,7 +486,12 @@ get no credential in a confined fetch.
   paths and commits, the plan's dependency links, `git-head` evidence for each;
   and on disk every planned repository is a real directory (no symlink on the
   way) that is the top level of its own Git repository at the pinned commit with
-  the reported tree, and nothing else exists outside the repositories.
+  the reported tree, its working files match that tree in content and mode (no
+  modified, deleted or untracked file inside it, and no repository-local Git
+  configuration, hook or alternate the plan did not produce), and nothing else
+  exists outside the repositories. Prepared assets and a dirty delta are
+  published only through their own verified manifests, never as differences the
+  adapter left behind.
 
 **Durable invocation keys and publication.** Materialization writes into a fresh
 staging directory beside the destination (`.<name>.ah-materialize-<key>-…`),
