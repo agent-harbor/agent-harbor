@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota wslock CTFS -->
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack -->
 
 # Decisions
 
@@ -149,3 +149,22 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-631: staged data stores and the multi-store cut are a ReproOS substrate that Remix cites.
 - 2026-11-30 — Q-608: CodeTracer pipe-read ordering finding rejected: replay serves recorded read data (operator); reads stay unordered.
 - 2026-11-30 — Q-105: scheduled-task operations are gated by new grants `scheduled_task.read` and `scheduled_task.admin`, plus team membership.
+- 2026-11-30 — Q-858: CodeTracer local debug endpoints authenticate their client (per-run DAP token; debugserver on a 0600 Unix socket).
+- 2026-11-30 — Q-861: refused Boundary Ingest requests expire with the site key's `retention_days`; also answers the 2026-10-27 codetracer-pm record.
+- 2026-11-30 — Q-905: io-mon issues context-sensitive trapped calls (signal mask, sigaltstack, self-signal, interruptible) from a resume stub in the program's own context.
+- 2026-11-30 — Q-906: the Windows injector owns a parked child through a kill-on-close park job.
+- 2026-11-30 — Q-801: in remote mode a session waiting out a limit with no permitted alternate is parked `Dormant` by the device and resumed at the reset (RAR-AREQ8).
+- 2026-11-30 — Q-805: `--auto-answer none` consents to nothing, not even `continue`; a new value (name proposed: `continue`) permits only `continue` (operator: "none consents to nothing").
+- 2026-11-30 — Q-806: an `ah ask` consultation inside a recorded session is visible to the session's audience.
+- 2026-11-30 — Q-807: `oracle-consensus` without a quorum follows a configurable strategy (retry, alert, or a human fallback that races the forks and is withdrawn if they settle first); knob name and default proposed.
+- 2026-11-30 — Q-008: a bundle's records waiting on a decision count toward its per-bundle bound.
+- 2026-11-30 — Q-940: a proxied turn without a usage report is charged an estimate from the request, kept as `usage_unknown` and counted against the caps.
+- 2026-11-30 — Q-951: daemon development uses a root-owned copy per worktree; refreshing it takes interactive sudo; only sessions working on the daemon get broader sudo rights.
+- 2026-11-30 — Q-967: ReproOS anti-replay records live in their own forward-only subvolume outside root snapshots.
+- 2026-11-30 — Q-968: the remote Anywhere acknowledgement covers the projected service-transition plan; a differing live plan needs a second acknowledgement.
+- 2026-11-30 — Q-953: a compromised evidence shipper's selective drops are detected by per-host evidence sequence numbers (gap, reuse, unacknowledged).
+- 2026-11-30 — Q-936: publication of a pinned sibling is judged against the team audience of the push: the workspace metadata models which teams read which repositories (overlapping sets, developers in several teams); siblings must sit on remotes the pushed repo's teams can read. A design for the reprobuild-pm spec owner; two sub-choices pending.
+- 2026-11-30 — Q-939: the ReproOS `development` activity puts only administrators in the `docker` group.
+- 2026-11-30 — Q-947: an unrecorded macOS counter read hard-fails in replay (MCR §8).
+- 2026-11-30 — Q-960: RunQuota observation sends use a bounded queue of whole frames, dropping and counting on overflow.
+- 2026-11-30 — Q-964: the task page activity feed keeps an in-session search.
