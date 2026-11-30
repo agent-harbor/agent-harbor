@@ -178,10 +178,18 @@ completion. A promotion webhook causes an observation of current remote refs;
 it does not create a promotion per push. Conditions and action workflows can
 both use the shared SDK; condition evaluation does not grant action authority.
 
-Wait nodes correlate events by binding/run and a declared key. Persist wait
-registration before checking/delivering buffered events; consuming one event
-acknowledges its durable receipt. Fan-out requires explicit subscriptions rather
-than destructive consumption of the only copy. Events arriving before a wait
+Wait nodes correlate events by binding/run and a declared key. A trigger
+delivery is addressed, not matched: its durable record names the organization,
+the binding revision, the source event and the run and subscription it is for,
+and a wait consumes only a delivery addressed to its own run and subscription,
+so two runs of one task waiting on the same name and key never take each
+other's events. The server creates deliveries from accepted events after
+checking the publisher's authority for the binding; nothing a payload carries
+chooses the run. Persist wait registration before checking/delivering buffered
+events; consuming one delivery acknowledges its durable receipt. Fan-out
+requires explicit subscriptions, each with its own delivery record and its own
+outcome (consumed, cancelled with its run, expired, replayed or refused because
+its buffer is full), rather than destructive consumption of the only copy. Events arriving before a wait
 or while its executor is down remain discoverable within configured retention.
 The buffer and its consumption rules exist at the operation level: `wait`
 operations consume events delivered to `POST /api/v1/tasks/{taskId}/wait-events`
