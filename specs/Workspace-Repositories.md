@@ -641,13 +641,8 @@ start) is logged and is part of the sweep's report
 `CommitProducer::sweep_declarations`) with the reason, and is never planned through
 another materializer: planning a Reprobuild workspace with the plain Git adapter
 would read the wrong membership file and silently follow nothing. ✓ Implemented by
-WA2b. Not covered: the server's contract preparation (WA3,
-`ah_rest_server::contract_preparation`) still prepares with the built-in plain Git
-materializer, so a session of a workspace that names another materializer is
-refused at preparation (a closure planned by another materializer is refused).
-Preparing such a session through the workspace's own materializer is a named
-follow-up deliverable of WA3's materializer, not part of WA2b, and is not
-implemented.
+WA2b. The server's contract preparation selects the workspace's materializer the
+same way (☐ WA3; see "Server-side preparation under the admitted contract").
 
 **Reprobuild adapter.** ✓ Implemented by WA2b (all twelve conformance checks pass on
 Linux, `plan-is-pure` included; on macOS, which has no session sandbox, eleven pass and
@@ -976,9 +971,12 @@ session the executor could claim before that association would find no task and 
 contract, and would launch unprepared and without the grant re-check.
 
 - The closure is materialized through the confined preparer of the trust model
-  above: `materialize` runs in the session sandbox, never unconfined. Only the
-  built-in plain Git materializer runs, the one admission plans closures with; a
-  closure planned by another materializer is refused.
+  above: `materialize` runs in the session sandbox, never unconfined. It runs the
+  materializer the workspace names, selected from the server's own registry as
+  admission selected it (`ah_rest_server::workspace_materializers::select_named`;
+  ☐ WA3), so the closure the contract admitted and the preparer's materializer
+  agree; a closure planned by a materializer other than the workspace's is
+  refused.
 - The server does not resolve the workspace again. It materializes the snapshot
   the contract recorded (`ContractClosure::snapshot_id`, read from the preparer's
   snapshot record and verified against its content address; a missing or

@@ -124,8 +124,9 @@ jq '.anchor_byte' recording-*.snapshots.jsonl | sort -n
 **Running**:
 
 ```bash
-# Test with simulated IPC failures (remove socket mid-recording)
-ah agent record -- bash -c 'python -m src.cli run --scenario scenarios/recorder_error_handling.yaml --workspace /tmp/test-ws --fast-mode & sleep 1 && rm -f /tmp/*.sock'
+# Test with simulated IPC failures: remove this recorder's own socket
+# mid-recording, then wait for the scenario so the recording covers it
+ah agent record -- bash -c 'python -m src.cli run --scenario scenarios/recorder_error_handling.yaml --workspace "$(mktemp -d)" --fast-mode & pid=$!; sleep 1; rm -f "$AH_RECORDER_IPC_SOCKET"; wait "$pid"'
 
 # Verify recording integrity despite IPC issues
 ah agent replay recording-*.ahr --fast
@@ -146,9 +147,12 @@ python run_integration_tests.py --filter recorder_
 
 The IPC server is automatically started by `ah agent record`:
 
-- **Default socket path**: `<recording-dir>/ipc.sock`
+- **Socket path**: `<socket base dir>/rec-XXXX/recorder.sock`, a private
+  directory created per recording; the base is the scoped socket directory,
+  `/tmp` by default
 - **Protocol**: Length-prefixed SSZ with tagged unions
-- **Environment variable**: `AH_RECORDER_IPC_SOCKET` (set by record command)
+- **Environment variable**: `AH_RECORDER_IPC_SOCKET` (set by record command);
+  it is the only supported way to find the socket
 
 ### Mock Agent Integration
 

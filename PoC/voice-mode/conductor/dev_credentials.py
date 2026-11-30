@@ -12,8 +12,8 @@ from an environment variable or the command line, and never printed: errors
 name the path, not the value.
 
 The call engine's bearer token (`call-engine-token`, call_server.py's engine
-endpoint) is read this way; so will be the inference node's key, once its STT
-and TTS move behind it.
+endpoint) is read this way, and so is the inference node's key
+(node_auth.py), which is optional until the node asks for it.
 """
 
 from __future__ import annotations
@@ -61,3 +61,15 @@ def read_secret(name: str, set_name: str = SET, env=None) -> str:
     if not value:
         raise CredentialError(f"{path}: empty")
     return value
+
+
+def read_secret_if_present(name: str, set_name: str = SET, env=None) -> str | None:
+    """As read_secret, but None when the file is absent: for a secret that is
+    needed only once a service starts asking for it (the inference node's key,
+    node_auth.py). A file that is there but unsafe or empty is still refused."""
+    try:
+        return read_secret(name, set_name, env)
+    except CredentialError:
+        if (credentials_dir(set_name, env) / name).exists():
+            raise
+        return None
