@@ -119,8 +119,11 @@ DESCRIPTION
   Only a person in the category's escalation chain, or holding its grant, may
   approve; approving a spend also needs a `[spend]` envelope that covers the
   amount. A request over the caller's envelope is refused and escalated to the
-  next chain level whose envelope covers it, never approved. A proposal that was
-  already approved, executed or rejected is refused, and nothing is sent again.
+  next chain level whose envelope covers it, never approved. An executed or
+  rejected proposal is refused, and nothing is sent again. Approving an approved
+  proposal again resumes only an unfinished effect: a retryable send that never
+  left, or an ambiguous or lapsed claim after its recovery rules
+  (Department-SaaS-Connectors.md § Approval Proposals, "Execution").
 
   An unauthenticated owner is recognised by the local approver credential
   (`approver.token` in the connector proposal directory beside the database of
