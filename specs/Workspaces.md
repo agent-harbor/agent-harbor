@@ -140,9 +140,12 @@ tier ([Configuration](Configuration.md)); any other revision is untrusted.
   `ah workspace register` later registers it with a server, which adopts the
   provisional ID unchanged and clears the flag. A copy of the workspace that
   registers with the same team is the same workspace. If another team — in the
-  same organization or another one — already holds the ID, registration is
-  refused and the user is told to run `ah workspace enroll --new`; two teams'
-  workspaces are never merged.
+  same organization or another one — holds the ID, or ever held it, registration
+  is refused and the user is told to run `ah workspace enroll --new`; two teams'
+  workspaces are never merged. An ID whose workspace was deleted is never adopted
+  by an ordinary registration, by any team: a registration presenting it is
+  refused the same way, so no later copy inherits the history, configuration or
+  automation bindings that still name it.
 - `ah workspace unenroll` revokes the enrollment: the identity stays in
   `.ah-workspace`, the catalog row keeps the accepted source and revision as
   history, and every task and session that references the workspace remains;
@@ -392,9 +395,12 @@ ah workspace import-legacy-config [--from <PATH>] [--dry-run]
 Deletes a registered workspace from the server's catalog
 (`DELETE /api/v1/workspaces/{id}`, which needs workspace-administration
 permission on the owning team and emits a workspace-deleted event), and this
-machine's record of it. A provisional identity was never registered, so only
-this machine's record is deleted. Every task and session that referenced the
-workspace remains, naming it by identity. It does not delete any files on disk;
+machine's record of it. The catalog keeps a permanent tombstone of the ID (its
+organization and owning team) and records the deletion durably, so the
+retirement of the workspace's automations survives a restart and the ID is never
+registered again (§ "Enrollment"). A provisional identity was never registered,
+so only this machine's record is deleted. Every task and session that referenced
+the workspace remains, naming it by identity. It does not delete any files on disk;
 `--clean` also removes the `.ah/` directory and the `.ah-workspace` marker. A
 server named only by the checkout's own configuration is refused, as for
 `enroll`.
