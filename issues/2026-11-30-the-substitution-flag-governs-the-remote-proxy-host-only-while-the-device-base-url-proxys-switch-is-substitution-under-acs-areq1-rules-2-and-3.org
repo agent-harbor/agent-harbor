@@ -116,7 +116,7 @@
 
 * Update, 2026-11-30: the document half is resolved
 
-  =707f13bfd= changes § "Configuration flags (ACS-M2)": =substitution= now
+  =0dcc73acc= changes § "Configuration flags (ACS-M2)": =substitution= now
   governs "the remote proxy host and the device's base-URL proxy", with the
   version the launch resolved on the device, and the sentence that excluded
   row 10 is gone. What remains is the code: the flag is read only under
