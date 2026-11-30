@@ -418,9 +418,10 @@ SmartScreen** warnings that most users will not bypass.
 
 We use **Azure Artifact Signing** (formerly Azure Trusted Signing) —
 Microsoft's managed code signing service. It provides FIPS 140-2 Level 3
-HSM-backed signing at $9.99/month (Basic tier, 5,000 signatures) with
-**immediate SmartScreen base reputation** — no waiting period for new
-certificates to be trusted.
+HSM-backed signing at $9.99/month (Basic tier, 5,000 signatures). A signed
+installer is attributed to the verified publisher, but SmartScreen may still
+warn about a new file until it has download history (see "SmartScreen
+Reputation").
 
 ```
  GitHub Actions Windows runner
@@ -585,9 +586,14 @@ update metadata electron-builder hashed (specs/Packaging.md § "Code Signing").
    `SHA256SUMS`, `latest.yml` or a `.blockmap` beside the installers does not
    describe their bytes.
 4. "Verify the installers and the binaries inside them are signed"
-   (`scripts/verify-windows-installer-signatures.ps1 -Contents`) requires a
-   Valid, timestamped signature on each installer and on every PE file each
-   one installs.
+   (`scripts/verify-windows-installer-signatures.ps1 -Contents`) applies to
+   each installer and to every PE file each one installs the same publisher
+   predicate as the install script and the updater: a Valid, timestamped
+   signature whose subject organization is the project's publisher and, once
+   it is known, whose certificate carries the publisher's identity EKU. The
+   predicate's constants live in one place, `install/install.ps1`, and the
+   verifier reads them from there, so a release that no install path would
+   accept fails here instead of being published.
 
 ## Step 9 — Local Production Signing (Optional)
 
@@ -628,11 +634,13 @@ http://timestamp.acs.microsoft.com
 
 ## SmartScreen Reputation
 
-Azure Artifact Signing provides **immediate base reputation** on Windows
-SmartScreen. Unlike traditional OV/EV certificates that require weeks of
-download history to build trust:
+SmartScreen reputation builds up automatically from download history. A
+newly released file can still show a SmartScreen prompt until that history is
+enough; the prompt then stops appearing
+([Artifact Signing FAQ](https://learn.microsoft.com/en-us/azure/artifact-signing/faq)).
+Signing with Azure Artifact Signing means:
 
-- Signed binaries are trusted immediately (no SmartScreen warning)
+- The prompt names the verified publisher, not "Unknown publisher"
 - Reputation is tied to publisher identity, not certificate thumbprint
 - Daily certificate rotation does not reset reputation
 - All signatures chain to the **Microsoft Identity Verification Root
