@@ -199,6 +199,20 @@ they are. Ids are UUIDs, or provider-derived ids that are unique within
 their tenant, so a moved item keeps every link that names it: a
 continuation's parent, a pull request's session, a conversation alias.
 
+**A partial selection keeps its links honest.** `--members` and `--since`
+select part of a tenant: `--since` takes the items whose last change is at or
+after the time, and sessions are limited to the teams the exporting member
+may read (§ Identity mapping). A moved item that names an item left out of the
+selection keeps the id. The link resolves when the target already holds that
+item, and otherwise stays unresolved, as an archive import leaves a parent the
+tenant does not hold (Fleet-Session-Archive.md §3); the verification lists
+the unresolved links. Nothing outside the selection is pulled in to close it,
+because that could move what the exporter may not read (TDM-AREQ5). A
+`history_sync_cursors` row moves only when the selection holds every
+conversation of its source up to the row's position; otherwise it is left
+out, and the target's adapter reads that source again from the start
+(☐ Proposed 2026-11-30).
+
 **Derived data is rebuilt, not moved.** The session index entries of the
 recorded sessions (Fleet-Session-Archive.md §4) and the FTS5 indexes
 (SDS3) are derived from what moves. The target rebuilds them from the moved
