@@ -250,3 +250,7 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1062: the hosted Admin Console runs the SSR build and works without JavaScript.
 - 2026-12-01 — Q-1063: paid tiers get admission caps on new metered spend, settable per organization and per user.
 - 2026-12-01 — Q-1064: the org-switch token epoch is kept per tenant, created on first use.
+- 2026-12-01 — Q-1065: every resource has an explicit owner chosen at creation, a team or the creator's personal profile, like GitHub; no team-less organization resources; existing no-team rows migrate to their creator's personal profile.
+- 2026-12-01 — Q-1066: at a Partner's exit, Schelling Point honours the resold customers' remitted terms.
+- 2026-12-01 — Q-1067: a reload sends a tab manifest so every open tab is restored.
+- 2026-12-01 — Q-1068: a workflow run stuck on an input-only blocker fails; its budgets can be raised.
