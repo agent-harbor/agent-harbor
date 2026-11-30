@@ -3470,9 +3470,12 @@ Each range includes the roughly 20% spread between accounts on the same plan. AP
 with a plan that the coding agent cannot spend (Anthropic's monthly Platform credits on Max and
 Ultra) are not counted.
 
-**Shared windows.** Models that share one window share its capacity. Their holds on that account
-add, and when the sum exceeds $c_a$ it is scaled down in proportion to $v_M$ and
-`reserve_infeasible` is raised for the models cut.
+**Shared windows.** Models that share one window $w$ share its capacity. A hold is in its own
+model's unit, so the holds on that account add as shares of the window: $\sum_M h_{a,M} / \hat
+L_{w,M}$, each model's hold divided by the window's limit in that model's unit. When the sum
+exceeds $\text{remaining}_w$ the holds are scaled down in proportion to $v_M$ until it does not,
+and `reserve_infeasible` is raised for the models cut. Raw holds of different models are never
+added to each other or compared with one model's $c_a$.
 
 **Estimator.** Hourly buckets $d_M(h)$ per model, 168 hour-of-week bins $b(h)$:
 
