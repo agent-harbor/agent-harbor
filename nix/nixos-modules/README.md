@@ -647,6 +647,19 @@ services.agent-harbor.access-point = {
 | `monitoring.port`          | port   | 9113        | Metrics endpoint port            |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address           |
 
+### `services.agent-harbor.observability`
+
+The observability stack (Prometheus, Alertmanager, Grafana, Loki, Promtail and
+Tempo) holds every tenant's metrics, logs and traces, and Loki, Tempo,
+Prometheus and Alertmanager have no authentication of their own. So every
+listener the module starts binds `127.0.0.1` unless the operator sets that
+component's listen address: Prometheus, Alertmanager, Grafana, Loki's HTTP and
+gRPC ports, Promtail, and Tempo's HTTP port and each trace receiver it enables.
+The firewall is not the boundary. A component bound to another address is
+exposed on purpose, and its operator puts authentication and TLS in front of
+it. The module's VM test asserts that no listener of the stack is bound to a
+non-loopback address in the default configuration.
+
 ## Security Considerations
 
 ### Single-User Mode
