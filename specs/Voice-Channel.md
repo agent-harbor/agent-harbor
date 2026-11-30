@@ -414,12 +414,16 @@ The prompt must contain:
   consent policy, and audio/TTS backend ids.
 - The call brief and the current task/project/session/page/channel snapshot
   summary, so the first answer does not require a tool call for critical
-  context. Together they must fit the live responder's context limit; for a
-  speech-to-speech talker, the brief's summary and the screen summary go in as
+  context. Together they must fit the live responder's context limit, and the limit holds for
+  the whole call, not only its start: the instructions, the brief's summary, the screen summary,
+  the turns so far and the findings inserted, with room left for the reply. As the call grows,
+  the oldest turns leave the conversation first; the brief's summary and the newest screen item
+  stay. For a speech-to-speech talker, the brief's summary and the screen summary go in as
   conversation items while the user is silent and the talker idle, not in the
   instructions, where each 1000 tokens delayed the first reply by about 0.4 s in
   the prototypes. (MiniCPM-o 4.5 on a 24 GB GPU answered reliably with up to
-  about 4000 tokens of context.)
+  about 4000 tokens of context.) _(The limit over the whole call, and the oldest turns leaving
+  first: Proposed.)_
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
