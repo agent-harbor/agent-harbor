@@ -67,15 +67,18 @@
 
 * Next steps
 
-  1. Carry an SGLang patch, and prepare it as an upstream bundle like the
-     llama.cpp series (=upstream-patches/=). In progress:
-     =nix/inference-node/sglang-patches/awq-skip-fused-layers.patch=, applied
-     to =sglang-env='s SGLang. It makes =is_layer_skipped_awq= map a fused
-     layer to its shards through the model's =packed_modules_mapping= (which
-     both AWQ configs now keep from the loader), and refuses a fused layer
-     with only some shards listed. =check_awq_skips.py= beside it, run by
-     =llm-engines-check=, fails on the unpatched environment and passes on
-     the patched one.
+  1. *Upstream has fixed it:* sgl-project/sglang 1840464670 (#52304,
+     merged 2026-11-28, after 0.5.23; no release has it yet). It maps a fused
+     layer to its shards through the model's =packed_modules_mapping=, with
+     tests for Qwen3.6 AWQ's names. The node carries it backported onto
+     0.5.23 (=nix/inference-node/sglang-patches/sglang-52304-awq-fused-shards.patch=,
+     two trivial conflicts) until the pin moves to a release that has it; no
+     upstream bundle is needed. Upstream's 24 unit tests pass on the
+     backport, and =check_awq_skips.py= (run by =llm-engines-check=) fails
+     on the unpatched environment and passes with it. An own patch written
+     first was dropped for it: it kept the plain substring match that
+     upstream's tests rule out for fused layers (router and layer-number
+     entries), and the node should run what upstream will release.
   2. Add a node-side check before a window: load the checkpoint's index
      against the engine's parameter names, and fail on any "not found".
   3. Then measure in a later window, with a warmed Triton cache so CUDA-graph
