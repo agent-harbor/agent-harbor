@@ -1,12 +1,14 @@
 ---
 title: Voice Backend System
 status: Draft
-last_updated: 2026-11-22
+last_updated: 2026-11-30
 ---
 
 <!-- cspell:words ASR VAD TTS WebRTC PipeWire WASAPI BlackHole Kokoro Parakeet Nemotron sherpa onnx lessac noloop -->
 
 # Voice Backend System
+
+_Hosts generalised to the hardware class and an example host: approved 2026-11-30 by ZK (inference-node q20)._
 
 ## Summary
 
@@ -151,13 +153,13 @@ answers only the last part of a turn the client split at a pause, so a
 client must not wait for replies to the earlier parts. OpenAI Realtime has
 not been measured.
 
-_From the voice prototypes' findings (SP6 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+_From the voice prototypes' findings (SP6 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK._
 
 ### Self-Hosted Server Backends
 
 <!-- provenance: developer -->
 
-Approved by Zahary Karadjov, 2026-11-27 (inference-node question 2, §5.2).
+Approved by ZK, 2026-11-27 (inference-node question 2, §5.2).
 
 These backends reach a speech server over the network by URL: an Agent Harbor
 inference node ([Inference-Node.md](Inference-Node.md)), Speaches, LocalAI or
@@ -202,7 +204,7 @@ for an automated audio call or benchmark.
 | Kimi     | Official Kimi help grounds web chat, web search, thinking mode, agent mode, multimodal/file workflows, and mentions voice calls at a product level. The current evidence is not specific enough to mark desktop-web voice automation ready.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Treat as `browser-text-chat` first. Add a capability probe for voice controls before enabling `browser-voice-dialogue`.                                                                                                                                                                                                                                                                                                                                                                                 |
 | DeepSeek | Existing adapter/docs and public product materials ground text chat. No reliable current public evidence in this pass confirms a native desktop-web voice conversation mode.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Treat as `browser-text-chat` only; use local ASR/TTS around the web chat when voice entry/output is desired.                                                                                                                                                                                                                                                                                                                                                                                            |
 
-_The ChatGPT, Grok and Gemini observations of 2026-11-17: from the voice prototypes' findings (SP7 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+_The ChatGPT, Grok and Gemini observations of 2026-11-17: from the voice prototypes' findings (SP7 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK._
 
 _The ChatGPT typed-message observation was updated on 2026-11-17 from the second check (plan VMP-M7, VMP-M11 Spec Changes); the first check had looked only at the hidden copy of the text box. A factual update: no requirement changed._
 
@@ -238,7 +240,7 @@ local live responder is offered for calls, its time from the end of speech to th
 first audible reply is measured as the self-hosted and cloud paths were, on
 a host that can hold the model.
 
-_From the voice prototypes' findings (SP9 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+_From the voice prototypes' findings (SP9 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK._
 
 The detailed local backend implementation plan is tracked in
 [Voice Local Backends Milestones](../milestones/Voice-Local-Backends.milestones.md).
@@ -296,7 +298,7 @@ pub enum DialogueEvent {
 }
 ```
 
-_Moved here from [Voice Channel](Voice-Channel.md) on 2026-11-21 (approved 2026-11-21 by Zahary Karadjov): Text-to-Speech with its content adaptation, and the crate architecture._
+_Moved here from [Voice Channel](Voice-Channel.md) on 2026-11-21 (approved 2026-11-21 by ZK): Text-to-Speech with its content adaptation, and the crate architecture._
 
 ## Text-to-Speech (TTS)
 
@@ -483,9 +485,9 @@ device on either side:
   process through CoreAudio's process objects (macOS 14.2+), that no process
   of the browser ran input or output IO, and that the microphone label is the
   fake device's. `--mute-audio` alone is not enough: a muted Chromium still
-  runs output IO on the speakers (observed on m4).
+  runs output IO on the speakers (observed on an Apple-silicon Mac).
 - **The browser is an ordinary end-user browser** (decided 2026-11-16 by
-  Zahary Karadjov). A provider run's browser is indistinguishable from a
+  ZK). A provider run's browser is indistinguishable from a
   regular end-user browser, so a provider has no basis to block it. For every
   provider run (a voice turn, the page probe, the bench), the backend's
   `end-user` posture (`voice-browser.ts`):
@@ -500,7 +502,7 @@ device on either side:
     for far off the screen and is minimized through CDP
     (`Browser.setWindowBounds`) before any page is opened, so no page shows
     on the operator's screen. On macOS the position is not honoured (measured
-    on m4: the first window opens on the screen, and a window moved off it is
+    on an Apple-silicon Mac: the first window opens on the screen, and a window moved off it is
     clamped to the edge with 40 px showing), so there the empty window shows
     for the moment between the browser's start and the minimize. `--headed`
     keeps the window visible. A headed window rather than headless, because
@@ -516,7 +518,7 @@ device on either side:
     processes running as the operator, with the copied session store in
     reach of a renderer exploit. It is accepted for now because the fake
     microphone reads nothing from its file when the sandbox is on (measured
-    on m4: the page's microphone stayed silent), and `ah ask`'s real-Chromium
+    on an Apple-silicon Mac: the page's microphone stayed silent), and `ah ask`'s real-Chromium
     launch already runs this way. A fix that keeps the renderer sandbox and
     the fake microphone is wanted
     (`issues/2026-11-16-the-voice-browser-runs-provider-pages-without-chromiums-sandbox-because-its-fake-microphone-reads-nothing-inside-it.org`).
@@ -527,7 +529,7 @@ device on either side:
     `window.chrome.runtime`, de-duplicated `navigator.languages`) and, for
     the offscreen window, its Page Visibility override (`document.visibilityState`
     `visible`, `hidden` false), for parity with `ah ask`'s offscreen windows.
-    On m4 a minimized page reads `visible` even without the override, because
+    On macOS a minimized page reads `visible` even without the override, because
     Playwright's default switches (`--disable-backgrounding-occluded-windows`,
     `--disable-renderer-backgrounding`) keep it from being backgrounded; the
     override is what holds where they do not;
@@ -564,7 +566,7 @@ device on either side:
   `managed-session-store.ts`). The run's Chromium gets a temporary user data
   directory whose `Default/` profile is a copy of that store; pointing
   Chromium at `<profile>/browsers/chromium` would read `Default/` instead,
-  which on m4 on 2026-11-03 held a ChatGPT session two weeks older than the
+  which on one Mac on 2026-11-03 held a ChatGPT session two weeks older than the
   engine's. The run never writes to the managed profile: the store is chosen
   from row counts taken on copies of its cookie databases, and the browser
   runs on the copy. Before voice mode is started the page's login is checked
@@ -654,7 +656,7 @@ after every run, and says under which condition it was taken (an idle host,
 a stated everyday load, or diagnostic). Figures taken under different
 conditions are not compared without saying so.
 
-_The two latency measures and the host conditions: from the voice prototypes' findings (SP8 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+_The two latency measures and the host conditions: from the voice prototypes' findings (SP8 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK._
 
 ## Test Strategy
 
@@ -716,7 +718,7 @@ virtual_audio = "pipewire"
 [[voice.backends.asr]]
 id = "gpu-stt"
 kind = "openai-audio-http"
-url = "http://gpu-server-002.home.arpa:8771"
+url = "http://inference-node.example:8771"   # a node's STT port
 api_key_file = "~/.config/agent-harbor/inference-node-key"
 model = "deepdml/faster-whisper-large-v3-turbo-ct2"
 languages = ["en", "bg"]          # optional; discovery fills what is unset
@@ -724,13 +726,13 @@ languages = ["en", "bg"]          # optional; discovery fills what is unset
 [[voice.backends.tts]]
 id = "gpu-tts"
 kind = "openai-audio-http"
-url = "http://gpu-server-002.home.arpa:8772"
+url = "http://inference-node.example:8772"   # a node's TTS port
 voice = "af_heart"
 
 [[voice.backends.dialogue]]
 id = "gpu-talker"
 kind = "realtime-ws"
-url = "ws://gpu-server-002.home.arpa:8770/v1/realtime"
+url = "ws://inference-node.example:8770/v1/realtime"
 context_tokens = 4000
 
 [voice.tts]
