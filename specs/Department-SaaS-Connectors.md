@@ -341,7 +341,7 @@ credentials, and their reads stay in `read_only_tools`.
 ### The connector server (`ah-mcp-connector`)
 
 _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
-agent-proposed, approval pending: a service may also ship as an Extension of
+approved 2026-12-01 by ZK (drop-in package): a service may also ship as an Extension of
 route, command and tool maps with no compiled connector.)_
 
 > **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr; the
@@ -935,7 +935,7 @@ server writing no file, with these differences and additions:
 > capability, and the Google Docs tools escalate on the folders that
 > contain their target document (§ Capabilities and Grant Bundles for
 > Connector Tool Calls, "Write capabilities" and "Argument-conditioned
-> selection", approval pending).
+> selection", approved with the package).
 > This subsection gives each tool its rule, arguments, request, result and
 > credential under that model. Until its slice is built, each of the other
 > six tools stays as built: in no manifest tier (the gateway refuses it as
@@ -1895,7 +1895,7 @@ and M7f); what each has delivered so far is stated in the item:
      uid, or of another session, cannot have the broker attach this
      session's credential to a request.
    - _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
-     agent-proposed, approval pending: the same broker also serves the agent's
+     approved 2026-12-01 by ZK (drop-in package): the same broker also serves the agent's
      own traffic through a gate stage that classifies each request, and
      blind-tunnels an unbound host only in an open network posture.)_
    - **Not built.** Pipelined HTTP/1.1 requests inside a tunnel: the shared
@@ -2462,7 +2462,7 @@ that is not JSON is refused, a batch containing a `tools/call` is refused, and a
 `tools/call` without an id is dropped. A connector that declares an `http` or
 `sse` MCP server cannot be proxied, so launching it is **refused** rather than
 left direct. _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
-agent-proposed, approval pending: a wrapped upstream server with a tool map
+approved 2026-12-01 by ZK (drop-in package): a wrapped upstream server with a tool map
 may declare one.)_ When a launch cannot name an `ah` executable to run the
 gateway (a server binary shipped without `ah`), it is refused too
 (`AH_CONNECTOR_GATEWAY_EXE` names one explicitly).
@@ -3311,7 +3311,10 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   field is a JSON number in USD ([Approval Proposals](#approval-proposals)),
   so the server gives the policy the step's amount as `currency = "USD"`, in
   cents. An entry whose limits are in another currency does not cover the step,
-  which then goes to a person (APR-AREQ9: not converted).
+  which then goes to a person (APR-AREQ9: not converted). _(A rule may instead
+  state its amount in a vendor's minor units and currency; see
+  [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
+  approved 2026-12-01 by ZK (drop-in package).)_
 - **`counterparties`, `sites` and `templates`** apply to no connector
   capability, because no rule identifies a counterparty, a site or a template
   the server could check.
@@ -3787,6 +3790,7 @@ write_gated_tools = [
 | `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
 | `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
 | `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
+| `amount`                       | Approved 2026-12-01 by ZK (drop-in package): `{ unit, currency?, currency_field?, minor_exponent? }`, the amount's unit and currency when they are not USD; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).                                                                                                                                                            |
 | `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
 | derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
 | `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -4082,6 +4086,126 @@ call to the server of its own, as APR-AREQ9 requires. The uploads change
 nothing about the limit § Credential withholding records: the agent's uid
 writes the log, so a hostile agent can alter a record before it is
 uploaded.
+
+### Amounts in minor units and other currencies
+
+> **Status:** ✓ decision DI6 of Drop-In Gated Executors, written by the owner of this
+> section and extended with the conversion setting. _Approved 2026-12-01 by ZK (drop-in package)._
+
+A vendor's own API, command-line tool and MCP server state money as an
+integer of the currency's minor unit with a currency code (a refund of
+`1999` with `currency = "eur"`). `amount_field` is a JSON number in USD
+([Approval Proposals](#approval-proposals)). A `write_gated_tools` rule may
+state its amount in the vendor's form instead:
+
+```toml
+{ tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.amount", amount = { unit = "minor", currency_field = "$.currency" }, artifact_dir = "departments/finance/outbox/refunds" }
+```
+
+1. **The declaration.** `amount` has `unit`, `major` or `minor`, and exactly
+   one of `currency`, a fixed ISO 4217 code, and `currency_field`, a field path
+   with the grammar of `amount_field`. A rule with `amount_field` and no
+   `amount` keeps today's meaning, `unit = "major"` and `currency = "USD"`, so
+   no built-in manifest changes. A rule with `amount` takes the amount fields
+   as a rule with `amount_field` does (§ The connector entries of the
+   registry). The unit and the currency are the operation's, declared once on
+   its rule; where one operation is reached through several surfaces whose
+   arguments differ, each surface's map entry gives only the path of its
+   amount and currency (§ Drop-In Gated Executors).
+2. **The step's amount.** The server turns the amount into an integer number
+   of the currency's minor units, as APR-AREQ4's `maxPerStepMinor` is stated:
+   a `major` amount is multiplied by ten to the currency's ISO 4217 exponent
+   (USD 2, JPY 0, KWD 3) and must then be a whole number; a `minor` amount
+   must be a JSON integer, or a string of ASCII digits in a form body. The
+   currency is upper-cased and must be a three-letter code of the server's
+   ISO 4217 table. An amount over 10^12 major units, a missing or unknown
+   currency, or an amount that is not such an integer refuses the call, and
+   nothing is held or recorded, as § Approval Proposals refuses a bad amount.
+3. **A vendor's own exponent.** A vendor that departs from ISO 4217 for a
+   currency (it takes two decimal places where the standard has none) states
+   it on the rule, `minor_exponent = { HUF = 2 }`, and the server converts the
+   vendor's minor units to the standard's before anything compares them.
+   Without the entry, the standard's exponent applies.
+4. **No conversion between currencies by default** (APR-AREQ9; item 6 for the setting that changes it). `maxPerStepMinor`,
+   `periodCap` and `currency` of a workspace entry, a session grant and the
+   organization cap apply to a step only when their currency is the step's.
+   A step in another currency is outside them, so that entry or grant does not
+   settle it, and it goes to a person. The organization cap's period counter
+   counts each currency apart.
+5. **Routing.** A spend envelope states USD (`MonthlyUsd`), so it never
+   covers an amount in another currency. Such a proposal is routed to the
+   **last level** of its chain, whose people decide it without an envelope
+   check, and the route records `routing.outcome = currency_not_enveloped`.
+   The alternative, `envelope_exhausted` (nobody may approve it until
+   envelopes state currencies, a change of
+   [Organizational Context](Organizational-Context.md)), would leave every
+   such call undecidable.
+
+6. **Optional conversion** (`connectors.currency_conversion = "on"`, with
+   `connectors.currency_rate_source`; [Configuration knobs](#configuration-knobs)).
+   The server converts a step's minor-unit amount into the currency of each limit,
+   grant, cap or envelope it is compared with (USD for a spend envelope), at the
+   rate the source gives for the step's time, rounding **up** so a conversion never
+   makes a step look smaller. The rate, its source and its time are recorded on the
+   proposal beside the amount, and the organization cap's period counter counts the
+   converted amount in the cap's currency. A rate that is unavailable or older than
+   `max_age_seconds` leaves the step unconverted, and items 4 and 5 apply to it. The
+   source is the organization's, never an Extension's or the agent's. With the
+   setting `off`, which is the default, nothing in this section changes.
+
+The situation each choice leaves:
+
+- **The finance approver** sees a euro refund at the top of the chain until a
+  workspace administrator writes euro limits; a lower level never decides it,
+  because no envelope of theirs can say how much it is.
+- **The workspace administrator** writes limits once per currency they want
+  settled by the policy.
+- **The agent** sees no difference.
+- Converting at a market rate by default would let a limit settle an amount that
+  nobody priced when the limit was written, and would put a rate source in the
+  executor's trust base; APR-AREQ9 refuses it, which is why conversion is a setting
+  an administrator switches on and names the source of (item 6).
+
+### Approval per scope
+
+> **Status:** ✓ decision DI7 of Drop-In Gated Executors, on the operator's ruling that
+> a per-scope approval value exists. _Approved 2026-12-01 by ZK (drop-in package)._
+
+An `approval` effect means a person decides **each call**, and every
+existing entry keeps that meaning. A workspace entry whose effect is
+`approval` may add `approvalScope = "grant"`; absent, it is `"call"`.
+
+- **`"call"`**: as today. Each held call is a proposal a person decides.
+- **`"grant"`**: a person may answer a held call, or an access request of the
+  agent (Drop-In Gated Executors (a section approved 2026-12-01), the session
+  grant), with a **session capability grant** (APR-AREQ4, APR-AREQ9 item 4)
+  instead of a decision on the one call. The grant names the entry's
+  capability, or a member of it, with limits, an expiry no later than the
+  session's end and a cancel window. Calls the grant covers are then settled
+  by it as the generic layer already says: announced, after the cancel window,
+  and audited as uses of the grant. The person who grants must hold every
+  capability the grant reaches, as for any grant.
+
+The value is a property of the entry, not a fourth effect, because the
+effect a call resolves to is still `approval`, and `resolve_effect`, the
+strictest-effect rule, the organization cap and the gateway's copy do not
+change. A session grant can already cover a held call today; the value
+decides whether a person is offered that answer for the capability and whether
+an access request may ask for it. With `"call"`, an access request that reaches
+the capability is answered by holding its calls one by one.
+
+- **The organization cap** may state `approvalScope = "call"` on a key, and a
+  workspace entry under it may then not state `"grant"` (`400`).
+- **No existing setting changes.** `standard` and the other presets state no
+  `approvalScope`, so every existing capability stays per call until an administrator
+  writes `"grant"`. The default of a **new** setting is the operator's DI7 ruling: per
+  scope for reads and ordinary writes and per call for money, sends, publishes and
+  deletions, which maps to the classes as per scope for `read`, `local`, `draft` and
+  `record`, and per call for `outward`, `spend` and `binding`.
+- **A tightening ends it.** A change that makes a capability `denied`, or
+  removes `"grant"`, revokes the session grants it issued for that capability,
+  as "When the store changes" (§ Capability sets) applies a tightening at
+  once.
 
 ### Every connector call has a session
 
@@ -4830,8 +4954,8 @@ operator approved the section once these were folded in:
 
 ## Drop-In Gated Executors
 
-> **Status:** ☐ Proposed as a revision of this specification.
-> **approval: pending.** Nothing here is built. It rests on the operator's
+> **Status:** ✓ Approved 2026-12-01 as a revision of this specification.
+> _Approved 2026-12-01 by ZK (drop-in package)._ Nothing here is built. It rests on the operator's
 > design directive of 2026-12-01, which this section paraphrases: agents know
 > the existing APIs, protocols and command-line tools of the services they
 > work with, and know nothing of a custom gated executor, so the design
@@ -4932,9 +5056,10 @@ third party ship all of it as an Extension.
    no `amount_field`) and forwarded as received. The amount is read after
    decoding and must be a JSON number (a form value, a decimal string of ASCII
    digits); a missing or non-numeric amount refuses the call, as for an MCP
-   call. The existing `amount_field` is in USD: a rule whose operation declares
-   `amount_unit` and `currency_field` (decision DI6) refuses a call whose
-   currency is not USD until DI6 is settled.
+   call. The existing `amount_field` is in USD; a rule may state its amount in the vendor's
+   form with `amount = { unit, currency | currency_field, minor_exponent }`, and the
+   server turns it into ISO 4217 minor units as [Amounts in minor units and other
+   currencies](#amounts-in-minor-units-and-other-currencies) says (decision DI6).
 3. **The decision is the gateway's, applied by the broker.** The gate evaluates
    `evaluate_connector_tool`, then asks the server to hold or settle the call exactly as the gateway
    does (`POST /api/v1/proposals`), and acts on the answer:
@@ -5010,7 +5135,7 @@ In every session of that class a `[AH_TKN_<12 hex>]` token in the arguments of a
 call (a path, a query, a body, an `argv` word) refuses it, as the gateway
 refuses it for an MCP call.
 
-**Resolver steering** (restricted Linux sessions; _Approved 2026-12-01 by ZK (DI2)._ The relay design below is agent-proposed, approval pending). A
+**Resolver steering** (restricted Linux sessions; _Approved 2026-12-01 by ZK (DI2)._ The relay design below is approved 2026-12-01 by ZK (drop-in package)). A
 session whose sandbox runs the filtering resolver and the
 deny-by-default ruleset of
 [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
@@ -5480,7 +5605,7 @@ read_only_tools = [
   { tool = "acme.invoices.get", capability = "payments.read" },
 ]
 write_gated_tools = [
-  { tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.body.amount", amount_unit = "minor", currency_field = "$.body.currency", artifact_dir = "departments/finance/outbox/refunds", idempotent = true },
+  { tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.body.amount", amount = { unit = "minor", currency_field = "$.body.currency" }, artifact_dir = "departments/finance/outbox/refunds", idempotent = true },
 ]
 forbidden_tools = ["acme.account.delete"]
 
@@ -5516,9 +5641,8 @@ A route, command or tool entry carries no tier, no amount, no credential and no
 capability of its own (its `action` and `resource` say what the request is, not what
 is allowed): every one of those is the operation's, in
 `[connector_policy]`, the capability registry and the org policy. A map can only
-say which operation a request is. `amount_unit` and `currency_field` are new
-optional members of a `write_gated_tools` rule, whose meaning waits on
-decision DI6 (until then, a call in a currency other than USD is refused).
+say which operation a request is. The `amount` member of a `write_gated_tools` rule (unit, currency or currency field,
+optional minor exponent) is the operation's, as decision DI6 settles it.
 
 **Validation** (added to [Manifest Validation Rules](#manifest-validation-rules);
 `ah-extensions` refuses the manifest, and a Marketplace upload, with the entry
@@ -5539,7 +5663,7 @@ named):
    that maps a non-safe method to a `read_only` operation needs `read_via_post`;
    a `multipart` route names no operation that declares an `amount_field`.
 5. A gate route, command or tool never names an amount: the operation's rule
-   does (`amount_field`, and the optional `amount_unit` and `currency_field`), over
+   does (`amount_field`, and the optional `amount`), over
    the normalized arguments, and the capability registry's limit fields depend
    on it ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
 6. The credentials a surface uses are declared (`[[credentials]]` for
@@ -5573,7 +5697,7 @@ Extension-shipped CLI or MCP server, by digest) and one new name,
 `[[mcp_servers]]` entry is already a capability-bearing part. A route-only
 Extension has no code-bearing part, which the Marketplace shows as such, though
 it still requests credentials and egress. _(`gate.operations` is a name added
-to the request registry of Extensions.md, agent-proposed, approval pending.)_
+to the request registry of Extensions.md, approved 2026-12-01 by ZK (drop-in package).)_
 
 ### Distributing gated executors as Extensions
 
@@ -5752,14 +5876,30 @@ connector credential at all, so neither path is available in it: a broker-issued
 under the same refusal as a placeholder, and the session's gated calls are held as
 before.
 
-**An in-scope call is the `unattended` effect.** A request inside an `allow` entry is
-settled as [What each effect does](#what-each-effect-does-to-a-connector-call) says for
-an `unattended` capability: it is recorded as a proposal settled by policy, the
-capability's limits and `escalate` conditions are evaluated on that call, a write runs
-with the connector's `[[executor_credentials]]` (a read with the session
-`[[credentials]]`) with a cancel window of zero, and the answer is the vendor's response
-(`proposal_executed`). The tier rule that a write never runs in the session is
-unchanged: the broker, not the session, makes the call. A `max_amount` limit is per call;
+**An in-scope call follows the capability model's effect.** The scope check is a fast
+pre-check: the scope entries follow the capability policy live (a change that makes a
+capability `denied`, or removes `per scope`, removes its entries at once), and the
+policy is evaluated again on each call, so a token never grants more than the policy
+grants now. A request inside an `allow` entry is settled as
+[What each effect does](#what-each-effect-does-to-a-connector-call) says for an
+`unattended` capability, with the corrections of the owner of that section
+(2026-12-01):
+
+- **A read is forwarded and logged.** It runs with the session `[[credentials]]` and
+  the call goes to the audit log; nothing waits.
+- **A write keeps its cancel window.** It is recorded as a proposal settled by policy,
+  announced, and answered with `428` and `runs_at` (the _scheduled_ row of the table
+  above) for the capability's window (APR-AREQ9: `0` for `read` and `local`, `600`
+  seconds otherwise); the identical re-send after `runs_at` collects the result. It runs
+  with the connector's `[[executor_credentials]]`, never in the session. A window of
+  zero runs it at once and the answer is the vendor's response (`proposal_executed`).
+- **Policy is checked again when the window ends.** Limits, `escalate` conditions, the
+  capability's effect and the organization cap are evaluated at `runs_at`; a call the
+  policy no longer settles goes to a person, and one it denies is rejected.
+- **Whether windows are used is a setting** (`connectors.cancel_windows`,
+  [Configuration knobs](#configuration-knobs)).
+
+The tier rule is unchanged. A write never runs in the session: the broker makes the call. A `max_amount` limit is per call;
 a cumulative cap is the capability model's limit. An `allow` write has the same request
 fingerprint as a held one: an identical request of the same session within the dedup
 window (10 minutes by default; agent-proposed) returns the recorded result and does
@@ -5783,10 +5923,23 @@ returns a credential and its expiry); it is code, so a third party's minter is a
 `process.execute` capability by digest, like a shim. Path B needs no minter and no
 `[[credential_tiers]]` entry: the route map and `[connector_policy]` are enough.
 
+### Configuration knobs
+
+Three settings of the capability model's configuration layers, each pinnable by the
+organization layer (a workspace layer cannot set a value the organization pinned;
+`400`). They are agent-proposed within the operator's instruction of 2026-12-01 and
+approved with the package.
+
+| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                              |
+| --------------------------------- | ------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it.                                                    |
+| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-AREQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                   |
+| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the administrator maintains), with `max_age_seconds`. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person. |
+
 ### Decisions (drop-in)
 
-The operator ruled on DI1 to DI5, DI7 and DI8 (NS4) on 2026-12-01; the section as a whole, and
-milestones M9 to M16, are still **approval: pending** (DI6 is open, with saas-connectors; DI7 and the NS rulings are written in).
+The operator ruled on DI1 to DI8 on 2026-12-01; the section as a whole, and
+milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-in package)._ Every decision DI1 to DI8 is settled.
 
 - **DI1: what an HTTP client gets while its write waits.** An immediate `428`
   with the proposal id; the identical re-send collects the result; exactly-once
@@ -5797,7 +5950,7 @@ milestones M9 to M16, are still **approval: pending** (DI6 is open, with saas-co
 - **DI2: how the agent reaches the gate.** Proxy settings on trusted-local
   sessions, and DNS steering with the in-netns relay on restricted Linux
   sessions. _Approved 2026-12-01 by ZK (DI2)._ The relay design under "Resolver
-  steering" is agent-proposed within that ruling, approval pending.
+  steering" is approved with the package.
 - **DI3: which surface is built first.** The manifest and the wrapped upstream
   MCP server, then the HTTP gate. _Approved 2026-12-01 by ZK (DI3)._
 - **DI4: how CLIs are dropped in.** The real CLI runs under the HTTP gate;
@@ -5816,12 +5969,14 @@ milestones M9 to M16, are still **approval: pending** (DI6 is open, with saas-co
 - **DI8: the action vocabulary of the maps.** A route, command or tool entry names the
   service's own action and carries one required risk tag; there is no shared verb set.
   This is decision NS4 of the standard. _Approved 2026-12-01 by ZK (NS4)._
-- **DI6: money.** The vendor's amount is in minor units and a currency, while the
-  existing `amount_field` is a JSON number in USD. This is for the owner of
-  [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-  (saas-connectors), not a ruling of this section. Until it is settled this
-  section declares only `amount_unit` and `currency_field` on the rule, and a call
-  whose currency is not USD is refused.
+- **DI6: money.** A rule states a vendor's amount as `amount = { unit, currency |
+currency_field, minor_exponent }`; the step's amount is ISO 4217 minor units; limits,
+  grants and caps apply in their own currency, and a call in another currency goes to
+  the last level of its chain; an administrator may switch on conversion with a named
+  rate source (`connectors.currency_conversion`, off by default). Text:
+  [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
+  written by the owner of the capability section, with the conversion setting added
+  here. _Approved 2026-12-01 by ZK (drop-in package)._
 
 ### Cost and plan
 
@@ -5871,7 +6026,7 @@ file; decision DI3):
 ### What this section changes in the rest of this specification
 
 Each is marked at its place as _(Amended by Drop-In Gated Executors,
-agent-proposed, approval pending)_ and takes effect only when this section is approved:
+approved 2026-12-01 by ZK (drop-in package))_ and takes effect only when this section is approved:
 
 - [The connector server](#the-connector-server-ah-mcp-connector) and the
   introduction: the connector set need not be compiled in once a service ships as
@@ -5884,8 +6039,7 @@ agent-proposed, approval pending)_ and takes effect only when this section is ap
   or `sse` servers.
 - [Extension Manifest Schema](#extension-manifest-schema-connector_policy--trigger_adapters)
   and [Manifest Validation Rules](#manifest-validation-rules): the `gate_*` tables,
-  `auth` and `placeholder_shape` on credentials, `amount_unit` and
-  `currency_field` on a write rule, and the `gated-executor` category.
+  `auth` and `placeholder_shape` on credentials, `amount` on a write rule, and the `gated-executor` category.
 - [Approval Proposals](#approval-proposals), "Execution": an approval whose
   operation a route, command or tool map reaches needs no registered action or
   stdio server; the receipt of an HTTP call has its own shape; `http-replay` and
