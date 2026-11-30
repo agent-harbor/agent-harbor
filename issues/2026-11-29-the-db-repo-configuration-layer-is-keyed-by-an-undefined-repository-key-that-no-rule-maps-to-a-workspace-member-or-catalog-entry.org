@@ -1,0 +1,115 @@
+#+TITLE: The DB repo configuration layer is keyed by an undefined repository key, and no rule maps a workspace member or a catalog entry to it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Configuration.md, specs/CLI/repo.md, specs/Schemas/project-materializer.v1.schema.json, specs/Enabled-Practices.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  At =79a928ab07= the documents give a repository three identities.
+
+  - =specs/CLI/repo.md= § "ah repo add": "Generates a unique ID from the
+    repository's path hash and adds metadata to the catalog."
+  - =specs/Schemas/project-materializer.v1.schema.json=,
+    =$defs.repository_id=: "Stable repository identifier within one
+    workspace." In the Plain Git adapter's example this is a membership
+    name such as =lib=.
+  - =specs/Configuration.md= § "Configuration Layers and Precedence":
+    the repo layer is "the one of the catalog repository the session's
+    task runs in (the `repos` row whose root is the task's
+    `workspace_path`, else whose remote is its repository URL), recorded
+    on the session."
+
+  The DB fragments that hold repo-scope policy are keyed by a fourth one
+  that is never defined. =specs/Configuration.md= § "Database
+  Configuration Source", Storage: "`scope_key` selects the entity within
+  the scope (the `team_id`, `workspace_id`, or repository key; unused for
+  `org`)." =specs/Enabled-Practices.md= § "Where the WebUI writes" writes
+  into "its repository's layer (by the catalog repository its task runs
+  in, recorded on the session)".
+
+  No passage says what "repository key" is: the =repos= row id, the
+  path-hash catalog ID, the remote URL or the membership =repository_id=.
+  No passage maps a materialized member (=repository_id= =lib=, checked
+  out at a path an executor chose) to the =repos= row or the key. The
+  lookup in § "Configuration Layers and Precedence" falls back to "its
+  repository URL". That is ambiguous for a workspace task that spans
+  several member repositories, and nothing says how it behaves for a
+  remote with several URLs (SSH and HTTPS), a renamed remote or an
+  independent fork. An executor's checkout has a different root than the
+  developer's, so the root-path match fails there. The repo-scope policy
+  then applies only when the URL fallback happens to match. Two
+  implementers can key the same policy differently.
+
+  Searched =specs/CLI/repo.md= for =rename=, =alias= and =fork=: the hits
+  are about other commands. Searched =specs/Configuration.md= for
+  another definition of the repository key: there is only the sentence
+  above.
+
+* Expected
+
+  Not specified. Proposed: one durable repository identity, defined in
+  one place, that DB repo fragments are keyed by. Workspace membership
+  maps each member's =repository_id= to it, and preparation records the
+  mapping in the execution contract, so that an executor's checkout
+  resolves to the same repo layer as the developer's. The same place
+  states how remote aliases, renames and forks resolve, and § "ah repo
+  add" says how the path-hash catalog ID relates to it.
+
+* Evidence
+
+  Demonstrated by a search over the documents at agent-harbor =79a928ab07=
+  (branch =agents=):
+
+  #+begin_src sh
+  git grep -n -e "or repository key" -e "whose remote is its repository URL" -e "path hash" \
+    -e "Stable repository identifier within one workspace" -e "by the catalog repository its task runs in" \
+    79a928ab07 -- specs/Configuration.md specs/CLI/repo.md specs/Schemas/project-materializer.v1.schema.json specs/Enabled-Practices.md
+  #+end_src
+
+  #+begin_example
+  79a928ab07:specs/CLI/repo.md:108:Generates a unique ID from the repository's path hash and adds metadata to the catalog.
+  79a928ab07:specs/Configuration.md:399:root is the task's `workspace_path`, else whose remote is its repository URL),
+  79a928ab07:specs/Configuration.md:1221:  or repository key; unused for `org`).
+  79a928ab07:specs/Enabled-Practices.md:101:repository's layer (by the catalog repository its task runs in, recorded on the
+  79a928ab07:specs/Schemas/project-materializer.v1.schema.json:27:      "description": "Stable repository identifier within one workspace.",
+  #+end_example
+
+  The review snapshot =d99fdcbdc6= (=origin/dev=) has the same passages.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it in part. It corrected the reviewer's statement that
+  "the specification provides no authoritative lookup":
+  =specs/Configuration.md= gives one (root path, else remote URL), and the
+  policy is tied to a =repos= row, not to the path-hash catalog entry.
+  What holds is the undefined key, the missing membership mapping, and
+  the alias, rename and fork cases. The reader read no code (the
+  =repos= / =repository_catalog= tables and the session resolution in
+  =ah-rest-server=).
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =repository key|repository identity=,
+  =path.hash= and =repository_catalog=. No record of this defect: the hits
+  are about the installer, worktree identifiers and mount points.
+
+* Related
+
+  - [[file:2026-11-29-a-materialized-workspace-tree-has-no-place-for-its-enrolled-identity-so-discovery-inside-it-finds-per-repository-workspaces.org]] (the workspace-level counterpart).
+  - [[file:../specs/CLI-Repository-Selection.md][CLI-Repository-Selection.md]] (which member a multi-repo workspace's "repo scope" means).
+
+* Confirmation
+
+  The spec half is confirmed by the search under =* Evidence=. A test of
+  the code would add to it, in =crates/ah-rest-server/tests=: write a
+  repo-scope DB fragment through the WebUI path for a session in the
+  developer's checkout of repository =R=, then launch a task for the same
+  workspace whose executor materializes =R= at another path, with the
+  remote spelled the other way (SSH against HTTPS). Assert that the
+  launched session's resolved configuration includes the fragment.
+  Control: the same launch from the developer's checkout includes it.

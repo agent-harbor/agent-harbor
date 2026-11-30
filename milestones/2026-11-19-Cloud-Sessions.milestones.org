@@ -30,25 +30,27 @@
 
 ** CLD-M1: Full-login custody and unattended re-login
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
     - [ ] Verify with a throwaway =CLAUDE_CONFIG_DIR= whether =CLAUDE_CODE_OAUTH_REFRESH_TOKEN= plus the full scope list gives a working =claude --cloud= and =GET /v1/code/sessions= login (CLD-AREQ6). Record the answer in Claude-Code-Web.md.
-    - [ ] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal.
-    - [ ] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry.
-    - [ ] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision.
+    - [X] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal. (=ah credentials mint --full-login=, =ah credentials materialize=; hermetic; the live claude.ai pages are an operator-observed step.)
+    - [X] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry. (=ah credentials relogin=, =materialize --relogin=; hermetic; the live run is an operator-observed step.)
+    - [X] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision. (No passkey sign-in exists; the passkey is a Trusted Devices credential. Operator decision 2026-11-26: no passkey, no trusted device; a trusted-device refusal is the named failure =trusted-device-required= / =trusted_device_required=, never an expired login, and starts no re-login. Claude-Code-Web.md § Passkeys and trusted devices.)
     - [ ] Needs the operator's one-time logins only through =fleet-campaign ask-creds=.
 
 *** Verification
     - test_name: full_login_from_vault_runs_cloud_api
       description: a vault-held login materialised into a per-account config dir lists sessions with HTTP 200 and no operator step
-      status: pending
+      status: passing
+      notes: hermetic (crates/ah-cli/tests/credentials_full_login_cld_m1.rs, real Chromium, mock provider). Operator-observed live steps remain: the claude.ai authorize page and its locators (ClaudeConsentLocators, provisional), the live token and profile answers, and `claude --cloud` with a materialized CLAUDE_CONFIG_DIR.
     - test_name: expired_session_relogs_through_email_channel
       description: hermetic mock of the login mail; the live run is an operator-observed step
-      status: pending
+      status: passing
+      notes: hermetic (crates/ah-cli/tests/credentials_full_login_cld_m1.rs: real Chromium consent through the CLI's ProfileReloginDriver, the real CM5 email-login driver against the sign-in mock; crates/ah-credentials/src/claude_full_relogin_tests.rs). The live run against claude.ai and the dedicated Gmail channel is an operator-observed step.
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
@@ -151,10 +153,10 @@
       description: a fake =claude= that refuses without a terminal prints the three lines under the launcher's pty; it runs in the clone, as the account's config dir, with the ambient token variables removed; a run without the lines, the trust question and a hang (its process group killed) are refused by name
       status: pending
     - test_name: preflight_then_launch_records_the_session_and_gates_the_next
-      description: the real =ah= binary with a fake =claude= and local "GitHub" repositories: no preflight refuses (exit 12); a preflight passes with its canary in the canary repository's clone and records itself and the canary's reading; =launch --account auto= drains the preflighted account from the remote's revision and records every launch fact; the spacing, an unchecked repository, an account without a preflight and the load threshold refuse with nothing launched
+      description: the real =ah= binary with a fake =claude= and local "GitHub" repositories: no preflight refuses (exit 13); a preflight passes with its canary in the canary repository's clone and records itself and the canary's reading; =launch --account auto= drains the preflighted account from the remote's revision and records every launch fact; the spacing, an unchecked repository, an account without a preflight and the load threshold refuse with nothing launched
       status: pending
     - test_name: preflight_names_the_failed_check_and_launch_refuses_it
-      description: the binary exits 11 naming =github=, the launch is refused as =preflight_failed=, and without a canary repository, or with one that is not =owner/name=, the canary fails closed naming =cloud.preflight.canary-repository=
+      description: the binary exits 12 naming =github=, the launch is refused as =preflight_failed=, and without a canary repository, or with one that is not =owner/name=, the canary fails closed naming =cloud.preflight.canary-repository=
       status: pending
     - test_name: calibration_is_the_median_per_launch_rise_clamped
       description: the session share is the median rise per launch between consecutive readings of one weekly window, clamped, and the configured value with fewer than three samples (crates/ah-claude-cloud/src/usage.rs)

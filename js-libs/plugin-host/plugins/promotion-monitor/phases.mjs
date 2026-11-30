@@ -24,8 +24,9 @@
  * The module is pure: it takes the facts and the current time and does no I/O,
  * so it is shared by the plugin worker and the tests unchanged.
  *
- * The facts are the `repository` node of the GitHub GraphQL query in
- * `github-graphql.mjs` (`REPO_FIELDS`, the same shape as promotion-status).
+ * The facts are a GitHub GraphQL `repository` node of the shape of
+ * promotion-status's `REPO_FIELDS`, which `forge-reader.mjs` builds from the
+ * `forge.provider@1.1` answers.
  * The `compare` field semantics are GitHub's `Ref.compare(headRef)`: with the
  * ref as base, `aheadBy` counts commits the head has and the base lacks, and
  * `behindBy` commits the base has and the head lacks.
@@ -113,7 +114,7 @@ export function checksOf(pr) {
 /**
  * The committer date of a pull request's head commit (ISO-8601), or null when
  * the facts do not carry it (the recorded 2026-11-04 capture predates the
- * field; see `REPO_FIELDS` in `github-graphql.mjs`).
+ * field; the provider reads it, see `forge-reader.mjs`).
  *
  * @param {any} pr a `PullRequest` node
  * @returns {string | null}

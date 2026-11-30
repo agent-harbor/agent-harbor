@@ -22,7 +22,20 @@ Verified against Claude Code 2.1.322 (binary inspection) and live, read-only, wi
 | Full `claudeAiOauth` login with scopes `user:profile` and `user:sessions:claude_code` | works                                    | works with the access token as a bearer |
 | `claude setup-token` value (`user:inference` only)                                    | fails: `Unable to get organization UUID` | not usable                              |
 
-`claude` also reads `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` and `CLAUDE_CODE_OAUTH_CLIENT_ID` from the environment. Whether a vault-held refresh token plus the full scope list yields a working `--cloud` login without an interactive `/login` is **unverified** and is milestone CLD-M1's first test.
+`claude` also reads `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` and `CLAUDE_CODE_OAUTH_CLIENT_ID` from the environment. Binary inspection of 2.1.322 (2026-11-23): only `claude auth login` reads the refresh-token variables. It requires `CLAUDE_CODE_OAUTH_SCOPES` with them, refreshes the token once without a browser, fetches the profile and stores a full login in its `CLAUDE_CONFIG_DIR`. A plain `claude` or `claude --cloud` ignores them. Whether a vault-held refresh token plus the full scope list yields a working `--cloud` login this way is **unverified live** and is milestone CLD-M1's first test. Agent Harbor's own route mints and materializes the login without giving the CLI the refresh token ([Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1)).
+
+#### Passkeys and trusted devices
+
+Agent Harbor uses no passkey and enrolls no trusted device (operator decision, 2026-11-26). Unattended re-login is the email magic link through the one Gmail account dedicated to Agent Harbor (CLD-AREQ6); no TOTP seed, passkey or other second factor is stored or enrolled.
+
+claude.ai has no passkey sign-in: its sign-in page offers Google, Apple and the email link or code. The passkey Claude offers to create is a **Trusted Devices** credential, listed under Trusted devices in claude.ai settings, which Claude Desktop requests after login as device proof for Remote Control and cloud sessions. The 2.1.322 binary holds `bridge_trusted_device_enroll`, `tengu_sessions_elevated_auth_enforcement` and `require_trusted_devices`, and the refusal codes `untrusted_device` and `no_device_proof`.
+
+If Anthropic enforces trusted devices on an account, its requests from a launch host are refused with one of those codes. That refusal is a named failure of its own, never an expired login, and no re-login is attempted, because a new login on the same untrusted host is refused the same way:
+
+- the OAuth code exchange, profile and held refresh report `trusted-device-required` (`FullLoginError::TrustedDeviceRequired`, and the held-login code `remote_proxy_held_credential_trusted_device_required`, shown as `held: trusted device required (<code>)`), and the refresh keeps the stored login;
+- the cloud-session client reports `trusted_device_required` (exit status 11), checked before the 401 rule, and `ah cloud watch` stops on it as it does on a lost login.
+
+A refusal is recognised by a JSON string value (at most four levels deep), or a whole plain-text body, equal to one of the two codes; the live wire shape is unverified. Enrolling a trusted device would need a new operator decision.
 
 ### Endpoints (base `https://api.anthropic.com`)
 
@@ -58,7 +71,7 @@ Operator decisions of 2026-11-19 are marked (operator).
 - **CLD-AREQ3 Commands.** `ah cloud launch | list | status | log | send | approve | archive | teleport | land`, all `--json`-capable. `list` and `status` read the API; `log` prints the event stream (assistant text, commands, results) with `--follow`; `send` posts a user message; `approve` answers a pending `can_use_tool` request only when the repository's policy allows it and records who approved what; `teleport` opens the session in a tmux pane for an operator and is never needed for reading.
 - **CLD-AREQ4 Events.** State transitions are events into the coordinator and fleet-attention (waiting-approval, waiting-limit, waiting-github, finished, failed, silent for longer than a configured time). A batch is complete when each of its sessions is `finished`, `archived` or `failed`.
 - **CLD-AREQ5 Preflight.** Before a batch, per account: login valid with the full scope; GitHub connected; the Claude app reaches every repository of the batch; a test session pushes and deletes `claude/canary-<account>` in the operator's designated canary repository (`cloud.preflight.canary-repository`, a private repository with the Claude GitHub app installed); usage headroom (the account's `unifiedWindows` against the batch size). Any failure stops the batch for that account and names the failing check. The check is one command, `ah cloud preflight --account A --repos R…`, and `launch` refuses without a passing preflight no older than a configured age.
-- **CLD-AREQ6 Logins without the operator (operator).** The vault holds each account's full login (refresh token) and refreshes it unattended; the interactive login happens once per account, through an AH-managed browser profile ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md) CDP consent flow, extended to the full-login scopes). Re-login on expiry uses the email magic-link channel: the operator dedicates one Gmail account to Agent Harbor that receives Claude's login mail ([Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)); the sender-scoped forwarding rule applies, and TOTP seeds are not stored. Passkeys: the operator reports that Claude recently allowed associating a passkey and could not find where it signs in; CLD-M1 finds out whether a passkey login exists and whether an AH soft-passkey can use it, and the operator decides then. Launch hosts take the login from the vault into a per-account `CLAUDE_CONFIG_DIR` and never use the default `~/.claude`.
+- **CLD-AREQ6 Logins without the operator (operator).** The vault holds each account's full login (refresh token) and refreshes it unattended; the interactive login happens once per account, through an AH-managed browser profile ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md) CDP consent flow, extended to the full-login scopes). Re-login on expiry uses the email magic-link channel: the operator dedicates one Gmail account to Agent Harbor that receives Claude's login mail ([Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)); the sender-scoped forwarding rule applies, and TOTP seeds are not stored. No passkey is used and no trusted device is enrolled; a trusted-device refusal is a distinct failure, not an expired login ([§ Passkeys and trusted devices](#passkeys-and-trusted-devices)). Launch hosts take the login from the vault into a per-account `CLAUDE_CONFIG_DIR` and never use the default `~/.claude`.
 - **CLD-AREQ7 Launching.** Any strong executor holding the account's vault login may launch (operator). Launches go through one launcher per host that owns the pty, the trusted working directory, a per-host concurrency and spacing limit (default: one launch per 20 seconds, at most one in flight, refuse above a load threshold) and the record in CLD-AREQ1. Clones are shared (one clone per repository per host, not per session): the session starts from the remote's revision and needs no local checkout beyond the git remote.
 - **CLD-AREQ8 Several repositories.** A session can push only to what its environment attached. `ah cloud launch --repo A --repo B` attaches several repositories when the API or `--cloud` allows it (CLD-M2 measures); otherwise the session writes a patch bundle beside its issue and `ah cloud land` applies it.
 - **CLD-AREQ9 Landing.** `ah cloud land <session>` fetches the session's `claude/*` branch (or applies its patch bundle) in a checkout on the executor, runs the repository's pre-push gates, and pushes to the landing branch under the repository's rules, never force and never bypassing hooks; it reports each step in the registry.
@@ -123,6 +136,8 @@ The client takes an access token from a `TokenSource`:
 The account label (`oauthAccount.emailAddress`) is read from `.claude.json`, which Claude Code keeps outside its default config dir: with an explicit config dir (`--claude-config-dir`, else `CLAUDE_CONFIG_DIR`) it is `<dir>/.claude.json`; with the default `~/.claude` it is `~/.claude.json`, and `~/.claude/.claude.json` is read only when `~/.claude.json` is absent.
 
 A token past its `expiresAt` is refused with `login_expired` before any request. A 401 maps to `login_expired` too. **The client never refreshes a login.** Refreshing rotates the refresh token, which belongs to the holder (CLD-AREQ6 and CLD-AREQ13; the vault route is CLD-M1). The token never appears in `Debug` output, logs, errors or the registry.
+
+On a launch host the directory comes from the vault: `ah credentials materialize <ACCOUNT> --claude-config-dir <dir>` writes the held full login's current access token (refreshed first under the held-login lock when it expires within 30 minutes) with a placeholder refresh token, and `ah cloud … --claude-config-dir <dir>` reads it ([Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1)). A materialized directory's `.claude.json` holds no `oauthAccount`, so `ah cloud` takes the label from `--account` or the registry record there.
 
 ### States (CLD-AREQ2)
 
@@ -202,15 +217,16 @@ Every command takes `--json`, `--account <label>` (recorded on the record; defau
 
 Exit codes:
 
-| Code | Meaning                                                               |
-| ---- | --------------------------------------------------------------------- |
-| 0    | success                                                               |
-| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)   |
-| 3    | `login_missing` or `login_expired`                                    |
-| 4    | `not_found`                                                           |
-| 5    | another API or transport error                                        |
-| 6    | `device_bound_session`                                                |
-| 7    | `session_archived` (`send` to an archived session; nothing is posted) |
+| Code | Meaning                                                                |
+| ---- | ---------------------------------------------------------------------- |
+| 0    | success                                                                |
+| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)    |
+| 3    | `login_missing` or `login_expired`                                     |
+| 4    | `not_found`                                                            |
+| 5    | another API or transport error                                         |
+| 6    | `device_bound_session`                                                 |
+| 7    | `session_archived` (`send` to an archived session; nothing is posted)  |
+| 11   | `trusted_device_required` (the host is refused as an untrusted device) |
 
 The JSON error form is `{"error": {"code", "message"}}`.
 
@@ -523,7 +539,7 @@ The GitHub calls and their answers were read from the 2.1.322 binary on 2026-11-
 
 **What is recorded.** Each account's result is a preflight record in the registry (§ Records in the registry): the account, the host, `checked_at_ms`, whether it passed, the failed check, the repositories (as `host/owner/name`, sorted), the batch size, the session share used and each check's `{name, status, detail}` (`passed`, `failed`, `skipped`). Details are fitted like registry text (one line, bounded, secret-shaped text left out). The canary session is recorded in the registry like any launch (batch `preflight-<account>-<ms>`, task key `canary`).
 
-**Answer.** Under `--json`: `{"accounts": [{"account", "passed", "failed_check"?, "checked_at_ms", "checks": [{"name", "status", "detail"}]}]}`. The exit code is 0 when every account passed and **11** (`preflight_failed`) otherwise; the answer is printed either way.
+**Answer.** Under `--json`: `{"accounts": [{"account", "passed", "failed_check"?, "checked_at_ms", "checks": [{"name", "status", "detail"}]}]}`. The exit code is 0 when every account passed and **12** (`preflight_failed`) otherwise; the answer is printed either way.
 
 ### `ah cloud launch` (CLD-AREQ7)
 
@@ -541,7 +557,7 @@ The first `--repo` is the session's repository; the others get patch bundles thr
 5. **The pty.** It runs `claude --cloud <prompt>` (the `claude` on `PATH`) in a pseudo-terminal of 200 × 50 in the clone, with `CLAUDE_CONFIG_DIR` set to the account's dir and `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` removed, for at most `cloud.launch.launch-timeout` (default `3m`). It reads the three lines `Created cloud session: <title>`, `View: <url>` and `Resume with: claude --teleport <id>` (ANSI sequences removed). An exit without them is `launch_failed` with the last line printed (fitted); the trust question is `untrusted_directory`; a timeout kills the child and is `launch_timeout`.
 6. **The record.** The session's registry record carries the launch facts of CLD-AREQ1: `batch_id`, `task_key`, `repo` (the primary repository's URL without user information), `revision`, `account`, `launch_host`, with `url`, `title` and the state `running`. The launch row is closed with its outcome and the session id.
 
-**Answer.** `{"session_id", "url", "title", "account", "repo", "revision", "batch_id", "task_key", "host", "bundles": [{"repo", "path"}], "registry"}`. A refusal exits **12** (`launch_refused`) and names its code (`refusal` in the JSON); a failed launch exits 5 (`launch_failed`, `launch_timeout`, `untrusted_directory`, `git_failed`).
+**Answer.** `{"session_id", "url", "title", "account", "repo", "revision", "batch_id", "task_key", "host", "bundles": [{"repo", "path"}], "registry"}`. A refusal exits **13** (`launch_refused`) and names its code (`refusal` in the JSON); a failed launch exits 5 (`launch_failed`, `launch_timeout`, `untrusted_directory`, `git_failed`).
 
 **Open:** whether `claude --cloud` accepts the local branch `ah-cloud/launch` that is not on the remote the way the manual run's branch was ("starts from its own commit, which origin/… has") is checked by the live launch on the cleared account.
 
@@ -585,8 +601,8 @@ Preflight results and usage readings go through the registry of CLD-M2 (decision
 
 | Code | Meaning                                                          |
 | ---- | ---------------------------------------------------------------- |
-| 11   | `preflight_failed`: at least one account failed a check          |
-| 12   | `launch_refused`: a gate refused the launch (`refusal` names it) |
+| 12   | `preflight_failed`: at least one account failed a check          |
+| 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
 
 ## Related documents
 

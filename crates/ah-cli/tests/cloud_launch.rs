@@ -409,7 +409,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
             &mut log,
         )
         .await;
-    assert_eq!(refused.status, 12, "{}", refused.stderr);
+    assert_eq!(refused.status, 13, "{}", refused.stderr);
     assert_eq!(refused.json()["refusal"], "no_preflight");
     assert!(env.claude_calls().is_empty());
 
@@ -562,7 +562,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
             &mut log,
         )
         .await;
-    assert_eq!(spaced.status, 12);
+    assert_eq!(spaced.status, 13);
     assert_eq!(spaced.json()["refusal"], "spacing");
     // A repository the preflight did not check, and an account without one.
     let other = env
@@ -630,7 +630,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
             &mut log,
         )
         .await;
-    assert_eq!(loaded.status, 12, "{}", loaded.stderr);
+    assert_eq!(loaded.status, 13, "{}", loaded.stderr);
     assert_eq!(loaded.json()["refusal"], "host_overloaded");
     assert_eq!(
         env.claude_calls().len(),
@@ -639,7 +639,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
     );
 }
 
-/// An account without the GitHub connection fails `github` (exit 11), and
+/// An account without the GitHub connection fails `github` (exit 12), and
 /// the launch is refused for it; without a canary repository, or with one
 /// that is not `owner/name`, the canary fails closed and names the key.
 #[tokio::test]
@@ -655,7 +655,7 @@ async fn preflight_names_the_failed_check_and_launch_refuses_it() {
             &mut log,
         )
         .await;
-    assert_eq!(run.status, 11, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 12, "{}\n{}", run.stdout, run.stderr);
     let account = &run.json()["accounts"][0];
     assert_eq!(account["failed_check"], "github");
     assert_eq!(account["checks"][3]["status"], "skipped");
@@ -683,7 +683,7 @@ async fn preflight_names_the_failed_check_and_launch_refuses_it() {
             &mut log,
         )
         .await;
-    assert_eq!(refused.status, 12);
+    assert_eq!(refused.status, 13);
     assert_eq!(refused.json()["refusal"], "preflight_failed");
 
     let server = FixtureServer::start(routes("github_auth_connected.json")).await;
@@ -696,7 +696,7 @@ async fn preflight_names_the_failed_check_and_launch_refuses_it() {
                 &mut log,
             )
             .await;
-        assert_eq!(run.status, 11, "{canary:?}");
+        assert_eq!(run.status, 12, "{canary:?}");
         let account = &run.json()["accounts"][0];
         assert_eq!(account["failed_check"], "canary", "{canary:?}");
         let detail = account["checks"][3]["detail"].as_str().unwrap();

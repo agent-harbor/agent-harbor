@@ -40,6 +40,10 @@ use ah_config_types::spend::{SpendCeilings, SubscriptionAccountingMode, Unpriced
 pub const DEFAULT_SOFT_WARN_PERCENT: u8 = 80;
 /// Default hard limit when no layer sets one.
 pub const DEFAULT_HARD_LIMIT_PERCENT: u8 = 100;
+/// Default grace, in seconds, before the idle agent process of a session
+/// paused by budget is retired: 90 minutes (the operator's decision of
+/// 2026-11-24, `specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+pub const DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS: u64 = 5_400;
 
 /// A configuration layer that can carry spend policy. The variants are declared
 /// in trust order, most trusted first, so the derived `Ord` is precedence.
@@ -302,6 +306,9 @@ fn numeric_fields() -> Vec<(&'static str, CeilingAccessor)> {
         ("subscription_window_max_percent", |c| {
             c.subscription_window_max_percent.map(u64::from)
         }),
+        ("paused_process_retire_after_secs", |c| {
+            c.paused_process_retire_after_secs
+        }),
     ]
 }
 
@@ -318,6 +325,7 @@ pub fn resolve_spend_policy(layers: &[SpendLayerPolicy]) -> EffectiveSpendPolicy
             hard_limit_percent: Some(DEFAULT_HARD_LIMIT_PERCENT),
             subscription_accounting: Some(SubscriptionAccountingMode::ApiEquivalent),
             unpriced_model_policy: Some(UnpricedModelPolicy::Refuse),
+            paused_process_retire_after_secs: Some(DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS),
             ..SpendCeilings::default()
         },
         pins: SpendPins::default(),

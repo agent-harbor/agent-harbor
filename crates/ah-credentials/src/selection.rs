@@ -46,9 +46,9 @@ use crate::admission::{
     concurrency_bound, join_live_set,
 };
 pub use crate::selection_admission::{
-    ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
-    gate_input_from_limits,
+    ADMISSION_DEFERRED_CAUSE, AccountEvaluation, AdmissionInputs, AdmissionWait, AdmittedSelection,
+    LaunchClass, SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission,
+    WEEKLY_ADMISSION_DEFERRED_CAUSE, gate_input_from_limits,
 };
 
 /// Per-account runtime input to the policy. Pairs registry state with
@@ -1061,6 +1061,16 @@ fn run_selection(
                 Some(gate) => {
                     let decision = gate.decide(now_ms, &cfg);
                     gate.record(&decision);
+                    // The first slot's decisions are the ones the status
+                    // surfaces show (`MAS-AREQ9` Observation): the gate's
+                    // own, with the live sessions it counted.
+                    if slot == 0 {
+                        out.evaluations.push(AccountEvaluation {
+                            account_name: name.to_string(),
+                            live_sessions: live,
+                            decision: decision.clone(),
+                        });
+                    }
                     Some(decision)
                 }
                 None => None,

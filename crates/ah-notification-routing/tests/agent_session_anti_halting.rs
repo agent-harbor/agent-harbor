@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_command_trace_server::anti_halting::{
-    AntiHaltingConfig, AntiHaltingMonitor, HangAction, LadderEventForwarder,
+    AntiHaltingConfig, AntiHaltingMonitor, BehaviourEventForwarder, HangAction,
+    LadderEventForwarder,
 };
 use ah_hang_diag::{
     BlockedCategory, Classification, DiagnosticLevel, HangEvidenceBundle, LadderEvent,
@@ -41,7 +42,8 @@ use ah_hang_diag::{
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AgentSessionProgress, AntiHaltingChannel, LadderOutcome, NO_EVENT_SEEN,
-    NotificationEvent, RETRACTION_SOURCE, STALL_CONCLUDED, Trust, register_anti_halting_producer,
+    NotificationEvent, RETRACTION_SOURCE, STALL_CONCLUDED, THINKING_STALL, Trust,
+    register_anti_halting_producer,
 };
 use support::{QueueHarness, TestLog};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -610,4 +612,100 @@ async fn test_stall_is_not_published_during_a_rate_limit_wait_out() {
         }
     }
     assert_eq!(drain(&harness).await.len(), 1);
+}
+
+/// Everything `reader` has not read yet, the way `ah agent monitor` reads:
+/// past its cursor, which then moves to the newest line it was handed.
+async fn read_on(harness: &QueueHarness, cursor: &mut u64) -> Vec<NotificationEvent> {
+    let lines = harness
+        .queue
+        .read_from(ORG, SESSION, *cursor)
+        .await
+        .expect("read past the cursor");
+    if let Some(last) = lines.last() {
+        *cursor = last.id;
+    }
+    lines
+}
+
+/// A thinking stall that is withdrawn, comes back and is withdrawn again
+/// reaches a live reader as two warnings and **one** withdrawal of each —
+/// never a second withdrawal of the first
+/// (`issues/2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org`,
+/// milestone HMSG4; specs/Agent-Notification-Channel.md § "The sink").
+///
+/// The real `AntiHaltingMonitor` runs its thinking-stall detector with a
+/// short `stall_timeout`, the production `BehaviourEventForwarder` carries
+/// what it emits to the production `AntiHaltingChannel`, and the reader reads
+/// the real queue past its cursor, as `ah agent monitor` does. The observed
+/// session went research loop → progress → research loop → progress; before
+/// the fix the second conclusion re-armed the withdrawn entry where it sat,
+/// behind the reader's cursor, so the reader was not told the stall was back
+/// and was then told, a second time, that event 1 no longer held.
+///
+/// The clock is the real one; `PAST` is comfortably beyond `STALL`, so a
+/// slow scheduler can only make the stall older, never younger.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_a_thinking_stall_that_returns_is_withdrawn_once_per_warning() {
+    const STALL: Duration = Duration::from_millis(300);
+    const PAST: Duration = Duration::from_millis(500);
+
+    let mut log = TestLog::new("thinking-stall-withdrawn-once");
+    let (harness, channel) = armed().await;
+    let (forwarder, mut behaviour) = BehaviourEventForwarder::channel();
+    let mut monitor =
+        AntiHaltingMonitor::new(AntiHaltingConfig::default().with_stall_timeout(STALL));
+    monitor.set_event_emitter(Arc::new(forwarder));
+
+    let mut cursor = NO_EVENT_SEEN;
+    let mut seen: Vec<NotificationEvent> = Vec::new();
+    for (round, written) in [(1usize, 1usize), (2, 2)] {
+        // Reading without writing, past the stall timeout: a research loop.
+        std::thread::sleep(PAST);
+        for index in 0..5 {
+            monitor.record_file_read(format!("/work/src/round{round}_{index}.rs"));
+        }
+        assert!(
+            monitor.check_stall_detection().is_some(),
+            "round {round}: the agent is reading and changing nothing"
+        );
+        // Then a file written: the stall no longer holds.
+        monitor.update_workspace_progress(written, 0, None);
+        assert!(
+            monitor.check_stall_detection().is_none(),
+            "round {round}: a file written is progress"
+        );
+        while let Ok(event) = behaviour.try_recv() {
+            let outcome = channel.observe_behaviour(&event).await.expect("observe");
+            log.record(format!("round {round}: {event:?} -> {outcome:?}"));
+            // The reader reads after every write to the queue, so a line
+            // re-armed behind its cursor is one it is never handed.
+            seen.extend(read_on(&harness, &mut cursor).await);
+        }
+    }
+
+    let stall: Vec<(u64, &str, Option<u64>)> = seen
+        .iter()
+        .filter(|line| line.kind.as_str() == THINKING_STALL)
+        .map(|line| (line.id, line.severity.as_str(), line.supersedes))
+        .collect();
+    log.record(format!("the reader was handed: {stall:?}"));
+    let warnings: Vec<u64> = stall
+        .iter()
+        .filter(|(_, _, supersedes)| supersedes.is_none())
+        .map(|(id, _, _)| *id)
+        .collect();
+    let withdrawn: Vec<u64> = stall.iter().filter_map(|(_, _, supersedes)| *supersedes).collect();
+    assert_eq!(
+        withdrawn, warnings,
+        "each warning is withdrawn exactly once, in order (warnings, then the ids \
+         the withdrawals name); the reader was handed {stall:?}"
+    );
+    assert_eq!(
+        warnings.len(),
+        2,
+        "the stall that came back is a warning the reader is handed: {stall:?}"
+    );
 }

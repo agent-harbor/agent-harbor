@@ -490,7 +490,7 @@ struct LaunchRequest<'a> {
     wait: bool,
 }
 
-/// A launch that did not create a session: `refused` by a gate (exit 12) or
+/// A launch that did not create a session: `refused` by a gate (exit 13) or
 /// `failed` on the host (exit 5).
 #[derive(Debug, Clone)]
 struct LaunchFailure {
