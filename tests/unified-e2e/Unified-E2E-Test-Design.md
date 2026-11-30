@@ -348,7 +348,7 @@ POST /api/v1/tasks
 
 After this call, the test orchestrator does nothing but **observe**.
 
-## Verification: Three Layers
+## Verification Layers
 
 ### Layer 1: SSE Event Stream
 
@@ -377,6 +377,13 @@ After scenario completes:
 - `src/greeting.py` exists with `greet()` function
 - `tests/test_greeting.py` exists
 - `src/farewell.py` exists with `farewell()` function
+- On every enrolled executor, the fleet test run of each milestone passed: the
+  milestone's `ah agent followers run --fence` command writes
+  `.ah/follower-tests/<executor>-<milestone-test>.passed` only after `pytest`
+  exits 0 on that executor, and the test requires both sentinels (greeting and
+  farewell) from each of the three executors. A missing sentinel fails the run,
+  so a follower whose tests fail, or that never ran them, cannot pass the oracle
+  of the seeded Feature-Spec ("All tests must pass on all fleet machines").
 - `Feature.milestones.org` has M0 and M1 marked `completed`
 - `.ah/memory/` files were accessed (verified via agent logs)
 
@@ -610,7 +617,7 @@ Start server + proxy + executors as subprocesses. Follow existing patterns from
 
 ### Phase 6: Verification & Evidence Capture
 
-Six-layer verification + dump directory.
+Verification layers 1–8 + dump directory.
 
 ## Test Execution
 
