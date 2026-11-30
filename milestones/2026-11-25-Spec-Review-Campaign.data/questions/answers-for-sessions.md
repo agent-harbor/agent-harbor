@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive -->
 
 # Answers for sessions
 
@@ -178,3 +178,154 @@ See each Q file for the owner and the evidence.
 - Applies to: platform `specs/Platform-Commercial.md` § 6 (line 2899, the sentence allowing the purge is removed),
   `specs/Operator-Console-PRD.md:615` (Flow L, already changed by `c9ec5c2`), `org_deletion.rs`, and the records in
   `Q-301.md` and `Q-705.md`. The code is live: the gap record needs a strict expected-failure test.
+
+### Q-619 — macOS teardown kills by io-mon identity ledger (2026-11-30)
+
+- Decision: On macOS, lease teardown kills every process identity (pid and start time) recorded by io-mon's process-tree ledger and census, whatever its process group or session, and the teardown proof checks that no recorded identity remains. Group signalling alone no longer counts as proof on macOS.
+- Applies to (from `Q-619.md`):
+
+  Q-598 rows 17 and 25 (rbx-b1; rb-b7 dm4); record "provisional — blocked on an owner decision"; also settles the Distributed-Execution lease claim.
+
+  > "Group and session signalling cannot meet requirement 2 on macOS: After a fork, any process can call `setsid()` ... macOS has no cgroup, no Job Object and no subreaper"
+
+- Drafted wording for the recommended option:
+
+  > On macOS, teardown kills by identity: every descendant identity (pid and start time) recorded by io-mon's tree ledger and census is stopped and then killed, whatever its process group or session, and the proof is that no recorded identity remains live.
+
+### Q-629 — reprobuild DSL exports are opt-in (2026-11-30)
+
+- Decision: reprobuild build-body bindings are private by default; only bindings marked for export are reachable and enter the interface artifact, and consumers resolve against the generated interface stub, so a private rename no longer rebuilds consumers.
+- Applies to (from `Q-629.md`):
+
+  Q-598 rows 22 and 27 (rb-b5 P1; r2rb-b1 F10 "shape of build exports"); record "provisional — governing statement recorded 2026-11-18; needs an owner decision on the shape of the fix".
+
+  > "Validation-Criteria.md §"Package And Interface Artifacts" governs ... What is still undecided is the shape of the fix ... 1. Opt-in export (the proposal above)."
+
+- Drafted wording for the recommended option:
+
+  > A build-body binding is private unless marked for export. Only exported bindings are reachable as `<project>.build.x`, and only their names and typed output records enter the interface artifact; consumers resolve against the generated interface stub.
+
+### Q-635 — ReproOS generation update is a full transaction (2026-11-30)
+
+- Decision: A ReproOS generation update is one transaction: prepared → pending-boot → confirmed, a bounded number of boot attempts before falling back to the last confirmed generation, B sealed alongside A before the switch, and one-way migrations setting a rollback floor.
+- Applies to (from `Q-635.md`):
+
+  Q-598 rows 26 and 39 (rb-b8 F8 "pre-seal B alongside A, retire A later"; ros-b1 F2/F3 "the transaction design").
+
+  > "A generation is `prepared` ... `pending-boot` ... then `confirmed` after a successful boot ... A one-way migration run by a generation marks it as the rollback floor ... while A is running, add a seal for B's predicted values ... alongside A's"
+
+- Drafted wording for the recommended option:
+
+  > A generation update is a transaction: B is prepared and read back, sealed alongside A for B's predicted PCR values, published as pending-boot and confirmed after a healthy boot. A candidate boots a bounded number of times before the last confirmed generation is selected again. A one-way migration marks its generation as the rollback floor; rollback below it needs a snapshot taken before the migration.
+
+### Q-615 — a monitored process killed by a signal is event loss (2026-11-30)
+
+- Decision: not the recommendation. Any monitored process that dies by a signal grades the capture incomplete; this
+  closes the window between the real call returning and the record reaching shared memory, at no hot-path cost.
+- Accepted costs: builds whose tools kill their own helpers (timeouts, failing `make -j`) lose cache hits; io-mon's
+  real-build oracle (battery D run A) turns red, so its expectation is changed in the same work.
+- Applies to: io-mon `spec/io-mon-Lossless-Event-Capture.md` § the residual (lines 91-111), the reprobuild LF-7
+  record (Q-598 row 16; r2rbx-b1 F09, r4rbx F2, r2io-b1), and io-mon's strict expected-failure test `e727c97`
+  (`tests/linux/test_io_mon_kill_after_mutation_before_publish.nim`), which becomes the fix's test: it flips when
+  the fix lands.
+- Drafted wording (replaces the residual paragraph, "The residual is a producer killed after the real call returns
+  ... The detection mechanism is not yet chosen"):
+
+  > A monitored process that terminates by a signal is event loss: the final merge grades the capture incomplete,
+  > whatever was published. A producer can be killed after its real call returns and before its record is
+  > published, and no record marks that instant, so death by signal is the only observation that covers it. A build
+  > whose tool kills its own helpers therefore loses cache hits for that action; this is the accepted cost.
+
+### Q-616 — port the shared-memory capture to macOS and Windows next (2026-11-30)
+
+- Decision (the operator's words): "We need to build the same shared memory model on Windows and macOS ASAP".
+  Lossless Event Capture M4 (macOS) and M5 (Windows) move from `todo -- DEFERRED` to the next priority, porting
+  Linux's publish-before-return model. No interim grading change was chosen.
+- Applies to: io-mon `milestones/io-mon-Lossless-Event-Capture.milestones.org` (M4 and M5 status lines, 999 and 1018;
+  the plan's "REMAINING" line), `src/io_mon/writer.nim:20` (`hostUsesFileFallback`), and the kill-before-flush record
+  (Q-598 row 19; rb-b1 #6, r4rb5 F01, r10rb F01). The record stays open, linked to M4/M5: Failure-Semantics.md's
+  "Ambiguous correctness failures MUST fail closed" stays violated on macOS and Windows until they land.
+- No spec wording: a plan priority change. Suggested status line for M4 and M5: `:status: todo -- NEXT (operator,
+2026-11-30: same shared-memory model on macOS and Windows as soon as possible)`.
+
+### Q-638 — close D8 with a privilege split and a ramfs sink (2026-11-30)
+
+- Decision: not the recommendation. The full engine's agent stays an add-on-host entry point, and D8 is closed by
+  code: a privilege split so no decoder of untrusted profiles runs as root, and a ramfs sink so secrets never touch
+  the SD card or any persistent disk.
+- Applies to: reprobuild-specs § 15 and TM-6 (the D8 entries), the D8 records (Q-598 rows 28 and 36; r4rb1 F1/F8,
+  x3rb f6), and a new milestone in the owning plan whose exit condition is D8's second one.
+- Drafted wording (replaces the recommended option's acceptance):
+
+  > The full engine's agent is a permitted add-on-host entry point. It never writes a secret to persistent storage:
+  > `--secrets-dir` is a ramfs sink. Profiles are decoded by an unprivileged process; only the narrow privileged
+  > half that applies a decoded, validated result runs as root.
+
+### Q-670 — every supervising client sub-leases under an inherited parent (2026-11-30)
+
+- Decision: the engine, `runquota run` and `runquota acquire` take a sub-lease under `RUNQUOTA_PARENT_LEASE`.
+- Applies to: the RunQuota protocol spec's sub-lease section and the record (Q-599 row 14; r10rbq, r11rbq F10,
+  part 1 of 3).
+- Drafted wording (unchanged from `Q-670.md`):
+
+  > A supervising client started with `RUNQUOTA_PARENT_LEASE` (the engine, `runquota run`, `runquota acquire`)
+  > requests a `SubLease` from that parent, never a host lease. The sub-lease reserves no memory beyond the
+  > parent's, its minimum width is clamped to the parent's width, and `denied` fails the client at once.
+
+### Q-618 — reprobuild stamps each action's start and checks inputs against it (2026-11-30)
+
+- Decision: the ninja 1.12-style start-stamp check, behind the knob `input-stability = off | check | strict`
+  (default `check`); a record made under `off` is never published. Prior art and costs: `Q-618.md` § research.
+- Applies to: reprobuild-specs Incremental-Invalidation Step 5 item 5 and § 3.3a (the accepted residual goes), the
+  three records listed in `Q-618.md`, and the engine's record insertion.
+- Drafted wording (Incremental-Invalidation Step 5, item 5; unchanged from `Q-618.md` option 1):
+
+  > Before inserting the record, the engine compares the change version of each input the record lists with the
+  > filesystem stamp taken when the action started (a sentinel in the build directory, stat-ed at start). An input
+  > that is not older than the stamp, and is not the recorded output of an upstream action of this build, means the
+  > record may not describe what the action read: the outputs serve this build, and no record is inserted. The knob
+  > `input-stability` selects `check` (this rule, the default), `strict` (the Nim provider's rule for every action)
+  > or `off` (no check). A record made under `off` is never published.
+
+### Q-631 — staged data stores are a ReproOS substrate (2026-11-30)
+
+- Decision: a ReproOS specification owns the store-provider contract and the multi-store cut; Remix cites it; system
+  and home generations reuse it, together with Q-635's generation-switch transaction. A ReproOS milestone follows.
+- Applies to: Remix-Protocol.md OD-12 and § "Activation and migrations", the new ReproOS substrate spec, the M6
+  blocker record and the ros-b1 rollback record (`Q-631.md`).
+- Drafted wording (unchanged from `Q-631.md`):
+
+  > Staged data stores are a ReproOS substrate: a ReproOS specification defines the store-provider contract and the
+  > multi-store cut that commits with the generation pointer, and Remix-Protocol.md cites it.
+
+### Q-608 — CodeTracer pipe reads: finding rejected (2026-11-30)
+
+- Decision (operator: "No real pipes are used during replay. The recording carries all the infromation that was read
+  from the pipe during recording, so the replay order of execution is not relevant here"): reads stay unordered.
+- The spec already agrees (`MCR-Emulator-Replay-Contract.md:58-76`, `:2442`, codetracer-specs `latest` 7befb01c), so
+  no spec change. The record (r10ct #4, Q-597 row 21) closes as a reviewer error; the earlier "owner decision"
+  pointer in that record is answered by this ruling.
+
+### Q-105 — scheduled tasks get their own grants (2026-11-30)
+
+- Decision: not the recommendation. Two new org-context request categories gate scheduled-task operations; team
+  membership is still required for a team's schedules.
+- Applies to: agent-harbor `specs/Organizational-Context.md` § Request categories (line 184),
+  `specs/Scheduled-Tasks.md:521-522`, the scheduled-task route handlers and the Manager-Agent tools, the record named
+  in `Q-105.md` and its integration test.
+- Drafted wording, a new row pair in `Organizational-Context.md` § Request categories:
+
+  > | `scheduled_task.read` | List the workspace's schedules, read a schedule and its runs |
+  > | `scheduled_task.admin` | Create, change, pause, resume, trigger, cancel and delete a schedule |
+
+  and replacing `Scheduled-Tasks.md:521-522`:
+
+  > Authorization uses the org-context request categories `scheduled_task.read` (list, get, runs) and
+  > `scheduled_task.admin` (every change) ([Organizational-Context.md § Request categories](Organizational-Context.md#request-categories)),
+  > in addition to membership of the schedule's team
+  > ([Organizations-and-Teams.md § Membership and Access](Organizations-and-Teams.md#membership-and-access)). A
+  > refused call on another team's schedule answers `404`, as an unknown id does. The Manager-Agent tools apply the
+  > same check for the principal the Manager acts for.
+
+  Gap record: the existing record; its test becomes: a principal without `scheduled_task.admin` (or not in the team)
+  is refused and the schedule is unchanged; control: a team member holding the grant succeeds.

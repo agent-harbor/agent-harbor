@@ -138,3 +138,14 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-014 (D1 settled): the campaign record lands on agent-harbor `agents`; `milestones/*.data` is outside the published `agent-harbor-public` subset.
 - 2026-11-30 — Q-101: schema flattens are allowed only in development; a production database is never flattened and moves only by forward migrations (operator: "Once we reach production, the practice should be outlawed").
 - 2026-11-30 — Q-301, Q-705: a failed billing close holds the organization purge; platform `c9ec5c2` (erasure drives the deletion saga) stands.
+- 2026-11-30 — Q-619: On macOS, lease teardown kills every process identity (pid and start time) recorded by io-mon's process-tree ledger and census, whatever its process group or session, and the teardown proof checks that no recorded identity remains. Group signalling alone no longer counts as proof on macOS.
+- 2026-11-30 — Q-629: reprobuild build-body bindings are private by default; only bindings marked for export are reachable and enter the interface artifact, and consumers resolve against the generated interface stub, so a private rename no longer rebuilds consumers.
+- 2026-11-30 — Q-635: A ReproOS generation update is one transaction: prepared → pending-boot → confirmed, a bounded number of boot attempts before falling back to the last confirmed generation, B sealed alongside A before the switch, and one-way migrations setting a rollback floor.
+- 2026-11-30 — Q-615: an io-mon-monitored process that dies by a signal grades the capture incomplete (event loss); accepted cost: lost cache hits for tools that kill their helpers, and battery D run A's expectation changes.
+- 2026-11-30 — Q-616: io-mon Lossless Event Capture M4 (macOS) and M5 (Windows) become the next priority (operator: "We need to build the same shared memory model on Windows and macOS ASAP"); no interim grading change.
+- 2026-11-30 — Q-638: reprobuild D8 is closed by code (privilege split, ramfs secrets sink), not accepted.
+- 2026-11-30 — Q-670: every supervising RunQuota client (engine, `run`, `acquire`) sub-leases under `RUNQUOTA_PARENT_LEASE`.
+- 2026-11-30 — Q-618: reprobuild stamps each action's start and skips a record whose inputs changed during the run; knob `input-stability = off | check | strict`, default `check`.
+- 2026-11-30 — Q-631: staged data stores and the multi-store cut are a ReproOS substrate that Remix cites.
+- 2026-11-30 — Q-608: CodeTracer pipe-read ordering finding rejected: replay serves recorded read data (operator); reads stay unordered.
+- 2026-11-30 — Q-105: scheduled-task operations are gated by new grants `scheduled_task.read` and `scheduled_task.admin`, plus team membership.
