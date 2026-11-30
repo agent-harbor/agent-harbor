@@ -295,6 +295,19 @@ REST executor tells an agent it launches `--continuous-snapshots off` when it
 names a provider only to prepare an overlay (`--continuous-snapshots on|off`
 is a hidden orchestrator override on `ah agent start`).
 
+The decision is recorded on the session's workspace record as
+`continuousSnapshots` (`on` or `off`;
+[CLI/README.md § Session Workspace Recording](../CLI/README.md#session-workspace-recording)).
+A launcher records its own launch's decision, the one it exports as
+`AH_CONTINUOUS_SNAPSHOTS`; the REST server records it for a session it creates
+from a request, `on` when the request names a provider in `snapshot_provider`.
+The REST server's automatic per-event snapshots run only for a session whose
+record says `on`. They never infer the decision from the recorded
+`snapshotProvider`, which names the provider that made the workspace
+(`zfs|btrfs|agentharborfs|git|disable`), so a session whose provider was
+selected only to prepare its workspace (an `auto` that picked one) is not
+snapshotted. A record with no `continuousSnapshots` key is off.
+
 What an opted-out launch does, and does not do:
 
 - It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
@@ -394,8 +407,9 @@ Before launching a local agent session, AH writes session workspace information 
 
 - Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
 - `workspace_path` (when applicable)
+- `continuousSnapshots` (`on|off`), the launch's opt-in decision (§"Continuous snapshots are opt-in")
 - `cleanup_token` (for robust teardown)
-- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory
+- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory; for AgentHarborFS, the branch id and the `transport` the branch was made through
 
 This record is created before the agent process starts and updated as snapshots/branches are created (rows in `fs_snapshots`).
 

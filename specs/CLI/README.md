@@ -192,10 +192,11 @@ Commit step details:
 
 Before spawning the agent process (local mode), AH writes to the local state DB:
 
-- provider (zfs|btrfs|agentharborfs|git|disable); for an AgentHarborFS workspace, the transport its branch was made through (`agentharborfs-fuse` for the kernel transport, `agentharborfs-interpose`), which records how the workspace was made and does not opt the session into continuous snapshots
+- provider (zfs|btrfs|agentharborfs|git|disable)
 - working-copy (auto|cow-overlay|worktree|in-place) — resolved value
 - workspace_path (if prepared)
-- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentHarborFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers
+- continuous snapshots (`continuousSnapshots`: `on|off`): the launch's opt-in decision, the one it exports to the agent as `AH_CONTINUOUS_SNAPSHOTS` ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)). The REST server's automatic per-event snapshots read this key, not the provider: the provider says which provider made the workspace, not whether the session is snapshotted.
+- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentHarborFS, branch id and `transport`, the transport the branch was made through (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`; the provider stays `agentharborfs`, as `agentharborfs-<transport>` is only an `--fs-snapshots` selector value), which consumers that label the session's snapshots or report what they capture read; for ZFS/Btrfs, dataset/subvolume identifiers
 
 Subsequent FsSnapshots are appended to `fs_snapshots` with provider/ref/path/metadata.
 
