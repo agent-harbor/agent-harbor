@@ -1,0 +1,77 @@
+#+TITLE: An explicit remote =--sandbox <profile>= request runs the agent without the profile, with only a log warning
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-cli/src/task.rs, crates/ah-cli/src/remote.rs, crates/ah-cli/tests/ah_ssh_m10.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =resolve_remote_mode= maps =--sandbox= to =ServerMode::AgentHarborFs=
+  and only carries the profile name; =task.rs= then logs "the session runs
+  in overlay mode WITHOUT the sandbox profile" and continues. The session
+  metadata records mode =sandbox= (asserted in =ah_ssh_m10.rs=).
+  =milestones/SSH-Remote-Sessions.milestones.org= M10 records the gap as
+  "deferred (M6/hardening)", and neither M6 nor M7 has a deliverable for
+  it.
+
+* Expected
+
+  =specs/CLI/task.md= (Mode knobs) and =docs/guides/remote-sessions.md=: an
+  explicit sandbox request fails closed — the remote agent runs confined
+  by the named profile, a remote that cannot apply it refuses the launch
+  before the agent starts, and the recorded mode is =sandbox= only when the
+  profile is in force. =specs/SSH-Remote-Sessions.md= § 1.1 already
+  promises sandboxed execution for confined sessions.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =5b6acab56= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ sed -n '2664,2680p' crates/ah-cli/src/task.rs
+          }
+  
+          // `--sandbox <profile>` selects the overlay backend and records the
+          // profile, but applying the platform sandbox profile on the remote is
+          // not yet implemented. Surface that clearly rather than silently running
+          // unsandboxed (do NOT fake it).
+          if mode.sandbox_not_yet_applied() {
+              tracing::warn!(
+                  profile = mode.sandbox_profile.as_deref().unwrap_or_default(),
+                  "`--sandbox <profile>` selected the AgentHarborFS overlay backend, but \
+                   applying the platform sandbox profile on the remote is not yet \
+                   implemented; the session runs in overlay mode WITHOUT the sandbox \
+                   profile (remote-side sandbox application is tracked for a later \
+                   milestone)"
+              );
+          }
+  #+end_example
+
+* Related
+
+  - =milestones/SSH-Remote-Sessions.milestones.org= M10 (the deferral) and M7 (hardening, no item for this).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =crates/ah-cli/tests/ah_ssh_m10.rs=: =ah ssh --sandbox
+  <profile>= against a remote that cannot apply the profile exits non-zero
+  before the agent starts, with an error naming the profile; no session is
+  recorded with mode =sandbox=. Control: =--agentharborfs= alone still
+  launches. Needs the SSH test harness and an =ah-cli= build, which this
+  host did not run.
