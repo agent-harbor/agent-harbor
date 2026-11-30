@@ -56,10 +56,10 @@ WebUI-edited preferences are fully expressive.
 - Allow each [Delegated Agent](Delegated-Agent-Layer.md) to override the
   default user routing for its specific notifications (draft approvals,
   policy-violation alerts).
-- Support failover (if an SMS sink doesn't get an ack in 60s, escalate to
-  email; then to WebUI inbox) and fan-out (a route the user configures
-  with `AllMatching` delivers to several sinks simultaneously, with the
-  first ack retracting the siblings). Presence-aware delivery, Critical
+- Support failover (if an SMS sink's notification gets no response in 60s,
+  escalate to email; then to WebUI inbox) and fan-out (a route the user
+  configures with `AllMatching` delivers to several sinks simultaneously,
+  with the first response retracting the siblings). Presence-aware delivery, Critical
   included, reaches the user one target at a time in their reach order
   (§ Presence-Aware Resolution).
 
@@ -871,8 +871,10 @@ retrieval command — never the response itself
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
 
-`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state;
-on a person-answered notification it needs the person's UI credential like
+`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
+It moves that delivery only: a notification with `expect_response=true` keeps
+waiting for its response, and its failover and its other deliveries go on.
+On a person-answered notification it needs the person's UI credential like
 `/respond` and `/reassign`, and is otherwise refused (`403`, audited as
 `person_answer_acknowledge_refused`). `manager_agent { session_id }` is excluded: the
 suggestion path records the _target_ session there, not a session that raised anything.
