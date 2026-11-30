@@ -557,8 +557,9 @@ never the default for a capability that changes or sends something outside
 Agent Harbor; it is the default for a capability of class `read` or `local`
 (APR-AREQ9).
 
-☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
-P and O; revised 2026-11-24 to APR-AREQ7 to APR-AREQ9):_ the list of
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16,
+Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-AREQ7
+to APR-AREQ9):_ the list of
 capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
 (`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
@@ -568,9 +569,13 @@ capability of any class, within the organization cap and the workspace ceiling
 settled by the grant: it is announced, waits the cancel window and is audited
 as a use of the grant. Granting a capability, and approving a request whose
 step needs one, requires a person who holds the capability
-([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles)),
 directly, through a grant bundle or through its category, rather than only
-the category.
+the category. A grant of a top-level or connector capability (a capability
+set, revised 2026-11-27 to the operator's answer of that day, relayed by
+fm-mgr, and on 2026-11-28 to cover writes as well) covers the members the set
+had when it was granted, which the grant records
+([Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
 ### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
 
@@ -614,11 +619,13 @@ outside it, whether it runs alone or waits for a person, has exactly one
 capability from one closed registry that Agent Harbor owns. The registry holds
 the step capabilities of APR-AREQ4 and the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls),
-which that document lists, with their tools and trigger operations. Each entry
+which that document lists or derives from the manifests of the connectors the
+server serves, with their tools and trigger operations. _(Amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr).)_ Each entry
 has a name, a **family** (the first segment of a dotted name; the step
 capabilities form the family `step`), a **class**, a built-in bundle (one of
 `publication.approve`, `spend.approve` and `legal.approve`, as in
-[Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+[Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles)),
 an optional capability it refines, a default cancel window, and the limit
 fields that can apply to it (APR-AREQ9).
 
@@ -678,14 +685,14 @@ has no effect on capabilities that have no trigger operation.
 
 **Keys.** An entry of the policy is keyed by one of:
 
-| Key                 | Matches                                                       |
-| ------------------- | ------------------------------------------------------------- |
-| `<capability>`      | every operation of that capability                            |
-| `family:<family>`   | every operation of a capability of that family                |
-| `class:<class>`     | every operation of a capability of that class                 |
-| `bundle:<category>` | every operation of a capability of that built-in bundle       |
-| `tier:<tier>`       | every operation whose tier is `<tier>` (connector tools only) |
-| `*`                 | every operation                                               |
+| Key                 | Matches                                                                            |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `<capability>`      | every operation of that capability, and of its members when it is a capability set |
+| `family:<family>`   | every operation of a capability of that family                                     |
+| `class:<class>`     | every operation of a capability of that class                                      |
+| `bundle:<category>` | every operation of a capability of that built-in bundle                            |
+| `tier:<tier>`       | every operation whose tier is `<tier>` (connector tools only)                      |
+| `*`                 | every operation                                                                    |
 
 `family:`, `class:`, `bundle:` and `tier:` are the **shorthand** keys. A new
 operation attribute would need a change of this requirement, not only of a
@@ -695,12 +702,18 @@ because one capability can be in several of them.
 An entry's value is one effect for both contexts, or the effect for each
 context. It may also carry `limits` (the limits of a grant:
 `CapabilityLimits`, amounts in minor units of a named currency, as APR-AREQ4
-grants have) and a `cancelWindowSeconds`.
+grants have) and a `cancelWindowSeconds`. An entry keyed by a capability set
+may also carry `exclude` and `admitted`. _(This sentence, and the capability
+sets in the key table's first row, amended 2026-11-28 by the capability
+model, approved by operator (relayed by fm-mgr).)_
 
 **Precedence.** For an operation O of capability C in context X, the workspace
 effect is the first of:
 
-1. the entry keyed by C, if it sets X;
+1. the entry keyed by C, if it sets X, or else the entry of a capability set
+   that contains C, found as Department-SaaS-Connectors.md § Capability sets
+   says _(amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr))_;
 2. the strictest of the shorthand entries that match O and set X (a `tier:`
    entry ranks with the `family:`, `class:` and `bundle:` entries, not above
    or below them);
@@ -789,7 +802,13 @@ policy.
    them: the caps per step and per period, the counterparties or payees, the
    sites and the templates, exactly as a grant's limits cover a step. A period
    cap counts the uses recorded on the entry, across all the workspace's
-   sessions. A step outside the limits is `approval` and is routed to a person.
+   sessions. The period bound (`periodCap`) of an organization cap entry is a
+   counter too: it counts the uses of every operation the cap entry caps,
+   whichever workspace entry decides it, across all the workspace's
+   sessions, and a step that would take it over the bound is outside the cap's
+   limits _(amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr))_. A step outside the limits is `approval` and is
+   routed to a person.
    A step in another currency than the limits' is outside them; it is not
    converted. Limits bind only steps the server settles, so a capability of
    class `read` or `local` takes no limit fields. A limit field that no
@@ -809,8 +828,10 @@ policy.
    approves. A step the policy settles has no person, so the entry's limits
    bound it instead.
 7. **Escalation** is unchanged for steps that wait for a person: the chain for
-   the capability, then its bundle category's, then `default`. A denied step is
-   not routed.
+   the capability, then for each capability set that contains it (its
+   connector capability, then its top-level capability), then its bundle
+   category's, then `default` _(amended 2026-11-28 by the capability model,
+   approved by operator (relayed by fm-mgr))_. A denied step is not routed.
 8. **The cancel window** (below).
 
 **Requirements the policy does not lift.** An `unattended` payment still pays
@@ -835,7 +856,9 @@ settled it: `decision.kind` is `person`, `grant` or `policy`. A policy
 settlement records `subject = "policy:<policy id>@<revision>"`, no person, the
 time, and `policy = { scope, workspace, revision, key, context, effect }`, the
 entry that decided. A use is recorded on that entry (time, request id, amount),
-which a period cap counts and a cancellation gives back. The request's audit
+and on each organization cap entry with a period bound that caps the step,
+which a period cap counts and a cancellation gives back. _(Amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr).)_ The request's audit
 trail, and for a connector proposal its artifact's `## Decision` section, says
 "Settled by workspace policy revision N, key K, context X", followed by the
 execution receipt. With a non-zero window, the announcement and any

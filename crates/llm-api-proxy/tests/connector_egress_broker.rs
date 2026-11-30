@@ -924,7 +924,12 @@ async fn the_broker_admits_only_a_client_holding_the_session_proxy_secret() {
         format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n")
     };
     let secret = fx.proxy_secret.expose().to_string();
-    let wrong = format!("{}0", &secret[..secret.len() - 1]);
+    // The secret with its last character changed. The secret is hex, so one
+    // fixed replacement character would equal the original one time in 16 and
+    // send the right secret as the "wrong" one.
+    let last = if secret.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("{}{last}", &secret[..secret.len() - 1]);
+    assert_ne!(wrong, secret, "the wrong secret differs from the right one");
     let cases = [
         ("no Proxy-Authorization", connect(API_HOST, "")),
         (

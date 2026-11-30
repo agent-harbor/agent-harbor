@@ -100,6 +100,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
         checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
@@ -219,6 +220,8 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_webpush: None,
+        notification_screens: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),

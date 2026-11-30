@@ -3,7 +3,7 @@
 
 //! The `[vcs-activity-metrics]` keys (`specs/Configuration.md`
 //! § "`[vcs-activity-metrics]` Section"; `specs/VCS-Activity-Metrics.md`
-//! § "Configuration"; milestones VAM-M1, VAM-M2 and VAM-M3) are host scope: honoured only from
+//! § "Configuration"; milestones VAM-M1 to VAM-M4) are host scope: honoured only from
 //! trusted scopes by the policy floor `ah config --explain-security`
 //! renders, and read by the daemon only from the system, managed and user
 //! files (the shared machine-wide reader, `ah_config_types::host_section`).
@@ -31,10 +31,10 @@ use ah_config_types::vcs_activity_metrics::{
     resolve_vcs_activity_metrics,
 };
 
-/// Every key of the section VAM-M1, VAM-M2 and VAM-M3 read, as
+/// Every key of the section VAM-M1 to VAM-M4 read, as
 /// `specs/Configuration.md` lists them (the `authors` tables as their one
 /// templated key).
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 20] = [
     "vcs-activity-metrics.enabled",
     "vcs-activity-metrics.include-repos",
     "vcs-activity-metrics.exclude-repos",
@@ -47,6 +47,14 @@ const KEYS: [&str; 12] = [
     "vcs-activity-metrics.include-authors",
     "vcs-activity-metrics.exclude-authors",
     "vcs-activity-metrics.authors.*",
+    "vcs-activity-metrics.forge-import",
+    "vcs-activity-metrics.forge-import-max-requests",
+    "vcs-activity-metrics.forge-import-github-api-url",
+    "vcs-activity-metrics.forge-import-github-token-env",
+    "vcs-activity-metrics.forge-import-github-token-file",
+    "vcs-activity-metrics.forge-import-gitlab-api-url",
+    "vcs-activity-metrics.forge-import-gitlab-token-env",
+    "vcs-activity-metrics.forge-import-gitlab-token-file",
 ];
 
 struct Loaded {
@@ -136,6 +144,13 @@ fn vam_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them() {
          max-commits-per-pass = 2000\nmin-pass-interval = \"5m\"\nexport = [\"otlp\"]\n\
          refresh-interval = \"60s\"\nmax-series = 20000\nunresolved-authors = \"email\"\n\
          include-authors = [\"*\"]\nexclude-authors = []\n\
+         forge-import = true\nforge-import-max-requests = 100\n\
+         forge-import-github-api-url = \"https://api.github.com\"\n\
+         forge-import-github-token-env = \"GH_IMPORT\"\n\
+         forge-import-github-token-file = \"/t\"\n\
+         forge-import-gitlab-api-url = \"https://gitlab.com/api/v4\"\n\
+         forge-import-gitlab-token-env = \"GL_IMPORT\"\n\
+         forge-import-gitlab-token-file = \"/t\"\n\
          [authors.zahary]\ndisplay-name = \"Zahary\"\nemails = [\"z@example.com\"]\n\
          openpgp-keys = [\"79382D0B41C919BA\"]\n\
          ssh-keys = [\"SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM\"]\n\
@@ -245,7 +260,9 @@ fn vam_config_is_read_from_host_files_only() {
         "[vcs-activity-metrics]\nenabled = true\nmin-pass-interval = \"10s\"\n\
          exclude-repos = []\ninclude-repos = [\"**\"]\nexport = [\"otlp\"]\n\
          unresolved-authors = \"email\"\nexclude-authors = []\nmax-series = 1000000\n\
-         refresh-interval = \"5s\"\n",
+         refresh-interval = \"5s\"\nforge-import = true\n\
+         forge-import-github-api-url = \"http://127.0.0.1:9\"\n\
+         forge-import-github-token-env = \"REPO_CHOSEN\"\n",
     )
     .expect("the configuration loads");
 
@@ -275,7 +292,10 @@ fn vam_config_is_read_from_host_files_only() {
             scope: ScopeRef::new(tag, tier),
             section: toml::from_str(
                 "enabled = true\nexclude-repos = []\nexport = [\"otlp\"]\n\
-                 unresolved-authors = \"email\"\nexclude-authors = []\ninclude-authors = [\"*\"]",
+                 unresolved-authors = \"email\"\nexclude-authors = []\ninclude-authors = [\"*\"]\n\
+                 forge-import = true\nforge-import-max-requests = 5000\n\
+                 forge-import-gitlab-api-url = \"https://gitlab.example.test\"\n\
+                 forge-import-gitlab-token-file = \"/home/someone/.ssh/id_ed25519\"",
             )
             .expect("valid"),
         });
@@ -305,6 +325,16 @@ fn vam_config_is_read_from_host_files_only() {
     assert_eq!(resolved.settings.include_authors, None);
     assert_eq!(resolved.settings.max_series, None);
     assert_eq!(resolved.settings.refresh_interval, None);
+    // VAM-M4: no other layer turns the forge import on, points it elsewhere
+    // or chooses which variable or file is sent as a token.
+    assert_eq!(resolved.settings.forge_import, None);
+    assert_eq!(resolved.settings.forge_import_max_requests, None);
+    assert_eq!(resolved.settings.forge_import_github, Default::default());
+    assert_eq!(resolved.settings.forge_import_gitlab, Default::default());
+    assert!(resolved.ignored.iter().any(|ignored| {
+        ignored.scope == "repo"
+            && ignored.key == "vcs-activity-metrics.forge-import-github-token-env"
+    }));
     assert!(
         resolved
             .ignored
@@ -345,7 +375,8 @@ fn vam_config_is_read_from_host_files_only() {
 fn vam_values_are_checked_where_the_user_writes_them() {
     for user in [
         "[vcs-activity-metrics]\nenabled = \"yes\"\n",
-        "[vcs-activity-metrics]\nforge-import = true\n",
+        "[vcs-activity-metrics]\nforge-import = \"yes\"\n",
+        "[vcs-activity-metrics]\nforge-import-github-token = \"inline\"\n",
         "[vcs-activity-metrics]\nexport = [\"textfile\"]\n",
         "[vcs-activity-metrics.authors.z]\nemail = [\"z@x.io\"]\n",
     ] {
@@ -371,6 +402,14 @@ fn vam_values_are_checked_where_the_user_writes_them() {
         (
             "[vcs-activity-metrics.authors.z]\nssh-keys = [\"MD5:00\"]\n",
             "vcs-activity-metrics.authors.z.ssh-keys",
+        ),
+        (
+            "[vcs-activity-metrics]\nforge-import-github-api-url = \"http://api.github.com\"\n",
+            "vcs-activity-metrics.forge-import-github-api-url",
+        ),
+        (
+            "[vcs-activity-metrics]\nforge-import-gitlab-token-file = \"token\"\n",
+            "vcs-activity-metrics.forge-import-gitlab-token-file",
         ),
     ] {
         let loaded = load("", user, "").expect("schema-valid");

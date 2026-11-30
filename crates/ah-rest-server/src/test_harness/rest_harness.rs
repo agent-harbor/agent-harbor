@@ -318,6 +318,7 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
@@ -432,6 +433,8 @@ impl RestHarness {
             notification_routes: None,
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),

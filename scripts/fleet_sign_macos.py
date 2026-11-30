@@ -425,6 +425,52 @@ def profile_report(statuses: Sequence[ProfileStatus]) -> tuple[list[str], str, l
     return annotations, summary, refusals
 
 
+# --- the emergency lane's device gate ----------------------------------------
+
+# A provisioning UDID: 40 hex digits (Intel Macs), or the 8-hex, dash,
+# 16-hex form of Apple silicon (`system_profiler SPHardwareDataType`,
+# "Provisioning UDID").
+_UDID = re.compile(r"\A(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})\Z")
+
+
+def check_udid(udid: str) -> str:
+    if not _UDID.match(udid):
+        raise FleetSignError(
+            f"{udid!r} is not a provisioning UDID (40 hex digits, or 8 hex digits, a dash and 16 hex digits)"
+        )
+    return udid
+
+
+def check_profile_device(profile: dict, udid: str, last_ci_signed: str) -> str:
+    """PKG-AREQ8 items 3 and 8: the emergency lane signs for a Mac only when
+    its development profile lists the Mac's provisioning UDID.
+
+    A development-signed build that claims the FSKit entitlements launches
+    only on a device the profile lists, so a bundle for any other Mac would
+    not start; the lane refuses, names the UDID to register (the runbook of
+    BPP-M4 (d)) and points at the last CI-signed app instead. Returns the
+    profile's name.
+    """
+    check_udid(udid)
+    name = str(profile.get("Name", "?"))
+    if profile.get("ProvisionsAllDevices"):
+        raise FleetSignError(
+            f"the provisioning profile {name!r} provisions all devices, so it is not a development profile; "
+            "the emergency lane signs only with the Apple Development profiles"
+        )
+    devices = profile.get("ProvisionedDevices") or []
+    listed = {str(device).lower() for device in devices}
+    if udid.lower() not in listed:
+        raise FleetSignError(
+            f"the development profile {name!r} does not list this Mac's provisioning UDID {udid} "
+            f"({len(listed)} devices listed), so a development-signed build would not launch on it; "
+            "register the device and regenerate the development profiles "
+            "(docs/contributors/how-to-add-macos-signing-secrets.md), and until then install the last "
+            f"CI-signed app: {last_ci_signed}"
+        )
+    return name
+
+
 # --- the standalone ah -------------------------------------------------------
 
 _SHEBANG = re.compile(r"^#!\s*(\S+)(.*)$")
@@ -816,6 +862,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--now", help="ISO 8601 time to evaluate at (tests); default: now")
     p.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
 
+    p = sub.add_parser("dev-profile-device-gate")
+    p.add_argument("--profile", required=True, type=Path, help="the development provisioning profile")
+    p.add_argument("--udid", required=True, help="the target Mac's provisioning UDID")
+    p.add_argument("--last-ci-signed", required=True, help="the last CI-signed app, named in a refusal")
+
     p = sub.add_parser("stage-ah")
     p.add_argument("--revision", required=True)
     p.add_argument("--source", required=True, type=Path)
@@ -891,6 +942,12 @@ def _dispatch(args: argparse.Namespace) -> int:
     if command == "check-on-branch":
         tip = check_on_branch(args.revision, args.repository, args.branch, os.environ.get(args.token_env) or None, args.work_root)
         print(f"{args.revision} is on {args.branch} (tip {tip})")
+        return 0
+    if command == "dev-profile-device-gate":
+        # The UDID first: a malformed one is refused before any file is read.
+        check_udid(args.udid)
+        name = check_profile_device(read_profile(args.profile), args.udid, args.last_ci_signed)
+        print(f"{args.udid} is listed in the development profile {name!r}")
         return 0
     if command in {"check-identity", "profile-expiry", "zip", "notarize"}:
         names = None

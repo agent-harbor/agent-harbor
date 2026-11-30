@@ -2158,6 +2158,32 @@ impl CliEnv {
             .env("TMPDIR", &self.tmpdir)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        // `env_clear` alone leaves Windows unable to open a socket at all:
+        // Winsock's provider catalog expands registry-stored paths against
+        // `%SystemRoot%` in the PROCESS environment, not a global default, so
+        // a child missing it fails every connection with
+        // `WSAEPROVIDERFAILEDINIT` ("the requested service provider could
+        // not be loaded or initialized", os error 10106) before it ever
+        // reaches our code. Same OS-essential set as
+        // `ah_sandbox_windows::env_policy::ESSENTIAL_VARS`, minus the ones
+        // already set above.
+        #[cfg(windows)]
+        for name in [
+            "SystemRoot",
+            "SystemDrive",
+            "windir",
+            "PATHEXT",
+            "COMSPEC",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
     }
 

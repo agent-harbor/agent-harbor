@@ -113,7 +113,7 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
         reclaimable_reportable: true,
     });
     vm.set_footer_cost(Some(CostSegment {
-        approximate: false,
+        mark: ah_llm_cost::session_cost::CostMark::None,
         total: COST.to_string(),
         rate: RATE.to_string(),
     }));

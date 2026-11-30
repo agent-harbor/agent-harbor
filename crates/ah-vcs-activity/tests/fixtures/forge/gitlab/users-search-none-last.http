@@ -1,0 +1,16 @@
+# GitLab REST API: List users, a search matching no user, answered with the last request of the quota (RateLimit-Remaining 0).
+# https://docs.gitlab.com/api/users/#list-users
+# https://docs.gitlab.com/user/gitlab_com/#rate-limits-on-gitlabcom
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json
+RateLimit-Limit: 2000
+RateLimit-Observed: 2000
+RateLimit-Remaining: 0
+RateLimit-Reset: {reset}
+
+[]
