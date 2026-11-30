@@ -258,3 +258,6 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1070: a metered capability in a flat bundle declares its included quantity; overage at no less than Schedule A.
 - 2026-12-01 — Q-1071: the no-undercut floor is enforced against the current Schedule A, after an advance notice period to Partners (period proposed by the drafter); whether committed terms keep their price stays open for the spec owner.
 - 2026-12-01 — Q-1072: each content item's training regime follows the SKU that served it (per-item attribution); the Partner relays a white-labeled customer's opt-out.
+- 2026-12-01 — Q-1074: the `prefix_references` change stays additive (no `user_version` bump now); the residual is stated and the bump folded into the next incompatible schema change.
+- 2026-12-01 — Q-1075: a record with undeclared products is never restored, for every restore; peer publishing waives nothing.
+- 2026-12-01 — Q-1076: the system shared store is public-only, like Nix's; private realizations go to the per-user store.

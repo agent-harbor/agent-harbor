@@ -1505,3 +1505,27 @@ read` and the chrome title `No known input required`." For `control-center-error
   > regime extends to content another SKU handled. An end customer's opt-out applies to every SKU serving the
   > workspace. A White-Labeled Offering's end customer opts out through the Partner, which relays the opt-out to
   > Schelling Point within the period Schedule L sets.
+
+### Q-1074 — Keep additive; note residual (2026-12-01)
+
+- Decision: the store keeps the `prefix_references` change additive and does not bump `user_version`; the residual (an older build's GC may reap prefixes held only through `prefix_references`) is stated, and the bump is folded into the next incompatible schema change.
+- Applies to: Inbox entry `re050/new:6` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1074.md`:
+
+  **Recommendation.** (a) now, with (b) folded into the next incompatible schema change rather than spent on this one; the window closes as old binaries age out. Drafted wording for §"Schema changes", after the **Additive** item: "A table that adds liveness (it makes a prefix live that the older collector would collect) is additive only for reading. Until every build that may collect the store reads it, an older collector can reap what it protects; the next incompatible change bumps the version so that this window closes."
+
+### Q-1075 — One rule for every restore (2026-12-01)
+
+- Decision: a record with undeclared products is never restored, whatever the storage mode; peer publishing does not waive the S7 completeness gate for in-place restores.
+- Applies to: Inbox entry `re050/new:7` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1075.md`:
+
+  **Recommendation.** (a): restoration is where an incomplete tree appears, and the storage mode is not evidence of completeness. Drafted wording to replace the rider's second sentence: "The S7 completeness gate applies to every restore, whatever stored the payloads: a record whose action left undeclared products is reused in place only while its outputs are present, and is never restored." Incremental-Invalidation Step 3.3's open bullet then points here.
+
+### Q-1076 — Public-only, like Nix (2026-12-01)
+
+- Decision: the system shared store is public-only, as Nix's store is: private realizations go to the per-user store, and queries are scoped to the caller.
+- Applies to: Inbox entry `re050/new:8` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1076.md`:
+
+  **Recommendation.** (a): it keeps the store's sharing model simple and matches the 0755/0644 modes already specified. Drafted wording, a new first paragraph of §"ACL And Permission Model": "A system shared store holds only artifacts that every user of the host may read. A realization whose inputs any user may not read (a private source, a credentialed fetch) is refused by the system daemon and realized in the caller's per-user store. `QueryRoots` and `Status` return the caller's own rows, and every user's only to a member of the store's administrators group."
