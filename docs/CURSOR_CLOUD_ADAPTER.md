@@ -410,6 +410,7 @@ class CloudCodingAgentError extends Error {
 | `NOT_AUTHENTICATED` | User not logged in       | Run with headless=false and log in manually |
 | `NETWORK_ERROR`     | Browser/network failure  | Check internet connection, retry            |
 | `SUBMIT_FAILED`     | Task submission failed   | Check selectors, verify repo exists         |
+| `SUBMISSION_UNKNOWN` | Sent, no session ID read back | List tasks before resubmitting ([rule](Cloud-Coding-CLI.md#when-the-outcome-is-unknown)) |
 | `STATUS_FAILED`     | Status query failed      | Check session ID, verify still exists       |
 | `LIST_FAILED`       | Task listing failed      | Check authentication, retry                 |
 | `PULL_FAILED`       | Results retrieval failed | Verify task is completed                    |
