@@ -1539,6 +1539,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         metrics_listen,
     } = config;
 
+    // The sessions a previous run left in the recordings directory, taken
+    // before this start serves anything: its REST API answers well before the
+    // recording aggregator is built below, and a session launched in between
+    // (a task posted as soon as `/healthz` answers) is not a leftover for the
+    // startup grace to judge (`specs/Auto-Daemonization.md`, the start's
+    // recovery of sessions awaiting a recorder).
+    let startup_reconciliation_candidates = task_manager_sock_path.as_ref().map(|_| {
+        ah_server::recorder::capture_startup_reconciliation_candidates(
+            &recordings_dir
+                .clone()
+                .unwrap_or_else(ah_server::recorder::default_recordings_dir),
+        )
+    });
+
     // Account limits (AL11): the REST refresh routes run on the refresh
     // scheduler, which starts after the REST server; both hold this shared
     // handle, and the scheduler is installed into it once it runs. Without a
@@ -4114,6 +4128,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_db.clone(),
+            )
+            .with_startup_reconciliation_candidates(
+                startup_reconciliation_candidates.unwrap_or_default(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
