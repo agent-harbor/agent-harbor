@@ -2538,7 +2538,17 @@ mod managed_layer_tests {
         let root = tempfile::tempdir()?;
         let paths = paths_under(root.path());
         write(&paths.system, "editor = \"system\"\n");
+        // The per-account default this test shows being replaced, so the
+        // variable is unset first: scripts/run-test-suite.sh exports it (to
+        // a file of the run that must stay absent), and resolving the
+        // default with it set would write the run's file instead.
+        std::env::remove_var(paths::MANAGED_CONFIG_ENV);
         if let Some(default) = paths::managed_config_path(&paths.system) {
+            assert!(
+                default.starts_with(root.path()),
+                "the per-account default must follow the temporary system file: {}",
+                default.display()
+            );
             write(&default, "editor = \"per-account\"\n");
         }
 

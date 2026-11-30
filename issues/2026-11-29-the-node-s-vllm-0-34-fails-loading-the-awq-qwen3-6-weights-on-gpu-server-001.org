@@ -1,0 +1,98 @@
+#+TITLE: The node's vLLM 0.34 fails loading the AWQ Qwen3.6 weights on gpu-server-001, though every shard loads on its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 294a2890a8 (vllm-env /nix/store/i4gq2p7xm0n6y1x75yyyxzyd5i51a1rn-vllm-env)
+  :area: nix/inference-node-python.nix (vllm-env), nix/inference-node/vllm-env/uv.lock, specs/Inference-Node.md (IN-AREQ12, Engines)
+  :kind: defect
+  :severity: high
+  :source: IN11 measurement window on gpu-server-001, 2026-11-29 17:51-18:17 +02:00
+  :END:
+
+* Observed
+
+  The node ran vLLM 0.34.0 on gpu-server-001 (two RTX 3090s) with the
+  catalog's =qwen3.6-35b-a3b-awq4= (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit at
+  f1e8415c4f29, verified by sha256), tensor-parallel 2, =--max-model-len
+  262144=, =--kv-cache-dtype fp8=, =--enable-prefix-caching=. That run had
+  =LD_LIBRARY_PATH=/run/opengl-driver/lib= set; the launcher fix for that
+  (294a2890a8) came later.
+
+  The engine selected the Marlin WNA16 MoE backend and loaded about 12 GB on
+  each GPU. About 20 minutes after start, both tensor-parallel workers failed
+  while iterating the weights:
+
+  #+begin_example
+  File ".../vllm/model_executor/model_loader/default_loader.py", line 393, in get_all_weights
+  File ".../vllm/model_executor/model_loader/default_loader.py", line 378, in <genexpr>
+  File ".../vllm/model_executor/model_loader/weight_utils.py", line 1261, in safetensors_weights_iterator
+  ValueError: could not determine the shape of object type 'torch.storage.UntypedStorage'
+  #+end_example
+
+  Line 1261 is =param = f.get_tensor(name)= inside =safe_open(st_file,
+  framework="pt")=. The environment pins torch 2.14.0+cu130 and safetensors
+  0.8.0.
+
+* What it is not (checked 2026-11-29)
+
+  - Not the files. On gpu-server-001, the same environment's python read every
+    tensor of all six shards with =safe_open(..., framework="pt").get_tensor=,
+    with no GPU visible: 95,427 tensors (I32, F16, BF16; none empty or scalar),
+    0 failures.
+  - Not file size in general. A 3 GB safetensors file written and read with
+    the same environment on nixos-ci-bare-003 loads.
+  - Not a =torch.device= context as such. =with torch.device("meta"):= around
+    =get_tensor= still returns a CPU tensor.
+
+  So the failure needs something only vLLM's worker has: its CUDA context, the
+  default device it sets, or its weight-loading options. safetensors 0.8.0's
+  extension mentions a "pinned CUDA path" and =UntypedStorage.from_file=, which
+  fits the CUDA context.
+
+* What reproduces it (2026-11-29, nixos-ci-bare-003, CPU)
+
+  The exact error appears when a torch dispatch mode is active around
+  =get_tensor=. In the same environment, with
+  =torch._subclasses.fake_tensor.FakeTensorMode= entered:
+
+  #+begin_example
+  plain ok
+  fake FAIL ValueError("could not determine the shape of object type 'torch.storage.UntypedStorage'")
+  #+end_example
+
+  - Upstream reports agree. A vLLM pull request
+    (https://github.com/vllm-project/vllm/pull/47629) attributes intermittent
+    failures of this same message in worker processes to a leaked dispatch
+    mode. Older reports tie it to =FakeTensorMode=
+    (https://github.com/huggingface/safetensors/issues/441,
+    https://github.com/pytorch/pytorch/issues/106732).
+  - One unconfirmed report blames safetensors 0.8.0's mmap path instead
+    (https://github.com/wtdcode/vllm-backport/issues/86). Our CPU loads with
+    0.8.0 work, so a dispatch mode is the better-supported explanation.
+  - In vLLM 0.34, the JIT warmup enters a =FakeTensorMode=
+    (=model_executor/warmup/jit_warmup_triton_helper.py=). It runs after the
+    weights load (=kernel_warmup=, =warmup_kernels=), so it doesn't explain a
+    mode active during loading. Which mode is active is still unknown.
+
+* Expected
+
+  IN-AREQ12's engines paragraph (approved 2026-11-29) has vLLM serve =llm=
+  behind the node, and IN11 measures it on gpu-server-001. The engine must load
+  the catalog's model.
+
+* Next steps
+
+  1. In the next IN11 window, run vLLM with a diagnostic =sitecustomize= on
+     =PYTHONPATH= (window tooling only, never shipped). It wraps
+     =safetensors.safe_open=, and when =get_tensor= fails it logs the active
+     dispatch-mode stack and the call stack, then re-raises unchanged. It is
+     tested on CPU: vLLM's =weight_utils= picks up the wrapper, normal loads
+     are unchanged, and under =FakeTensorMode= it logs the mode and re-raises.
+  2. Fix it where the mode comes from. If it is vLLM's, carry the upstream
+     fix (PR 47629 or its successor) as a pinned patch, as the llama.cpp
+     series does. Only if no mode is active, bisect safetensors 0.8.0
+     against 0.7.x under a CUDA context, and pin with a recorded reason.
+  3. Add a GPU-host check that loads one tensor of a real shard under vLLM's
+     loader before any window measures it.

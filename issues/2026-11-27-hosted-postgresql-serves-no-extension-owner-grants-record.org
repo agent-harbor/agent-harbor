@@ -11,7 +11,7 @@
 * Observed
 
   Each organization's owner grants record (=extension_owner_grants=, migration
-  =20261127000200_extension_owner_grants=) holds the install record and the
+  =20261127000300_extension_owner_grants=) holds the install record and the
   approvals of every Extension the organization installed, and is the owner
   layer the runtime grant broker reads for that organization's hosted plugins.
 

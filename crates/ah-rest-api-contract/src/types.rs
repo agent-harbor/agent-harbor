@@ -10252,10 +10252,44 @@ pub struct PaginationQuery {
     pub per_page: Option<u32>,
 }
 
+/// The statuses a session list's `status` filter names
+/// (`specs/REST-Service/API.md` § List Sessions): one status, or several
+/// separated by commas (`running,queued`), each spelled as the API spells it.
+/// A status this build does not know, or an empty entry, is an error naming
+/// it: a filter that answered an empty list for it could not be told from
+/// "no such session".
+pub fn parse_session_status_filter(value: &str) -> Result<Vec<SessionStatus>, String> {
+    let mut statuses = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        let status = SessionStatus::from_wire_str(entry).ok_or_else(|| {
+            let known: Vec<String> = SessionStatus::all().iter().map(ToString::to_string).collect();
+            format!(
+                "unknown session status {entry:?} in status={value:?}: expected one or more of {}, separated by commas",
+                known.join(", ")
+            )
+        })?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// Whether `status` is one the `status` filter `value` names (see
+/// [`parse_session_status_filter`]; an entry that is not a status names
+/// none).
+pub fn session_status_filter_matches(value: &str, status: &SessionStatus) -> bool {
+    let wire = status.to_string();
+    value.split(',').any(|entry| wire.eq_ignore_ascii_case(entry.trim()))
+}
+
 /// Filtering query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilterQuery {
+    /// One session status, or several separated by commas
+    /// ([`parse_session_status_filter`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

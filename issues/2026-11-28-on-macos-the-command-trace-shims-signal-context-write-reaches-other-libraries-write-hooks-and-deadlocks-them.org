@@ -1,0 +1,178 @@
+#+TITLE: On macOS the command-trace shim's signal-context write goes through other libraries' interposed write hooks, and deadlocks a process whose interrupted hook holds a lock
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-28; the first suggested direction, an inline trap, then the rest of the macOS signal path as traps too; Linux's =getpid=, =fstat= and =clock_gettime= stay libc calls)
+  :recorded: 2026-11-28
+  :observed_in: m4 (macOS 26.5.1, arm64), sessions launched by ah 0.6.17 (=/nix/store/sjci4qnl7hcabnk18svzxdk53z7ncn0k-agent-harbor-cli-0.6.17=), with =libah_command_trace_shim.dylib= and reprobuild 0.2.35's =librepro_monitor_shim.dylib= both loaded in one bash; the code path was read at agents @ 5b9246cdf
+  :area: =crates/ah-command-trace-shim/src/signal_safe.rs= (=raw_write=, =write_frame=); =crates/ah-command-trace-shim/src/posix.rs= (=my_waitpid= → =queue_command_end= → =flush_pending_ends_signal_safe= → =drain_pending_ends=)
+  :related: [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]] (fixed 2026-11-05: its fix is what queues command ends and drains them from the wait-family hooks; this is a hazard in that drain, not covered by its "Remaining" list)
+  :END:
+
+* Observed
+
+  bash reaps children from its =SIGCHLD= handler. The shim's =waitpid= hook
+  (=__stackable_dispatch_waitpid= → =my_waitpid=) queues a =CommandEnd= and,
+  still inside the handler, sends it with =drain_pending_ends= →
+  =signal_safe::write_frame= → =raw_write=. On macOS =raw_write= is
+  =libc::write=. Its comment says:
+
+  #+begin_example
+  On macOS a library's calls to its own interposed symbols are not
+  interposed (dyld applies `__interpose` tuples to other images only), so
+  `libc::write` is already the real one there.
+  #+end_example
+
+  That holds only for the shim's own tuples. The reverse case is the
+  problem: dyld applies every *other* image's =__interpose= tuples to this
+  library's calls. With reprobuild's monitor shim also loaded, the
+  =write= reaches =repro_hook_write=, which takes that shim's non-recursive
+  fd-table mutex. When the =SIGCHLD= interrupted bash inside one of that
+  shim's own hooks (=read= or =close=) while it held the same mutex, the
+  thread waits on itself for ever.
+
+  Three hangs in the pre-push gate's interface-extraction link step, each
+  a =clang-wrapper= bash that reprobuild runs under =nim=. Each push of
+  runquota from a Claude Code session inside an ah session on m4 hung,
+  2026-11-27 and 2026-11-28. Every sample sits in =__psynch_mutexwait=:
+
+  - pid 37190, asleep from 18:13 until it was sampled at 20:14 (815/815
+    samples). The interrupted hook is =read=:
+
+    #+begin_example
+    repro_hook_read → pathForFd → rawGet
+      _sigtramp → sigchld_handler (bash) → waitpid
+        __stackable_dispatch_waitpid → my_waitpid → drain_pending_ends → write
+          repro_hook_write → pathForFd → acquire → __psynch_mutexwait
+    #+end_example
+
+  - pid 13587, the retry, asleep 14 minutes when sampled (812/812). Same
+    path, but the interrupted hook is =close= (=repro_hook_close=).
+
+  - pid 90425, the next day's retry, sampled once it had used no CPU for 10
+    minutes (814/814). The interrupted hook is =close= again.
+
+  The same deadlock was reproduced three more times, in codetracer's
+  =repro lock refresh= on m4 that day. =AH_CMDTRACE_DISABLE_SHIM=1= did not
+  prevent it: the =waitpid= interposer still called =write=.
+
+  Samples, in reprobuild-pm =issues/=, beside
+  =2026-11-27-io-mon-macos-shim-re-enters-its-fd-lock-from-a-signal-handler-and-deadlocks.md=,
+  which is the record for reprobuild's half (its own lock is not safe to
+  re-enter from a signal handler):
+
+  - =…-deadlocks.run4-sample.txt= (pid 37190, read hook);
+  - =…-deadlocks.run5-sample.txt= (pid 13587, close hook);
+  - pid 90425's sample is on m4, at
+    =/private/tmp/claude-501/-Users-zahary-m-rq-memcap-mac/75c538c4-2950-4301-9474-b9b34f71f179/scratchpad/stall-90425.txt=
+    (not yet attached to the reprobuild-pm issue);
+  - =…-deadlocks.run1-sample.txt= to =run3= (the codetracer occurrences).
+
+* Expected
+
+  The shim's signal-context path must not run code from other libraries'
+  hooks. Section 8 of =specs/Command-Execution-Tracing.md=, "Signal-context
+  safety", makes that path async-signal-safe: it must allocate nothing,
+  take no lock and never connect. That promise covers only the shim's own
+  code. The =write= it issues is a call into whatever interposers the
+  process has loaded, and none of them promise to be async-signal-safe. The
+  shim cannot vouch for those hooks, so it must not call them from a signal
+  handler. This is a defect in agent-harbor even though the lock that
+  deadlocks belongs to reprobuild: with only the monitor shim loaded, bash's
+  =SIGCHLD= handler issues no =write=, and the deadlock needs the trace
+  shim's =write= to happen.
+
+* Suggested direction
+
+  - On macOS, issue the system call directly in =raw_write= rather than
+    through =libc::write=, as Linux already does with =SYS_write=. The dyld
+    interposing tables do not apply below libsystem_kernel. Two ways: the
+    =__write_nocancel= / =__write= syscall stubs in =libsystem_kernel=, or
+    an inline =svc #0x80= with the BSD =write= number. Note that =syscall(2)=
+    is deprecated on macOS, and the stub symbols are private. That cost
+    needs weighing against the fallback below.
+  - Or, in signal context, do not write at all: only queue (=PENDING_ENDS=
+    already exists), and leave the send to the next =with_client= outside the
+    handler. Ends then arrive later, never lost (the queue's drop counter
+    already reports overflow).
+  - Correct the =raw_write= comment either way. It is the reasoning that
+    made the macOS path look safe.
+
+  Test: a C test library interposing =write= that takes a non-recursive
+  mutex, and a =read= hook that holds the mutex while a =SIGCHLD= arrives.
+  Under the trace shim plus that library, a bash that reaps children from
+  its handler must not hang. Falsifying mutation: restore =libc::write= in
+  =raw_write= on macOS.
+
+* Fix
+
+  Spec: [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+  § "9. Signal-context safety".
+
+  - =crates/ah-command-trace-shim/src/signal_safe.rs=, =raw_write=: on macOS
+    the =write= trap is issued inline (=svc #0x80= with =x16= = 4 on arm64,
+    =syscall= with =rax= = =0x2000004= on x86_64), and on failure the carry
+    flag selects -1 and the errno value the kernel returned is stored in
+    =errno=. No call leaves the function, so no =__interpose= tuple can
+    reach it. =syscall(2)= was not used: it is deprecated on macOS and is
+    itself a symbol another library can interpose. The comment that made
+    =libc::write= look safe is replaced by the actual rule (dyld skips only
+    an image's own tuples).
+  - Why the hang needed the other library inserted *before* the shim: the
+    shim interposes =write= as well, and dyld chains two interposers of one
+    function by load order. With =<other>:<shim>= the shim's own
+    =libc::write= reaches the other library's hook; with =<shim>:<other>= it
+    reaches the real one. The test runs both orders.
+
+  The rest of the signal path, in a follow-up change: after the =write=
+  fix it still called =getpid=, =fstat= (=CommandTraceClient::owns_connection=
+  → =descriptor_identity=), =clock_gettime= (=signal_safe::now_ns=) and
+  =__error= (=errno=) through their symbols, so a library that interposes
+  one of those behind a lock would deadlock the same way. (reprobuild's
+  monitor shim is known to hook =read=, =write= and =close=; whether it
+  hooks these was not checked, its source is not in this workspace.) On
+  macOS each is now a trap through one helper, =signal_safe::trap::call3=,
+  that returns =Ok(value)= or =Err(errno)= from the carry flag:
+
+  - =signal_safe::getpid= (=SYS_getpid= 20), used by the wait, =_exit= and
+    =close= hooks' signal-safe paths;
+  - =signal_safe::descriptor_identity= (=SYS_fstat64= 339), passed to the
+    new =CommandTraceClient::owns_connection_identified_by=, which is
+    =owns_connection= with the identity supplied by the caller;
+  - =signal_safe::now_ns= (=SYS_gettimeofday= 116, with the kernel filling
+    the =timeval=): microsecond resolution on macOS, and start and end
+    times both come from it;
+  - =errno=: =raw_write= returns =Result<usize, i32>=, =write_frame= no
+    longer saves and restores =errno=, and =ErrnoGuard= saves nothing on
+    macOS, since nothing on the path changes =errno= and reading it is a
+    call to =__error=.
+
+  On Linux these stay libc calls (=LD_PRELOAD= can interpose them too); the
+  Linux =write= was already =syscall(SYS_write)=.
+
+* Tests
+
+  - =crates/ah-command-trace-shim/tests/signal_write_interposers_macos.rs=,
+    =the_shims_signal_context_write_bypasses_other_librarys_write_hooks=: a
+    C library compiled by the test interposes =write= and counts the calls
+    that reach it, apart for those made while the helper's =SIGCHLD= handler
+    runs. The helper (this test binary, under =DYLD_INSERT_LIBRARIES= with
+    the shim and the library in either order, and a live recorder) spawns a
+    child with =SIGCHLD= blocked, lets it end, and unblocks, so the handler
+    reaps it through the hooked =waitpid=. The library must see no write
+    other than the helper's own control write during the handler, must have
+    seen some write in the process (its tuple is live), and the recorder
+    must receive the child's =CommandEnd= from the handler as well as from
+    the child. On the code before the fix the =<library>:<shim>= order
+    fails with exit 94, report =control=0 foreign=1 unarmed=3=: the shim's
+    =CommandEnd= write entered the library's hook. With the fix both orders
+    pass.
+  - The same test's probe also interposes =getpid=, =fstat=,
+    =clock_gettime= and =gettimeofday= and counts the calls the handler
+    makes to them (exit 95). On the code with only the =write= fix, the
+    =<shim>:<library>= order failed with =getpid=2 fstat=1 clock_gettime=1=;
+    with the follow-up both orders pass. Unit tests in =signal_safe.rs=
+    check each trap against its libc call, and that a failed =raw_write=
+    returns =EBADF= and leaves =errno= alone.
+  - This test counts entries instead of reproducing the deadlock with a
+    held mutex, so a regression shows as a failure, not as a hang.

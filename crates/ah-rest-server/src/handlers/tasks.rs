@@ -5831,6 +5831,7 @@ fn merge_context_files(
             score: 1.0,
             snippet,
             match_type: MatchType::Keyword,
+            section: None,
         });
     }
 
@@ -7266,6 +7267,7 @@ mod tests {
                 score: 0.8,
                 snippet: "Auth snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
             RankedResult {
                 document: DocumentMeta {
@@ -7279,6 +7281,7 @@ mod tests {
                 score: 0.6,
                 snippet: "Other snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
         ];
 

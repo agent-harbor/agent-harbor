@@ -3,7 +3,7 @@
 
 //! Each organization's owner grants record (`specs/Extensions.md`
 //! § "Capability-bearing parts and grants"; migration
-//! `20261127000200_extension_owner_grants`): a write names the generation it
+//! `20261127000300_extension_owner_grants`): a write names the generation it
 //! read and is refused, changing nothing, when the record moved; records of
 //! two organizations are independent.
 //!

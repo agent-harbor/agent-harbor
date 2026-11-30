@@ -404,11 +404,26 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
     /// `false` once the program closed it or put something else at its
     /// number; the client is then detached for good (see the type's docs).
     pub fn owns_connection(&mut self) -> bool {
+        self.owns_connection_identified_by(|fd| {
+            descriptor_identity(fd).map(|identity| (identity.dev, identity.ino))
+        })
+    }
+
+    /// [`owns_connection`](Self::owns_connection), with the descriptor's
+    /// `(st_dev, st_ino)` learned by `identify` (`None` when it is not open)
+    /// instead of by `libc::fstat`. For a caller that must not reach the
+    /// `fstat` symbol: the command-trace shim's signal-context path, where
+    /// another library's `fstat` hook may take a lock the interrupted code
+    /// holds, issues the system call itself.
+    pub fn owns_connection_identified_by(
+        &mut self,
+        identify: impl FnOnce(SocketHandle) -> Option<(u64, u64)>,
+    ) -> bool {
         if self.detached {
             return false;
         }
         if let Some(identity) = self.identity {
-            if descriptor_identity(self.fd) != Some(identity) {
+            if identify(self.fd) != Some((identity.dev, identity.ino)) {
                 self.detached = true;
                 return false;
             }

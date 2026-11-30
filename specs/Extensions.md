@@ -582,13 +582,22 @@ Extension on a multi-tenant server is not offered yet. Until it is, a hosted
 organization has no owner layer, so none of its hosted plugins holds a grant
 (issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
 
-☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
+2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a
 part capability. A part capability is what the part may reach. A connector
 capability names the effect of one call and who may decide it, and comes from a
 closed registry the manifest cannot extend
 ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+A tool entry or rule names a top-level capability of that registry: a family
+capability for a read or local call, a write's named capability for a write.
+The server derives the connector and tool capabilities beneath it from the
+installed connector's name and tool names, so installing a connector adds
+those names but no family, class or bundle (revised 2026-11-27 to the
+operator's answer of that day, relayed by fm-mgr, and on 2026-11-28 to cover
+writes as well;
+[Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 The two are granted separately: a part capability at install, a connector
 capability to an org role or a session.
 

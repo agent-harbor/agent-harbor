@@ -352,10 +352,11 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
-    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+    AbsoluteTopUpFault, BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, BudgetCeilingGap,
+    BudgetRaisedCeiling, BudgetTopUpAmount, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 /// The recorded state of each workspace's spend circuit breaker, one row per
 /// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
@@ -519,7 +520,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
+    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
+    WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -545,7 +547,7 @@ pub use task_wait_events::{
 };
 pub use vcs_activity::{
     VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
-    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by

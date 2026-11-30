@@ -1513,17 +1513,21 @@ const { confirmed } = await sdk.feedback.ask({
   attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
 });
 
-// Persist the decision.
-await sdk.appendMilestoneEntry({
-  type: 'milestone_completed',
-  milestoneId: 'M2',
-  payload: { mergedBy: 'manager', userApproved: confirmed },
-});
+// Persist the decision: a rejected merge completes nothing.
+if (confirmed) {
+  await sdk.appendMilestoneEntry({
+    type: 'milestone_completed',
+    milestoneId: 'M2',
+    payload: { mergedBy: 'manager', userApproved: true },
+  });
+}
 
-// Record a memory entry for the next manager session.
+// Record the decision for the next manager session.
 await sdk.memory.append(
   'decisions.md',
-  '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
+  confirmed
+    ? '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n'
+    : '\n## 2026-05-12 M2 OAuth2\nUser rejected the merge; M2 stays open.\n',
 );
 ```
 
@@ -1620,14 +1624,18 @@ confirmation = await sdk.feedback.ask(
     attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
 )
 
-await sdk.append_milestone_entry(
-    type='milestone_completed',
-    milestone_id='M2',
-    payload={'mergedBy': 'manager', 'userApproved': confirmation['confirmed']},
-)
-
-await sdk.memory.append('decisions.md',
-    '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
+# A rejected merge completes nothing.
+if confirmation['confirmed']:
+    await sdk.append_milestone_entry(
+        type='milestone_completed',
+        milestone_id='M2',
+        payload={'mergedBy': 'manager', 'userApproved': True},
+    )
+    await sdk.memory.append('decisions.md',
+        '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
+else:
+    await sdk.memory.append('decisions.md',
+        '\n## 2026-05-12 M2 OAuth2\nUser rejected the merge; M2 stays open.\n')
 ```
 
 Both wrappers:

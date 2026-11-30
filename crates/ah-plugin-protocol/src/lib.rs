@@ -25,6 +25,7 @@ pub mod compositor;
 pub mod conformance;
 pub mod container;
 pub mod extensions;
+pub mod forge_refs;
 pub mod gate;
 pub mod host_data;
 pub mod inbox;

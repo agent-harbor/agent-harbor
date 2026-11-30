@@ -270,6 +270,13 @@ impl ClaudeLoginHandle {
         self.shared.lock().sessions.len()
     }
 
+    /// A probe of [`Self::session_count`] that outlives a borrow of the
+    /// handle (it holds the mock's state, not the server task).
+    pub fn session_probe(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || shared.lock().sessions.len()
+    }
+
     /// The session cookie values (tests check none of them appears in a log).
     pub fn session_values(&self) -> Vec<String> {
         self.shared.lock().sessions.keys().cloned().collect()

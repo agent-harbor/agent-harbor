@@ -80,6 +80,13 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     if let Some(source) = deps.account_limits.clone() {
         view_model.set_account_limits_source(source);
     }
+    // A.10a: tell the server whether the user is at this terminal, for as
+    // long as the dashboard runs (dropped, and so withdrawn, on exit).
+    let attention = deps
+        .inbox
+        .as_ref()
+        .and_then(|source| source.attention_api())
+        .map(crate::attention::AttentionReporter::spawn);
     if let Some(source) = deps.inbox.clone() {
         view_model.set_inbox_source(source);
     }
@@ -264,6 +271,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     Err(_) => break,
                 };
 
+                if let Some(reporter) = &attention {
+                    match &event {
+                        Event::FocusGained => reporter.focus(true),
+                        Event::FocusLost => reporter.focus(false),
+                        Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => reporter.input(),
+                        _ => {}
+                    }
+                }
                 match event {
                     Event::Key(key) => {
                         // Update input state tracking

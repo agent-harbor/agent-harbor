@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SIE1 is implemented (evaluation set, harness and keyword baseline recorded); SIE2 (chunking, section anchors, mirror deduplication) is next. SIE4 waits for the operator to name the GPU host and its free GPU memory.
-  :last_updated: 2026-11-26
+  :next_steps: SIE1 and SIE2 are implemented (chunked keyword search is the recorded baseline); SIE3 (embedding providers wired into `ah search`) is next. SIE4's host is named (gpu-server-002, GPU 1, about 16 GB); its candidates are being served and measured, and its evaluation waits for SIE3.
+  :last_updated: 2026-11-29
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
   :status: planned
@@ -23,7 +23,7 @@
   | Milestones      | Host                | Why                                                                          |
   |-----------------+---------------------+------------------------------------------------------------------------------|
   | SIE1, SIE2, SIE3, SIE5 | `xps-nixos`  | Linux, spare CPU; no GPU needed (the local ONNX model runs on CPU)          |
-  | SIE4            | a GPU server (to be named by the operator) | Hosts the endpoint; the voice campaign already uses one GPU server, so the host and its free GPU memory are chosen first |
+  | SIE4            | `gpu-server-002`, GPU 1 only, about 16 GB of GPU memory | Hosts the endpoint. Named by the operator and main-manager on 2026-11-29: GPU 0 belongs to another workload, and GPU 1 is shared with the voice campaign's speaches and kokoro containers, so SIE4 is capped at about 16 GB there. SIE4's GPU runs wait while the inference-node campaign's (IN11) llama.cpp, vLLM or SGLang benchmarks run on the host |
   | SIE6            | `xps-nixos`         | After SIE3 and SIE5                                                          |
 
   *External steps, approved before the campaign starts.* SIE4 changes the machine configuration of a GPU server in
@@ -63,27 +63,29 @@
 
 ** SIE2: Chunking, section anchors and mirror deduplication
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SIE1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
-    - [ ] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
-    - [ ] The evaluation of SIE1 re-run on keyword search with chunks.
+    - [x] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
+    - [x] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
+    - [x] The evaluation of SIE1 re-run on keyword search with chunks.
 
 *** Verification
     - test_name: sie2_term_defined_deep_in_a_long_spec_finds_its_section
       description: A fixture spec of several thousand lines; a query for a term defined in its middle returns that section's anchor in the top five.
-      status: pending
+      status: passing
     - test_name: sie2_mirrored_document_appears_once
       description: A fixture with a symlinked mirror directory returns each document once.
-      status: pending
+      status: passing
 
 *** Key Source Files
+    - crates/ah-semantic-index/src/chunking.rs
     - crates/ah-semantic-index/src/scanner.rs
     - crates/ah-semantic-index/src/sqlite_backend.rs
+    - crates/ah-semantic-index/tests/sie2_chunking.rs
 
 ** SIE3: Embedding providers wired into =ah search=
    :PROPERTIES:

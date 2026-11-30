@@ -59,6 +59,35 @@
 //! no copy and keeps the behaviour from before the policy layer: its
 //! read-tier calls are forwarded and logged with no policy revision.
 //!
+//! # Under a third-party grant: held or refused, never unattended
+//!
+//! In a `third_party_no_store` session every department connector tool is
+//! cross-service, and a call to it is held for a first-party user's approval
+//! or refused (M8 slice C; the platform's Third-Party-Web-Integration.md
+//! § "Department SaaS connector hosts through the out-of-uid broker", rule
+//! 10; `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
+//! connector hosts (M8)", item 7). The effect the copy resolved passes through
+//! [`connector_call_effect`], which turns `unattended` into `approval`:
+//!
+//! - a read-tier call is never forwarded. `denied` keeps its refusal; any
+//!   other effect, and a gateway with no copy, refuses it naming the rule,
+//!   because a held read cannot be executed yet;
+//! - a write-gated call is held through `POST /api/v1/proposals`, as in every
+//!   session, and a `denied` one is refused as below. The server holds every
+//!   write-gated call it accepts: settling an `unattended` one by policy is
+//!   not built, and when it is, the server must decide the grant from its own
+//!   record of the session (DSC M8 item 3, decision D6), not from this
+//!   gateway.
+//!
+//! The class comes from `--session-trust-class` over the grant marker in the
+//! gateway's environment (below). Both reach the gateway through the agent,
+//! which starts it as one of its MCP servers, so this hold is the route the
+//! agent's MCP client takes, not a boundary against a compromised agent
+//! process: such a process can start the connector's server without the
+//! gateway. Against it the binding enforcement is the credential's absence
+//! (a third-party session launches no credentialed connector, decision F3)
+//! and the server's own hold of write-gated calls.
+//!
 //! Write-gated calls are sent to the server to be held, as before; the server
 //! decides them with its own resolution (it selects the capability, and
 //! refuses a `denied` one with `403` `capability-denied`). The copy decides
@@ -137,6 +166,7 @@ use ah_extensions::ConnectorPolicy;
 use ah_extensions::approved_call::APPROVED_CALL_ENV;
 use ah_extensions::builtin::{ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
+use ah_extensions::connector_capability::connector_call_effect;
 use ah_extensions::gateway_launch::{ConnectorOrigin, resolve_connector_server};
 use ah_rest_api_contract::{
     CreateProposalRequest, CreateProposalResponse, Effect, SessionEffectivePolicy,
@@ -222,7 +252,9 @@ pub struct Interceptor {
     policy: ConnectorPolicy,
     session: Option<String>,
     /// The session's trust class. Under `third-party-no-store` a call whose
-    /// arguments carry an `[AH_TKN_…]` token is refused (M7f).
+    /// arguments carry an `[AH_TKN_…]` token is refused (M7f), and no
+    /// connector call runs unattended: a read-tier call is refused (M8
+    /// slice C, [`third_party_read_refusal`]).
     trust_class: SessionTrustClass,
     /// Shared with the relay of the server's output, which filters the answers
     /// to the `tools/list` requests recorded here.
@@ -616,7 +648,14 @@ impl Interceptor {
         // be refused instead is an open question of
         // `specs/Department-SaaS-Connectors.md` § "Open questions for the
         // operator".
+        //
+        // Under a third-party grant no copy is needed to refuse it: whatever
+        // the policy says, a connector read is never forwarded there (rule 10,
+        // below).
         if self.session.is_none() {
+            if self.trust_class.third_party_no_store().is_some() {
+                return third_party_read_refusal(id, tool, capability, None);
+            }
             self.call_log
                 .forwarded(id.clone(), self.read_record(None, tool, capability, None));
             return LineAction::Forward(message.to_string());
@@ -647,7 +686,10 @@ impl Interceptor {
                 ),
             );
         };
-        match decided.effect {
+        // M8 slice C: under a third-party grant `unattended` is unavailable
+        // to a connector call, so the effect that decides is `approval` or
+        // `denied` (TPWI connector hosts rule 10; DSC M8 item 7).
+        match connector_call_effect(decided.effect, &self.trust_class) {
             Effect::Unattended => {
                 self.call_log.forwarded(
                     id.clone(),
@@ -664,6 +706,16 @@ impl Interceptor {
                     key = decided.key
                 ),
             ),
+            // Under a third-party grant the read is held or refused (rule
+            // 10); it cannot be held yet, so it is refused, naming the rule.
+            Effect::Approval if self.trust_class.third_party_no_store().is_some() => {
+                third_party_read_refusal(
+                    id,
+                    tool,
+                    capability,
+                    Some((revision, decided.key.as_str(), decided.effect)),
+                )
+            }
             // Holding a read for approval needs `POST /api/v1/proposals` to
             // accept a read-tier tool and the executor to run it with the
             // session credential (Department SaaS Connectors, open question
@@ -680,6 +732,46 @@ impl Interceptor {
             ),
         }
     }
+}
+
+/// The refusal of a read-tier call of `tool` (whose entry names `capability`)
+/// in a session under a third-party grant (M8 slice C).
+///
+/// There every call to a department connector's tool is cross-service: it is
+/// held for a first-party user's approval or refused, never run unattended
+/// (the platform's Third-Party-Web-Integration.md § "Department SaaS connector
+/// hosts through the out-of-uid broker", rule 10;
+/// `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
+/// connector hosts (M8)", item 7). Until a held read can be executed
+/// (`POST /api/v1/proposals` accepts only write-gated tools) such a read is
+/// refused, not forwarded. `policy` is the copy's revision, key and effect
+/// when a copy decided, `None` when the gateway holds no copy.
+fn third_party_read_refusal(
+    id: &Value,
+    tool: &str,
+    capability: &str,
+    policy: Option<(u64, &str, Effect)>,
+) -> LineAction {
+    let policy = policy
+        .map(|(revision, key, effect)| {
+            format!(
+                " The workspace's capability policy (revision {revision}, key {key}) makes it \
+                 {effect}; under a third-party grant its effect is approval.",
+                effect = effect.as_str()
+            )
+        })
+        .unwrap_or_default();
+    tool_error(
+        id,
+        format!(
+            "{tool} was not executed: this session runs under a third-party grant, where a call \
+             to a department connector's tool is held for a first-party user's approval or \
+             refused, never run unattended (Third-Party-Web-Integration.md, connector hosts \
+             rule 10). Its capability {capability} is a read, and holding a read for approval \
+             is not built yet (POST /api/v1/proposals accepts only write-gated tools), so the \
+             call is refused.{policy}"
+        ),
+    )
 }
 
 /// The relay's half of `tools/list` filtering: the ids of the agent's pending
@@ -1116,7 +1208,9 @@ pub struct GatewayArgs {
     /// The grant marker in this process's environment (`AH_THIRD_PARTY_GRANT`)
     /// is a floor: without the flag it decides, and `trusted-local` under a
     /// grant refuses to start. Under `third-party-no-store` a tool call whose
-    /// arguments carry an `[AH_TKN_…]` placeholder is refused
+    /// arguments carry an `[AH_TKN_…]` placeholder is refused, and so is every
+    /// read-tier call (a connector call there is held or refused, never run
+    /// unattended)
     #[arg(long, value_name = "CLASS")]
     pub session_trust_class: Option<String>,
     /// The session's state directory, where the call log of the read-tier
@@ -3126,13 +3220,33 @@ done
                                 )?;
                             }
                         }
-                        // Controls: untokenized calls behave as before in both
-                        // classes, so the refusal is the token's, not the class's.
+                        // Controls: an untokenized write-gated call is held in
+                        // both classes, so the refusal above is the token's,
+                        // not the class's. An untokenized read reaches the
+                        // connector only in a trusted-local session: under a
+                        // third-party grant every connector read is refused
+                        // (M8 slice C, platform TPWI connector hosts rule 10),
+                        // with that rule's refusal rather than the token's.
                         log.ensure(
-                            run.connector_saw("stripe.balance.get")
-                                && run.connector_saw("stripe.customers.get"),
-                            format!("{label}: untokenized read-only calls reach the connector"),
+                            (run.connector_saw("stripe.balance.get")
+                                && run.connector_saw("stripe.customers.get"))
+                                != tokenized_refused,
+                            format!(
+                                "{label}: untokenized read-only calls reach the connector iff trusted"
+                            ),
                         )?;
+                        if tokenized_refused {
+                            for id in [3, 5] {
+                                let text = run.answer(id)["result"]["content"][0]["text"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string();
+                                log.ensure(
+                                    text.contains("rule 10") && !text.contains("[AH_TKN_"),
+                                    format!("{label}: id {id} is refused by rule 10: {text}"),
+                                )?;
+                            }
+                        }
                         log.ensure(
                             held.iter().any(|tool| tool == "stripe.credit_notes.create"),
                             format!("{label}: an untokenized write-gated call is held"),
@@ -3687,5 +3801,201 @@ done
                 })
             },
         );
+    }
+
+    /// M8 slice C: the hold of the platform's Third-Party-Web-Integration.md
+    /// § "Department SaaS connector hosts through the out-of-uid broker",
+    /// rule 10, and `specs/Department-SaaS-Connectors.md` § "The out-of-uid
+    /// broker for connector hosts (M8)", item 7. Under a third-party grant a
+    /// connector tool call's effective effect is `approval` or `denied`, never
+    /// `unattended`; a held read cannot be executed yet, so a read is refused.
+    ///
+    /// Real proxy ([`run_proxy`]), real pipes and the recording stub connector
+    /// process ([`STUB_CONNECTOR`]); the proposal sink and the policy endpoint
+    /// are the recorder of the module header (the claims are what the gateway
+    /// sends where for each effect and class, which needs the effects under
+    /// the test's control). The classes come from the real floor
+    /// (`SessionTrustClass::for_session`).
+    mod third_party_hold {
+        use super::*;
+
+        fn under(presence: ThirdPartyGrantPresence) -> Interceptor {
+            stripe().with_trust_class(SessionTrustClass::for_session(presence))
+        }
+
+        fn text_of(answer: &Value) -> String {
+            answer["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
+        }
+
+        fn held_tools(sink: &RecordingSink) -> Vec<String> {
+            sink.held.lock().unwrap().iter().map(|request| request.tool.clone()).collect()
+        }
+
+        /// A write-gated call whose effect the workspace policy makes
+        /// `unattended` is held as a proposal under a third-party grant, and
+        /// never reaches the connector's server.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_third_party_grant_holds_an_unattended_connector_write_for_approval() {
+            let sink = RecordingSink::with_entries(&[("tier:write_gated", Effect::Unattended)]);
+            let input = call_line(
+                1,
+                "stripe.refunds.create",
+                json!({ "amount_usd": 9, "charge": "ch_1" }),
+            );
+            let run = run_through_proxy(
+                &under(ThirdPartyGrantPresence::Present),
+                &sink,
+                input.into_bytes(),
+            )
+            .await;
+            assert!(
+                run.to_connector.is_empty(),
+                "nothing reached the connector: {:?}",
+                run.to_connector
+            );
+            assert_eq!(held_tools(&sink), ["stripe.refunds.create"]);
+            let answer = run.answer(1);
+            assert_eq!(answer["result"]["isError"], false, "{answer}");
+            assert_eq!(
+                answer["result"]["structuredContent"]["status"],
+                "proposal_queued"
+            );
+        }
+
+        /// A read-tier call the preset makes `unattended` (`standard`) is
+        /// refused under a third-party grant, naming the rule; it reaches
+        /// neither the connector's server nor the proposal store. With no
+        /// session id (no copy of the policy) it is refused too.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_third_party_grant_refuses_an_unattended_connector_read() {
+            for (label, interceptor) in [
+                ("with a session", under(ThirdPartyGrantPresence::Present)),
+                (
+                    "without a session",
+                    Interceptor::new(
+                        "stripe-finance",
+                        connector_policy(STRIPE_FINANCE_TOML),
+                        None,
+                    )
+                    .with_trust_class(SessionTrustClass::for_session(
+                        ThirdPartyGrantPresence::Present,
+                    )),
+                ),
+            ] {
+                let sink = RecordingSink::with_entries(&[("tier:read_only", Effect::Unattended)]);
+                let input = format!(
+                    "{}{}",
+                    call_line(1, "stripe.balance.get", json!({})),
+                    call_line(2, "stripe.invoices.list", json!({ "limit": 3 }))
+                );
+                let run = run_through_proxy(&interceptor, &sink, input.into_bytes()).await;
+                assert!(
+                    run.to_connector.is_empty(),
+                    "{label}: nothing reached the connector: {:?}",
+                    run.to_connector
+                );
+                assert!(held_tools(&sink).is_empty(), "{label}: nothing was held");
+                for id in [1, 2] {
+                    let answer = run.answer(id);
+                    assert_eq!(answer["result"]["isError"], true, "{label}: {answer}");
+                    let text = text_of(answer);
+                    assert!(
+                        text.contains("not executed")
+                            && text.contains("third-party grant")
+                            && text.contains("rule 10")
+                            && text.contains("payments.read"),
+                        "{label}: the refusal names the grant, the rule and the capability: {text}"
+                    );
+                }
+            }
+        }
+
+        /// A read whose capability the policy makes `approval` is refused
+        /// under the grant by the same rule (a held read cannot run yet).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_third_party_grant_refuses_a_connector_read_that_needs_approval() {
+            let sink = RecordingSink::with_entries(&[("tier:read_only", Effect::Approval)]);
+            let run = run_through_proxy(
+                &under(ThirdPartyGrantPresence::Present),
+                &sink,
+                call_line(1, "stripe.balance.get", json!({})).into_bytes(),
+            )
+            .await;
+            assert!(run.to_connector.is_empty());
+            assert!(held_tools(&sink).is_empty());
+            let text = text_of(run.answer(1));
+            assert!(
+                text.contains("rule 10") && text.contains("not executed"),
+                "{text}"
+            );
+        }
+
+        /// A `denied` read and a `denied` write stay denied under a
+        /// third-party grant: the capability policy's refusal, nothing held,
+        /// nothing forwarded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_third_party_grant_keeps_a_denied_connector_call_denied() {
+            let sink = RecordingSink::with_entries(&[
+                ("payments.read", Effect::Denied),
+                ("payments.refund", Effect::Denied),
+            ]);
+            let input = format!(
+                "{}{}",
+                call_line(1, "stripe.balance.get", json!({})),
+                call_line(2, "stripe.refunds.create", json!({ "amount_usd": 9 }))
+            );
+            let run = run_through_proxy(
+                &under(ThirdPartyGrantPresence::Present),
+                &sink,
+                input.into_bytes(),
+            )
+            .await;
+            assert!(run.to_connector.is_empty(), "{:?}", run.to_connector);
+            assert!(held_tools(&sink).is_empty(), "a denied write is not held");
+            for (id, capability) in [(1, "payments.read"), (2, "payments.refund")] {
+                let answer = run.answer(id);
+                assert_eq!(answer["result"]["isError"], true, "{answer}");
+                let text = text_of(answer);
+                assert!(
+                    text.contains(&format!("the capability {capability} is denied")),
+                    "id {id}: the policy's denial: {text}"
+                );
+            }
+        }
+
+        /// Negative control: in a trusted-local session the same calls keep
+        /// their behaviour. An unattended read is forwarded to the
+        /// connector's server; a write-gated call is held as a proposal, as
+        /// every write-gated call is (the server settling an `unattended` one
+        /// by policy is not built), and never forwarded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_trusted_local_session_keeps_unattended_connector_calls_as_before() {
+            let sink = RecordingSink::with_entries(&[
+                ("tier:read_only", Effect::Unattended),
+                ("tier:write_gated", Effect::Unattended),
+            ]);
+            let input = format!(
+                "{}{}",
+                call_line(1, "stripe.balance.get", json!({})),
+                call_line(2, "stripe.refunds.create", json!({ "amount_usd": 9 }))
+            );
+            let run = run_through_proxy(
+                &under(ThirdPartyGrantPresence::Absent),
+                &sink,
+                input.into_bytes(),
+            )
+            .await;
+            assert!(
+                run.connector_saw("stripe.balance.get"),
+                "the read was forwarded"
+            );
+            assert_eq!(text_of(run.answer(1)), "performed by the connector");
+            assert!(!run.connector_saw("stripe.refunds.create"));
+            assert_eq!(held_tools(&sink), ["stripe.refunds.create"]);
+            assert_eq!(
+                run.answer(2)["result"]["structuredContent"]["status"],
+                "proposal_queued"
+            );
+        }
     }
 }

@@ -353,6 +353,34 @@ pub fn capabilities_in_bundle(category: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The effective effect of a connector tool call in the `session` context,
+/// given the effect the workspace's capability policy resolved for it
+/// (`policy_effect`) and the session's trust class.
+///
+/// Under a third-party grant every connector tool is cross-service, and a
+/// call to it is held for a first-party user's approval or refused: its
+/// effective effect is `approval` or `denied`, and `unattended` is
+/// unavailable to it whatever the preset says for trusted-local sessions
+/// (the platform's Third-Party-Web-Integration.md § "Department SaaS
+/// connector hosts through the out-of-uid broker", rule 10;
+/// `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
+/// connector hosts (M8)", item 7). So `unattended` becomes `approval`, and
+/// `approval` and `denied` are kept. A trusted-local session's effect is the
+/// policy's, unchanged.
+///
+/// Deciding the effect is all this does: whether an `approval` call can be
+/// held at all (a read-tier one cannot yet) is the caller's.
+pub fn connector_call_effect(
+    policy_effect: ah_rest_api_contract::Effect,
+    trust_class: &ah_config_types::session_trust::SessionTrustClass,
+) -> ah_rest_api_contract::Effect {
+    use ah_rest_api_contract::Effect;
+    match (trust_class.third_party_no_store(), policy_effect) {
+        (Some(_), Effect::Unattended) => Effect::Approval,
+        (_, effect) => effect,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The registry is a static table; these tests hold it to the naming
@@ -828,5 +856,32 @@ capability = "treasury.read"
         // The poll on treasury.read is unchanged: the section's tier.
         assert_eq!(entries_by_name["treasury.read"].tiers, ["read_only"]);
         connector_capability_registry([&webhook]).expect("the generic layer accepts them");
+    }
+
+    /// Under a third-party grant `unattended` becomes `approval`, and
+    /// `approval` and `denied` are kept; a trusted-local session keeps every
+    /// effect (TPWI connector hosts rule 10; DSC M8 item 7).
+    #[test]
+    fn a_third_party_grant_makes_an_unattended_connector_effect_approval() {
+        use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
+        use ah_rest_api_contract::Effect;
+        let granted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Present);
+        let trusted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+        for (effect, under_grant) in [
+            (Effect::Unattended, Effect::Approval),
+            (Effect::Approval, Effect::Approval),
+            (Effect::Denied, Effect::Denied),
+        ] {
+            assert_eq!(
+                connector_call_effect(effect, &granted),
+                under_grant,
+                "{effect:?}"
+            );
+            assert_eq!(
+                connector_call_effect(effect, &trusted),
+                effect,
+                "{effect:?}"
+            );
+        }
     }
 }

@@ -35,6 +35,17 @@
 //!   claim here is that the right `DraftApproval` notices are handed to the
 //!   router the server publishes through.
 //!
+//! The signed-in principal a decision carries is handed to the handler as the
+//! `RequestPrincipal` extension the authentication middleware inserts after it
+//! verifies a JWT. No server that serves proposals reaches that branch today
+//! (a multi-tenant server answers `404` to proposals, and single-user mode
+//! carries no JWT principal), so the M7b identity-chain tests drive it the
+//! only way it can be driven: the real handler on a single-user server's
+//! state, with the principal set as the middleware would set it. The chat
+//! bindings those tests resolve through are real rows written to the server's
+//! own database with `ah_bot_manager::ChatBindingStore`, the store the bot
+//! manager writes when a person binds a chat account.
+//!
 //! The capability policy a test sets is written to the server's database
 //! through the policy store (`seed_policy`), not through
 //! `PUT /api/v1/capability-policy`: that route's person credential,
@@ -3810,4 +3821,193 @@ async fn an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed() {
     );
     assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
     assert!(connector.launches().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// M7b: a decider's principal resolves to a person through the identity chain
+// (`specs/Organizational-Context.md` § Identity-resolution chain): the account
+// match first, then the principal's active chat bindings in the caller's
+// tenant.
+
+/// [`ORG`] plus `cora`, a finance lead known only by her Slack id: no
+/// `ah_user_ids` entry names her, so only a chat binding can resolve a
+/// principal to her.
+fn org_with_chat_person() -> String {
+    format!(
+        "{ORG}\n[[people]]\nid = \"cora\"\nroles = [\"finance_lead\"]\nchat = {{ slack = \"U0CORA\" }}\n"
+    )
+}
+
+/// A tenant other than the single-user default one.
+const FOREIGN_TENANT: &str = "11111111-1111-1111-1111-111111111111";
+
+/// Record a chat binding in the server's own database, as the bot manager does
+/// when a person binds a chat account.
+async fn bind_slack(state: &AppState, slack_id: &str, org_id: &str, account: &str) {
+    ah_bot_manager::ChatBindingStore::new(state.db.clone())
+        .upsert("slack", slack_id, "C0CHAT", org_id, account)
+        .await
+        .expect("chat binding");
+}
+
+/// A signed-in principal that no `ah_user_ids` lists, but whose active chat
+/// binding in this tenant matches a person's `[[people]].chat`, decides as that
+/// person: within her envelope the approval runs the held call once.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_principal_known_only_by_a_chat_binding_decides_as_that_person() {
+    let org = org_with_chat_person();
+    let fx = fixture(
+        "a_principal_known_only_by_a_chat_binding_decides_as_that_person",
+        Some(&org),
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    bind_slack(
+        &state,
+        "U0CORA",
+        ah_local_db::DEFAULT_TENANT_ID,
+        "acct-cora",
+    )
+    .await;
+
+    // $150 is within the finance lead's $200 envelope.
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
+    let done = approve(&state, principal("acct-cora"), &held.id, None)
+        .await
+        .expect("cora approves through her chat binding");
+    fx.note(format_args!("done: {done:?}"));
+    assert_eq!(done.status, ProposalStatus::Approved);
+    assert_eq!(done.execution.state, "executed");
+    let decision = done.decision.as_ref().expect("a recorded decision");
+    assert_eq!(decision.person.as_deref(), Some("cora"));
+    assert_eq!(fx.stub.effect_count(), 1, "the effect ran exactly once");
+    assert_eq!(fx.stub.calls().len(), 1);
+}
+
+/// A revoked binding, and an active binding recorded for another tenant, map
+/// the principal to nobody: each decision is `403` and the proposal stays as
+/// it was in the store.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_inactive_or_foreign_tenant_chat_binding_decides_nothing() {
+    let org = org_with_chat_person();
+    let fx = fixture(
+        "an_inactive_or_foreign_tenant_chat_binding_decides_nothing",
+        Some(&org),
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+
+    // While `acct-old`'s binding is active it decides as cora (a rejection of
+    // a first proposal, so that what follows shows the revocation, not a
+    // binding that never matched, is why the second decision is refused).
+    bind_slack(&state, "U0CORA", ah_local_db::DEFAULT_TENANT_ID, "acct-old").await;
+    let first = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.unwrap();
+    let rejected = reject(&state, principal("acct-old"), &first.id, Some("not now"))
+        .await
+        .expect("an active binding decides");
+    fx.note(format_args!("rejected while bound: {rejected:?}"));
+    assert_eq!(
+        rejected.decision.as_ref().and_then(|d| d.person.as_deref()),
+        Some("cora")
+    );
+    ah_bot_manager::ChatBindingStore::new(state.db.clone())
+        .revoke_for_tenant("slack", "U0CORA", ah_local_db::DEFAULT_TENANT_ID)
+        .await
+        .expect("revoke");
+    // `acct-cora`'s binding is active, but in another tenant.
+    bind_slack(&state, "U0CORA", FOREIGN_TENANT, "acct-cora").await;
+
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
+    let before = show(&state, &held.id).await;
+    for who in ["acct-old", "acct-cora"] {
+        let approved = approve(&state, principal(who), &held.id, None).await;
+        fx.note(format_args!("{who} approves: {approved:?}"));
+        assert!(
+            matches!(approved, Err(ServerError::Forbidden(_))),
+            "{who}: {approved:?}"
+        );
+        let rejected = reject(&state, principal(who), &held.id, Some("no")).await;
+        fx.note(format_args!("{who} rejects: {rejected:?}"));
+        assert!(
+            matches!(rejected, Err(ServerError::Forbidden(_))),
+            "{who}: {rejected:?}"
+        );
+    }
+    let after = show(&state, &held.id).await;
+    assert_eq!(
+        after, before,
+        "a refused decision leaves the proposal unchanged"
+    );
+    assert_eq!(after.status, ProposalStatus::Pending);
+    assert!(after.decision.is_none());
+    assert!(after.escalations.is_empty());
+    assert!(fx.stub.calls().is_empty(), "nothing reached the connector");
+}
+
+/// A principal whose account maps to a person outside the chain (ian, an
+/// intern) and whose chat binding maps to one inside it (cora) is decided as
+/// the account's person, so the approval is refused; the grantee resolver
+/// resolves the same principal to the same person.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_account_match_wins_over_a_chat_binding() {
+    use ah_rest_server::grantee_resolver::{DefaultGranteeResolver, GranteeResolver};
+
+    let org = org_with_chat_person();
+    let fx = fixture("the_account_match_wins_over_a_chat_binding", Some(&org));
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    bind_slack(&state, "U0CORA", ah_local_db::DEFAULT_TENANT_ID, "acct-ian").await;
+
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
+    let refused = approve(&state, principal("acct-ian"), &held.id, None).await;
+    fx.note(format_args!("refused: {refused:?}"));
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "{refused:?}"
+    );
+    let after = show(&state, &held.id).await;
+    assert_eq!(after.status, ProposalStatus::Pending);
+    assert!(after.decision.is_none());
+    assert!(fx.stub.calls().is_empty());
+
+    // The grantee resolver, over the same database and workspace, resolves the
+    // principal to ian's authority, not cora's.
+    let workspace_org = ah_rest_server::config::resolve_session_org_context(
+        &state.db,
+        ah_local_db::DEFAULT_TENANT_ID,
+        Some(fx.workspace.path()),
+    )
+    .await
+    .expect("the org resolves")
+    .expect("the workspace has an org");
+    let claims = Claims {
+        sub: "acct-ian".to_string(),
+        exp: 9_999_999_999,
+        iss: None,
+        aud: None,
+        org_id: None,
+        project_id: None,
+        roles: vec![],
+        active_team_id: None,
+    };
+    let (_, authority) = DefaultGranteeResolver::new(state.db.clone())
+        .resolve(Some(&claims), &tenant(), None, Some(fx.workspace.path()))
+        .await;
+    assert_eq!(authority, workspace_org.resolve("ian", None));
+    assert_ne!(authority, workspace_org.resolve("cora", None));
+    // Both resolve through the one identity-chain function, which names ian.
+    assert_eq!(
+        ah_rest_server::grantee_resolver::person_for_principal(
+            &state.db,
+            &workspace_org,
+            "acct-ian",
+            &tenant(),
+        )
+        .await
+        .as_deref(),
+        Some("ian")
+    );
 }

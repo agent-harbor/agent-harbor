@@ -192,6 +192,7 @@ members = [
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-inbox",
+  "crates/ah-inference-node",
   # The intents resolver (specs/Intents.md): agent-harbor:// intents parsed
   # and decided by origin, for the URL handler, ah open, the TUI and the server.
   "crates/ah-intents",
@@ -657,6 +658,7 @@ ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
+ah-inference-node = { path = "./crates/ah-inference-node" }
 ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
@@ -788,6 +790,9 @@ assert_cmd = "2.0"
 # RealEmailApiClient surface is shipped so M3 can wire production.
 async-imap = "0.11"
 async-trait = "0.1"
+# The inference node's HTTP server (Inference-Node.md); the same 0.8 line
+# llm-api-proxy pins locally.
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 blake3 = "1.8"
 browser-credentials-migration = { path = "./crates/browser-credentials-migration" }

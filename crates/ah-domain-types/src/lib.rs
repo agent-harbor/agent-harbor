@@ -135,7 +135,7 @@ pub use session_execution_profile::{
 };
 pub use session_origin::{
     MAX_FRONT_END_ID_LEN, ORIGIN_FRONT_END_ENV, OriginFrontEnd, ParseOriginFrontEndError,
-    is_valid_front_end_id,
+    TUI_DESCRIPTOR_ID, WEBUI_DESCRIPTOR_ID, is_valid_front_end_id,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

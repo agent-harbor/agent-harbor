@@ -21,44 +21,8 @@ use ah_semantic_index::evaluation::{
 };
 use std::path::{Path, PathBuf};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// Write `text` to this test's log; the returned guard prints where it is if
-/// the test panics.
-struct Log {
-    path: PathBuf,
-}
-
-impl Log {
-    fn new(test: &str) -> Self {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}.log"));
-        std::fs::write(&path, "").unwrap();
-        Self { path }
-    }
-
-    fn write(&self, text: &str) {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&self.path).unwrap();
-        writeln!(f, "{text}").unwrap();
-    }
-}
-
-impl Drop for Log {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            use std::io::Write as _;
-            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-            // `Write`, not `eprintln!`: clippy.toml disallows the print macros.
-            let _ = writeln!(
-                std::io::stderr(),
-                "log: {} ({size} bytes)",
-                self.path.display()
-            );
-        }
-    }
-}
+mod common;
+use common::{Log, repo_root};
 
 /// A repository whose `specs/` holds four documents with known answers, and
 /// the `specs/Public` link back to `specs/` that this repository has.
@@ -68,8 +32,8 @@ fn fixture_repo() -> tempfile::TempDir {
     std::fs::create_dir_all(&specs).unwrap();
     let write = |name: &str, text: &str| std::fs::write(specs.join(name), text).unwrap();
     write(
-        "Birds.md",
-        "# Birds\n\n## Heron colony\n\nHerons nest in tall trees by the river.\n\n\
+        "Waders.md",
+        "# Waders\n\n## Heron colony\n\nHerons nest in tall trees by the river.\n\n\
          ## Gull roost\n\nGulls roost on the harbour wall.\n",
     );
     write(
@@ -94,17 +58,18 @@ fn fixture_repo() -> tempfile::TempDir {
 ///
 /// - `nl-hit`: every word of the question occurs in the target, so keyword
 ///   search finds it.
-/// - `nl-miss`: the question uses other words than the document ("birds" for
+/// - `nl-miss`: the question shares no word with the document, not even its
+///   title or a word like "the" ("birds" for
 ///   "herons"), which keyword search cannot bridge; this is the weakness that
 ///   embeddings are for.
-/// - the identifier and both phrases occur verbatim.
+/// - the identifier and the three phrases occur verbatim.
 fn fixture_set() -> EvalSet {
     EvalSet::from_json(
         r#"{ "queries": [
           { "id": "nl-hit", "class": "natural_language", "query": "herons nest in trees by the river",
-            "target": { "path": "specs/Birds.md", "section": "Heron colony" } },
-          { "id": "nl-miss", "class": "natural_language", "query": "where do the birds breed",
-            "target": { "path": "specs/Birds.md", "section": "Heron colony" } },
+            "target": { "path": "specs/Waders.md", "section": "Heron colony" } },
+          { "id": "nl-miss", "class": "natural_language", "query": "where do birds breed",
+            "target": { "path": "specs/Waders.md", "section": "Heron colony" } },
           { "id": "id-1", "class": "identifier", "query": "TIDE-AREQ1",
             "target": { "path": "specs/Tides.md", "section": "TIDE-AREQ1: Tables are published daily" } },
           { "id": "ph-1", "class": "exact_phrase", "query": "tarred twine",
@@ -141,7 +106,7 @@ async fn sie1_evaluation_reports_recall_per_query_class() {
     log.write(&format!("{:?}", report.outcomes));
 
     // The mirror link must not have added documents: four files, four
-    // documents, whatever the scanner does with `specs/Public`.
+    // documents (the scanner lists a document once, SI-AREQ4).
     assert_eq!(documents, 4, "the mirror copies are not indexed");
 
     let nl = report.class_recall(QueryClass::NaturalLanguage);

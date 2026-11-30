@@ -1656,6 +1656,35 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         query: &LogQuery,
     ) -> anyhow::Result<Vec<LogEntry>>;
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>>;
+    /// The session's store-numbered events with `after < seq <= through`
+    /// (no upper bound when `through` is `None`), each with its `seq`, in
+    /// order, the first `limit` of them (all for `None`): a page of the gap a
+    /// store-numbered topic's catch-up reads when its ring does not cover a
+    /// follower's cursor (HHP-M6). A store that [`Self::pages_store_events`]
+    /// reads only the page; this default reads the whole history and numbers
+    /// it by position, which is the store's seq for the stores that use it.
+    async fn get_session_events_between(
+        &self,
+        session_id: &str,
+        after: i64,
+        through: Option<i64>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<(i64, SessionEvent)>> {
+        let events = self.get_session_events(session_id).await?;
+        Ok((1_i64..)
+            .zip(events)
+            .filter(|(seq, _)| *seq > after && through.is_none_or(|through| *seq <= through))
+            .take(limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    /// Whether [`Self::get_session_events_between`] reads a page alone (the
+    /// store keeps every event's payload under its seq), so a catch-up may
+    /// page a gap from it instead of reading the whole history (HHP-M6).
+    /// `false` (the default): it reads the whole history.
+    fn pages_store_events(&self) -> bool {
+        false
+    }
     /// Load histories for a projection page through one high-fan-in call.
     /// Persistent stores override this to batch durable reads; in-memory test
     /// stores retain exact behavior through the default implementation.
@@ -2284,7 +2313,10 @@ impl SessionStore for InMemorySessionStore {
             .values()
             .filter(|session| {
                 if let Some(status_filter) = &filters.status {
-                    if !session.session.status.to_string().eq_ignore_ascii_case(status_filter) {
+                    if !ah_rest_api_contract::session_status_filter_matches(
+                        status_filter,
+                        &session.session.status,
+                    ) {
                         return false;
                     }
                 }
@@ -4134,8 +4166,9 @@ impl DatabaseSessionStore {
 
     pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
         if let Some(status_filter) = &filters.status {
-            sessions
-                .retain(|session| session.status.to_string().eq_ignore_ascii_case(status_filter));
+            sessions.retain(|session| {
+                ah_rest_api_contract::session_status_filter_matches(status_filter, &session.status)
+            });
         }
         if let Some(project_id) = &filters.project_id {
             sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
@@ -6684,6 +6717,52 @@ impl SessionStore for DatabaseSessionStore {
         Ok(sessions.get(session_id).map(|session| session.logs.clone()).unwrap_or_default())
     }
 
+    fn pages_store_events(&self) -> bool {
+        self.event_storage_policy.writes_to_sqlite()
+    }
+
+    async fn get_session_events_between(
+        &self,
+        session_id: &str,
+        after: i64,
+        through: Option<i64>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<(i64, SessionEvent)>> {
+        // A store that writes its events to SQLite (SqliteIndexed, the
+        // default, and Hybrid: both keep each event's payload) reads the page
+        // on the key; AhrOnly keeps none there and reads them whole.
+        if !self.pages_store_events() {
+            let events = self.get_session_events(session_id).await?;
+            return Ok((1_i64..)
+                .zip(events)
+                .filter(|(seq, _)| *seq > after && through.is_none_or(|through| *seq <= through))
+                .take(limit.unwrap_or(usize::MAX))
+                .collect());
+        }
+        let limit = limit.map(|limit| i64::try_from(limit).unwrap_or(i64::MAX));
+        let rows = SessionEventStore::new(self.db.pool())
+            .read_range(session_id, after, through, limit)
+            .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(payload) = row.payload else {
+                continue;
+            };
+            match serde_json::from_str::<SessionEvent>(&payload) {
+                Ok(event) => events.push((row.seq, event)),
+                Err(err) => warn!(
+                    session_id = %session_id,
+                    seq = row.seq,
+                    kind = %row.kind,
+                    error = %err,
+                    "failed to decode durable session event payload"
+                ),
+            }
+        }
+        crate::handlers::sessions::count_history_gap_read(events.len());
+        Ok(events)
+    }
+
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
         let cached_events = self.cached_session_events(session_id).await;
         if !self.event_storage_policy.writes_to_sqlite() {
@@ -8069,6 +8148,87 @@ mod tests {
             "took {elapsed:?}"
         );
         assert_eq!(history_only(), before, "no topic turned history-only");
+        Ok(())
+    }
+
+    /// HHP-M6: a store-numbered session's history gap is read on the
+    /// `(session_id, seq)` key alone: the events with `after < seq <= through`,
+    /// each with its seq (the id its topic gives it), and nothing else of the
+    /// history; counted as one gap read of that many events.
+    #[tokio::test]
+    async fn a_history_gap_is_read_alone_with_its_store_seqs() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        // A store that keeps the events' payloads in SQLite.
+        let store = recording_store_with_policy(
+            Arc::new(Database::open_in_memory().await?),
+            tmp.path(),
+            EventStoragePolicy::Hybrid,
+        )
+        .await;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let before: Vec<(i64, SessionEvent)> =
+            store.get_session_events_between(&session_id, 0, None, None).await?;
+        let first_new = before.last().map_or(1, |(seq, _)| seq + 1);
+        for n in 0..10 {
+            store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::log(SessionLogLevel::Info, format!("line {n}"), None, 100 + n),
+                )
+                .await?;
+        }
+        let all = store.get_session_events_between(&session_id, 0, None, None).await?;
+        let seqs: Vec<i64> = all.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            seqs,
+            (1..=seqs.len() as i64).collect::<Vec<_>>(),
+            "gap-free seqs"
+        );
+
+        let reads = || {
+            ah_hub_metrics::hub()
+                .history_gap_reads_total
+                .get(&[])
+                .map_or(0, |counter| counter.get())
+        };
+        let events = || {
+            ah_hub_metrics::hub()
+                .history_gap_read_events_total
+                .get(&[])
+                .map_or(0, |counter| counter.get())
+        };
+        let (reads_before, events_before) = (reads(), events());
+        let gap = store
+            .get_session_events_between(&session_id, first_new + 2, Some(first_new + 5), None)
+            .await?;
+        assert_eq!(
+            gap.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![first_new + 3, first_new + 4, first_new + 5],
+            "only the gap, at the store's seqs"
+        );
+        assert_eq!(
+            gap.iter().map(|(_, event)| event.clone()).collect::<Vec<_>>(),
+            all.iter()
+                .filter(|(seq, _)| (first_new + 3..=first_new + 5).contains(seq))
+                .map(|(_, event)| event.clone())
+                .collect::<Vec<_>>(),
+            "the same events the whole history holds there"
+        );
+        assert!(reads() > reads_before, "counted as a gap read");
+        assert!(events() >= events_before + 3, "of its events");
+        let page = store
+            .get_session_events_between(&session_id, first_new + 2, None, Some(2))
+            .await?;
+        assert_eq!(
+            page.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![first_new + 3, first_new + 4],
+            "a page: the first `limit` of the gap"
+        );
+        assert!(
+            store.pages_store_events(),
+            "a Hybrid store pages its events"
+        );
         Ok(())
     }
 
@@ -9806,6 +9966,37 @@ mod tests {
         assert_eq!(sessions[0].task.prompt, "running session prompt");
         assert_eq!(sessions[0].status, SessionStatus::Running);
         assert_ne!(sessions[0].id, stopped_id);
+
+        // FES-AREQ9: several statuses separated by commas match any of them,
+        // in SQL (`status IN`) as in memory; the stopped session is still
+        // left out (negative control).
+        let mut queued_request = test_request(None);
+        queued_request.prompt = "queued session prompt".to_string();
+        let queued_id =
+            store.create_session(&queued_request).await?.pop().expect("queued session id");
+        log.record(format!("created queued session {queued_id}"))?;
+        let fresh_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let either = FilterQuery {
+            status: Some("running, queued".to_string()),
+            ..FilterQuery::default()
+        };
+        let mut listed: Vec<String> = fresh_store
+            .list_sessions_for_tenant(&either, tenant.org_id().as_str(), false)
+            .await?
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        listed.sort();
+        let mut expected = vec![running_id.clone(), queued_id.clone()];
+        expected.sort();
+        log.record(format!("running,queued listed {listed:?}"))?;
+        assert_eq!(
+            listed, expected,
+            "a status list matches any of its statuses"
+        );
+        let mut cached = vec![running.session.clone(), stopped.session.clone()];
+        DatabaseSessionStore::apply_session_filters(&mut cached, &either);
+        assert_eq!(cached.len(), 1, "the in-memory filter reads the list too");
 
         Ok(())
     }

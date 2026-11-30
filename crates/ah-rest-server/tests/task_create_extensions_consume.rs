@@ -32,7 +32,11 @@
 //!
 //! `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`
 //! drives the server's resolution and the same seam with a credentialed
-//! connector in a `third_party_no_store` session (operator decision F3).
+//! connector in a `third_party_no_store` session (operator decision F3);
+//! `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`
+//! does the same with a connector declaring only `[[executor_credentials]]`
+//! and with the built-in `quickbooks-accounting` (the platform's TPWI
+//! § "Department SaaS connector hosts through the out-of-uid broker", rule 9).
 //!
 //! No test double is used: the executor, the session store, the Extension
 //! store, the manifests and the workspace are the production ones over real
@@ -977,19 +981,51 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
     );
 }
 
-/// The connector `name` (no shield patterns), declaring the credential
-/// `<name>-key` when `credentialed`.
-fn install_connector_with_credential(root: &Path, name: &str, credentialed: bool) {
+/// Which credentials a connector installed by
+/// [`install_connector_with_credential`] declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectorCredentials {
+    /// None of either kind.
+    None,
+    /// The session credential `<name>-key` (`[[credentials]]`).
+    Session,
+    /// Only the executor credential `<name>-write-key`
+    /// (`[[executor_credentials]]`), as the built-in `quickbooks-accounting`
+    /// declares; the manifest gains the write-gated tool such a credential
+    /// requires.
+    ExecutorOnly,
+}
+
+/// The connector `name` (no shield patterns), declaring `credentials`.
+fn install_connector_with_credential(root: &Path, name: &str, credentials: ConnectorCredentials) {
     install_shield_connector(root, name, &[]);
-    if credentialed {
-        let manifest = root.join(name).join("extra.toml");
-        let mut text = std::fs::read_to_string(&manifest).unwrap();
-        text.push_str(&format!(
+    let manifest = root.join(name).join("extra.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    match credentials {
+        ConnectorCredentials::None => return,
+        ConnectorCredentials::Session => text.push_str(&format!(
             "\n[[credentials]]\nname = \"{name}-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
              inject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
-        ));
-        std::fs::write(&manifest, text).unwrap();
+        )),
+        ConnectorCredentials::ExecutorOnly => {
+            // An executor credential requires a write-gated tool, which a
+            // `forbidden_tools = ["*"]` policy rules out, so the wildcard
+            // becomes one named tool. `[connector_policy]` is the manifest's
+            // last table, so a key appended before the credential's
+            // array-of-tables lands in it.
+            text = text.replace(
+                "forbidden_tools = [\"*\"]",
+                &format!("forbidden_tools = [\"{name}.accounts.delete\"]"),
+            );
+            text.push_str(&format!(
+                "write_gated_tools = [{{ tool = \"{name}.bills.categorize\", capability = \"ledger.categorize\", \
+                 artifact_dir = \"departments/finance/outbox/{name}\" }}]\n\
+                 \n[[executor_credentials]]\nname = \"{name}-write-key\"\nservice = \"ledger\"\n\
+                 kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
+            ));
+        }
     }
+    std::fs::write(&manifest, text).unwrap();
 }
 
 /// Operator decision F3, REST path: in a `third_party_no_store` session a
@@ -1023,8 +1059,8 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
     );
     let tmp = tempfile::tempdir().unwrap();
     let store_root = tmp.path().join("store");
-    install_connector_with_credential(&store_root, "ledger-keyed", true);
-    install_connector_with_credential(&store_root, "ledger-open", false);
+    install_connector_with_credential(&store_root, "ledger-keyed", ConnectorCredentials::Session);
+    install_connector_with_credential(&store_root, "ledger-open", ConnectorCredentials::None);
     let db = Database::open_in_memory().await.expect("db");
     let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
@@ -1141,6 +1177,210 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
         .await
         .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
         .expect("something was consumed");
+        assert!(
+            !files_containing(&workspace, "marker-ledger-open").is_empty(),
+            "{label}: the connector's skill was materialized"
+        );
+    }
+}
+
+/// Platform Third-Party-Web-Integration.md § "Department SaaS connector hosts
+/// through the out-of-uid broker", rule 9 (last bullet) and decision 5, REST
+/// path: in a `third_party_no_store` session a connector that declares only
+/// `[[executor_credentials]]` is credentialed for the launch refusal, so it is
+/// refused by the server's pre-provisioning resolution, as task set and as
+/// role set, and by the consumption seam with nothing materialized, until M8
+/// routes its approved calls through the out-of-uid broker. So is the
+/// built-in `quickbooks-accounting`, the one connector that ships that way,
+/// by the pre-provisioning check (its `shield_patterns` would refuse it there
+/// too, so the assertion names the F3 refusal, which runs first).
+///
+/// Consumption runs with a session id here: the connector has a write-gated
+/// tool, and without one decision B would refuse it before the F3 check
+/// (`translate_and_materialize`). Controls: the executor-only connector in a
+/// trusted-local session passes the pre-provisioning check, and a connector
+/// with no credential of either kind is allowed and materialized under the
+/// grant.
+///
+/// The grant marker and the gateway's `ah` are set in this process's
+/// environment before any other thread reads it, as in
+/// `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`.
+#[tokio::test]
+async fn a_third_party_task_with_an_executor_only_connector_is_refused_at_launch() {
+    use ah_rest_server::extensions_consume::{
+        consume_task_extras_with_builtins, refuse_unlaunchable_connector_set,
+    };
+
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: no other thread exists yet (see the doc comment).
+    unsafe {
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        );
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+    }
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extensions_consume",
+        "a_third_party_task_with_an_executor_only_connector_is_refused_at_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("store");
+    install_connector_with_credential(
+        &store_root,
+        "ledger-executor",
+        ConnectorCredentials::ExecutorOnly,
+    );
+    install_connector_with_credential(&store_root, "ledger-open", ConnectorCredentials::None);
+    // The pre-provisioning check skips an Extension that does not load, so
+    // the fixture must load and be executor-only for its refusal to mean
+    // anything.
+    let fixture = ah_extensions::load_extension(store_root.join("ledger-executor"))
+        .expect("the executor-only fixture is a valid manifest");
+    assert!(
+        fixture.manifest.credentials.is_empty() && fixture.manifest.executor_credentials.len() == 1,
+        "the fixture declares an executor credential and no session credential"
+    );
+    let db = Database::open_in_memory().await.expect("db");
+    let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let task = |name: &str| ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name(name)],
+        ..ExtensionsRequest::default()
+    };
+    let role = |name: &str| ExtensionsRequest {
+        roles: std::collections::BTreeMap::from([(
+            "reviewer".to_string(),
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name(name)],
+                without: Vec::new(),
+            },
+        )]),
+        ..ExtensionsRequest::default()
+    };
+    let consume = |request: ExtensionsRequest, workspace: PathBuf| {
+        let db = &db;
+        let with_builtins = &with_builtins;
+        let entitlement = &entitlement;
+        let version = version.clone();
+        async move {
+            consume_task_extras_with_builtins(
+                db,
+                &ORG_SCOPE,
+                &request,
+                with_builtins,
+                agent,
+                &version,
+                &workspace,
+                entitlement,
+                None,
+                Some("session-executor-only"),
+            )
+            .await
+        }
+    };
+
+    for (label, request) in [
+        ("task set", task("ledger-executor")),
+        ("role set", role("ledger-executor")),
+    ] {
+        let err = refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .expect_err("an executor-only connector is refused before provisioning");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: pre-provisioning refusal: {message}"));
+        assert!(
+            message.contains("[\"ledger-executor\"]")
+                && message.contains("third_party_no_store")
+                && message.contains("executor credentials")
+                && message.contains("M8"),
+            "{label}: {message}"
+        );
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Absent,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: a trusted-local session is allowed: {err:#}"));
+
+        let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = consume(request, workspace.clone())
+            .await
+            .expect_err("consumption refuses it too");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: consumption refusal: {message}"));
+        assert!(
+            message.contains("third_party_no_store") && message.contains("[\"ledger-executor\"]"),
+            "{label}: {message}"
+        );
+        assert!(
+            files_containing(&workspace, "marker-ledger-executor").is_empty(),
+            "{label}: nothing was materialized"
+        );
+    }
+
+    // The real built-in executor-only connector.
+    let err = refuse_unlaunchable_connector_set(
+        &db,
+        &ORG_SCOPE,
+        &task("quickbooks-accounting"),
+        &with_builtins,
+        &entitlement,
+        ThirdPartyGrantPresence::Present,
+    )
+    .await
+    .expect_err("quickbooks-accounting is refused before provisioning");
+    let message = format!("{err:#}");
+    log.record(format_args!(
+        "quickbooks-accounting: pre-provisioning refusal: {message}"
+    ));
+    assert!(
+        message.contains("[\"quickbooks-accounting\"]")
+            && message.contains("third_party_no_store")
+            && message.contains("declare credentials"),
+        "{message}"
+    );
+
+    // Control: no credential of either kind is still allowed under the grant.
+    for (label, request) in [
+        ("task set", task("ledger-open")),
+        ("role set", role("ledger-open")),
+    ] {
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("{label}: a connector without credentials is allowed: {err:#}")
+        });
+        let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        consume(request, workspace.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
+            .expect("something was consumed");
         assert!(
             !files_containing(&workspace, "marker-ledger-open").is_empty(),
             "{label}: the connector's skill was materialized"
