@@ -4,8 +4,8 @@
 :status: active
 :manager: @harness-mgr
 :last_updated: 2026-11-29
-:current_milestone: HMSG6
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a). Next HMSG6 (Claude Code 2.1.322 uses the monitor), then the HMSG8 plan.
+:current_milestone: HMSG8
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a). HMSG6 (Claude Code's Monitor verified through 2.1.332) is reviewed and awaits landing. Next the HMSG8 plan.
 :END:
 
 * Introduction
@@ -373,12 +373,12 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG6: Claude Code 2.1.322 uses the monitor
 :PROPERTIES:
-:status: planned
+:status: completed
 :executor: harness-messages
 :depends_on: HMSG3
 :END:
 *** Deliverables
-- [ ] Verify Claude Code's =Monitor= on 2.1.322 (and the newest release, if later) with the existing capability verification, extend =VERIFIED_STREAM_WATCH_TOOLS=, or record why not; close the issue =2026-11-27-claude-code-2-1-322-falls-back-...=.
+- [x] Verify Claude Code's =Monitor= on 2.1.322 (and the newest release, if later) with the existing capability verification, extend =VERIFIED_STREAM_WATCH_TOOLS=, or record why not; close the issue =2026-11-27-claude-code-2-1-322-falls-back-...=. Verified on 2.1.322 (the dev shell's pin) and 2.1.332 (the newest release on 2026-11-29, published 2026-11-24); the record's range is now 2.1.140..=2.1.332. The issue is closed (its file deleted, per =ah-lib/guides/Recording-Issues.md=: fixed by HMSG6, regression test =test_a_proxied_claude_code_2_1_322_session_is_native_stream=).
 *** Verification
 :PROPERTIES:
 :verification:
@@ -386,6 +386,50 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
   description: a real Claude Code 2.1.322 =ah claude= session is =native-stream=: the bootstrap ran and no proxy note was injected
   evidence: the session's =synthesized-turns.jsonl= records, landing sha
 :END:
+- test_name: test_a_proxied_claude_code_2_1_322_session_is_native_stream
+  file: crates/ah-agents/src/notification_capability/capability.rs (unit tests)
+  description: the capability record asked about =2.1.322= and =2.1.322 (Claude Code)= names the verified =Monitor= with no degradation, and a proxied session's tier is =native-stream=
+  status: passing 2026-11-29
+  falsifying_mutation: with the record ending at 2.1.312 (=origin/agents=) it fails, left =Some("claude_code 2.1.322 is outside the verified range 2.1.140..=2.1.312 of its Monitor stream-watching tool")=, right =None= (exit 100); that degradation is what selected =proxy-inject= in the observed session
+- test_name: test_real_claude_code_runs_the_bootstrapped_monitor
+  file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+  description: the existing verification of this record. The real Claude Code binary, launched by the real Claude adapter as =ah agent start= launches it, against the real MITM and a fake provider, runs the synthesized =Monitor= call with tool search on (deferred, only announced) and off (declared), under the one exact =Bash(<command>)= allow rule; the queued event reaches the model as a =<task-notification>= and every request carries the pinned session id. It runs the dev shell's pinned release, or the one =AH_TEST_CLAUDE= names
+  status: passing 2026-11-29 for 2.1.322 (the dev shell's =/nix/store/6hzwz1y6…-claude-code-2.1.322=) and for 2.1.332 (=AH_TEST_CLAUDE=, built from the vendor's release by the same =claude-code= override =nix/package-sets/tools.nix= uses, sha256 =a2df1f41bb00…= from its release manifest); the provider saw 3 requests in each of the four runs
+  falsifying_mutation: on 2.1.322 with the record ending at 2.1.312 it fails before launching Claude Code, "the pinned claude-code's Monitor tool is verified" (exit 100)
+- test_name: test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: the above-range example moves from 2.1.313 to 2.1.333, as it does in =a_stream_tool_degrades_outside_its_verified_range= and =the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent= (=crates/ah-cli/src/agent/start_tests.rs=)
+  status: passing 2026-11-29
+- Real session, nixos-ci-bare-002, 2026-11-29 22:42 EET: =ah claude "Reply with just the word ok."= from this working copy's debug build (=cargo build -p ah-cli --bin ah=, =cargo build -p llm-api-proxy --bins=), Claude Code 2.1.322 (=~/.nix-profile/bin/claude=), interactive in a private tmux server. Agent Harbor session =48589a28-5a72-45c5-889e-55ec69717471= (Claude Code conversation =80006daa-e0db-43de-b812-a4e87f51ec06=). Its own daemon and capture root (=AH_HOME=, =TMPDIR= in a scratch directory) kept it away from the host's daemon, which a debug =ah= would otherwise have replaced; the configuration was the host's without its remote LLM proxy, because a remote-relay launch has no local MITM and is not bootstrapped by design (=start.rs=: =proxied= requires no remote proxy), so the session ran under the local transparent-capture MITM as the observed session did. The pane showed "I'll enable all agent-harbor notifications.", =Monitor(Agent Harbor event notifications)= "Monitor started · task b8a2dyulx · timeout 1800s", then "ok". Its =synthesized-turns.jsonl= holds exactly two records and no =notification_note=:
+  - ={"kind": "monitor_bootstrap", "agent": "claude_code", "agent_version": "2.1.322", "tool": "Monitor", "tool_use_id": "toolu_agentharbor_monitor_61b16a142ee14ab4bb0231cf7be12877", "streaming": true, "wire": "anthropic-messages", "user_agent": "claude-cli/2.1.322 (external, cli)", "session_id": "48589a28-5a72-45c5-889e-55ec69717471", "origin": "agent_harbor_synthesized", "ts": "2026-11-29T20:43:07.137755717+00:00", "input": {"command": "AH_SESSION_ID=48589a28-… ah agent monitor '--session=48589a28-…' '--database=…'", "description": "Agent Harbor event notifications", "persistent": true, "timeout_ms": 3600000}, …}=
+  - ={"kind": "monitor_bootstrap_folded", "harness_result_is_error": false, "tool_use_id": "toolu_agentharbor_monitor_61b16a142ee14ab4bb0231cf7be12877", "session_id": "48589a28-5a72-45c5-889e-55ec69717471", "ts": "2026-11-29T20:43:07.319109992+00:00", …}=
+  The =ah agent monitor= process it started was still running six minutes after the reply and ended when the session exited. "timeout 1800s" is the bounded schema variant (=tengu_breezy_crescent=, on by default), which strips =persistent= and caps the deadline at 30 minutes, as § "Proxy first-response monitor bootstrap" already describes.
+*** Spec Changes
+- spec: specs/Agent-Notification-Channel.md
+  sections: Proxy first-response monitor bootstrap (Which agents); Background stream-watching tools (M9) (the survey table and the text after it)
+  summary: Claude Code's =Monitor= is verified for 2.1.140 through 2.1.332; the real 2.1.322 and 2.1.332 binaries join the list observed against a fake provider. New: from 2.1.314 Claude Code knows a host that stops every process left running a few minutes after each reply, where the session-length variant does not outlive the reply; the command-line Claude Code that =ah claude= launches is not such a host (the real 2.1.322 session above). Design text; no areq's wording changed.
+  commits: (this commit)
+- spec: specs/Agent-Anti-Halting.md
+  sections: Process Timeout Delivery and Periodic Backoff
+  summary: the bootstrap's verified range reads 2.1.140–2.1.332. The Bash background-launch wording in § "How the table is resolved, and what a reminder is" (2.1.140–2.1.312) is a different record and is unchanged.
+  commits: (this commit)
+- spec: specs/Active-Proxy.md
+  sections: Journal-feed turns (Manager proxy-fed baseline), "How entries arrive"
+  summary: the =Monitor= range reads 2.1.140–2.1.332.
+  commits: (this commit)
+*** Implementation Details
+- How the range is verified (=b43406299d= set 2.1.312 this way, and this milestone repeats it): read the =Monitor= module of the new release's bundle against the record's contract; check that the contract strings are in every build of the widened range; run the real binary through =test_real_claude_code_runs_the_bootstrapped_monitor=; then widen =last=, append the evidence to the row, move the above-range test examples past the new end, and update the specs that name the range.
+- Bundle reading: the 2.1.322 and 2.1.332 =Monitor= modules keep the input fields (=description=, =command= or =ws=, =timeout_ms= 1000..=3600000 with default 300000, =persistent=), the strict session-length and plain bounded variants, and the =persistent || timeout_ms <= max= refinement of 2.1.312; 2.1.322 and 2.1.332 differ only in minified names. Every published linux-x64 build 2.1.312..=2.1.332 (19 builds; 2.1.313 and 2.1.320 were never published), each downloaded from =downloads.claude.ai= and checked against its release manifest's sha256, carries the =command= description, the session-length description, the deferred-tool heading prefix, the schema-not-sent hint, both conversation headers, =--session-id=, =tengu_breezy_crescent= and the persistent result text. New since 2.1.312: a =stopsAfterReply= host mode (from 2.1.314) that a host sets through a callback; =ah claude= does not, and the real session's monitor outlived the reply.
+- The record: =VERIFIED_STREAM_WATCH_TOOLS= =last= becomes 2.1.332 and its =evidence= names what was checked. =test_real_claude_code_runs_the_bootstrapped_monitor= gains =AH_TEST_CLAUDE= (=claude_under_test=), the convention of the Manager feed stage's e2e tests, so a release can be verified before the dev shell's pin moves to it; without it the test is unchanged. The pin stays at 2.1.322: moving it is the upkeep process's work (HMSG8), not this milestone's.
+- RED (record at 2.1.312): =just test-rust-package-focused ah-agents -E 'binary_id(=ah-agents) & test(/proxied_claude_code_2_1_322/)'= 1 failed (exit 100), and =just test-rust-package-focused ah-cli -E 'binary(=monitor_bootstrap_harness) & test(test_real_claude_code_runs_the_bootstrapped_monitor)'= 1 failed (exit 100), both as above. GREEN: =test(/notification_capability::capability::/)= 12 passed (exit 0); the real-binary test passed for 2.1.322 and, with =AH_TEST_CLAUDE=, for 2.1.332 (exit 0 each).
+- Regressions (focused recipe): =ah-agents= =binary_id(=ah-agents) & test(/notification_capability/)= 28 passed, exit 0; =llm-api-proxy= =binary(=monitor_bootstrap)= 12 passed, exit 0; =ah-cli= =binary_id(=ah-cli) & test(/monitor_bootstrap|proxy_note|notification_tier/)= 7 passed, exit 0; =ah-active-proxy-bench= =binary(=m0_acceptance)= (it reads =specs/Active-Proxy.md=) 21 passed, exit 0; =ah-cli= =binary(=monitor_bootstrap_harness)= 3 of 4 passed, exit 100. The failure, =test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events= ("send through the MITM: … TunnelUnsuccessful"), is the recorded =issues/2026-11-28-the-monitor-bootstrap-harness-test-sends-its-mitm-request-through-the-environments-https-proxy.org=: it reproduces on =origin/agents= =c2e465b4f967= in a worktree (exit 100) and passes here with the proxy variables unset (exit 0). =prek run --files= over HMSG6's files (clippy for the touched packages and their dependents, =cargo fmt=, cspell, the Markdown and milestone linters included): every hook passed, exit 0.
+- Remote-relay sessions (a host whose configuration routes Claude Code to the remote LLM proxy) get neither the bootstrap nor a proxy note: the launch has no local MITM (=crates/ah-cli/src/agent/start.rs=, =proxied=). That is the designed boundary, and the observed session was not one: its proxy notes came from a local MITM.
+- Other Claude Code records still end at 2.1.312 (TUI injection, the background-launch wording, the live-upgrade declaration, the recovery inventory, and the live-upgrade fields of the recovery registry's 2.1.322 entry, measured on 2.1.312 only): recorded as =issues/2026-11-29-claude-code-capability-records-beside-the-monitor-stop-at-2-1-312-while-the-pin-is-2-1-322.org= for the upkeep plan, not widened here.
+*** Key Source Files
+- =crates/ah-agents/src/notification_capability/capability.rs=: =VERIFIED_STREAM_WATCH_TOOLS= (range and evidence) and the RED test.
+- =crates/ah-cli/tests/monitor_bootstrap_harness.rs=: =test_real_claude_code_runs_the_bootstrapped_monitor= and =claude_under_test= (=AH_TEST_CLAUDE=).
+- =crates/ah-cli/src/agent/start_tests.rs=, =crates/llm-api-proxy/tests/monitor_bootstrap.rs=: the above-range examples.
+- =specs/Agent-Notification-Channel.md=, =specs/Agent-Anti-Halting.md=, =specs/Active-Proxy.md=: the sections above.
 
 ** HMSG7: The operator's personal launcher leaves the specs
 :PROPERTIES:
