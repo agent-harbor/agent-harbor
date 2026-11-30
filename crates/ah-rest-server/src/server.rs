@@ -115,6 +115,7 @@ mod task_names {
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
+    pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
 }
@@ -123,7 +124,9 @@ mod task_names {
 /// Circuit-Breakers M5): the coordinator, which moves a session whose recorder
 /// reports a tripped budget to `paused_by_budget` and pages its approver, and
 /// the paused-process retirer (round G1), which retires the idle agent process
-/// of such a session once its grace period runs out.
+/// of such a session once its grace period runs out, and the workspace breaker
+/// trip escalator (M7, round H1), which pages the next person of the
+/// `spend.approve` chain when nobody acknowledges a trip page in time.
 ///
 /// A separate, never-inlined function: `Server::with_state` is a very large
 /// async fn whose poll frame is laid out on the caller's stack, which in a
@@ -139,6 +142,8 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     );
     let retirer = crate::budget_pause::start_paused_process_retirer(state);
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
+    let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
+    dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -6316,6 +6321,7 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6480,6 +6486,7 @@ mod tests {
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
