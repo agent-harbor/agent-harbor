@@ -100,7 +100,8 @@ optional = true
 # that the agentic toolchain lives in the Layer-2 AH base; the LR3
 # dev base (`ah-test-runner-macos-v2`) lacks it, so we bake codex into
 # the Layer-3 image here. The host path is supplied via the
-# `CODEX_HOST_PATH` env var (typically `readlink -f $(which codex)`)
+# `CODEX_HOST_PATH` env var (a self-contained upstream release binary; see
+# docs/contributors/how-to-run-codex-in-the-agent-harbor-vm.md)
 # so the literal nix-store path doesn't bake into the recipe TOML.
 # `optional = true` lets the recipe still build on hosts that don't
 # have codex installed — the image just won't be able to dispatch
