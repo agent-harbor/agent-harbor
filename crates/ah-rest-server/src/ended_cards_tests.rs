@@ -9,7 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::wait_facts_watch::WATCH_INTERVAL;
+
+/// Wait for the watcher to complete `n` more ticks (at most 30 s, a bound
+/// only a stuck watcher reaches), so "within one poll" is checked as "by the
+/// second completed tick after the write", whatever the host's load.
+async fn watcher_ticks(n: u64) {
+    let start = crate::wait_facts_watch::ticks();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while crate::wait_facts_watch::ticks() < start + n {
+        assert!(std::time::Instant::now() < deadline, "the watcher ticks");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 const ORG: &str = ah_local_db::DEFAULT_TENANT_ID;
 /// What an answer from memory must come within: far below any pool wait.
@@ -104,17 +115,6 @@ fn cached(state: &crate::state::AppState, id: &str) -> bool {
     scopes()
         .get(&scope_of(state))
         .is_some_and(|scope| scope.entries.contains_key(id))
-}
-
-async fn until(what: &str, bound: Duration, condition: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + bound;
-    while !condition() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what} within {bound:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 /// (a) An ended card's later opens, and its stream's ticks (`memo` off),
@@ -480,7 +480,7 @@ async fn another_connections_write_drops_the_entry_within_one_poll() {
         assert!(cached(&state, &id), "{what}: cached");
         // Let the watcher verify the fill first, so the drop below is the
         // write's.
-        tokio::time::sleep(WATCH_INTERVAL * 2).await;
+        watcher_ticks(2).await;
         assert!(
             cached(&state, &id),
             "{what}: still cached after the watcher's ticks"
@@ -492,12 +492,11 @@ async fn another_connections_write_drops_the_entry_within_one_poll() {
         let pool = other().await;
         sqlx::query(statement).bind(&id).execute(&pool).await.expect("the other write");
         pool.close().await;
-        until(
-            &format!("{what}: dropped"),
-            WATCH_INTERVAL * 2 + Duration::from_millis(300),
-            || !cached(&state, &id),
-        )
-        .await;
+        watcher_ticks(2).await;
+        assert!(
+            !cached(&state, &id),
+            "{what}: dropped by the second tick after the write"
+        );
         assert!(
             ah_hub_metrics::hub()
                 .ended_cards_dropped_total

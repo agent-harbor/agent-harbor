@@ -47,6 +47,21 @@ use ah_local_db::{Database, DatabaseBackend, SessionWaitStateRecord, SessionWait
 /// another process contradicts is answered.
 pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// The watchers' completed ticks, over every database: the tests wait for
+/// ticks, not for time, so a loaded host cannot make them miss one.
+static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ticked() {
+    TICKS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// How many ticks the watchers completed so far (each tick read
+/// `data_version`, and compared whatever it was due to).
+#[cfg(test)]
+pub(crate) fn ticks() -> u64 {
+    TICKS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The databases whose watcher runs, by scope (their `Database`'s
 /// address): the watcher's number and the database it watches. A scope can
 /// be reused by a new `Database` at the same address once the old one is
@@ -257,6 +272,7 @@ async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
         let ended_ids = crate::ended_cards::ids_due(scope, moved);
         if !facts_due && ended_ids.is_empty() {
             data_version = Some(version);
+            ticked();
             continue;
         }
         let started = Instant::now();
@@ -309,6 +325,7 @@ async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
         }
         // Only after the reads: a failed tick reads again on the next one.
         data_version = Some(version);
+        ticked();
         ah_hub_metrics::hub()
             .wait_facts_watch_tick_seconds
             .with(&[])

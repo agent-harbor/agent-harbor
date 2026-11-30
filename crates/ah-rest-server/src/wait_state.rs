@@ -2874,6 +2874,18 @@ mod startup_facts_tests {
 
     use crate::wait_facts_watch::WATCH_INTERVAL;
 
+    /// Wait for the watcher to complete `n` more ticks (at most 30 s, a bound
+    /// only a stuck watcher reaches): "within one poll" is checked as "by the
+    /// second completed tick after the write", whatever the host's load.
+    async fn watcher_ticks(n: u64) {
+        let start = crate::wait_facts_watch::ticks();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while crate::wait_facts_watch::ticks() < start + n {
+            assert!(std::time::Instant::now() < deadline, "the watcher ticks");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Whether `state`'s wait facts are watched: compared once after their
     /// read, with no time bound since.
     fn watched(state: &crate::state::AppState) -> bool {
@@ -2945,15 +2957,13 @@ mod startup_facts_tests {
             "the fact"
         );
         let drops = external_drops();
-        let written = std::time::Instant::now();
         write_row_elsewhere(&state, "watch-external", false).await;
-        until(
-            "the fact is dropped",
-            WATCH_INTERVAL * 2 + Duration::from_millis(200),
-            || fact(&state, "watch-external").is_none(),
-        )
-        .await;
-        assert!(written.elapsed() < WATCH_INTERVAL * 2 + Duration::from_millis(200));
+        // The tick that runs after the write commits sees data_version move.
+        watcher_ticks(2).await;
+        assert!(
+            fact(&state, "watch-external").is_none(),
+            "dropped by the second tick after the write"
+        );
         assert!(external_drops() > drops, "counted");
         assert!(!waits(&state, "watch-external").await, "the row as written");
     }
@@ -2977,7 +2987,7 @@ mod startup_facts_tests {
         committed.expect("committed");
         // Ticks run between the commit and its install: they find this
         // process's own pending write.
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         install_writes(&written);
         let installed = fact(&state, "watch-own");
         assert!(
@@ -2988,7 +2998,7 @@ mod startup_facts_tests {
             installed.flatten().is_some_and(|row| !row.needs_input),
             "the install is kept: the watcher saw this process's own write"
         );
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         let _main = hold(state.db.pool()).await;
         let _read = hold(state.db.read_pool()).await;
         assert!(
@@ -3120,7 +3130,7 @@ mod startup_facts_tests {
             collect_writes(write_in_process(&state, "watch-race-ticked", false)).await;
         committed.expect("committed");
         write_kind_elsewhere(&state, "watch-race-ticked", "external").await;
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         install_writes(&written);
         assert!(
             fact(&state, "watch-race-ticked").is_none(),
@@ -3133,12 +3143,11 @@ mod startup_facts_tests {
         committed.expect("committed");
         write_kind_elsewhere(&state, "watch-race-unticked", "external").await;
         install_writes(&written);
-        until(
-            "the installed row is dropped",
-            WATCH_INTERVAL * 2 + Duration::from_millis(200),
-            || !stale("watch-race-unticked"),
-        )
-        .await;
+        watcher_ticks(2).await;
+        assert!(
+            !stale("watch-race-unticked"),
+            "the installed row is dropped by the second tick after the install"
+        );
         assert!(
             !waits(&state, "watch-race-unticked").await,
             "the card answers the row as stored"
