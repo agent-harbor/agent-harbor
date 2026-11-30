@@ -470,10 +470,10 @@ Q-1069	platform	inbox re050/new:1	Does hosted billing alone put a SKU in the 20%
 Q-1070	platform	inbox re050/new:2	How does the pricing floor treat a metered capability inside a flat-priced bundle? (d067 Q2, F02; platform)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1071	platform	inbox re050/new:3	What does a price change do to existing fixed-term commitments and renewals? (d067 Q3, F03; platform)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1072	platform	inbox re050/new:4	Which training regime governs a workspace served by SKUs with different regimes? (d067 Q4, F04; platform)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1073	platform	inbox re050/new:5	Which objection timeline governs a new LLM sub-processor, and may content reach it while an objection is pending? (d067 Q5, F06; platform)	open	needs-operator		
-Q-1074	reprobuild-pm	inbox re050/new:6	Should the store bump `user_version` for `prefix_references`? (d068 Q1, F21; reprobuild-pm)	open	needs-operator		
-Q-1075	reprobuild-pm	inbox re050/new:7	Does peer publishing waive the S7 completeness gate for in-place restores? (d068 Q2, F22; reprobuild-pm)	open	needs-operator		
-Q-1076	reprobuild-pm	inbox re050/new:8	Is the system shared store public-only, or tenant-confidential? (d068 Q3, F25; reprobuild-pm)	open	needs-operator		
+Q-1073	platform	inbox re050/new:5	Which objection timeline governs a new LLM sub-processor, and may content reach it while an objection is pending? (d067 Q5, F06; platform)	open	needs-operator	2026-12-01	
+Q-1074	reprobuild-pm	inbox re050/new:6	Should the store bump `user_version` for `prefix_references`? (d068 Q1, F21; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1075	reprobuild-pm	inbox re050/new:7	Does peer publishing waive the S7 completeness gate for in-place restores? (d068 Q2, F22; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1076	reprobuild-pm	inbox re050/new:8	Is the system shared store public-only, or tenant-confidential? (d068 Q3, F25; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1077	reprobuild-pm	inbox re050/new:9	Is M70 a real-host gate, or a sandboxed gate plus a separate real-host qualification? (d068 Q4, F27; reprobuild-pm)	open	needs-operator		
 Q-1078	codetracer-pm	inbox re050/new:10	What does a project diff "equal" over a truncated ABI v2 input mean? (d069 Q1, F05; codetracer-pm)	open	needs-operator		
 Q-1079	codetracer-pm	inbox re050/new:11	`chain-snapshot@3`, or keep the in-place `@1`/`@2` exception? (d069 Q2, F08; codetracer-pm)	open	needs-operator		
