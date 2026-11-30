@@ -54,12 +54,20 @@ This document addresses the comprehensive FSKit API review feedback provided by 
   - [ ] Multiple processes opening same file simultaneously succeed
   - [ ] Each process sees independent file handles with correct positioning
   - [ ] Closing one handle doesn't affect other concurrent opens
+  - [ ] After a read-only open of a file is closed, another process's read-write open of it still writes
   - [ ] Handle reference counting prevents premature cleanup
 
 **Implementation Details:**
 
-- Follow reviewer's Patch 2: Add `opensByItem` with NSLock protection
-- Track multiple handles per FSItem instead of single userData slot
+- Track multiple handles per FSItem instead of single userData slot (`opensByItem`, under the handle-state lock)
+- Select a handle by more than the file ID. Reviewer's Patch 2, which the adapter ships,
+  does not: `obtainHandle(for:wantsWrite:)` returns `opensByItem[fileID].last` and its
+  PID for every read and write, and `closeItem(_:modes:)` pops the last handle whatever
+  modes are being closed. So if A opens a file read-only and B then opens it read-write,
+  A's close retires B's handle and B's next write runs through A's read-only handle
+  (`FsCore::write` answers `AccessDenied`), and each caller's I/O runs under the other's
+  PID and branch. The write path selects a handle opened for writing, and
+  `closeItem(_:modes:)` retires a handle opened with the modes being closed.
 - Update reclaim logic to clean up specific handles from arrays
 
 **Key Source Files:**
