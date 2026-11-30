@@ -533,7 +533,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     sizes: PAGE_SIZES,
     entries: [
       { title: 'Pages/Settings' },
-      { title: 'Components/Settings/ExtrasDefaultEditors', sizes: COMPONENT },
+      { title: 'Components/Settings/ExtensionsDefaultEditors', sizes: COMPONENT },
+      { title: 'Components/Portal/ChannelSettings', sizes: COMPONENT },
     ],
   },
 
