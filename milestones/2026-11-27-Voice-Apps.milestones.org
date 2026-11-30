@@ -190,11 +190,11 @@
 *** Deliverables
     - [ ] A frozen, hashed =say -o= Daria corpus: positives with "пансион" mid-sentence in varied phrasings and speeds; near-misses ("пансионът в Банско", "пансион на море"); neutral household speech; and the same items mixed with TV-like background at several SNRs
     - [ ] Candidates measured: a sherpa-onnx KWS with a Bulgarian lexicon (only if its models can represent the phones), a small streaming Bulgarian recogniser, and VAD segments sent to the hub's STT (the privacy-cost baseline)
-    - [ ] On the fleet's rpi2 (the OSMC Pi's hardware), each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time, for the living-room endpoint (voice-apps question 4, D24)
-      2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet. The fleet's rpi2 turned out to be a production edge appliance (the fleet's Alertmanager and probes, infra docs/dossiers/rpi2.md), so cost runs go on the OSMC Pi with the operator's approval instead.
-    - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
+    - [ ] On the pilot's small-board endpoint, each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time (voice-apps q4, D24); the board and where cost runs may go: the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site)
+      2026-11-29, cost only, with the board's media player idle (voice-apps q7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; the VAD needs 33 %. So C1 does not fit that board. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (voice-apps q8). The video-decoding condition is not measured yet.
+    - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on the pilot's desk endpoint (measurement only, no builds there) and its small board (the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site))
       2026-11-29, C1–C3 measured (results/va-p1-2026-11-29.md, provisional until the forced alignment): none viable yet. C1 hears 1 of 76; C2 (Parakeet) 0.84 clean, 0.16 at 5 dB, no false accepts or alarms, 6.4 % of an m4 core; C3 (whisper small) 0.67 clean, 160 % of a core on the CPU. C1 failing triggers C5 (openWakeWord trained on Piper bg_BG-dimitar), as pre-registered. C4 and latency wait for the gpu2 lock.
-    - [ ] An echo-cancellation check on the toy room's phone (the Pixel), required for a call endpoint (D18, operator 2026-11-29): a fixture played by the phone's own speaker while its echo-cancelled capture records, the residual level reported; a watched session with the phone, on his word
+    - [ ] An echo-cancellation check on the pilot's phone endpoint (the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site)), required for a call endpoint (D18, 2026-11-29): a fixture played by the phone's own speaker while its echo-cancelled capture records, the residual level reported; a watched session with the phone, on his word
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p1_results.py
@@ -274,7 +274,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Operator: for V2, record about 30 s per toy in an explicit session he starts, on the phone that will hear the game (the toy-room phone), not a desk microphone (operator, 2026-11-28)
+    - [ ] Operator: for V2, record about 30 s per toy in an explicit session he starts, on the phone endpoint that will hear the game (the pilot site in the operator's dotfiles), not a desk microphone (operator, 2026-11-28)
 
 ** VA-P9: Child content-safety bench
    :PROPERTIES:
@@ -495,10 +495,10 @@
 
 *** Outstanding Tasks
     - [ ] Operator: the start and end phrases and forms of address (D12)
-    - [X] Where the family plays: the first tests run in the operator's office, in silent conditions (operator, 2026-11-29); the room for later stages is asked when they come
+    - [X] Where the family plays: the first tests run in a quiet room of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site) (operator, 2026-11-29); the room for later stages is asked when they come
     - [ ] Verify a product route for a session's agent on the home Qwen (D16)
 
-** VA-X2: Adult-only sessions on m1-mini
+** VA-X2: Adult-only sessions at the desk endpoint
    :PROPERTIES:
    :status: planned
    :depends_on: VA-X1
@@ -506,7 +506,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The operator alone, at the desk: m1-mini as the endpoint (a session on its local hardware only; nothing built there); trigger, lesson, discipline, end
+    - [ ] The operator alone, at the desk endpoint of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site) (a session on its local hardware only; nothing built there); trigger, lesson, discipline, end
 
 *** Verification
     - test_name: va_x2_operator_session
@@ -521,8 +521,8 @@
    :END:
 
 *** Deliverables
-    - [ ] The phone among the toys as microphone and speaker, in the operator's office in silent conditions (operator, 2026-11-29): the Extension's triggers and output bound to the office's room label (Voice-Apps.md § Rooms); m1-mini ignores the Пансион trigger; the desk's Manager wake paused
-    - [ ] Later stages: the play room's own binding, and noisier rooms, once VA-P1's noise conditions and a run with his voice in the room support them
+    - [ ] The phone endpoint among the toys as microphone and speaker, in the first-stage room of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site), in silent conditions (operator, 2026-11-29): the Extension's triggers and output bound to that room's label (Voice-Apps.md § Rooms); the desk endpoint ignores the Пансион trigger; the desk's Manager wake paused
+    - [ ] Later stages: each later room's own binding, and noisier rooms, once VA-P1's noise conditions and a run with his voice in the room support them
 
 *** Verification
     - test_name: va_x3_operator_session
