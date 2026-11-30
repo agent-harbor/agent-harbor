@@ -521,11 +521,15 @@
    :END:
 
 *** Goal
-    DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ20, DBISO-AREQ12, the interim campaign process and the affected fleet hosts (Introduction), per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The flatten]] and [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Release refs]].
+    DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ20, DBISO-AREQ12, DBISO-AREQ21, the interim campaign process and the affected fleet hosts (Introduction), per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The flatten]], [[file:../specs/Local-State-Recovery.md][Local-State-Recovery.md § The lineage reset]] and [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Release refs]].
 
 *** Deliverables
     - [ ] The new genesis for =crates/ah-local-db/migrations= and =crates/ah-local-db/migrations/postgres=, the lineage snapshots of genesis =20260921000001=, =retired_geneses.toml=, the rewritten manifest; =ah-notification-routing= and the platform crates untouched.
     - [ ] The backfill carve-out of rule 3 in the range check (=AllowList= in =scripts/hooks/check-migrations-append-only.py=): an =UPDATE= of an existing table whose =SET= assigns only columns that the same migration file adds with =ADD COLUMN= is accepted; any other =UPDATE= of existing data is still refused. Approved by the operator on 2026-10-26; this milestone relies on it. The check refuses such a backfill today (=UPDATE= is accepted only on a table the added migrations create), so the tests go into =scripts/test_check_migrations_append_only.py= (=AllowListTests=): a backfill of a same-file column accepted; an =UPDATE= that also sets an existing column, one of a column an earlier added migration added, and one of an existing column refused.
+    - [ ] Never in production (DBISO-AREQ21). Nothing of it exists at =ec95903a28b=: =ah-migrate= reads no deployment environment and resets any retired or pre-genesis database it meets, and the range check has no production list.
+      - =ah-migrate= (=crates/ah-migrate/src/lib.rs=): =AH_DEPLOYMENT_ENVIRONMENT= required (=development= or =production=, no default; a missing or unknown value stops before connecting), recorded in =ah_deployment_environment= on the first run, a recorded =production= never lowered, and =run --phase full-current= refusing to retire a database or drop a pre-genesis one when the declared or recorded environment is =production=, with no override. The hosted NixOS module and the =ah-migrate= one-shot unit set the variable for every deployment.
+      - =crates/ah-local-db/migrations/production_geneses.toml= and its registration condition in =scripts/hooks/check-migrations-append-only.py= (commit hook and range check).
+      - PostgreSQL forward path: before this milestone's flatten commit, the operator states whether a hosted deployment is production. If one is, its PostgreSQL genesis is listed in =production_geneses.toml= in that commit, the =postgres= root is not flattened, and its schema follows by forward migrations under the rules of =Database-Promotion-Gates.md=; only the SQLite root is flattened. If none is, the flatten covers both roots, and the first production deployment's genesis is listed before that deployment is created.
     - [ ] Landed on =agents= in one push with DBISO-M3 and DBISO-M4.
     - [ ] Process step (operator or the stabilising agent): fleets move to the first post-flatten pin of the =ah-release= output, all images of a fleet together.
     - [ ] Process step (operator or the stabilising agent): on each fleet host found in the 2026-10-24 state, the first post-flatten pin resets and imports the pre-flatten databases, and every database moved aside by hand is imported with =ah db import=, its =-wal= included; the number of hosts recovered per fleet is recorded here, without host names.
@@ -548,6 +552,15 @@
       file: crates/ah-local-db/tests/lineage_reset.rs
       description: A fixture database of genesis =20260921000001= with sessions, whose row at =20261025000100= is another branch's migration (=session_prompt_snapshots=, with its own table and checksum) instead of the one the retired chain embeds, is opened by a post-flatten build with the real =retired_geneses.toml=. It classifies as =retired=, not =unrecognized=, and is reset at the same path: the quarantine holds the original byte-identical, the sessions are imported, and the foreign table is reported as not in this schema
       falsifying_mutation: Classify a retired-genesis store by its later rows before its genesis row; the fixture classifies as =unrecognized= and the test fails
+      status: pending
+    - test_name: test_range_refuses_flatten_of_a_genesis_production_runs
+      file: scripts/test_check_migrations_append_only.py
+      description: =dev= lists the PostgreSQL genesis in =production_geneses.toml=; a registered flatten of it is refused, naming the file and the version. Committed as an expected failure (=unittest.expectedFailure=, which reports an unexpected pass): remove the marker with the fix. Control: =test_range_accepts_flatten_of_a_genesis_no_production_runs= (another genesis listed; the flatten registers)
+      status: expected failure (fails today: the range check accepts the flatten)
+    - test_name: ah_migrate_refuses_to_reset_a_production_database
+      file: crates/ah-migrate/tests/ (with the ephemeral PostgreSQL of the existing migrator tests)
+      description: A database of genesis =20260921000001=, one with rows and one empty, with =AH_DEPLOYMENT_ENVIRONMENT=production= is refused by =run --phase full-current= (non-zero exit, the database, genesis and environment named) and is byte-for-byte unchanged, with no =_retired_= database created; the same database recorded as =production= and run with =development= is refused; control: with =development= declared and recorded it is renamed and recreated as today
+      falsifying_mutation: Skip the environment check when the database has no rows; the refusal case with an empty production database fails
       status: pending
     - test_name: affected fleet hosts recovered their session history
       file: none (fleet check, process step)
