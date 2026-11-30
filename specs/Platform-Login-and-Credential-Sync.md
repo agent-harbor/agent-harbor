@@ -642,22 +642,20 @@ membership/device metadata layer.
   that signed chain, never from a server assertion — so a compromised server cannot
   inject an attacker key/role. The server stores the chain blindly and enforces only
   optimistic-concurrency ordering.
-- **Ordering & conflict resolution.** Each object has a monotonically increasing
-  version; the server orders writes and rejects stale-version writes
-  (optimistic concurrency). Credentials are last-writer-wins keyed on the
-  [AH-Managed Agent Homes freshness rules](Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh)
-  (`expiresAt` / `last_refresh`), so a token refreshed on one executor propagates
-  as the authoritative copy. **The freshness fields live inside the encrypted
-  payload the blind server cannot read, so LWW is NOT resolved from HTTP `mtime`
-  or any server clock** (clock skew between executors could let an older token
-  overwrite a newer one). Instead every write carries a small **plaintext,
-  authenticated freshness envelope** — `{object_id, expiresAt, last_refresh,
-writer_version}` — that the `authorized_refresher` **Ed25519-signs** alongside
-  the ciphertext. The server resolves the last-writer-wins comparison **blindly
-  from the signed envelope** (rejecting a write whose `last_refresh` is older than
-  the stored one), and clients re-verify the signature against the
-  admin-signed membership chain before accepting the winner. The envelope reveals
-  only expiry/refresh timestamps, never credential contents.
+- **Ordering & conflict resolution.** Each object has a monotonically
+  increasing version, and the server orders writes by nothing else: a write is
+  a compare-and-set on the version it read, and a stale-version write is refused
+  with `409` ([Hosted vault storage](#hosted-vault-storage)). The server never
+  compares freshness, which lives inside the encrypted payload it cannot read,
+  and never uses `mtime` or its own clock. The client whose write was refused
+  fetches the stored copy, decrypts both, and decides which one wins by the
+  freshness and deletion-tombstone rules of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#registry--vault-bridge-and-cross-executor-sync)
+  (`ah_vault_sync_client::resolve`): it installs the stored copy, or writes its
+  own at the next version. A new version of a shared credential carries the
+  authorized refresher's signature
+  ([Authorized refresher, shared use](#authorized-refresher-shared-use)), which every member verifies against
+  the admin-signed membership chain before accepting it.
 - **Transport.** `ah-rest-client` with `AuthMethod::Bearer`; sync runs on `ah
 login`, on demand via `ah credentials sync`, and on a background interval in the
   daemon. SSE pushes invalidations so executors pick up refreshed tokens promptly.
@@ -904,7 +902,7 @@ kept and synced like a credential:
   personal object: it is never wrapped to a Team Key or shared with a team.
 - **Synced to the user's devices.** Sync carries it to every device of the
   user's vault, so a profile enrolled on one computer verifies the user on the
-  others. Its freshness envelope's `last_refresh` is the enrollment time, so a
+  others. Its `last_refresh` is the enrollment time, so a
   re-enrollment on any device replaces the older profile.
 - **Deletion.** Deleting the profile (from the onboarding step or Settings →
   Voice) replaces the object with a deletion tombstone, as deleting an account
