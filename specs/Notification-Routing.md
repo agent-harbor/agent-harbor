@@ -1435,7 +1435,7 @@ JSON, at most 3072 bytes before encryption:
 ```json
 {
   "v": 1,
-  "kind": "notify",
+  "kind": "notification",
   "id": "<notification id>",
   "delivery_id": "<delivery id>",
   "tag": "<notification id>",
@@ -1443,20 +1443,26 @@ JSON, at most 3072 bytes before encryption:
   "body": "…",
   "url": "<WebUI path: sink_config.url_template with {id}, else /?notification=<id>>",
   "urgency": "low|medium|high|critical",
-  "actions": [{ "id": "answer", "title": "Answer" }],
+  "actions": [{ "action": "answer", "title": "Answer" }],
   "badge": 3,
   "expires_at": "<RFC 3339>"
 }
 ```
 
-`kind` is `notify` or `retract`; `actions`, `badge` and `expires_at` are
-optional. HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
+`kind` is `call` for an `UrgentCall`, which the PWA's service worker keeps
+showing until it is answered, declined or retracted; `notification` for every
+other notification; and `retract` to withdraw one. These are the kinds the
+service worker reads, and each action is `{action, title}` as the
+[Notifications API](https://notifications.spec.whatwg.org/#dictdef-notificationaction)
+names it ([Phone-PWA.md](Phone-PWA.md) § Push). `actions`, `badge` and
+`expires_at` are optional, and the worker ignores fields it does not read.
+_Push kinds and actions approved 2026-11-30 by ZK (notif-routing q8)._ HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
 `Urgency: high` and a `TTL` equal to the target's timeout (the route's
 `ttl_secs`, else 45 s) for High and Critical notifications, which include
 every `UrgentCall`, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
 the notification id without hyphens (RFC 8030 § 5.4 allows at most 32
 characters of the base64url alphabet), so a push service replaces an
-undelivered notify with its retract.
+undelivered notification or call with its retract.
 The body is encrypted with `aes128gcm`
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and the request carries a
 VAPID JWT ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
