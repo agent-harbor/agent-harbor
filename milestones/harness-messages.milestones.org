@@ -5,7 +5,7 @@
 :manager: @harness-mgr
 :last_updated: 2026-11-30
 :current_milestone: HMSG8 (completed)
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a), HMSG6 too (b82bf5bafb). The campaign's queue is done: HMSG8 PLAN READY, the follow-up plan milestones/2026-11-30-Capability-Upkeep.milestones.org awaits the manager's review. HMSG7 stays partially completed until the coordinator-command default is decided.
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a), HMSG6 too (b82bf5bafb), the HMSG8 plan too (40b13bec11). The campaign's queue is done: HMSG8 PLAN READY, the follow-up plan milestones/2026-11-30-Capability-Upkeep.milestones.org awaits the manager's review. HMSG7 stays partially completed until the coordinator-command default is decided.
 :END:
 
 * Introduction
@@ -476,7 +476,7 @@ specs/configuration-keys-inventory.md:488       (coordinator-command default: th
   description: the follow-up campaign's milestones file lints with =ah lint= and is landed on =agents=
   evidence: the plan's path and landing sha
 :END:
-- Plan: =milestones/2026-11-30-Capability-Upkeep.milestones.org=, milestones UPK0-UPK10, each tracing to a step of § "Automated Capability-Model Upkeep CI Workflow" or a clause of ACM-AREQ1; =ah lint= passes on it. HMSG8 PLAN READY: it awaits the manager's review. Landing sha: not yet landed on =agents=.
+- Plan: =milestones/2026-11-30-Capability-Upkeep.milestones.org=, milestones UPK0-UPK10, each tracing to a step of § "Automated Capability-Model Upkeep CI Workflow" or a clause of ACM-AREQ1; =ah lint= passes on it. HMSG8 PLAN READY: it awaits the manager's review. Landing sha: landed on =agents= in 40b13bec11 (plan commit 63c639ec74), 2026-11-30.
 - Found while surveying, and planned there rather than filed: the scheduled =update-agent-versions= runs execute =stable='s copy, which lacks the =GITHUB_TOKEN= fix, and each of its ten scheduled runs 2026-11-20..29 failed with HTTP 403 (none of the 40 since 2026-10-21 succeeded); its pull request targets =--base main=, which does not exist (UPK1). =capability-model-upkeep.yml= hard-codes =new_versions=[]=, so it reports success without detecting anything, while CM3 is marked completed (UPK1 corrects the status, UPK6 makes the detection real). The watcher does not watch minimax-code, and moves the cursor, grok and amp pins with no capability check (UPK0).
 - Spec amendments the plan needs, each for a named human's approval (UPK0): the section's scope against ACM-AREQ1's "capability records, fixtures and recognizers"; where a tracking record lives; how an in-use release outside a range, or a refusal, is reported; the detection latency; one detection pipeline instead of two; which agents and channels are watched; who proposes a pin move; which branch's scheduled definition runs; whether specs cite a record's range or repeat it.
 
