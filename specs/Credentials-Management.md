@@ -2453,7 +2453,11 @@ A **need** is `(agent, model?)`: the agent always, and the model when one is `re
 (`--model`, a repository or agent default, the session's current model). A model that is not named
 is the agent's configured default, and when the session is `substitutable` an entitlement failure
 at model level degrades the need to the agent alone and ranks the account by the model-need term
-instead of excluding it. Whether a need **requires a known entitlement** is a property of the catalog
+instead of excluding it. An account that is `not_entitled` to the requested model then serves the
+session only with a model it is entitled to: the assignment names that model, the most likely one
+of the session's `likely` list the account is entitled to, and the launcher starts the agent with it
+in place of `requested`. An account entitled to no model of that list is excluded with its reason.
+Whether a need **requires a known entitlement** is a property of the catalog
 row (`requires_known`, default true where a row exists).
 
 The **state** of an account for a need is a pure function of the fact, the catalog, the need, the
@@ -4273,7 +4277,8 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
 - `ModelIntent { requested: Option<ModelId>, likely: Vec<(ModelId, f32)>, substitutable: bool }`,
   per slot: `requested` from `--model`, a repository or agent default, or the session's current
   model; `likely` from the agent's configured default and the session's history when none is
-  named; `substitutable` when the session accepts another model.
+  named; `substitutable` when the session accepts another model. An assignment that substitutes
+  carries the model it substitutes ([Need and state](#mas-entitlement)).
 
 **Rules**, added to `Auto` and evaluated in this order:
 

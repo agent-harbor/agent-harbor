@@ -379,6 +379,10 @@
       stay for non-plan reasons (OD-27).
     - [ ] No token, claim object or cookie in any log, row, metric, audit event
       or answer: the plan label only (S22).
+    - [ ] A substitutable session placed on an account that is =not_entitled= to
+      its requested model gets an assignment that names the substitute model,
+      and the local launcher starts the agent with it (Credentials-Management.md
+      § Need and state); an account entitled to no model of =likely= is excluded.
 
 *** Verification
     - test_name: test_entitlement_state_table_and_staleness
