@@ -241,24 +241,15 @@ when the time comes. The technical pieces (privacy-policy URL,
 support email, `distribute_to_marketplace` toggle in the install row)
 are already plumbed but unused until Marketplace listing is approved.
 
-## 7. Tenant Socket Mode opt-in (operator-driven)
+## 7. Tenants that cannot accept inbound HTTPS
 
-If a tenant requires Socket Mode (firewall blocks inbound HTTPS), set
-`install_metadata.transport = "socket_mode"` on their install row:
-
-```sql
--- replace <install_id> with the tenant's chat_org_installs.id
-UPDATE chat_org_installs
-SET    install_metadata = json_patch(install_metadata, '{"transport":"socket_mode"}')
-WHERE  id = <install_id>;
-```
-
-The supervisor reads this setting on next spawn. Note: as of M4 the
-production Socket Mode WebSocket pump is a stub (returns
-`SlackError::Invalid("not implemented yet")`). The first tenant
-request will trigger the real implementation (see
-`crates/ah-bot-manager/src/adapters/slack/socket_mode.rs` for the
-TODO marker).
+Socket Mode is not available. Its production transport
+(`RealSocketModeTransport` in
+`crates/ah-bot-manager/src/adapters/slack/socket_mode.rs`) returns
+`SlackError::Invalid("not implemented yet")`, and no worker reads
+`install_metadata.transport`, so setting it changes nothing. A tenant
+whose firewall blocks Slack's inbound requests cannot use the Slack
+integration.
 
 ## Appendix A: Webhook URL conventions
 
