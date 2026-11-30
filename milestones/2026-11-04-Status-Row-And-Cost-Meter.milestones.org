@@ -356,6 +356,24 @@
     - Negative controls re-run by the reviewer, each restored with its sha256 checked: a taken post kept in the backlog (now failing 11 of the 16 unit tests in under 10 s), the give-up after five posts (6 unit tests and the real-hub outage test), dropping the newest on overflow (both bound tests), and no draining while a post is in flight (the draining test).
     - Deploy: the proxy host's =llm-api-proxy= only; the hub is unchanged.
 
+** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2e
+   :END:
+
+   LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
+
+*** Deliverables
+    - [ ] The proxy stamps a per-capture-session =seq= on each usage record from 1, kept with the backlog across a restart (=usage-backlog.json=).
+    - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
+    - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
+
+*** Verification
+    - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
+      description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap.
+      status: pending
+
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
    :status: completed

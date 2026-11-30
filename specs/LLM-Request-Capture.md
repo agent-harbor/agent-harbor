@@ -2593,7 +2593,12 @@ compaction delivers each record once, live.
   refused. A reader
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
-  again. A recorded remote-mode launch
+  again. A loss before the hub can see it gets the same marker: the proxy
+  numbers each capture session's records (`seq`, from 1, kept across a proxy
+  restart with the backlog), so a record dropped by the queue or the backlog, or
+  held by a hub that restarted, leaves a hole the reader sees as a missing
+  `seq`, and the reader marks its figures partial from that record on. A
+  recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
   next item says, and passes only `remote-proxy` records on: a direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
