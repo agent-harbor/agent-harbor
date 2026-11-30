@@ -132,6 +132,9 @@
       logical-call id and the attempt number (spec § Preflight token-budget
       gate, step 2); an attempt whose response was lost stays reserved as
       =outcome_unknown= until its usage is known.
+    - [ ] Gate each generation a recognized long-lived transport carries (each
+      =response.create= message on a Responses WebSocket), not only the HTTP
+      request or the WebSocket upgrade (spec § Preflight token-budget gate).
     - [ ] Block a request whose reservation would exceed the session/grant budget
       with a typed =budget_exceeded= error before any bytes egress.
     - [ ] Stream-enforce output caps while relaying, aborting the upstream stream

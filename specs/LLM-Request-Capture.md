@@ -732,7 +732,11 @@ bounded per session, and refused for third-party grants.
 ### Preflight token-budget gate and exactly-once egress accounting
 
 Before an inference request is forwarded upstream, the proxy runs a **preflight
-budget gate**:
+budget gate**. An inference request here is each generation the provider can
+bill: an HTTP inference request, and each generation a recognized long-lived
+transport carries (each `response.create` message on a Responses WebSocket), so
+a socket admitted once cannot start further generations unreserved. A WebSocket
+upgrade by itself reserves nothing.
 
 1. **Estimate** the maximum tokens the call can consume (prompt tokens already
    present plus the request's `max_tokens`/output cap).
