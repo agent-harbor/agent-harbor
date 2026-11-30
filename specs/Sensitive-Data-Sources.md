@@ -318,7 +318,7 @@ Everything that is not communication history is a directory source:
 [data-sources."directory:finance"]
 path = "~/Documents/Finance"
 agent-access = "granted"
-allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it
+allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it; the session's egress is confined to match
 writable = false
 ```
 
@@ -473,6 +473,18 @@ A session `S` can read source `D` only when all three hold:
    `D`. Credential switching, forks and sub-sessions stay within it. An empty
    intersection fails closed with `disjoint-data-source-policy`, naming the
    source.
+
+**Egress of a governed source.** A source whose `allowed-accounts` or
+`allowed-providers` narrows the LLMs that may read it is granted only to a
+session whose sandbox profile confines network egress to those LLMs' endpoints
+and an explicit allowlist. A grant to a session with wider egress is refused,
+naming the source and the profile, unless the grant carries
+`accept-open-egress = true`. That flag is shown at the grant and audited with
+it, and it says that the session can send the source's content outside its
+allowed LLMs. This is how SDS-AREQ4's "no one of them can widen what another
+narrows" holds for egress: the sandbox profile cannot widen, through the
+network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
+[milestones](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org)).
 
 **The sandbox removes every other path.** All profiles hide a
 `sensitive-data` path set:
@@ -2372,6 +2384,9 @@ directory source a session is not granted, whatever the session is granted.
   services, with allowlists, dynamic approval, budgets and audit (SDS10).
   Verified on Linux; macOS is type-checked only and Windows has no sandbox
   endpoint path yet ([as implemented](#authenticated-endpoints-as-implemented-sds10)).
+- ☐ A governed source confines the session's egress to its allowed LLMs, with
+  an audited `accept-open-egress` opt-out per grant (SDS29;
+  [§ Session availability](#session-availability-three-conditions-all-required)).
 
 Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
 
