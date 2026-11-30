@@ -181,7 +181,13 @@ that uses Effect.
 
 ### Tests
 
-Add type-level and method-signature tests in `js-libs/rest-client/tests/`.
+Add type-level and method-signature tests in `js-libs/rest-client/tests/`, and a drift
+guard that holds each new hand-written type in `src/types.ts` equal to its schema in
+`public-repo/api/openapi.json`, which is generated from `ah-rest-api-contract`, the types
+the server serializes. `js-libs/rest-client/tests/usage-summary.test.ts` is the pattern:
+it parses the real `types.ts` and the real `openapi.json` and mocks nothing. A field the
+server renames then fails this test even when the client, its mocks and the E2E fixtures
+still agree with each other.
 
 ## Step 4: ViewModel — Pure Presentation Logic
 
@@ -566,7 +572,7 @@ When adding a new feature, use this checklist:
 
 - [ ] **Spec**: Feature documented in `specs/WebUI-PRD.md`
 - [ ] **REST API**: Backend endpoint exists (or created) with Rust tests
-- [ ] **REST Client**: TypeScript types + client method + re-exports
+- [ ] **REST Client**: TypeScript types + client method + re-exports, with an `openapi.json` drift guard
 - [ ] **ViewModel**: Pure TypeScript class with exported helpers
 - [ ] **ViewModel Tests**: All getters, helpers, and edge cases covered
 - [ ] **View Component**: SolidJS component using Tailwind dark theme
