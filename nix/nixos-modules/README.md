@@ -430,6 +430,18 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
 
+#### Streaming Replication
+
+With `replication.enable`, this instance is a streaming-replication primary
+for the hosts in `replication.replicas`.
+
+Replication carries the WAL of every tenant, so it runs only over TLS.
+`replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
+for each replica is `hostssl replication <replicationUser> <host>/32
+scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+A replica connects with `sslmode=verify-full` against the CA that signed
+`database.sslCert`, so it refuses a primary it cannot authenticate.
+
 ### `services.agent-harbor.access-point`
 
 | Option                    | Type    | Default                           | Description                                      |
