@@ -634,10 +634,10 @@ top.
   external viewer's stream with category placeholders (`[FILE_PATH_REDACTED]`,
   `[TOOL_OUTPUT_REDACTED]`, `[FILE_CONTENT_REDACTED]`). Secrets are always scrubbed
   regardless of this setting. Owner / `org_members` views are never redacted.
-  External redaction is currently wired on the **live SSE stream** and the
-  **recording seek/moments grid**; the diff, snapshot, conversation-export, and
-  file-content builders carry the same redaction plumbing but remain owner-only
-  until externally wired, and **raw recording bytes stay owner-only** (an external
+  External redaction applies to every surface a grantee reaches: the **live SSE
+  stream**, the **recording seek/moments grid**, and the diff, file, file-content,
+  snapshot and conversation-export responses, all through one authorize-and-redact
+  step, and **raw recording bytes stay owner-only** (an external
   seek is grid-only — the base64 PTY byte stream is never scrubbed and never
   served externally, because byte-level secret scrubbing is not reliable).
 - **Authority is checked per request, and a changed grant reaches open

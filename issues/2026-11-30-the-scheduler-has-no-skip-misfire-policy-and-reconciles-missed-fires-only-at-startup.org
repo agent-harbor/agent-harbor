@@ -1,0 +1,107 @@
+#+TITLE: The scheduler has no skip misfire policy and reconciles missed fires only at startup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ f3138169ef
+  :area: crates/ah-domain-types/src/scheduled_task.rs (=MisfirePolicy=), crates/ah-scheduled-tasks-runtime/src/runner.rs, crates/ah-rest-server/src/handlers/scheduled_tasks.rs (=check_jitter=), specs/Scheduled-Tasks.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workflow-graphs-and-triggers cluster, batch d063), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Scheduled-Tasks.md= at =f3138169ef=, before the change that
+  accompanies this record:
+
+  - § "Away-Hours Work" asks for "(=Forbid= concurrency, misfire =skip=)", as
+    do =specs/Fleet-Balance/Away-Hours.md=, =ah-lib/guides/Away-Hours-Work.md=
+    and =ah-lib/guides/Issue-Hunting-Triggers.md=; § "Misfire policy" defined only
+    =RunOnce= and =RunAll=.
+  - § "Misfire policy" said the lateness threshold "avoids firing a scheduled
+    run 'for last Tuesday'", while =RunOnce= runs "the most recent one"
+    however old it is, and "the misfire reconciler runs once, when the Runner
+    starts".
+  - § "Scheduler runtime": "=advance_next_fire= recomputes the next fire from
+    the schedule spec + the current =now= plus one second".
+  - § "Jitter" bounded =jitter_secs= only by a host cap (default 3600).
+
+  So an operator following the away-hours text asks for a policy the system
+  lacks; a Runner that stalls past several occurrences fires one stale
+  occurrence and silently drops those between, whatever =RunAll= says; and
+  a jitter wider than the interval reorders jittered fires, so the search
+  for the next fire can skip occurrences.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= (changed with this record): =MisfirePolicy=
+  has =Skip=; any fire later than =misfire_lateness_threshold_secs= goes to
+  the policy, at startup or in a running Runner; =next_fire_at= advances from
+  the occurrence just handled, never from =now=; an occurrence is its
+  unjittered base instant; =jitter_secs= is bounded by the shortest interval
+  between base fires.
+
+* Evidence
+
+  Demonstrated by a search of the code at =f3138169ef= (branch =agents=).
+  Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -A3 "enum MisfirePolicy" f3138169ef -- crates
+  crates/ah-domain-types/src/scheduled_task.rs:356:pub enum MisfirePolicy {
+  crates/ah-domain-types/src/scheduled_task.rs-357-    RunOnce,
+  crates/ah-domain-types/src/scheduled_task.rs-358-    RunAll { catch_up_window_secs: u64 },
+  crates/ah-domain-types/src/scheduled_task.rs-359-}
+  $ git grep -n "misfire_reconcile(now)\|Runs once at Runner startup\|now + ChronoDuration::seconds(1)" f3138169ef -- crates/ah-scheduled-tasks-runtime/src/runner.rs
+  crates/ah-scheduled-tasks-runtime/src/runner.rs:289:            if let Err(e) = self.misfire_reconcile(now).await {
+  crates/ah-scheduled-tasks-runtime/src/runner.rs:718:            match next_fire_for_task(task, now + ChronoDuration::seconds(1)) {
+  crates/ah-scheduled-tasks-runtime/src/runner.rs:1012:    /// S.5 misfire reconciler.  Runs once at Runner startup.  For each
+  $ git grep -n "misfire.*skip" f3138169ef -- specs ah-lib
+  ah-lib/guides/Away-Hours-Work.md:118:misfire `skip`. Make its first step check `GET /api/v1/fleet/away` and stop
+  ah-lib/guides/Issue-Hunting-Triggers.md:61:  a cron in the operator's timezone, `Forbid` concurrency, misfire `skip`.
+  specs/Fleet-Balance/Away-Hours.md:600:  misfire `skip`), and a schedule is easier to read and predict. The task's
+  specs/Scheduled-Tasks.md:1406:  (`Forbid` concurrency, misfire `skip`) is the simpler and more predictable
+  specs/Workspace-Templates.md:1024:  (pending, provisioning or running), `failed`, `misfired` (a skipped run whose
+  #+end_example
+
+  (The last hit is an unrelated status name.)
+
+  =dispatch_pending_runs= skips a stale =Pending= run (a trigger's, or one
+  claimed and not dispatched), but the main loop fires a claimed due row
+  however late it is. An independent reader (a fresh sub-agent that saw only
+  the claim and the repository) upheld the finding as written and added that
+  =check_jitter= compares =jitter_secs= only with the host cap and that
+  =RunOnce= sets =next_fire_at= to the newest missed fire however old
+  (=runner.rs= around 1069-1083).
+
+  Searched =issues/= at =f3138169ef= (live and deleted names) for
+  =misfire=, =jitter=, =scheduled= and =next-fire=. The deleted
+  =2026-10-11-scheduled-task-jitter-is-never-applied.org= was about jitter
+  not being applied at all; nothing records these defects.
+
+* Suggested direction
+
+  Add =MisfirePolicy::Skip= (serde =skip=); in the run loop, hand a row whose
+  =next_fire_at= is more than the threshold behind =now= to the policy;
+  advance from the handled occurrence's base instant; refuse a =jitter_secs=
+  not smaller than the schedule's shortest base interval.
+
+* Related
+
+  - [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]] § "Jitter", § "Misfire policy", § "Scheduler runtime".
+  - [[file:../specs/Fleet-Balance/Away-Hours.md][Away-Hours.md]] § "Scheduled tasks and the away condition".
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. Tests are owed with the fix,
+  in =crates/ah-scheduled-tasks-runtime/tests= with a mock clock: a
+  per-minute task whose Runner is blocked for five minutes then resumes, with
+  =RunAll { catch_up_window_secs: 600 }=, records five runs, one per minute,
+  and with =Skip= records five =Skipped(Misfire)= rows and fires the next
+  minute; a create with =jitter_secs= 120 on a per-minute schedule is
+  refused. The control is a Runner that is never blocked, which fires each
+  minute once under every policy. No expected-failure test was added: Rust
+  has no such marker and this host has no Rust toolchain outside the dev
+  shell.
