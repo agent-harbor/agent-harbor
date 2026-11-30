@@ -49,7 +49,7 @@
 
 * Related
 
-  - =issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-browser-cannot-tell-a-signed-out-session.org=
+  - =issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-path-refuses-it.org=
     (profiles created with no expectation).
   - =issues/2026-10-21-browser-profiles-discover-reports-a-session-for-any-cookie-on-a-provider-domain.org=.
 
