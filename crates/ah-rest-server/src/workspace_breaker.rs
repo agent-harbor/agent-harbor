@@ -316,6 +316,10 @@ pub(crate) struct WorkspaceGovernance {
     pub(crate) template: Option<String>,
     /// The `spend.approve` escalation chain a trip pages (M7).
     pub(crate) escalation: TripEscalation,
+    /// The workspace's owning team, which selects the team database layer of
+    /// the organization's `[spend]` policy (the trip escalation's timeout,
+    /// `[spend] breaker_escalation_after_secs`, is resolved from it).
+    pub(crate) team_id: Option<String>,
 }
 
 /// The workspace's configured breaker policy, applied template and trip
@@ -357,6 +361,7 @@ pub(crate) async fn workspace_policy(
     // their own (`crate::config::merge_database_layers` is synchronous for
     // this reason).
     let uid = workspace_uid.to_string();
+    let team_id = workspace.team_id.clone();
     tokio::task::spawn_blocking(move || {
         let resolved = crate::config::merge_database_layers(&injected).map_err(|error| {
             ServerError::Internal(format!(
@@ -373,6 +378,7 @@ pub(crate) async fn workspace_policy(
             policy: ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
             template: ctx.governance().and_then(|governance| governance.template.clone()),
             escalation: TripEscalation::of(&ctx),
+            team_id,
         })
     })
     .await
@@ -441,6 +447,7 @@ pub(crate) async fn measure(
         policy,
         template,
         escalation,
+        team_id: _,
     } = workspace_policy(state, org_id, workspace_uid).await?;
     let ledger = SpendLedgerStore::new(state.db.pool());
     let daily = window_ledger(&ledger, org_id, SpendWindowKind::Daily, now_ms).await?;

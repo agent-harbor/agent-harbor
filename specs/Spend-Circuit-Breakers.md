@@ -5,6 +5,7 @@ last_updated: 2026-10-22
 ---
 
 <!-- cspell:ignore PausedByBudget unthrottled unpriced Enforcer rollups overage FinOps Langfuse OTel microdollar microdollars -->
+<!-- cspell:ignore preferrably blockchage (the operator's words, quoted verbatim with their spelling) -->
 
 # Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
 
@@ -12,11 +13,12 @@ last_updated: 2026-10-22
 > ✓ M2 (spend ledger, window rollups, subscription quota equivalence and the
 > pre-turn admission decision), ✓ M3 (the proxies' turn gate and settlement)
 > and ✓ M4 (the dispatch gate and soft warnings); ◐ M5 (graceful pause and
-> approval; the dollar figures of the Smart Inbox card wait on the WebUI-PRD
-> WUI-AREQ1 amendment, and the round G1 Spec Changes await approval); ◐ M6
+> approval; the money figures of the Smart Inbox card wait on the server's
+> plan-cost pricing and on the currency rule, which awaits approval, and the
+> round H1 Spec Changes await approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
-> Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page, item 10 of that section; its
-> approval card is still to be built and its Spec Changes await approval); ☐ M8. Milestones M0–M8 in
+> Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section; its
+> approval card is still to be built, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 Spec Changes await approval); ☐ M8. Milestones M0–M8 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -209,6 +211,13 @@ subscription_window_max_percent = 90
 # process is retired; the session stays paused and an approval resumes it on
 # a fresh process. 0 retires it at once. Default 5400 (90 minutes).
 paused_process_retire_after_secs = 5400
+
+# Seconds a trip page of a workspace's spend circuit breaker waits for an
+# acknowledgement before the next reachable person of the workspace's
+# spend.approve escalation chain is paged, and so on down the chain.
+# Default 1800 (30 minutes). See "Workspace-Template Circuit Breaker",
+# item 10.
+breaker_escalation_after_secs = 1800
 
 # Policy when a request uses a model id absent from PriceTable (or exceeding
 # max_prompt_tokens) while a USD cap is active:
@@ -630,7 +639,11 @@ _Added 2026-11-23 during milestone M6, where the sections above and
 are silent. Items 1-9 were aligned with the operator's answers of 2026-11-24
 (M6-1, M6-3, M6-4, M6-6) and approved that day by the operator (relayed by
 fm-mgr; M6 Spec Changes A-D). Item 10 was added on 2026-11-24 during
-milestone M7, pending the operator's review (M7 Spec Changes)._
+milestone M7 (M7 Spec Changes A and B). Approved 2026-11-29 by ZK (M7-A,
+M7-B). Its escalation bullet carries out the operator's
+answer M7-3 (b) of 2026-11-29; how it is built (what "acknowledged" means,
+the timer, the key and the setting) is pending the operator's review (M7
+Spec Changes, round H1)._
 
 A workspace configured by a Workspace Template has a spend circuit breaker:
 the `CircuitBreakerPolicy` its `daily_spend_cap_usd` and
@@ -767,9 +780,11 @@ gate of its own.
       is read ("first reachable wins",
       [Organizational Context](Organizational-Context.md) §"[escalation]"), to
       the first of those people bound to an account (`ah-user-ids`), through
-      the server's `NotificationRouter`. Unlike a budget pause (§"Smart Inbox
-      Escalation & Notification Routing" item 2), no envelope filters the
-      chain: a trip suggests no top-up for an envelope to cover.
+      the server's `NotificationRouter`. If nobody acknowledges it in time,
+      it escalates to the next reachable person (**Escalation**, below).
+      Unlike a budget pause (§"Smart Inbox Escalation & Notification Routing"
+      item 2), no envelope filters the chain: a trip suggests no top-up for an
+      envelope to cover.
     - **What it is.** The routing contract's `QuotaExceeded`, as for a budget
       pause, with `extras.type = "workspace_breaker_tripped"`, urgency `high`
       and `extras` naming the workspace, its template, the window, the
@@ -818,6 +833,70 @@ gate of its own.
       since its key exists; the publish that lost a race to a concurrent one
       is refused by the store before any sink runs. The dispatch's answer
       never depends on the page.
+    - **Escalation (operator decision of 2026-11-29, M7-3 (b)).** A trip
+      pages the first reachable person of the chain. If nobody acknowledges
+      the page within a timeout (default 30 minutes, configurable), the
+      next reachable person of the chain is paged, and so on down the chain
+      to the human of last resort. How it is built (pending the operator's
+      review, M7 Spec Changes, round H1):
+      - _The setting._ `[spend] breaker_escalation_after_secs` (default
+        `1800`; §"Schema in `.agents/config.toml`"), resolved like the
+        numeric caps (a pin binds with `min`, an unpinned more local value
+        overrides) from the organization's `[spend]` layers for the
+        workspace's team (the file layers and the organization and team
+        database layers, as `paused_process_retire_after_secs` is). Only
+        `[spend]` takes it. It sits with this plan's other `[spend]`
+        settings rather than among the template's breaker options
+        (`daily_spend_cap_usd`, `monthly_spend_cap_usd`), because those are
+        declared by each template's manifest and read by Workspace
+        Templates. `0` escalates at the escalator's next pass.
+      - _Acknowledged._ A page is acknowledged when one of its deliveries is
+        `acknowledged` or `responded` in the notification store: the
+        recipient acknowledged it (`POST /api/v1/notifications/{id}/acknowledge`,
+        `ah notify ack <id>`) or answered it
+        ([Notification Routing § Inbox State Machine](Public/Notification-Routing.md#inbox-state-machine)).
+        The page's own `completed` state is not an acknowledgement: a page
+        that expects no response completes as soon as its sinks deliver it.
+        An acknowledgement of any page of the trip, the first or an
+        escalation page, stops the escalation. An acknowledgement made
+        before the page's delivery is stored is not recorded on any
+        delivery today, so it does not stop it (a Notification Routing
+        defect,
+        `issues/2026-11-29-an-acknowledgement-before-or-during-a-notifications-delivery-is-lost.org`).
+      - _The timer._ The stored creation time of the trip's latest page
+        (the notification's `created_at`) plus the setting. Nothing is held
+        in memory: a restart neither resets nor loses it, as the
+        paused-process retirement's grace runs from the stored trip time.
+        The server's trip escalator checks every 30 seconds.
+      - _Which trips._ Every recorded `tripped` row of a current window
+        epoch. A trip whose first page was never stored is left to the next
+        measurement (above). A past epoch's trip is over: its window rolled
+        over and the breaker admits work again (item 8). A row that a later
+        measurement re-armed (an approval raised the ceiling, item 7) is no
+        longer `tripped`. A raised ceiling that no measurement has seen yet
+        does not stop the escalation, since the breaker is measured at
+        dispatch.
+      - _Who next._ The next person after the latest page's recipient, in
+        chain order (`extras.recipientIndex`, the recipient's index in
+        `extras.recipients`), who is bound to an account. The chain is
+        resolved again at each pass from the workspace's configuration. Past
+        the last reachable person the escalation stops, logged at debug
+        level.
+      - _Once per person._ Each escalation page is keyed by the trip's key
+        and the recipient's index (`<trip key>|escalation|<index>`), so the
+        notification store's unique index keeps one page per (trip,
+        recipient index), whichever pass or server stores it first. The
+        trip's first page keeps the trip's key, so a page stored before the
+        escalation existed is escalated too. A stored escalation page that
+        reached no sink is logged and not sent again; the timer then runs
+        from it.
+      - _The escalation page._ It is the trip's page (same kind,
+        `extras.type`, urgency, correlation id and fields) delivered to the
+        next person. Its title ends "(escalated)", `extras` adds
+        `escalatedFrom` (the person whose page went unacknowledged) and
+        `escalationAfterSecs`, and its text says whose page went
+        unacknowledged and for how long. Like the first page, it quotes no
+        dollar amount and carries no approval yet.
     - **Nobody to page.** A `zero-human` workspace with no `spend.approve` or
       `default` chain is refused when its configuration is resolved (the
       zero-human rule of
@@ -829,6 +908,16 @@ gate of its own.
       pages nobody, and the measurement that recorded the trip logs it with
       the workspace, the window and the chain. So does a server with no
       notification store.
+
+      _Decided 2026-11-29 by ZK (M7-2 (a)):_ any
+      workspace with a breaker ceiling and no reachable `spend.approve` (or
+      `default`) chain is to be refused, whatever its autonomy mode. That
+      rule belongs to Workspace Templates: its configuration check
+      (`OrgContext::with_governance_from_config`, the zero-human rule of
+      Workspace Templates §"How the Zero-Human Keys Are Consumed") is that
+      campaign's, and it is handed to it
+      (`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
+      Until it lands, the trip of such a workspace is logged as above.
 
 ---
 
@@ -963,7 +1052,7 @@ prompt-cache TTLs, the longest of them one hour). After it the prefix is cold
 anyway, so a restart costs little more, while an idle process would keep
 holding an executor slot and memory for a pause that may last days. The
 operator approved the rule and its default; the details below are round
-G1's, pending the operator's review (M5 Spec Changes).
+G1's (M5 Spec Changes). _Approved 2026-11-29 by ZK (M5-G1-3)._
 
 - _The grace period_ runs from the trip (`BudgetPauseState.tripped_at_ms` of
   the pause the session's timeline holds). It is read from the session's
@@ -1061,6 +1150,37 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    2026-11-24 (relayed by fm-mgr) said the card shows money "in the
    account's currency" once WUI-AREQ1 allows it; WUI-AREQ1 is now amended,
    and the money form is the one above.
+
+   **The card's currency (operator decision of 2026-11-29, G1-6; pending:
+   M5 Spec Changes, round H1).** Asked to confirm that the card's money is
+   subscription-equivalent US dollars, the operator answered, verbatim: "I
+   think we need to show currencies according to the preference of the
+   user (actually according to what's actually being billed preferrably)".
+   The card's amounts (the spend so far, the ceiling, the top-ups and the
+   saving) are therefore shown in the currency the organization is actually
+   billed in, where that is known, and otherwise in the viewing user's
+   preferred currency. They are not fixed subscription-equivalent US
+   dollars. _Proposed by this campaign, beyond the operator's words, and
+   pending with the rest:_ the budget itself is unchanged: the ledger, every
+   USD ceiling and every top-up the server records stay in US dollars, and
+   the card converts for display only. A top-up typed in the displayed
+   currency is converted back to US dollars before it is sent. Unspecified,
+   and to be decided before the card is built:
+   - where the billed currency comes from: the provider's invoice or
+     billing account for an API key, the plan's price for a subscription
+     (Credentials-Management.md § Plan cost), and which wins when an
+     organization is billed in several;
+   - where the user's preferred currency is kept: a user preference beside
+     `show_real_cost`, or a locale default;
+   - the conversion: the source of the exchange rate, how often it is read,
+     whether the card shows the rate and its date, and what the card shows
+     when no rate is available (US dollars, labelled).
+
+   WUI-AREQ1 states the money form as subscription-equivalent _dollars_, so
+   this rule amends it too. WUI-AREQ1 is owned by the UX campaigns, which
+   amended it in `a0a474592ba` (2026-11-25, on their `ux-home` line), and
+   the change must be agreed with them before either spec says it as
+   approved (M5 Outstanding Tasks).
 
    As implemented (2026-11-25): the full card's details list the window's
    spend as **Real cost** and **API-equivalent cost**, with the cost popup's
@@ -1565,7 +1685,9 @@ fm-mgr) extend round D as follows.
    round G1 (below): every resumed sibling's own ceilings are checked._
 
 **M5 status (round G1).** The operator's answers of 2026-11-24 (relayed by
-fm-mgr) change round D2's items 3 and 5 as follows.
+fm-mgr) change round D2's items 3 and 5 as follows. What round G1 built
+beyond the answers (items 1 and 2's details) is approved. _Approved
+2026-11-29 by ZK (M5-G1-1, M5-G1-2)._
 
 1. _An absolute top-up sets each re-tripping window_ (M5-1 (b)). A `set`
    amount in `topUps[]` is passed to the ledger transaction as it is
@@ -1608,8 +1730,47 @@ fm-mgr) change round D2's items 3 and 5 as follows.
    ceiling needs at least +$0.05"). The wire body is unchanged.
 3. _Not checked._ A session that an approval resumes because it was paused
    on another ceiling the approval raised (round D item 6) is not a sibling
-   of the pause, and its other ceilings are not checked (an operator
-   question, M5 Outstanding Tasks).
+   of the pause, and its other ceilings are not checked. This is today's
+   behaviour, and it stays until the rule below is approved and built.
+
+**Sessions resumed through another raised ceiling (operator decision of
+2026-11-29, G1-5; pending: M5 Spec Changes, round H1).** The operator
+answered, verbatim: "Maybe visualize these in some appropriate way, but I
+prefer if we don't put a hard blockchage here. We can offer the user to make
+a choice to proceed perhaps". The rule:
+
+1. _No hard refusal._ An approval is never refused because a session it
+   would resume through another raised ceiling (round D item 6) would trip
+   again. Unlike a sibling's (round G1 item 2), such a session's own
+   ceilings get no `409` and need no top-up.
+2. _Shown before it is decided._ The approval flow shows which of those
+   sessions would trip again on resuming: each session, the ceiling it was
+   paused on, and its own ceiling that would re-trip with its gap,
+   resolved as round G1 item 2 resolves a sibling's ceilings.
+3. _The approver chooses._ The approver resumes them or leaves them
+   paused. Left paused, they stay `paused_by_budget` on their own ceilings,
+   their pages are not retracted, and a later approval of their own resumes
+   them.
+
+The proposed wire shape (pending, not built):
+
+- `ApproveBudgetRequest.preview: bool` (default `false`). A preview runs the
+  transaction's checks and writes nothing. It answers `200` with the
+  response the approval would give, plus `wouldTripAgain`, or with the refusal
+  the approval would get. The WebUI card reads it before the approver
+  confirms, and the CLI's proposed `--preview` flag prints it.
+- `ApproveBudgetResponse.wouldTripAgain`: a list of
+  `{ "sessionId", "pauseKey", "level", "scope", "window", "unit", "gap" }`,
+  one per session resumed through another raised ceiling whose own ceiling
+  would re-trip. It is present on a preview and on a real approval alike;
+  an approval that resumed them reports what it resumed.
+- `ApproveBudgetRequest.resumeTrippingAgain: bool` (default `true`, today's
+  behaviour). With `false`, the sessions listed in `wouldTripAgain` are not
+  resumed and keep their pause and page, and the response's list of
+  resumed sessions omits them. The raised ceilings are raised either way. The CLI flag is
+  `--leave-tripping-again-paused`.
+
+None of this is a `409`: the approval's own checks are unchanged.
 
 A message delivered to a `paused_by_budget` session, a Manager decision for
 one, and a plain `POST /sessions/{id}/resume` are refused with
