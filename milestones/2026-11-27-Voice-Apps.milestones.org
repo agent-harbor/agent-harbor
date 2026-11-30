@@ -143,6 +143,7 @@
 
 *** Deliverables
     - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
+      2026-11-30: § Arbitration, the window opens when the first hit reaches the hub (found by VA-P3); approved by ZK (voice-apps q9), applied in 17be140b29
 
 *** Verification
     - test_name: just lint-specs
