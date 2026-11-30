@@ -1918,15 +1918,12 @@ from, to }`. From this frame on, viewers draw the placeholder
      new runner is executed. Its environment is the old runner's, without
      the variables a detached spawn drops and without those the user manager
      sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …). It is
-     passed as the unit's `EnvironmentFile`, in systemd's format, written
-     `0600` and exclusively into the runner manifests directory and deleted
-     by the old runner once `systemd-run` has returned. That is what the
-     first launch does too (`ah-cli`, `launch_detached_run_in_user_unit`),
-     and it **diverges from rule 2**: the file is not NUL-separated, not in
-     the session's run directory, not read and deleted by the runner, and a
-     value with a line break, or one that is not UTF-8, is left out. The
-     unit's name is not recorded in the runner manifest either (rule 5).
-     Both are open: `issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org`.
+     passed as rule 2 of § Who starts the runner says, for the first launch
+     and for a successor alike: the NUL-separated file in the session's run
+     directory, which the new runner reads and deletes, so a value with a
+     line break, or one that is not UTF-8, arrives unchanged. systemd's
+     `EnvironmentFile` format cannot carry such values and is not used. The
+     unit's name is recorded in the new runner's manifest (rule 5).
      The old runner knows the new one by its unit and its main process's
      start time, and stops it through the user manager (`systemctl --user
 kill`), never by pid or process group: the manager reaps a unit's main
