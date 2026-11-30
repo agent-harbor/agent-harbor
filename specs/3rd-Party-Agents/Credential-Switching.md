@@ -523,8 +523,10 @@ switch is made by stop and resume when the switch is needed and the row
 selects no agent-side method (M1, M1′, M2 or M4) that applies to this
 session, and substitution is not allowed: `substitution = "recorded"` and
 the version records no intervention, or the session has no known version
-(no shim). The reasons are those of today's switches (`rate_limit`,
-`usage_limit`, `account_unhealthy`, `selection_moved`).
+(no shim). The reasons are those of every switch the coordinator makes,
+an account that left the pool or is no longer active among them
+([Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](../Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets),
+decision Q118).
 _Rejected:_ restarting whenever a switch is needed (an agent-side method
 keeps the turn and the prompt cache, and a recorded substitution is
 allowed by rule 2 or 3); falling back to substitution when a restart is
@@ -593,17 +595,30 @@ daemon deciding switches (the proxy is where limits and health are seen).
 
 **P6: when a restart is not possible, the session waits.** An agent
 version without a resume declaration (Amp today), a refused or failed
-restart, or no admissible account leaves the session on its account,
-and it waits as RAR5 parks a session whose policy permits no alternate:
-`Dormant` until the reset, then resumed on the same account; for an
-`account_unhealthy` switch it is parked with the reason and needs an
-operator. The event names why the restart was not made.
+restart, or no admissible account leaves the session `Dormant`, as RAR5
+parks a session whose policy permits no alternate, with one of three
+reasons, each with what wakes it:
+
+- `limit_reset`: its account is limited with a known reset time and may
+  still serve the session. It is resumed on that account at the reset.
+- `no_permitted_account`: its account may no longer serve it (removed from
+  the pool, not active, unhealthy, or excluded by the session's policy),
+  or its limit has no known reset time. It is woken when an account
+  becomes admissible for the session (added, re-activated, healthy again
+  or reset) and is moved to it as P2 says.
+- `restart_failed`: the restart was refused, failed or rolled back. It
+  needs an operator.
+
+The event names the reason and why the restart was not made.
 _Rejected:_ substitution as the fallback (rule 4); ending the session
 (the work so far is kept by waiting).
 
 **P7: rollback and limits.** If the resume is not confirmed within the
-Live-Upgrades budget, the old runner's rollback resumes the agent on the
-old account's start-up credential and the session waits as P6. A session
+Live-Upgrades budget, the old runner's rollback restores the runner's
+state. It resumes the agent on the old account's start-up credential only
+when that account may still serve the session, checked again at the
+rollback (in the pool, active, and permitted by the session's policy);
+otherwise it leaves the agent stopped. The session then waits as P6. A session
 is restarted for credentials at most once per 10 minutes and three times
 per hour; past that it waits as P6, so two refusing accounts cannot make
 it restart in a loop. Both numbers are configuration
