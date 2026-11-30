@@ -2771,8 +2771,12 @@
 
 *** Deliverables
     - [ ] Git metadata: under enforced selection isolation no alternate chain of a selected repository reaches a cache bare holding an excluded repository's objects; such a repository is cloned self-contained. Today =crates/ah-session-subset= checks the alternates' location (inside the tenant's clones cache) but not what the reached object database holds.
+    - [ ] Snapshot index: the preparer's =snapshots/= keys carry the descriptor-and-configuration digest and, on a server, the workspace (organization, team, =ws_<ULID>=); the sweep, previews and named starting points look up with the workspace's own key. Today =latest_for_commit= in =crates/ah-project-materializer/src/snapshots.rs= is keyed by (materializer id, commit) in one server-wide state directory.
 
 *** Verification
+    - test_name: test_snapshot_lookup_is_per_workspace_and_configuration
+      description: Two workspaces enroll the same source commit with =plain-git= and different =membership-path= values; each plans from the snapshot resolved for itself, and a workspace whose =membership-path= changed finds no snapshot until it is resolved again. Control: one workspace resolving and planning twice reuses its snapshot.
+      status: pending
     - test_name: test_enforced_view_reads_no_excluded_object_through_an_alternate
       description: A cache bare holds objects of a selected public repository and an excluded private one; the enforced view clones the selected repository self-contained, and =git cat-file -p <excluded blob id>= inside the view fails. Control: a cache bare holding only the selected repository's objects stays an alternate.
       status: pending

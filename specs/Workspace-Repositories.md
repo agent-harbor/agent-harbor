@@ -311,7 +311,13 @@ them all (the workspace event feed's sweep, below).
 
 ✓ The preparer records every snapshot it resolves under its state directory
 (`snapshots/`, indexed by materializer and source repository and revision, and
-by materializer and the commit the source resolved to). A pure
+by materializer and the commit the source resolved to). Every index key also
+carries the digest of the materializer's resolved descriptor and configuration
+(its executable identity and its settings, such as `plain-git`'s
+`membership-path`), and on a server the workspace the resolution was made for
+(organization, team and `ws_<ULID>`), so a lookup finds only a snapshot resolved
+for that workspace under the configuration it has now; identical snapshot bytes
+are still stored once. A pure
 [execution profile preview](Execution-Profiles.md#pure-preview) plans from the
 latest recorded snapshot instead of calling `resolve`, which fetches: locally by
 the checkout and `HEAD` (what `ah workspace materialize` resolves), on a server
