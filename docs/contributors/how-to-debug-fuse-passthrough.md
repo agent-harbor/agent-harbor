@@ -1,8 +1,7 @@
 # How to Debug the FUSE Passthrough Cross-Process EIO Race
 
-This guide is for contributors investigating why the AgentHarborFS-FUSE
-HostFs backstore reverts to `enable_passthrough = false` by default
-and what it takes to flip it back on safely.
+This guide is for contributors investigating a cross-process `EIO` on the
+AgentHarborFS-FUSE HostFs backstore with kernel passthrough enabled.
 
 ## Background: which backends does the bench actually exercise?
 
@@ -39,10 +38,8 @@ debugging because the EIO surfaces at the `openat(2)` syscall, not
 at `read(2)`.
 
 ```bash
-# Opt the daemon into passthrough
-touch /tmp/ah-fuse-enable-passthrough
-sudo scripts/stop-ah-fs-snapshots-daemon.sh
-sudo scripts/start-ah-fs-snapshots-daemon.sh
+# Start the checkout's daemon (passthrough is on by default); run as yourself
+just restart-ah-fs-snapshots-daemon
 
 # Mount HostFs at a known location
 daemonctl fuse mount --backstore hostfs --hostfs-root /tmp/repro-backing \
@@ -64,15 +61,12 @@ with 32 subprocesses × 50 iterations of write → self-read → sibling-read.
    just clean-restart-ah-fs-snapshots-daemon
    ```
 
-2. Opt the running daemon into passthrough. The daemon scrubs most
-   environment variables under `sudo`, so the start script reads a
-   sentinel file on disk and forwards it through `systemd-run
---setenv`:
+2. Passthrough is on by default. To compare against a run without it,
+   restart the daemon with the kill switch, which the start script forwards
+   through `systemd-run --setenv`:
 
    ```bash
-   touch /tmp/ah-fuse-enable-passthrough
-   sudo /path/to/repo/scripts/stop-ah-fs-snapshots-daemon.sh
-   sudo /path/to/repo/scripts/start-ah-fs-snapshots-daemon.sh
+   AGENTHARBORFS_FUSE_PASSTHROUGH=0 just restart-ah-fs-snapshots-daemon
    ```
 
    Confirm passthrough is on by grepping
@@ -98,12 +92,11 @@ negotiated with kernel`.
    git may refuse the worktree and the daemon would bind the un-suffixed socket
    (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
 
-4. Restore the daemon to the default state when done:
+4. If you set the kill switch, restore the daemon to the default state when
+   done:
 
    ```bash
-   rm /tmp/ah-fuse-enable-passthrough
-   sudo /path/to/repo/scripts/stop-ah-fs-snapshots-daemon.sh
-   sudo /path/to/repo/scripts/start-ah-fs-snapshots-daemon.sh
+   just restart-ah-fs-snapshots-daemon
    ```
 
 ## What the failure looks like
@@ -148,8 +141,9 @@ that the `EIO` originates in the kernel rather than the adapter.
   `HashMap<u64 /*ino*/, Arc<BackingId>>`; the first passthrough
   open allocates the backing via `FUSE_DEV_IOC_BACKING_OPEN` and
   inserts the Arc, subsequent opens of the same inode clone it.
-  When the last `RELEASE` drops the last Arc, the entry is removed
-  and the kernel closes the backing via
+  On each `RELEASE`, once the map holds the only remaining reference
+  (`Arc::strong_count == 1`), the entry is removed, which drops the
+  `BackingId` and closes the kernel backing via
   `FUSE_DEV_IOC_BACKING_CLOSE`.
 
 ## Diagnostic recipe that pinned down the root cause

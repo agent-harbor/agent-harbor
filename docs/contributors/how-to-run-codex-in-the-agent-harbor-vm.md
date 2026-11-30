@@ -14,11 +14,6 @@ your host and that you are on macOS with Tart installed.
 
 - **macOS host with Tart installed.** `brew install cirruslabs/cli/tart` (or
   the equivalent in your package manager).
-- **A built project image.** Run `ah vm build .ah/vm-recipe.toml` from a
-  repo checkout. See
-  [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
-  for the full procedure. Confirm with `tart list | grep
-ah-macos-tahoe-agent-harbor`.
 - **A self-contained codex binary on the host.** The Nix-packaged `codex`
   uses a wrapper that references additional nix-store paths and does NOT
   work standalone inside a fresh Tart VM. Download the upstream release
@@ -34,10 +29,16 @@ ah-macos-tahoe-agent-harbor`.
   export CODEX_HOST_PATH=~/.cache/ah-vm-deps/codex
   ```
 
-  The `vm-recipe.toml`'s `[[stage.host_file]] source = "${CODEX_HOST_PATH}"`
+  Stage it before building the image: the `vm-recipe.toml`'s `[[stage.host_file]] source = "${CODEX_HOST_PATH}"`
   entry scp's this blob into the VM at build time. After a successful
   build the image carries `/usr/local/bin/codex`. The build silently
   skips the copy when `CODEX_HOST_PATH` is unset (`optional = true`).
+
+- **A project image built with `CODEX_HOST_PATH` set.** Run `ah vm build .ah/vm-recipe.toml` from a
+  repo checkout. See
+  [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
+  for the full procedure. Confirm with `tart list | grep
+ah-macos-tahoe-agent-harbor`.
 
 ## Single-command invocation
 
@@ -74,7 +75,7 @@ ah codex \
   --sandbox-type vm \
   --vm-orchestrator tart \
   --vm-name ah-macos-tahoe-agent-harbor \
-  --cwd /Users/admin/agent-harbor \
+  --cwd /var/lib/ah/agent-harbor \
   --no-record --non-interactive \
   "List the top-level directories"
 ```
@@ -90,8 +91,10 @@ ah codex \
 
 ## Expected output
 
-On a clean run you should see the CLI return successfully (no error,
-exit 0). The host's `~/Library/Logs/agent-harbor.log` will contain:
+The CLI prints codex's output and exits with codex's own status. Without an
+`OPENAI_API_KEY` inside the VM codex exits 1 after printing its error, which
+still shows that the dispatch worked. The `--cwd` is the in-VM checkout the
+`ah-enroll` user can enter (see SC7). The host's `~/Library/Logs/agent-harbor.log` will contain:
 
 ```text
 LR3: launching VM session via daemon REST endpoint daemon=http://192.168.64.1:4111
@@ -342,7 +345,10 @@ The three SC9 wiring gaps that landed in this change:
 - `InVmLocalServices::get_session_diff` was a stub that returned
   `not_implemented`; it now shells out to `git -C <cwd> diff HEAD`
   against the working directory `execute_agent` recorded for the
-  session, summarizes the unified diff into `files_changed`,
+  session, through a temporary intent-to-add index so that untracked
+  files (not ignored ones) are included. It is the live worktree against
+  `HEAD` at the time of the request, not a snapshot taken when the agent
+  exited. It summarizes the unified diff into `files_changed`,
   `lines_added`, `lines_removed`, and returns the full diff text in
   the `SessionDiffPayload`.
 - The REST handler already had the executor-routing path in place; it
