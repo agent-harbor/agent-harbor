@@ -1700,10 +1700,11 @@ off the origins) is rejected, recorded as a policy violation, and counted agains
 4. **Approval of commits.** Before a mutating action that commits, the harness shows the operator
    what it is about to do, built from what the harness read, not from the model's words: the page
    path, the element's role and accessible name, and the form values the page shows (the login
-   address as `<login address>`). A commit is a `click` or `press_enter` on a button, link or menu
-   item whose name matches the commit lexicon (save, create, add, apply, confirm, OK, submit, done,
-   enable, forward, redirect, verify, send, continue, next), and every `check` or `select` on a
-   control whose name mentions forwarding or redirecting. The operator answers yes or no; a no is
+   address as `<login address>`). A commit is every `press_enter` (Enter in a field submits its
+   form); a `click` on a button, link or menu item whose name matches the commit lexicon (save,
+   create, add, update, change, apply, confirm, OK, submit, done, enable, forward, redirect, verify,
+   send, continue, next); and every `check`, `select`, or `click` on a control with a checked state,
+   whose name mentions forwarding or redirecting. The operator answers yes or no; a no is
    returned to the model as `declined`. `--approve every-action` asks for every mutating action.
    No option skips approval for a production target; hermetic tests approve through the
    `OperatorPrompter` they script.
@@ -1713,9 +1714,10 @@ off the origins) is rejected, recorded as a policy violation, and counted agains
 6. **Everything is recorded.** Each tool call becomes an `AgentActionRecord`: sequence number,
    tool, page path, the element's role and name, the slot name (never its value), whether it was
    approved, refused or declined, and its outcome. The record goes into the setup report
-   (`agent.actions` in the JSON) and the progress lines on stderr. Each committed action is an
-   applied change of kind `agent-committed-action`, whose undo is "remove what this action created
-   at `<page path>`".
+   (`agent.actions` in the JSON) and the progress lines on stderr. Each mutating action the page
+   accepted is an applied change of kind `agent-committed-action`, whose undo is "remove what this
+   action created or changed at `<page path>`": a commit, and also a `fill`, `check` or `select`,
+   because a page may apply a field change the moment its `input` or `change` event fires.
 
 #### Redaction
 
@@ -1846,8 +1848,8 @@ this change, and by `--mode manual` and `--mode playbook`, are `active` as befor
 whether they move to the same gate is a follow-up (operator decision 4).
 
 **Failure.** A failed gate leaves the mailbox registered and `pending-verification`, so no login
-mail is consumed. The report lists the violations, the probe results, the agent's committed
-actions with their undo, the operator's options (`email-forwarding verify` after fixing the rule,
+mail is consumed. The report lists the violations, the probe results, the agent's applied changes
+with their undo (rule 6), the operator's options (`email-forwarding verify` after fixing the rule,
 `revoke`), and the fallbacks. Nothing is deleted at the provider.
 
 #### Tier-2 CLI
@@ -1954,11 +1956,8 @@ it:
 - **References** stay valid across `fill`, `check` and `select` on the same page (they do not
   navigate; the backend refuses a reference whose node is gone); a click, Enter, `goto`, a pause and
   the gate's read-back invalidate them. Both backends number an outline in document order.
-- **Commits.** `press_enter` is always a commit, because Enter in a field submits its form. The
-  commit lexicon also contains `update` and `change`, which settings pages use for their save
-  buttons. A `click` on a checkbox, radio button, switch or other control with a checked state whose
-  name mentions forwarding or redirecting is a commit, as `check` on it is (a click toggles it the
-  same way). `select` accepts an option named by its redacted form, so an option that names the
+- **Commits** are defined by rule 4 of [Rules the harness enforces](#rules-the-harness-enforces).
+  `select` accepts an option named by its redacted form, so an option that names the
   login address ("To `<login address>`") can be chosen without the model seeing the address.
 - **Outline names.** A row, list item or group without an accessible name is named by its text
   (capped at 120 characters), so the agent can tell records apart; Chromium names rows from their
