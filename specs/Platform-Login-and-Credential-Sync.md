@@ -490,8 +490,21 @@ the UMK wrapped to its public key:
   Ed25519 key.
 - **Device revocation** (`ah credentials device revoke` or `ah logout
 --forget-device`): the platform drops that device's wrapped UMK and public
-  keys. Because a revoked device may have cached the UMK, revocation **triggers a
-  UMK rotation** (re-wrap to remaining devices) when the threat warrants it.
+  keys, and the revoking device rotates the vault so that the revoked device,
+  which may have cached the UMK, every personal DEK and the identity private
+  keys, can decrypt nothing written afterwards and sign nothing accepted:
+  - a new UMK, wrapped to the remaining devices and to every recovery path
+    (recovery key, org escrow); the wraps of the old UMK are deleted;
+  - every personal secret re-encrypted under a fresh DEK (re-wrapping the old
+    DEK is not enough, since the revoked device may hold it);
+  - new X25519 and Ed25519 identity keypairs, published as the user's keys, with
+    each Team Key re-wrapped to the new public key;
+  - `umk_epoch` advanced; the sync server refuses a write made under an older
+    `umk_epoch`.
+
+  Secrets the revoked device could read before revocation are already
+  disclosed: they are marked `requires_upstream_rotation`, as for a removed team
+  member (§ "Membership and rotation").
 
 ### Recovery
 
