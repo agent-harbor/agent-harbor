@@ -1,0 +1,73 @@
+#+TITLE: Matrix appservice transactions are checked against the =as_token= instead of the =hs_token=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/matrix_oauth.rs (appservice_transaction), crates/ah-rest-server/tests/matrix_m3.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =matrix_oauth.rs= documents =appservice_token= as "the =as_token= from
+  the registration file" sent by the homeserver on every transaction, and
+  =hs_token= as "used by AH to authenticate OUTBOUND requests";
+  =appservice_transaction= compares the inbound bearer with
+  =appservice_token=. The M3 test sends that same token, so it passes. The
+  Matrix Application Service API has the homeserver authenticate to the
+  application service with the =hs_token= and the application service use
+  the =as_token= toward the homeserver
+  (https://spec.matrix.org/v1.17/application-service-api/). The route is
+  already =PUT=; the =POST= wording was only in the runbook and two code
+  comments.
+
+* Expected
+
+  =docs/operations/matrix-cutover.md= § 8: the homeserver =PUT=s
+  transactions with =Authorization: Bearer <hs_token>=, the endpoint
+  checks the stored =hs_token=, and AH sends the =as_token= on its own
+  requests to the homeserver.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =56bdbaa80= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'appservice_token\|hs_token' -- crates/ah-rest-server/src/handlers/matrix_oauth.rs | head -12
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:338:/// - `appservice_token`: the `as_token` from the registration file —
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:355:    pub appservice_token: String,
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:358:    /// Optional `hs_token` used by AH to authenticate OUTBOUND requests
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:360:    /// `appservice_token` in `install_metadata`.
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:362:    pub hs_token: Option<String>,
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:384:/// validated against the row's stored `appservice_token` at the
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:413:    if req.appservice_token.is_empty() {
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:415:            "appservice_token is required".to_string(),
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:436:        .encrypt_for_tenant(&tenant_ctx, req.appservice_token.as_bytes())
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:438:        .map_err(|e| ServerError::Internal(format!("encrypt appservice_token: {e}")))?;
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:465:        MATRIX_APPSERVICE_TOKEN_FIELD: req.appservice_token,
+  crates/ah-rest-server/src/handlers/matrix_oauth.rs:466:        "appservice_token_enc_nonce": base64::engine::general_purpose::STANDARD.encode(&token_wrapped.nonce),
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence= and the Matrix
+  specification. The regression test owed by the fix, in =matrix_m3.rs=: a
+  =PUT /_matrix/app/v1/transactions/{txn}= carrying the registration's
+  =hs_token= is accepted and dispatched; the same call carrying the
+  =as_token= is refused with 401.
