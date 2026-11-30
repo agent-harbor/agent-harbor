@@ -1,0 +1,99 @@
+#+TITLE: The supervision model launches a replacement while the previous execution still runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/Formal/Agent-Session-Supervision/AgentSessionSupervision.tla (Launch, TakeLease, FenceStale), specs/Agent-Session-Supervision.md (§4 step 6; §14 invariant 4)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-supervision-anti-halting cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Agent-Session-Supervision.md= § "4. Reconciliation and exclusive
+  recovery", step 6: "*Fence and stop the old execution.* Reject its
+  AH-mediated outputs, stop its whole local process tree or remote/VM
+  execution through the substrate, and confirm it gone." And: "No
+  replacement may run while a previous execution can still mutate shared
+  state or produce authoritative output." § "14. Acceptance invariants",
+  4: "At most one execution epoch may publish authoritative output for a
+  session, and no replacement launches before the prior execution is safely
+  fenced."
+
+  In =AgentSessionSupervision.tla=, the ordinary recovery action =Launch=
+  requires =AuthoritativeExecutions(obligation) = {}= and a new execution
+  that is ="absent"=. It does not require the earlier execution to be
+  stopped. =TakeLease= advances the epoch, which makes the old execution
+  non-authoritative at once while its state stays ="running"=. TLC finds a
+  four-step behaviour that ends with two running executions of one
+  obligation. No invariant of the model rejects it, so the model checks only
+  the authoritative-output half of the rule.
+
+* Expected
+
+  §4 step 6 and the closing paragraph of §4: the model's ordinary recovery
+  launch waits until every earlier execution of the obligation is stopped
+  and confirmed gone, and an invariant checks that two executions of one
+  obligation never run at once.
+
+* Evidence
+
+  Measured with TLC on the model at agent-harbor =34606cce7= (branch
+  =agents=; the model is identical at the review snapshot =f75b7d7ab640=).
+  The run used =nixpkgs#tlaplus= 1.7.4 (TLC2 2.19), not the pinned TLA+
+  Tools 1.7.2 of the repository's =ah-session-supervision-model-check=. A
+  probe module extends the model with one invariant and uses the constants
+  of =AgentSessionSupervision.cfg= with =SPECIFICATION RecoverySpec=:
+
+  #+begin_example
+  ---- MODULE Probe ----
+  EXTENDS AgentSessionSupervision
+  NoReplacementWhilePriorRuns ==
+      \A obligation \in Obligations : Cardinality(RunningExecutions(obligation)) <= 1
+  ====
+
+  $ tlc -workers 2 -config Probe.cfg Probe.tla      # exit 12
+  Error: Invariant NoReplacementWhilePriorRuns is violated.
+  State 1: <Initial predicate>            executionState = [e1 |-> "running", e2 |-> "absent"]
+  State 2: <CrashSupervisor ...>
+  State 3: <ExpireLease ...>
+  State 4: <TakeLease ...>
+  State 5: <Launch ...>
+  /\ executionEpoch = [e1 |-> 1, e2 |-> 2]
+  /\ executionObligation = [e1 |-> "parent", e2 |-> "parent"]
+  /\ executionState = [e1 |-> "running", e2 |-> "running"]
+  280 states generated, 117 distinct states found, 45 states left on queue.
+  #+end_example
+
+  The reviewer's trace (Partition, ExpireLease, HealPartition, TakeLease,
+  Launch) reaches the same state. TLC's shortest counterexample uses a
+  supervisor crash in place of the partition.
+
+  An independent reader that saw only the claim and its citations upheld it
+  by hand trace (gap, medium). It noted that the README lists only "no more
+  than one authoritative execution" among the checked properties, so the
+  model does not claim stop-before-launch outright, while §14 cites the model
+  checks as evidence for invariant 4. Profile transitions are covered
+  (=ProfileTransitionFencesSource=, =NegativeUnfencedTarget.cfg=); the
+  ordinary recovery =Launch= is not.
+
+  Searched =issues/= (=grep -il= for =TakeLease=, =AuthoritativeExecutions=,
+  =formal model=) and its history (=git log origin/agents -i -S= over
+  =issues/= for =TakeLease= and =AuthoritativeExecutions=): no record.
+
+* Related
+
+  - [[file:../specs/Formal/Agent-Session-Supervision/README.md][Agent Session Supervision formal model]].
+  - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] §8 (the STONITH rule §4 refers to).
+
+* Confirmation
+
+  Confirmed by the TLC run under * Evidence. The fix gates =Launch= on
+  =ExtantExecutions(obligation) = {}= and adds the invariant to the positive
+  configurations, which then pass. A negative control that disables the
+  guard has to be registered in =crates/ah-session-supervision/src/model_check.rs=
+  (=ModelSuite::CASES=) and counted in =tests/m0_baseline.rs=, which compares
+  the registered configurations with the files in the model directory.
