@@ -535,6 +535,21 @@ than RSA).
 
 ### Membership and rotation
 
+- **Team membership drives the vault, never the reverse.** `team_members`
+  ([Organizations-and-Teams.md](Organizations-and-Teams.md)) decides who may
+  reach a team's resources; the vault's signed membership decides who holds the
+  Team Key. The server cannot sign the second, so a change to `team_members`
+  hands off to the vault:
+  - _Added:_ the member can use the team's resources at once, and the team's
+    shared credentials once a team admin's client signs the membership and wraps
+    the Team Key to them (Add member below). Until then the vault reports the
+    member as awaiting a key and admins' clients are prompted.
+  - _Removed:_ the sync server refuses the member's access to the team's vault
+    objects in the same transaction, and writes the team's
+    `pending_team_key_rotation` tombstone, exactly as for an organization
+    deprovision ([Enterprise-Control-Plane.md §2.1](../platform/specs/Enterprise-Control-Plane.md));
+    the next admin's client removes them from the signed membership and runs
+    Remove member below.
 - **Add member.** An existing member's client fetches the new member's public key
   and wraps the Team Key to it. No ciphertext is re-encrypted.
 - **Remove member.** The hard case. Stopping future wraps is trivial, but the
