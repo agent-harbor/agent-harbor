@@ -287,8 +287,10 @@ product-owner = { monthly_usd = 500 }
    resolution rather than falling back to unlimited spend.
 
    **Normalisation.** A USD cap is authored as decimal dollars and stored as
-   `round(usd × 1,000,000)` integer microdollars. A negative, non-finite, or
-   `>= 1.8 × 10^13` USD value is refused rather than clamped, and so is a
+   `round(usd × 1,000,000)` integer microdollars. A negative or non-finite
+   value, or one whose microdollars exceed `9223372036854775807` (the ledger's
+   signed 64-bit integer, about `9.22 × 10^12` USD), is refused rather than
+   clamped, and so is a
    percentage outside `0..=100`, or a `soft_warn_percent` above
    `hard_limit_percent`.
 
@@ -859,10 +861,13 @@ SSZ tag enum and spelled `paused_by_budget`. It is not terminal, its liveness is
 `dormant`, and it projects onto `TaskState::Paused`. `BudgetPauseState` is
 serialized in camelCase (`trippedAtMs`, `scope`, `window`, `unit`, `limitValue`,
 `spentValue`, `suggestedTopUp`). Amounts are the unit's integer, as in the ledger
-(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the overshoot
-plus a quarter of the cap, rounded up and at least one unit:
-`max(spent - limit, 0) + ceil(limit / 4)`. Approving it leaves the window a
-quarter of its cap of headroom instead of re-tripping on the next turn.
+(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the smallest
+top-up the approval accepts, the minimum `m` with
+`spent * 100 < (limit + m) * hard_limit_percent` that the round D approval
+below defines, plus a quarter of the cap, rounded up. Approving it leaves the
+window headroom instead of re-tripping on the next turn. A ceiling whose
+`hard_limit_percent` is 0 has no suggestion (`suggestedTopUp` is absent): no
+top-up lifts it, only a policy change.
 
 The pause is persisted in the session's event log. The recorder writes
 `SessionEvent::BudgetCircuitBreakerTripped` from the proxy's breaker signal
