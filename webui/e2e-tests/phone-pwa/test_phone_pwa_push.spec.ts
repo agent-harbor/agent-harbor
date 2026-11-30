@@ -65,6 +65,20 @@ test('phn_m1_worker_push_e2e', async ({ page, context, browserName }) => {
 
     const cdp = await context.newCDPSession(page);
     const registrations = new Map<string, string>();
+    // What the worker does, in the test's log: its console, its version and
+    // status changes (a worker that restarts or is replaced mid-test would
+    // show here), so a failure can be read without a rerun.
+    const watchWorker = (w: {
+      url(): string;
+      on(e: 'console', f: (m: { text(): string }) => void): void;
+    }) => w.on('console', m => log.record(`worker console (${w.url()}): ${m.text()}`));
+    context.serviceWorkers().forEach(watchWorker);
+    context.on('serviceworker', watchWorker);
+    cdp.on('ServiceWorker.workerVersionUpdated', event => {
+      for (const v of event.versions) {
+        log.record(`worker version ${v.versionId}: ${v.runningStatus} ${v.status}`);
+      }
+    });
     cdp.on('ServiceWorker.workerRegistrationUpdated', event => {
       for (const r of event.registrations) registrations.set(r.scopeURL, r.registrationId);
     });
@@ -87,12 +101,48 @@ test('phn_m1_worker_push_e2e', async ({ page, context, browserName }) => {
     const registrationId = registrations.get(`${base}/`)!;
     await page.waitForLoadState('networkidle');
 
-    const push = (data: unknown) =>
-      cdp.send('ServiceWorker.deliverPushMessage', {
+    // Observers inside the worker, beside its own listeners: every push event
+    // it receives and every unhandled rejection, so the log tells a push that
+    // never arrived from one whose notification failed.
+    const appWorker = () => context.serviceWorkers().find(w => w.url() === `${base}/sw.js`);
+    await appWorker()!.evaluate(() => {
+      const sw = self as unknown as { __seen: string[] } & ServiceWorkerGlobalScope;
+      sw.__seen = [];
+      sw.addEventListener('push', event => {
+        sw.__seen.push(`push ${event.data?.text() ?? '(no data)'}`);
+      });
+      // Record each showNotification call the worker makes and how it ends.
+      const show = sw.registration.showNotification.bind(sw.registration);
+      sw.registration.showNotification = (title: string, options?: NotificationOptions) => {
+        const t0 = Date.now();
+        sw.__seen.push(`show ${title}`);
+        return show(title, options).then(
+          () => void sw.__seen.push(`shown ${title} after ${Date.now() - t0} ms`),
+          error => {
+            sw.__seen.push(`show failed ${title}: ${String(error)}`);
+            throw error;
+          },
+        );
+      };
+      sw.addEventListener('unhandledrejection', event => {
+        sw.__seen.push(`unhandledrejection ${String(event.reason)}`);
+      });
+    });
+    const workerSeen = async () =>
+      (await appWorker()?.evaluate(() => (self as unknown as { __seen?: string[] }).__seen)) ??
+      '(no worker)';
+
+    const push = async (data: unknown) => {
+      const payload = typeof data === 'string' ? data : JSON.stringify(data);
+      await cdp.send('ServiceWorker.deliverPushMessage', {
         origin: base,
         registrationId,
-        data: typeof data === 'string' ? data : JSON.stringify(data),
+        data: payload,
       });
+      log.record(
+        `push delivered: ${payload}; showing: ${JSON.stringify((await shown(page)).map(n => n.tag))}; worker saw: ${JSON.stringify(await workerSeen())}`,
+      );
+    };
 
     // A notification: title, body and tag as sent, the URL kept for the click.
     await push({
