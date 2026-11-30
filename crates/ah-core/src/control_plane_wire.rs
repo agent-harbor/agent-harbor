@@ -1423,9 +1423,10 @@ mod tests {
             request_json: br#"{"task":{"prompt":"secret prompt"}}"#.to_vec(),
         });
         round_trip_request(request.clone()).await;
-        let previous = ControlRequest::Dashboard(DashboardRequest {
+        // The variant appended just before it: RA-M1b S2's session write.
+        let previous = ControlRequest::SessionWrite(SessionWriteWireRequest {
             request_id: 1,
-            op_json: Vec::new(),
+            payload_json: Vec::new(),
         })
         .as_ssz_bytes();
         assert_eq!(request.as_ssz_bytes()[0], previous[0] + 1);
@@ -1437,9 +1438,9 @@ mod tests {
             result_json: br#"{"Ok":{}}"#.to_vec(),
         });
         round_trip_response(reply.clone()).await;
-        let previous = ControlResponse::DashboardPush(DashboardPush {
-            dashboard_id: Vec::new(),
-            target_json: Vec::new(),
+        let previous = ControlResponse::SessionWrite(SessionWriteWireResponse {
+            request_id: 1,
+            result_json: Vec::new(),
         })
         .as_ssz_bytes();
         assert_eq!(reply.as_ssz_bytes()[0], previous[0] + 1);
