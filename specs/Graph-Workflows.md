@@ -220,12 +220,10 @@ const result = await sdk.waitOperation(operation);
   `[operations.integration-actions]` configured: per-organization actions need
   organization-scoped credentials released through the credential system
   ([Trigger Bindings](Trigger-Bindings.md#authority-revisions-and-replay):
-  "Resolve source credentials through the credential system"), and the
-  execution-profile `credential-refs` that release them are owned by
-  [Execution Profiles](Execution-Profiles.md) and delivered by milestones WA4
-  and WA5 of
-  [Workspace and Execution Profiles](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org),
-  which have not landed. The hosted vault cannot stand in for them: it is
+  "Resolve source credentials through the credential system") by the
+  execution-profile `credential-refs` of
+  [Execution Profiles](Execution-Profiles.md), and the operator's registry
+  carries none. The hosted vault cannot stand in for them: it is
   zero-knowledge ([Platform Login and Credential Sync](Platform-Login-and-Credential-Sync.md)),
   so the server cannot read an organization's secrets to send them.
   [status:implemented]

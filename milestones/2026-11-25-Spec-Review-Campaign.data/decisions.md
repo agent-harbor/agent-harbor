@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota wslock CTFS -->
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap -->
 
 # Decisions
 
@@ -138,3 +138,41 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-014 (D1 settled): the campaign record lands on agent-harbor `agents`; `milestones/*.data` is outside the published `agent-harbor-public` subset.
 - 2026-11-30 — Q-101: schema flattens are allowed only in development; a production database is never flattened and moves only by forward migrations (operator: "Once we reach production, the practice should be outlawed").
 - 2026-11-30 — Q-301, Q-705: a failed billing close holds the organization purge; platform `c9ec5c2` (erasure drives the deletion saga) stands.
+- 2026-11-30 — Q-619: On macOS, lease teardown kills every process identity (pid and start time) recorded by io-mon's process-tree ledger and census, whatever its process group or session, and the teardown proof checks that no recorded identity remains. Group signalling alone no longer counts as proof on macOS.
+- 2026-11-30 — Q-629: reprobuild build-body bindings are private by default; only bindings marked for export are reachable and enter the interface artifact, and consumers resolve against the generated interface stub, so a private rename no longer rebuilds consumers.
+- 2026-11-30 — Q-635: A ReproOS generation update is one transaction: prepared → pending-boot → confirmed, a bounded number of boot attempts before falling back to the last confirmed generation, B sealed alongside A before the switch, and one-way migrations setting a rollback floor.
+- 2026-11-30 — Q-615: an io-mon-monitored process that dies by a signal grades the capture incomplete (event loss); accepted cost: lost cache hits for tools that kill their helpers, and battery D run A's expectation changes.
+- 2026-11-30 — Q-616: io-mon Lossless Event Capture M4 (macOS) and M5 (Windows) become the next priority (operator: "We need to build the same shared memory model on Windows and macOS ASAP"); no interim grading change.
+- 2026-11-30 — Q-638: reprobuild D8 is closed by code (privilege split, ramfs secrets sink), not accepted.
+- 2026-11-30 — Q-670: every supervising RunQuota client (engine, `run`, `acquire`) sub-leases under `RUNQUOTA_PARENT_LEASE`.
+- 2026-11-30 — Q-618: reprobuild stamps each action's start and skips a record whose inputs changed during the run; knob `input-stability = off | check | strict`, default `check`.
+- 2026-11-30 — Q-631: staged data stores and the multi-store cut are a ReproOS substrate that Remix cites.
+- 2026-11-30 — Q-608: CodeTracer pipe-read ordering finding rejected: replay serves recorded read data (operator); reads stay unordered.
+- 2026-11-30 — Q-105: scheduled-task operations are gated by new grants `scheduled_task.read` and `scheduled_task.admin`, plus team membership.
+- 2026-11-30 — Q-858: CodeTracer local debug endpoints authenticate their client (per-run DAP token; debugserver on a 0600 Unix socket).
+- 2026-11-30 — Q-861: refused Boundary Ingest requests expire with the site key's `retention_days`; also answers the 2026-10-27 codetracer-pm record.
+- 2026-11-30 — Q-905: io-mon issues context-sensitive trapped calls (signal mask, sigaltstack, self-signal, interruptible) from a resume stub in the program's own context.
+- 2026-11-30 — Q-906: the Windows injector owns a parked child through a kill-on-close park job.
+- 2026-11-30 — Q-801: in remote mode a session waiting out a limit with no permitted alternate is parked `Dormant` by the device and resumed at the reset (RAR-AREQ8).
+- 2026-11-30 — Q-805: `--auto-answer none` consents to nothing, not even `continue`; a new value (name proposed: `continue`) permits only `continue` (operator: "none consents to nothing").
+- 2026-11-30 — Q-806: an `ah ask` consultation inside a recorded session is visible to the session's audience.
+- 2026-11-30 — Q-807: `oracle-consensus` without a quorum follows a configurable strategy (retry, alert, or a human fallback that races the forks and is withdrawn if they settle first); knob name and default proposed.
+- 2026-11-30 — Q-008: a bundle's records waiting on a decision count toward its per-bundle bound.
+- 2026-11-30 — Q-940: a proxied turn without a usage report is charged an estimate from the request, kept as `usage_unknown` and counted against the caps.
+- 2026-11-30 — Q-951: daemon development uses a root-owned copy per worktree; refreshing it takes interactive sudo; only sessions working on the daemon get broader sudo rights.
+- 2026-11-30 — Q-967: ReproOS anti-replay records live in their own forward-only subvolume outside root snapshots.
+- 2026-11-30 — Q-968: the remote Anywhere acknowledgement covers the projected service-transition plan; a differing live plan needs a second acknowledgement.
+- 2026-11-30 — Q-953: a compromised evidence shipper's selective drops are detected by per-host evidence sequence numbers (gap, reuse, unacknowledged).
+- 2026-11-30 — Q-936: publication of a pinned sibling is judged against the team audience of the push: the workspace metadata models which teams read which repositories (overlapping sets, developers in several teams); siblings must sit on remotes the pushed repo's teams can read. A design for the reprobuild-pm spec owner; two sub-choices pending.
+- 2026-11-30 — Q-939: the ReproOS `development` activity puts only administrators in the `docker` group.
+- 2026-11-30 — Q-947: an unrecorded macOS counter read hard-fails in replay (MCR §8).
+- 2026-11-30 — Q-960: RunQuota observation sends use a bounded queue of whole frames, dropping and counting on overflow.
+- 2026-11-30 — Q-964: the task page activity feed keeps an in-session search.
+- 2026-11-30 — Q-938: a ReproOS image names a credential file read at activation (NixOS `hashedPasswordFile` model); no password hash enters a build or generation.
+- 2026-11-30 — Q-936a: when teams use different remotes for one repository, each team resolves the lock identity through its own url-prefix map, and the gate checks one remote per team.
+- 2026-11-30 — Q-936b: a push to a remote the team metadata does not describe is not gated for sibling publication (a notice, never a refusal).
+- 2026-11-30 — Q-971: a 403 suspends the enrolled workspace file's trust on that machine until the server serves the caller again.
+- 2026-11-30 — Q-979: the shipped `filemap.bin` layout is version 2; the CKF-3 layout is version 3.
+- 2026-11-30 — Q-946: the recorded program is cooperative; integrity against a hostile program is not an in-process recorder property.
+- 2026-11-30 — Q-992: the partner pricing floor is absolute; no commission-funded promotion takes the bundle below it.
+- 2026-11-30 — Q-995: SLA targets run from the ticket's receipt; a ticket counts as at most one SLA miss.

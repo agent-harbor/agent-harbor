@@ -334,9 +334,11 @@ RFC 7489:
 - **DKIM Fail + DMARC `p=reject`:** message is dropped; the
   `chat_webhook_deliveries` table records the drop with
   `reason=dmarc_reject`; logs land at WARN.
-- **DKIM Fail + DMARC `p=quarantine`:** message is buffered in the
-  in-memory quarantine store (a follow-up milestone may promote this
-  to a `chat_quarantined_messages` table). Admin REST surface:
+- **DKIM Fail + DMARC `p=quarantine`:** the agent is not invoked, and
+  the message's headers are recorded in the in-memory quarantine store,
+  a review log that a restart clears. Nothing in it can be released:
+  a quarantined message never reaches an agent, and the message itself
+  stays in the mailbox (IMAP pull) or with the relay provider. List it:
   ```sh
   curl https://<ah-instance>/api/v1/chat/email/quarantine?tenant_id=<tenant-uuid>
   ```
@@ -378,14 +380,16 @@ list the analogous channels):
 - `email_dispatcher_outbound_total{result}` — counter of outbound
   reply attempts per result (`success`, `suppressed_bounce`,
   `smtp_error`).
-- `email_dmarc_quarantine_depth` — gauge of in-memory quarantined
-  messages waiting for admin review.
+- `email_dmarc_quarantine_depth` — gauge of the entries in the
+  in-memory quarantine log.
 
 Alerts:
 
 - `email_supervisor_consecutive_failures > 3 for 5 minutes` →
   page operator.
-- `email_dmarc_quarantine_depth > 100` → review the quarantine.
+- `email_dmarc_quarantine_depth > 100` → list the quarantine: a
+  sender failing DKIM in volume is spoofing the domain or has a broken
+  signing setup.
 - `email_dispatcher_outbound_total{result="smtp_error"} > 10/min` →
   MTA outage.
 

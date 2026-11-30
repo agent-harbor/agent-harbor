@@ -35,10 +35,10 @@ After completing the above setup, test the full release pipeline:
 When a `v*` tag is pushed to the repository, the release workflow
 (`.github/workflows/release.yml`) automatically:
 
-1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage, .deb, .rpm)
+1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage only: the native packages carry the desktop app, see [Migration-Guide-Lightweight-Packages.md](Migration-Guide-Lightweight-Packages.md))
 2. **Build macOS DMG** (signed and notarized)
 3. **Verify all packages** in containers
-4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
+4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every build leg the release publishes (Linux and macOS) has built and verified, so a failed leg leaves the repositories unchanged
 5. **Publish GitHub Release** with all artifacts
 6. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
 
@@ -305,6 +305,12 @@ sudo dnf downgrade agent-harbor-0.9.0
 
 To remove the broken version from repositories, update the packages in
 `dist/packages/` and re-run the repository build/upload process.
+
+The Arch and Alpine repositories, the Homebrew tap and the R2 direct-download
+`latest` aliases offer users no older version to choose. Roll them forward:
+release the fix under a new version number. Never upload different bytes
+under a version that was already published, on any channel: mirrors, caches
+and users' checksums keep the first ones.
 
 The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued:
 the Docker image"): no release builds or pushes it, so there is no image to

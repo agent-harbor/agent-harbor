@@ -210,6 +210,7 @@
     - [ ] Let practice Extensions declare trigger bindings alongside their schedules; reconcile them through the Enabled-Practices EP5 ownership model.
     - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
     - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
+    - [ ] Let a scheduled task's =workflow= target name a registered graph revision, pinned when the schedule is created or edited, so every occurrence runs that pin and a repository edit between scheduling and firing changes nothing ([[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]] § "Visually Defined Graph Workflows").
     - [ ] Address each trigger delivery to (organization, binding revision, source event, run, subscription) after checking the publisher's authority; a wait consumes only deliveries addressed to its run and subscription; each fan-out subscription has its own delivery record and outcome (consumed, cancelled, expired, replayed, buffer full).
 
 *** Verification

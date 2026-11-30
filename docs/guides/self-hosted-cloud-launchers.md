@@ -24,8 +24,8 @@ workstation:
 # on the appliance (SSH in as the break-glass admin user)
 sudo ah server bootstrap-token
 
-# on your workstation
-ah login --server https://<address> --bootstrap-token <token>
+# on your workstation: paste the token into a file only you can read
+ah login --server https://<address> --bootstrap-token-file <file>
 ```
 
 ## Launch buttons

@@ -21,7 +21,9 @@ Tool Gateway.
 
 Page with `after` (`page.next_after`) while `page.has_more` is true. A
 pipeline summary covers at most 1000 deals and says `truncated` when it was
-cut. Save each pull as JSON under `${options.artifact_inbox_dir}/` exactly as
+cut. A truncated summary is not the pipeline: compute the figures from the
+pipeline's deals, paged through `hubspot.deals.search`, or report the summary
+as covering 1000 deals of the pipeline's total and say so wherever it is used. Save each pull as JSON under `${options.artifact_inbox_dir}/` exactly as
 returned, so every figure traces to its `source_id`. Contact details are
 personal data: quote them only where the task needs them.
 
