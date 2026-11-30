@@ -6747,3 +6747,317 @@ async fn recorded_trip_is_paged_after_a_crash() -> anyhow::Result<()> {
     stop(s.server).await;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// M7 round H1: the trip page escalates down the chain (the operator's answer
+// M7-3 (b) of 2026-11-29).
+//
+// Mocks: none. The trips are recorded and paged by the real measurement
+// (`ah_rest_server::test_harness::measure_workspace_breaker_at`, the one a
+// dispatch runs) over the SQLite ledger and notification store; the page is
+// acknowledged through the real `POST /api/v1/notifications/{id}/acknowledge`
+// route. The escalation timeout is reached by running the escalator's pass at
+// a chosen time (`ah_rest_server::test_harness::escalate_trip_pages_at`, the
+// pass the server's trip escalator runs at the wall clock), never by
+// sleeping.
+// ---------------------------------------------------------------------------
+
+/// One day, in milliseconds.
+const ESCALATION_DAY_MS: i64 = 86_400_000;
+
+/// The test's clock, pinned to window epochs rather than to the wall clock,
+/// so that no run depends on the date it starts at.
+///
+/// A trip page is stored at the wall clock (the notification store stamps
+/// its `created_at`), while the escalator escalates only the trips of the
+/// window epochs current at the time it is given. So the trips are recorded
+/// in two whole months ahead of the wall clock (`first_month`, the month
+/// after next, and `second_month`, the one after it), and the timeout is set
+/// so that a page stored when the test starts falls due one day into
+/// `first_month`. Every time the test passes to the escalator is then inside
+/// the epoch it means, however close to the end of a month the run starts,
+/// and the server's own escalator, which runs at the wall clock, never sees
+/// those trips as current.
+struct EscalationClock {
+    /// The start of the month of the trip that escalates.
+    first_month: i64,
+    /// The start of the month of the trip that is acknowledged.
+    second_month: i64,
+    /// `[spend] breaker_escalation_after_secs`, as configured.
+    after_secs: i64,
+}
+
+impl EscalationClock {
+    fn pinned() -> EscalationClock {
+        use ah_domain_types::spend::SpendWindowKind;
+        // A month start plus 32 days falls in the next month: months have
+        // 28 to 31 days.
+        let month_after =
+            |start: i64| SpendWindowKind::Monthly.window_start_ms(start + 32 * ESCALATION_DAY_MS);
+        let now = chrono::Utc::now().timestamp_millis();
+        let first_month = month_after(month_after(SpendWindowKind::Monthly.window_start_ms(now)));
+        let second_month = month_after(first_month);
+        let after_secs = (first_month + ESCALATION_DAY_MS - now) / 1_000;
+        EscalationClock {
+            first_month,
+            second_month,
+            after_secs,
+        }
+    }
+
+    /// When a page stored at `stored_at_ms` falls due.
+    fn due(&self, stored_at_ms: i64) -> i64 {
+        stored_at_ms + self.after_secs * 1_000
+    }
+}
+
+/// When `page` was stored, Unix milliseconds: the escalation timer's start.
+fn stored_at_ms(page: &ah_notification_routing::Notification) -> i64 {
+    page.created_at.timestamp_millis()
+}
+
+/// Run one pass of the trip escalation at `now_ms`.
+async fn escalate_at(
+    server: &RunningServer,
+    now_ms: i64,
+) -> anyhow::Result<Vec<ah_rest_server::workspace_breaker_escalation::EscalationPage>> {
+    ah_rest_server::test_harness::escalate_trip_pages_at(&server.state, now_ms).await
+}
+
+/// Trip the workspace's monthly breaker in the month starting at
+/// `month_start`: a turn of the whole ceiling, then the measurement a
+/// dispatch would run, both just after the month starts.
+async fn trip_in_month(s: &TripScenario, month_start: i64, session: &str) -> anyhow::Result<()> {
+    let ceiling = (s.ceiling_usd * 1_000_000.0) as u64;
+    record_priced_turn_at(
+        &s.db_path,
+        &s.task_id,
+        session,
+        ceiling,
+        month_start + 1_000,
+    )
+    .await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    ah_rest_server::test_harness::measure_workspace_breaker_at(
+        &s.server.state,
+        &org,
+        &s.workspace,
+        month_start + 2_000,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(())
+}
+
+/// A trip page nobody acknowledges escalates down the `spend.approve` chain
+/// after `[spend] breaker_escalation_after_secs`:
+///
+/// - a page before its timeout does not escalate, nor one whose trip's epoch
+///   is over;
+/// - the escalation survives a restart, because its timer is the stored page
+///   time: the first pass of a new server after the timeout pages the next
+///   person, exactly once however often it runs;
+/// - the end of the chain stops: past the human of last resort nobody more
+///   is paged;
+/// - an acknowledged page does not escalate (a later month's trip,
+///   acknowledged through the REST route, stays one page after its timeout).
+///
+/// The chain is the `solo-full-company` template's: `fiona` (finance owner),
+/// then `zahary` (founder, the human of last resort). The times are pinned
+/// to window epochs ([`EscalationClock`]), so the run is the same whatever
+/// date it starts at.
+#[tokio::test]
+async fn test_an_unacknowledged_trip_page_escalates_down_the_chain() -> anyhow::Result<()> {
+    let clock = EscalationClock::pinned();
+    assert_ne!(
+        clock.after_secs,
+        i64::try_from(ah_org_context::spend_policy::DEFAULT_BREAKER_ESCALATION_AFTER_SECS)?,
+        "the configured timeout is not the default, so the pass is shown to read it"
+    );
+    let mut scenario = Box::pin(trip_scenario()).await?;
+    install_org_caps(
+        &scenario.db_path,
+        json!({ "spend": { "breaker_escalation_after_secs": clock.after_secs } }),
+    )
+    .await?;
+    let first = Box::pin(trip_and_first_page(&scenario, &clock)).await?;
+    Box::pin(no_escalation_before_the_timeout(&scenario, &clock, &first)).await?;
+    Box::pin(escalation_survives_a_restart(&mut scenario, &clock, &first)).await?;
+    Box::pin(the_end_of_the_chain_stops(&scenario, &clock)).await?;
+    Box::pin(an_acknowledged_page_does_not_escalate(&scenario, &clock)).await?;
+    stop(scenario.server).await;
+    Ok(())
+}
+
+/// The trip: one page, to the first person of the chain (index 0), falling
+/// due inside the trip's epoch.
+async fn trip_and_first_page(
+    s: &TripScenario,
+    clock: &EscalationClock,
+) -> anyhow::Result<ah_notification_routing::Notification> {
+    Box::pin(trip_in_month(s, clock.first_month, "first-month")).await?;
+    let pages = trip_pages_eventually(&s.db_path, 1).await?;
+    assert_eq!(pages.len(), 1, "one page for the trip: {pages:#?}");
+    let page = pages[0].clone();
+    assert_eq!(
+        page.recipient,
+        ah_notification_routing::NotificationRecipient::User(FINANCE_OWNER_ACCOUNT.to_string())
+    );
+    assert_eq!(page.payload.extras["person"], "fiona");
+    assert_eq!(page.payload.extras["recipientIndex"], 0);
+    assert_eq!(page.payload.extras["windowStartMs"], clock.first_month);
+    // Vacuity guard: the timeout ends inside the trip's epoch, a day after it
+    // starts, so the passes below are told apart by the timer alone.
+    let due = clock.due(stored_at_ms(&page));
+    assert!(
+        (clock.first_month..clock.second_month - ESCALATION_DAY_MS).contains(&(due - 1)),
+        "the page falls due inside the first month: {due}"
+    );
+    Ok(page)
+}
+
+/// One millisecond before the timeout, nothing is escalated.
+async fn no_escalation_before_the_timeout(
+    s: &TripScenario,
+    clock: &EscalationClock,
+    first: &ah_notification_routing::Notification,
+) -> anyhow::Result<()> {
+    let due = clock.due(stored_at_ms(first));
+    let paged = escalate_at(&s.server, due - 1).await?;
+    assert!(paged.is_empty(), "before the timeout: {paged:?}");
+    // Past the timeout but after the trip's epoch: the window rolled over
+    // and the breaker admits work again, so the trip is not escalated.
+    let later = clock.second_month + ESCALATION_DAY_MS;
+    assert!(later > due);
+    let paged = escalate_at(&s.server, later).await?;
+    assert!(paged.is_empty(), "after the trip's epoch: {paged:?}");
+    assert_trip_pages_stay(&s.db_path, 1, "before the timeout").await
+}
+
+/// A new server over the same database escalates at the stored page's
+/// timeout: the next person, once, whatever the number of passes.
+async fn escalation_survives_a_restart(
+    s: &mut TripScenario,
+    clock: &EscalationClock,
+    first: &ah_notification_routing::Notification,
+) -> anyhow::Result<()> {
+    let restarted = Box::pin(start_server(s.temp.path())).await?;
+    let previous = std::mem::replace(&mut s.server, restarted);
+    stop(previous).await;
+    s.token = s.server.manager_token(&s.task_id);
+
+    let due = clock.due(stored_at_ms(first));
+    let paged = escalate_at(&s.server, due).await?;
+    assert_eq!(paged.len(), 1, "the next person is paged: {paged:?}");
+    assert_eq!(paged[0].person, "zahary");
+    assert_eq!(paged[0].recipient_index, 1);
+    assert_eq!(paged[0].workspace_uid, s.workspace);
+    assert_eq!(paged[0].window_start_ms, clock.first_month);
+    for again in [due, due + 1_000] {
+        let paged = escalate_at(&s.server, again).await?;
+        assert!(
+            paged.is_empty(),
+            "the escalation page is sent once: {paged:?}"
+        );
+    }
+    let pages = trip_pages(&s.db_path).await?;
+    assert_eq!(pages.len(), 2, "{pages:#?}");
+    let escalated = trip_pages_for(&s.db_path, FOUNDER_ACCOUNT).await?;
+    assert_eq!(escalated.len(), 1, "{escalated:#?}");
+    let extras = &escalated[0].payload.extras;
+    assert_eq!(extras["person"], "zahary", "{extras}");
+    assert_eq!(extras["recipientIndex"], 1, "{extras}");
+    assert_eq!(extras["escalatedFrom"], "fiona", "{extras}");
+    assert_eq!(extras["escalationAfterSecs"], clock.after_secs, "{extras}");
+    assert_eq!(
+        extras["windowStartMs"],
+        first.payload.extras["windowStartMs"]
+    );
+    assert_eq!(escalated[0].correlation_id, first.correlation_id);
+    assert_eq!(
+        trip_pages_for(&s.db_path, FINANCE_OWNER_ACCOUNT).await?.len(),
+        1,
+        "the first person is not paged again"
+    );
+    Ok(())
+}
+
+/// The human of last resort's page, unacknowledged past its own timeout,
+/// pages nobody more. Both passes are inside the trip's epoch, so only the
+/// end of the chain stops them.
+async fn the_end_of_the_chain_stops(
+    s: &TripScenario,
+    clock: &EscalationClock,
+) -> anyhow::Result<()> {
+    let last = trip_pages_for(&s.db_path, FOUNDER_ACCOUNT).await?;
+    let due = clock.due(stored_at_ms(&last[0]));
+    for at in [due, due + ESCALATION_DAY_MS] {
+        assert!(at < clock.second_month, "inside the trip's epoch: {at}");
+        let paged = escalate_at(&s.server, at).await?;
+        assert!(paged.is_empty(), "past the end of the chain: {paged:?}");
+    }
+    assert_trip_pages_stay(&s.db_path, 2, "past the end of the chain").await
+}
+
+/// The next month's trip pages the first person again; acknowledged through
+/// the REST route, its page does not escalate after the timeout.
+async fn an_acknowledged_page_does_not_escalate(
+    s: &TripScenario,
+    clock: &EscalationClock,
+) -> anyhow::Result<()> {
+    use ah_notification_routing::{DeliveryState, NotificationStore};
+    Box::pin(trip_in_month(s, clock.second_month, "second-month")).await?;
+    let pages = trip_pages_eventually(&s.db_path, 3).await?;
+    assert_eq!(pages.len(), 3, "{pages:#?}");
+    let page = pages
+        .iter()
+        .find(|page| page.payload.extras["windowStartMs"] == clock.second_month)
+        .expect("the second month's trip is paged")
+        .clone();
+    assert_eq!(page.payload.extras["person"], "fiona");
+
+    // The page is acknowledged once it is delivered, as its recipient sees
+    // it. It is published off the measurement's spend lock, so its row can
+    // exist before its delivery does; an acknowledgement then finds no
+    // delivery to record on (issues/2026-11-29-an-acknowledgement-before-
+    // or-during-a-notifications-delivery-is-lost.org).
+    let store =
+        NotificationStore::open_at_url(&format!("sqlite:{}", s.db_path.to_string_lossy())).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let deliveries = store.list_deliveries(page.id).await?;
+        if deliveries.iter().any(|delivery| delivery.state == DeliveryState::Delivered) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the page is delivered: {deliveries:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let response = Client::new()
+        .post(s.server.api_url(&format!("/notifications/{}/acknowledge", page.id)))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Vacuity guard: the acknowledgement is recorded on a delivery of the
+    // page, the state the escalation reads.
+    let deliveries = store.list_deliveries(page.id).await?;
+    assert!(
+        deliveries.iter().any(|delivery| delivery.state == DeliveryState::Acknowledged),
+        "{deliveries:#?}"
+    );
+
+    // Past the page's timeout and inside its epoch: only the acknowledgement
+    // can stop the escalation.
+    let overdue = clock.second_month + 2 * ESCALATION_DAY_MS;
+    assert!(overdue >= clock.due(stored_at_ms(&page)));
+    let paged = escalate_at(&s.server, overdue).await?;
+    assert!(
+        paged.is_empty(),
+        "an acknowledged page does not escalate: {paged:?}"
+    );
+    assert_trip_pages_stay(&s.db_path, 3, "after an acknowledged page's timeout").await
+}
