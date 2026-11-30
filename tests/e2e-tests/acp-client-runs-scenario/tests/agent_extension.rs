@@ -68,7 +68,7 @@
 //!
 //! ## Example Quirks:
 //!
-//! - **Extra API calls during initialization**: Some agents may send additional
+//! - **Extension API calls during initialization**: Some agents may send additional
 //!   requests (like fetching model info) that aren't part of the scenario
 //!
 //! - **Timing differences**: Tool execution may take longer or complete in

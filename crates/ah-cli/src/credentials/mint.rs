@@ -265,6 +265,9 @@ pub struct MintArgs {
     /// Mint by attaching to a signed-in browser profile over CDP and driving
     /// the provider's consent page (CM3) instead of running the provider CLI.
     pub cdp: Option<CdpMintRequest>,
+    /// With `cdp`: mint Claude Code's full claude.ai login (CLD-M1) instead
+    /// of a setup token, and hold it on this device.
+    pub full_login: Option<FullLoginMint>,
     /// Into an existing account whose identity, or the new login's, is not
     /// read from claims: the operator's assertion without a terminal
     /// (decision Q82 rule 3).
@@ -293,6 +296,7 @@ impl MintArgs {
             encrypted: false,
             browser_cmd: None,
             cdp: None,
+            full_login: None,
             same_account: false,
             device_code: false,
             ui_to_stderr,
@@ -307,6 +311,32 @@ pub struct CdpMintRequest {
     pub source: ProfileSource,
     /// Consent page, probe, browser and window settings.
     pub settings: CdpMintSettings,
+}
+
+/// The provider endpoints of a full-login mint (`--full-login`). Each is
+/// `https`, or `http` on a loopback address; the defaults are Claude Code's.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct FullLoginSettings {
+    /// The authorize page (default `https://claude.com/cai/oauth/authorize`).
+    #[arg(long, env = "AH_CLAUDE_OAUTH_AUTHORIZE_URL", value_name = "URL")]
+    pub authorize_url: Option<String>,
+    /// The token endpoint (default `https://platform.claude.com/v1/oauth/token`);
+    /// the held refresh uses the same host.
+    #[arg(long, env = "AH_CLAUDE_OAUTH_TOKEN_URL", value_name = "URL")]
+    pub token_url: Option<String>,
+    /// The profile endpoint (default `https://api.anthropic.com/api/oauth/profile`).
+    #[arg(long, env = "AH_CLAUDE_OAUTH_PROFILE_URL", value_name = "URL")]
+    pub profile_url: Option<String>,
+}
+
+/// What a full-login mint asks for.
+#[derive(Debug, Clone, Default)]
+pub struct FullLoginMint {
+    /// The account the login must belong to (at least 12 hex characters of
+    /// the SHA-256 of its account uuid).
+    pub expect_account_fingerprint: Option<String>,
+    /// The provider endpoints.
+    pub endpoints: FullLoginSettings,
 }
 
 /// How long an interactive codex/gemini login may take before it is abandoned.
@@ -342,6 +372,9 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     }
     validate_account_name(&args.account)
         .map_err(|e| anyhow::anyhow!("invalid account name '{}': {e}", args.account))?;
+    if let Some(full) = &args.full_login {
+        return run_full_login_mint(config, &args, provider, full).await;
+    }
 
     // The registry entry is never encrypted by a mint (the vault object is the
     // encrypted copy), so refuse the legacy envelope up front, before a browser
@@ -890,7 +923,144 @@ pub(crate) async fn store_minted_account(
         .retain(|a| !(a.name == account.name && a.agent == account.agent));
     registry.accounts.push(account.clone());
     save_registry(config, &registry).await.context("save the credential registry")?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the minted account.
+    vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
     Ok((account, key_path))
+}
+
+/// `ah credentials mint --provider claude --full-login --browser-profile
+/// <NAME>` (Cloud Sessions CLD-M1, `specs/Credential-Minting-and-Sync.md` §
+/// "Full-Login Consent Mint and Custody (CLD-M1)"): drive Claude Code's own
+/// authorization-code grant in the signed-in profile
+/// ([`ah_credentials::claude_full_login`]), hold the login on this device
+/// and record it in the vault. Nothing is stored when the mint fails.
+async fn run_full_login_mint(
+    config: &CredentialsConfig,
+    args: &MintArgs,
+    provider: MintProvider,
+    full: &FullLoginMint,
+) -> Result<()> {
+    use ah_credentials::claude_full_login::{
+        CdpConsentTransport, FULL_LOGIN_FALLBACK_HINT, FullLoginEndpoints, FullLoginRequest,
+        StoreOutcome, mint_full_login, short_fingerprint, store_full_login,
+        valid_fingerprint_prefix,
+    };
+    if provider != MintProvider::Claude {
+        bail!("--full-login mints Claude Code's claude.ai login; it needs --provider claude");
+    }
+    let Some(cdp) = &args.cdp else {
+        bail!(
+            "--full-login drives the consent page in a signed-in browser profile; pass \
+             --browser-profile <NAME> or --profile-dir <DIR>"
+        );
+    };
+    if args.from_stdin || args.from_file.is_some() || args.device_code {
+        bail!("--full-login cannot be combined with --from-stdin, --from-file or --device-code");
+    }
+    if args.encrypted {
+        bail!("{ENCRYPTED_MINT_REFUSAL}");
+    }
+    if let Some(expected) = &full.expect_account_fingerprint {
+        if !valid_fingerprint_prefix(expected) {
+            bail!(
+                "--expect-account-fingerprint must be 12 to 64 hex characters of the SHA-256 of \
+                 the Claude account uuid"
+            );
+        }
+    }
+    let endpoints = FullLoginEndpoints::with_overrides(
+        full.endpoints.authorize_url.as_deref(),
+        full.endpoints.token_url.as_deref(),
+        full.endpoints.profile_url.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Refuse before a browser is driven: only an enrolled vault device can
+    // hold the login.
+    if ah_credentials::held::this_host_device_id(config).is_none() {
+        bail!(
+            "{}",
+            ah_credentials::claude_full_login::FullLoginError::NoVaultDevice
+        );
+    }
+
+    let executable =
+        crate::credentials::cdp_consent::browser_executable(cdp.settings.browser_bin.as_deref())?;
+    let profile = crate::credentials::cdp_consent::open_profile(&cdp.source)?;
+    let launch =
+        crate::credentials::cdp_consent::browser_launch(&cdp.settings, executable, &profile)?;
+    let mut transport = CdpConsentTransport::new(launch);
+    if let Some(secs) = cdp.settings.page_timeout {
+        transport.page_timeout = std::time::Duration::from_secs(secs);
+        transport.callback_timeout = std::time::Duration::from_secs(secs);
+    }
+    let mut request = FullLoginRequest::new(endpoints);
+    request.expected_account = full.expect_account_fingerprint.clone();
+    let minted = mint_full_login(&mut transport, &request).await;
+    // The browser has ended; release the profile before anything is stored.
+    drop(profile);
+    let minted =
+        minted.map_err(|e| anyhow::anyhow!("{e} [{}]. {FULL_LOGIN_FALLBACK_HINT}", e.code()))?;
+
+    let (held, outcome) = store_full_login(
+        config,
+        &args.account,
+        &minted,
+        full.expect_account_fingerprint.is_some(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e} [{}]", e.code()))?;
+    if let crate::credentials::cdp_consent::ProfileSource::Managed(name) = &cdp.source {
+        // The re-login signs this profile in again; the account names it.
+        ah_credentials::storage::record_browser_profile(config, &held.name, &held.agent, name)
+            .await
+            .context("record the browser profile in the credential registry")?;
+    }
+    let vault_note = match outcome {
+        StoreOutcome::NewCustody => {
+            let (object, note) = crate::credentials::custody::record_held_in_vault(
+                config,
+                &held,
+                args.vault_passphrase.clone(),
+                MintedBy::SignIn,
+            )
+            .await?;
+            match (object, note) {
+                (Some(id), _) => {
+                    format!("Recorded in the vault as {id} (held here, never synced).")
+                }
+                (None, Some(note)) => format!("Note: {note}"),
+                (None, None) => "No vault object was written.".to_string(),
+            }
+        }
+        StoreOutcome::Reauthenticated => {
+            // A new token family of the credential held here (Q85,
+            // "Re-authentication"); the next publish records it.
+            crate::credentials::vault_accounts::record_new_family_here(
+                config,
+                &held.name,
+                held.agent,
+                minted.payload.expose(),
+            )
+            .await?;
+            "Re-authenticated in place: the refresh journal was dropped and the recorded refresh \
+             failure cleared."
+                .to_string()
+        }
+    };
+
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "✓ Minted a Claude full login into account '{}' (Claude account {}, plan {}), held on \
+         this device",
+        held.name,
+        short_fingerprint(&minted.account_fingerprint),
+        minted.subscription_type.as_deref().unwrap_or("unknown"),
+    )?;
+    writeln!(out, "  Scopes: {}", minted.scopes.join(" "))?;
+    writeln!(std::io::stderr().lock(), "  {vault_note}")?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_core::dashboard_wire::{DashboardOp, DashboardSessionKind, PrimaryDashboard};
+use ah_core::dashboard_wire::{
+    DashboardOp, DashboardSessionKind, DeliverOutcome, PrimaryDashboard, ViewerIntent, ViewerPopup,
+};
 use ah_server::dashboards::{DashboardService, OsProcessTable};
 use ah_server::rpc::server::{ControlPeer, serve_daemon_control_socket};
 use ah_server::test_support::NullTaskManager;
@@ -210,4 +212,91 @@ async fn with_no_daemon_the_handler_hears_no_primary() {
     .await
     .expect("an absent daemon is not an error");
     assert_eq!(outcome, OpenOutcome::NoPrimary);
+}
+
+/// Delivers `intent` for `session_id` from a connection of its own, as the
+/// app does when a popup or an account switch is decided.
+async fn deliver(socket: &Path, session_id: &str, intent: ViewerIntent) -> DeliverOutcome {
+    let mut stream = ah_ipc::connect_trusted(socket).await.expect("connect");
+    let reply = ah_server::rpc::client::dashboard_on_stream(
+        &mut stream,
+        1,
+        &DashboardOp::Deliver {
+            session_id: session_id.to_string(),
+            intent,
+        },
+    )
+    .await
+    .expect("a reply");
+    assert!(reply.ok, "{}", String::from_utf8_lossy(&reply.message));
+    serde_json::from_slice(&reply.result_json).expect("decode")
+}
+
+async fn next_intent(
+    intents: &mut tokio::sync::mpsc::UnboundedReceiver<ViewerIntent>,
+) -> ViewerIntent {
+    tokio::time::timeout(Duration::from_secs(5), intents.recv())
+        .await
+        .expect("the intent arrives")
+        .expect("the intent channel stays open")
+}
+
+#[tokio::test]
+async fn a_viewer_receives_the_intents_of_the_session_it_shows_and_follows_a_change() {
+    let dir = tempfile::tempdir().expect("a socket directory");
+    let socket = dir.path().join("control.sock");
+    let daemon = start_daemon(socket.clone());
+
+    let viewer = ah_cli::dashboard_lease::register_viewer(&socket, "S1")
+        .await
+        .expect("the viewer registers");
+    let mut intents = viewer.take_intents().expect("the intent channel");
+    let id = viewer.current().id;
+
+    // No viewer shows S2 yet, so the intent has nowhere to go.
+    let cost = ViewerIntent::Popup {
+        popup: ViewerPopup::Cost,
+    };
+    assert_eq!(
+        deliver(&socket, "S2", cost.clone()).await,
+        DeliverOutcome::NoViewer
+    );
+    assert_eq!(
+        deliver(&socket, "S1", cost.clone()).await,
+        DeliverOutcome::Delivered {
+            viewer_id: id.clone()
+        }
+    );
+    assert_eq!(next_intent(&mut intents).await, cost);
+
+    // Once the viewer shows S2, the intents for S2 reach it and S1's stop.
+    viewer.show_session("S2").await.expect("the viewer shows S2");
+    viewer.report_focus().await.expect("the focus is reported");
+    let switch = ViewerIntent::SwitchAccount {
+        to: Some("acct-2".to_string()),
+    };
+    assert_eq!(
+        deliver(&socket, "S2", switch.clone()).await,
+        DeliverOutcome::Delivered { viewer_id: id }
+    );
+    assert_eq!(next_intent(&mut intents).await, switch);
+    assert_eq!(deliver(&socket, "S1", cost).await, DeliverOutcome::NoViewer);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_viewer_refuses_a_session_id_outside_the_alphabet() {
+    let dir = tempfile::tempdir().expect("a socket directory");
+    let socket = dir.path().join("control.sock");
+    let daemon = start_daemon(socket.clone());
+
+    let refused = ah_cli::dashboard_lease::register_viewer(&socket, "S 1").await;
+    assert!(refused.is_err());
+
+    let viewer = ah_cli::dashboard_lease::register_viewer(&socket, "S1")
+        .await
+        .expect("the viewer registers");
+    assert!(viewer.show_session("bad id").await.is_err());
+    daemon.abort();
 }

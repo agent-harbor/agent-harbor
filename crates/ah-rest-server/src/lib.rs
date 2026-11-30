@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;
@@ -33,6 +32,7 @@ pub mod areq_ledger;
 pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod background_pace;
 pub mod badge_forge_webhook;
 pub mod badge_periodic_merge;
 pub mod binding_ledger;
@@ -57,6 +57,7 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub(crate) mod coalesce;
 pub mod coding_history;
 pub mod compute_orders;
 pub mod config;
@@ -83,6 +84,7 @@ pub mod email_agent_threads;
 pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
+pub(crate) mod ended_cards;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
@@ -90,8 +92,8 @@ pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
-pub mod extras_consume;
-pub mod extras_entitlement;
+pub mod extensions_consume;
+pub mod extensions_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
@@ -148,6 +150,7 @@ pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
 pub mod named_starting_point_sessions;
+pub mod notification_reach;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
@@ -161,16 +164,19 @@ pub use ah_outbound_address as outbound_address;
 /// RA-M1a (Auto-Daemonization R1): when each session's runner last repeated
 /// its unchanged safe-checkpoint report, held in memory instead of recorded.
 pub mod checkpoint_liveness;
+pub mod extension_install;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;
+pub mod plugin_core_services;
+pub mod plugin_forge_github;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
-pub mod plugin_install;
+pub mod plugin_intent_grants;
 pub mod plugin_intents;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
@@ -187,6 +193,7 @@ pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
@@ -265,6 +272,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tls_internal;
+pub mod tls_serve;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
@@ -275,6 +283,9 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_rings;
+pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;
 pub mod webui_assets;
@@ -294,6 +305,9 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The escalation page of a tripped workspace circuit breaker (Spend
+/// Circuit-Breakers M7).
+pub mod workspace_breaker_escalation;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

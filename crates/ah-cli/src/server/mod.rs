@@ -98,6 +98,8 @@ pub mod show_launcher;
 pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod first_start;
+pub mod healthcheck;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -281,6 +283,11 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "hub-select", hide = true)]
     HubSelect(hub_select::HubSelectArgs),
+    /// The probe of the hub's container image: `GET /api/v1/healthz` on the
+    /// local listener, verified against the hub's internal root; exit 0 only
+    /// when healthy. NOT user-facing.
+    #[command(name = "healthcheck", hide = true)]
+    Healthcheck(healthcheck::HealthcheckArgs),
 }
 
 impl ServerArgs {
@@ -360,6 +367,7 @@ impl ServerArgs {
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
+            Some(ServerCommands::Healthcheck(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
@@ -379,9 +387,6 @@ async fn run_server_start(
     mut args: AccessPointArgs,
     config: &crate::config::ConfigResult,
 ) -> Result<()> {
-    // The server's heap bound (`ah_rest_server::allocator`): set before the
-    // server's own blocking threads start allocating.
-    ah_rest_server::allocator::bound_malloc_arenas();
     // A start an `ah` command asked launchd for (DMI-AREQ1 decision D6,
     // `crate::daemon::launchd_start`): it runs whatever the run-at-startup
     // setting says, and a hand-over takes over the daemon the request names

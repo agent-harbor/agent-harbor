@@ -10,7 +10,7 @@ You are operating as the **Implementation Agent** in an Agent Harbor workspace. 
 ## 2. Testing & Boundary Policy
 
 - **Real Boundaries**: Test against real compilers, filesystems, and databases. Never mock internal components, local databases, or workspace file operations.
-- **Mock Exceptions**: Permitted strictly for external paid/rate-limited APIs (LLMs, payment processors), external services you do not own, or non-deterministic inputs (clock, PRNG).
+- **Mock Exceptions**: Only where real execution cannot give safe, deterministic, bounded evidence, each declared in `allowed_mocks` (`ah-lib/specs/Milestones-Files.md` § "Mocking Guidance"): typically paid or rate-limited external APIs (LLMs, payment processors), uncontrollable external services, non-deterministic inputs (clock, PRNG), and fault injection (disk full, process kill).
 - **High Assurance**: Add non-vacuous assertions (`vacuity_guard`), verify error handling (`negative_control`), and ensure tests fail when code is mutated (`falsifying_mutation`).
 
 ## 3. Milestone Closure Gates
@@ -18,5 +18,6 @@ You are operating as the **Implementation Agent** in an Agent Harbor workspace. 
 - **Never hand-edit milestone status**: Do not change `:status:` to `completed` manually. Hand-edited status is unverified.
 - **Pre-closure validation**: Run `ah milestone check <file>` to verify all deliverables `[x]` are satisfied and test commands pass.
 - **Closure execution**: Finalize milestone completion exclusively via `ah milestone complete <id> <file>`.
+- **Closure by a supervisor**: When your task gives closure to a supervisor (a milestone loop does), stop after the pre-check and report; the supervisor closes after review.
 
 <!-- ah-lib:include roles/fragments/session-capabilities-lite.md -->

@@ -1,0 +1,98 @@
+#+TITLE: Landing notices are left typed and unsubmitted in a driver's Claude Code composer, which then blocks every other note
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-30
+  :observed_in: landing queue on nixos-ci-bare-004 (=agent-harbor-land-queue.service=) and the consolidated landing's notices of 2026-11-29; reported by voice-mgr
+  :area: =scripts/land_queue.py= (notice delivery, §5.1), =ah session prompt= through the hub and the host daemon
+  :END:
+
+* Observed
+
+  Three times, a landing-queue notice was typed into a driver's Claude Code
+  composer and never submitted. Each was a multi-line text of the form
+  "landing queue: … landed … Before your next push, merge origin/agents …".
+  Each driver then sat idle for hours. No other note could reach it either,
+  because =fleet-campaign send= refuses to type onto text already in the
+  composer.
+
+  1. =nixos-ci-bare-004:notif-routing@voice-mgr=, 2026-11-27. The session
+     is on the queue's own host. The queue delivered through that host's
+     running daemon (=ah session prompt --api-base-url=), its first route
+     for a local session. The journal records no failure for that notice,
+     so the daemon reported it delivered.
+  2. =nixos-ci-bare-004:notif-routing@voice-mgr=, 2026-11-29. This was the
+     consolidated landing's notice, which land-queue3 sent by hand through
+     the hub (=ah session prompt --server macbook-2012=). The hub answered
+     =ok= (the =notify.log= of that run).
+  3. =nixos-ci-bare-003:mobile-pwa@voice-mgr=, 2026-11-30. The session is on
+     another host, so the queue went through the hub. The journal reads
+     "could not notify nixos-ci-bare-003:mobile-pwa@voice-mgr of the bounce
+     of mobile-pwa@bff3b3e9d2f4: ah did not answer in 60 s" (00:22:39+02:00).
+     The same was logged for the landing of =mobile-pwa@264d4bef4ab1= on
+     2026-11-27 (12:00:44+02:00). A prompt that timed out was still typed.
+
+  In each case the text came through =ah session prompt=, by the hub or by
+  the host's daemon. That command types a prompt into the session's
+  composer and does not confirm it was submitted. A multi-line text becomes
+  a paste (=[Pasted text #1 +3 lines]=), which is what stayed behind. The
+  queue tried =fleet-campaign send= only after =ah= failed, and for another
+  host only when =--remote-notify= was set, which the unit does not set
+  (operator decision 7, 2026-11-17: the queue has no SSH key).
+  =fleet-campaign send= waits for an idle composer, refuses while a dialog
+  is open, submits, and confirms the text left the composer.
+
+* Expected
+
+  The policy (=metacraft-dev-guidelines= =policies/agents-landing-queue.md=
+  §5) sends a bounce "to the session's address from the registry
+  (=fleet-campaign send=, or the AH inbox once sessions are launched
+  through it)". A notice either reaches the session as a submitted turn or
+  counts as undelivered. It never leaves text in the composer, where it
+  blocks the driver and every later note.
+
+* Resolution
+
+  The fix is in =scripts/land_queue.py=, with its tests in
+  =scripts/test_land_queue.py= (the section "notices are one line, through
+  the session's window").
+
+  - The notice goes to the handle's window first, through
+    =fleet-campaign send= (=--notify= on the queue's host, =--remote-notify=
+    for another host). =ah= (the daemon or the hub) is tried only when
+    fleet-campaign typed nothing. That means no window, or an SSH hop it
+    could not make. When fleet-campaign leaves the text in the composer
+    ("still in the composer"), times out or cannot confirm, the notice is
+    not sent again, so it cannot pile up.
+  - Every notice is one line. A notice longer than that (a bounce with its
+    diagnostics, a queue-error alert) is kept in
+    =<state-dir>/notices/<delivery id>.txt= on the gate host. Its line
+    keeps what happened and what to do, and ends
+    "Full notice: <gate host>:<path>". A landing notice fits on one line.
+  - After =ah= reports a notice delivered, the queue waits
+    =--notify-check-delay= (10 s) and reads the session's pane with
+    =--notify-check= (=fleet-campaign status {host} {window}=). For
+    another host it does so only with =--remote-notify=, which needs the
+    same SSH. If the composer still holds the notice (its first 40
+    characters, or a paste placeholder), the notice counts as stuck
+    (=landing_notify_stuck_total=), and the registration's manager gets a
+    copy saying so. The queue presses no key itself.
+
+* Next steps
+
+  - Without =--remote-notify=, a session on another host still gets its
+    notice only through the hub, and its composer is not checked. Case 3
+    stays possible until the unit passes
+    =--remote-notify 'fleet-campaign send {host} {window} {message}'=. That
+    needs SSH from the gate host and so reverses decision 7: the
+    operator's call. The service's environment on nixos-ci-bare-004 can
+    reach nixos-ci-bare-003 over SSH and has =fleet-campaign= on its
+    =PATH= (checked 2026-11-30).
+  - The underlying defect is in =ah session prompt=: the hub and the
+    daemon report a prompt delivered that the session's composer still
+    holds, and a prompt that timed out is still typed. That needs its own
+    issue against the hub's prompt delivery.
+  - Land-queue3's hand-sent notices of 2026-11-29 went through the hub as
+    multi-line text (case 2). Hand-sent notices should use
+    =fleet-campaign send= with one line too.

@@ -1,0 +1,63 @@
+#+TITLE: Builds reporting the same version serve different API routes, so clients cannot tell what a server supports
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: ah builds reporting 0.6.16-dev and 0.6.17-dev, measured by ctf-m7, relayed by the ctf-proto manager (Note 636)
+  :area: the version every =ah= build reports (=ah --version=, the REST server's version), crates/ah-rest-server routes
+  :spec: specs/REST-Service/API.md
+  :END:
+
+* Observed
+
+  - Builds that report the same version (=0.6.16-dev=, =0.6.17-dev=) serve
+    different API routes. Some have no =/api/v1/inbox=, some have the inbox
+    but no inbox event stream, some have both.
+  - The same holds within the FES-M2 driver's measurements. home-pc's daemon
+    reports =0.6.17-dev= but predates the session event stream served from
+    topics and the roster of active sessions (both landed 2026-11-26),
+    which a newer =0.6.17-dev= build serves.
+  - A client cannot tell from the version what a server supports, so it
+    probes routes and reads a =404= as "not supported", which cannot be
+    told from "no such session" on routes that name one.
+
+* Expected
+
+  Either or both:
+  - *The version names the build.* For example =0.6.17-dev+<commit>=: a
+    development build already knows its checkout (=ah --version= prints
+    =checkout <commit>=).
+  - *A capabilities endpoint.* For example =GET /api/v1/capabilities=,
+    listing the optional routes and features this server serves: =inbox=,
+    =inbox-events=, the session lifecycle feed and its frame fields (=host=,
+    display fields), event ids on every frame, and so on. A client then asks
+    once and adapts, instead of guessing from the version or probing.
+
+* Evidence
+
+  - ctf-m7's measurements across builds reporting the same version (Note
+    636).
+  - home-pc's daemon (=0.6.17-dev=, release build started 2026-11-25)
+    against current =agents=, measured by the FES-M2 driver while working on
+    =issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org=.
+
+* Proposed fix (spec first, 2026-11-30)
+
+  =specs/REST-Service/API.md= § HCC-AREQ2 already decides (operator,
+  2026-11-18) a capabilities list: an =api.capabilities= array in
+  =GET /api/v1/version=, with an =AH-Api-Revision= header. That is the
+  capabilities endpoint this issue asks for, under the version route the
+  spec already defines. A development build's =version= is already
+  =0.6.17-dev+<sha>.<branch>= when the build embeds its Git metadata.
+
+  A proposed amendment to HCC-AREQ2 adds two things:
+  - the first capability names, one for each route and field that builds
+    of one version were measured to differ by (the inbox, its stream and
+    cursors; event ids; the daemon's fleet relays; the roster; the
+    lifecycle frames' =host= and display fields);
+  - a development build without Git metadata (a Nix build) still names its
+    revision, from the flake's =self.rev=, or reports =+unknown=, never a
+    bare =-dev=.
+
+  The implementation follows once the amendment is accepted.

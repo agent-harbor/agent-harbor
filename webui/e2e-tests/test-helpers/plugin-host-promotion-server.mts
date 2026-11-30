@@ -11,8 +11,10 @@
  * promotion-monitor`), configured through the host's plugin options (protocol
  * 1.2) with the 99 repositories of the 2026-11-04 capture and a 10 min refresh
  * interval, and `hello-panel`, a panel with no placement hint. The monitor
- * reads the recorded GitHub responses (`AH_PLUGIN_HTTP_FIXTURES`, see the
- * plugin's `fixture-reader.mjs`), so no network is used.
+ * reads GitHub through `forge.provider@1.1`, which the host answers from the
+ * recorded GitHub responses (`AH_PLUGIN_HTTP_FIXTURES`: its recorded
+ * `core:github`, `js-libs/plugin-host/src/core-services.ts`, and the capture
+ * clock, the plugin's `fixture-reader.mjs`), so no network is used.
  *
  * It serves the host's `panel/web/frame` output over the wire the production
  * `ah-rest-server` relay uses (`ah_plugin_protocol::relay::web_frame_to_sse`):
@@ -76,7 +78,8 @@ function payload(frame: CollectedFrame): string {
 }
 
 async function main(): Promise<void> {
-  // The workers inherit this environment: the monitor replays the capture.
+  // The host offers its recorded `core:github` over the capture, and the
+  // workers inherit this environment: the monitor classifies at its clock.
   process.env['AH_PLUGIN_HTTP_FIXTURES'] = fixtures('live');
 
   const caps = new CapabilityBroker();

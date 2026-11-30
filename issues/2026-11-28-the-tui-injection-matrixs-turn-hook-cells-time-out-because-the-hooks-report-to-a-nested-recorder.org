@@ -1,0 +1,97 @@
+#+TITLE: The TUI-injection matrix's turn-hook cells time out because the agent's hooks report to a nested recorder
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 1474b151da
+  :area: tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs, crates/ah-cli/src/agent/turn_boundary.rs, crates/ah-command-trace-shim/src/passthrough.rs
+  :END:
+
+* Observed
+
+  Seven cells of =notification_inject_matrix.rs= fail, each the same way:
+  =test_antigravity_turn_hooks_open_the_prompt_gate=,
+  =test_copilot_turn_hooks_open_the_prompt_gate=,
+  =test_cursor_turn_hooks_open_the_prompt_gate=,
+  =test_goose_turn_hooks_open_the_prompt_gate=,
+  =test_grok_turn_hooks_open_the_prompt_gate=,
+  =test_opencode_turn_plugin_opens_the_prompt_gate= and
+  =test_qwen_turn_hooks_open_the_prompt_gate=:
+
+  #+begin_example
+  ses-inject-hooks-qwen: timed out waiting until the notice is typed at the prompt after the turn
+  #+end_example
+
+  The recorder arms TUI injection and accepts the launch's decision, the stand-in
+  agent runs the turn-boundary hooks Agent Harbor installed, and each exits 0:
+
+  #+begin_example
+  {"name": "UserPromptSubmit", "status": 0, "stderr": "", "event": "hook", "ts": 1795841976.7605417}
+  {"event": "turn_ended", "ts": 1795841976.7617078}
+  {"name": "Stop", "status": 0, "stderr": "", "event": "hook", "ts": 1795841988.1525612}
+  #+end_example
+
+  but the recorder's gate never leaves =NoBoundary= after the turn, so nothing is
+  typed. Each hook takes 8 to 12 seconds, against the 3-second
+  =RECORDER_DEADLINE= of =ah agent turn-boundary=; in the Gemini CLI cell, which
+  passes, they take under a second. Every failing cell's log shows a second
+  recording started for the stand-in agent itself, with an IPC socket of its own,
+  about twenty seconds after the outer recorder armed injection:
+
+  #+begin_example
+  INFO ah_tui::record: crates/ah-tui/src/record.rs:11145: Starting recording session command=…/ses-inject-hooks-copilot/bin/copilot args=["--no-auto-update", "--allow-all-paths", "--allow-all-tools"]
+  INFO ah_recorder::ipc: crates/ah-recorder/src/ipc.rs:396: IPC server listening on "/run/user/1012/ah/rec-6m8H6ulKypis/recorder.sock"
+  #+end_example
+
+  The other seven cells pass, the Gemini CLI turn-hook cell among them.
+
+* Expected
+
+  [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]]
+  § "TUI injection": the turn-boundary hooks tell the recorder that owns the
+  agent's PTY where its turns end, and the recorder types queued events at that
+  boundary. The matrix (its module docs) runs that chain end to end for every
+  agent with a verified TUI row, so these cells should pass.
+
+* Evidence
+
+  On nixos-ci-bare-002, with the matrix's launch environment corrected as in the
+  HMSG2 commit (=AH_REQUEST_CAPTURE=0= and the top-level
+  =AH_LAUNCH_REPORTING_CONTEXT=, without which every TUI cell fails earlier,
+  because the launch is proxied and binds a child session):
+
+  #+begin_src sh
+  just test-rust-package-focused acp-client-runs-scenario -E 'binary(=notification_inject_matrix)' --no-fail-fast
+  #+end_src
+
+  The same seven cells fail, and the same seven pass, on the harness-messages
+  branch and on =origin/agents= at =0b0332044e= with only that launch-environment
+  change applied, so the failure predates HMSG2.
+
+  Inferred, not traced: the hooks report to the nested recorder rather than the
+  armed outer one. =ah agent turn-boundary= reads =AH_RECORDER_IPC_SOCKET= first
+  (=recorder_socket= in =crates/ah-cli/src/agent/turn_boundary.rs=); the nested
+  recording of the agent exports its own socket under that name to the agent and
+  its hooks. The Gemini CLI stand-in runs hooks in Gemini CLI's sanitized
+  environment, where only =GEMINI_CLI_AH_RECORDER_IPC_SOCKET= (set by
+  =ah agent start= to the outer recorder's socket) survives
+  (=fixtures/notification-inject/fake_tui_agent.py=), and its cell passes. Where
+  the nested recording of the agent's own exec comes from (the command-trace
+  shim's passthrough rewrite, =crates/ah-command-trace-shim/src/passthrough.rs=,
+  is the candidate) is not established.
+
+* Suggested direction
+
+  Find what re-records the agent's exec under =ah agent record --session-id …=
+  and either stop it for the agent process or make the nested recording keep the
+  outer recorder's IPC socket for the agent's hooks. A turn boundary reported to a
+  recorder that hosts no injection could also be forwarded to the recorder that
+  does.
+
+* Related
+
+  =issues/2026-10-17-an-agents-first-exec-under-a-session-socket-recording-clobbers-the-recorder.org=
+  (resolved): the same passthrough rewrite, for the agent's first exec; its
+  resolution records that the matrix passed with the hooks rewritten into nested
+  recordings.

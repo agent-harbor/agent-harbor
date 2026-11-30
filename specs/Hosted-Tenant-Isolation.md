@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-29
 ---
 
 # Hosted Tenant Isolation
@@ -253,6 +253,7 @@ through inheritance. "gated" means maintenance reads only through
 | `vcs_activity_reports`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics last pass report; single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `vcs_authors`                         | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics author registry, stored sources ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md#the-registry)); single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `vcs_author_features`                 | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics author features, stored sources; single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `vcs_forge_lookups`                   | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics forge import lookups ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md#forge-import-vam-m4)); single-tenant daemons and servers only (added in VAM-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `start_token_uses`                    | `org_id` (nullable), `tenant_id` (nullable) | N     | **no**     | —                     | S/I/U/D       | inh.                          | —                     | S (ungated)      | worker-direct JTI anti-replay set; its tenant columns are never written                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `auth_sessions`                       | `acting_org_id` (nullable)                  | ?     | **no**     | S/I/U/D               | —             | —                             | —                     | S (ungated)      | the acting-org selection of a login session; see [Enforcement gaps](#enforcement-gaps)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
@@ -332,8 +333,10 @@ login is its only member, with SET but without INHERIT, so an ordinary request s
 gets "permission denied" on every badge relation, and only the badge service's own pool,
 whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
 executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service lists a user's
-sessions per organization in that organization's signed transaction on the request login
+planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+sessions in the organizations
+[Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
+Organizations" names, each in that organization's signed transaction on the request login
 (the role holds nothing on `sessions` or `tasks`).
 
 ah-migrate converges the role (`badge_service_role_sql`) and the relations
@@ -966,7 +969,7 @@ through the same function (`crate::session_prompt`), records it in
 unchanged. Assembly happens once, when the session is placed
 (`hosted_placement::place_session`), before its row exists: from the request
 that creates it — a task request's Extension selection, its per-role
-selections (`extras.roles.<role>`) included, is consumed there and kept
+selections (`extensions.roles.<role>`) included, is consumed there and kept
 nowhere in memory — at the configuration scope the session will have (its
 organization, team, workspace and repository), or from its parent's recorded
 snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
@@ -1344,28 +1347,42 @@ receive it. The rule is the credential counterpart of
 [the server's own filesystem](#the-servers-own-filesystem): a tenant's
 declaration must not make the server read what only the server may read.
 
-The workspace feed's commit sweep is the one such fetcher today
-([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). On a
-multi-tenant server it fetches the repository URLs tenants' workspace
-memberships declare, and every Git process it runs starts from an empty
-environment: only `PATH`, the locale, the TLS trust anchors and the egress
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, is the one such fetcher today
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+[Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: before RSF-M2 the feed's commit
+sweep fetched for itself, under the same rules). On a multi-tenant server it
+fetches the repository URLs tenants' workspace memberships declare, and every
+Git process it runs, its local reads of its mirrors included, starts from an
+empty environment: only `PATH`, the locale, the TLS trust anchors and the egress
 proxy are kept; `HOME` and `XDG_CONFIG_HOME` are a fresh, empty, private
 directory; no system or global Git configuration is read, so no credential
 helper, `~/.git-credentials`, `~/.netrc` or `http.extraHeader` applies; no
 Kerberos ticket cache, askpass program, prompt or SSH agent is reachable. SSH
-URLs are refused, because an SSH fetch always authenticates. The sweep
-therefore reaches public repositories only, and a private one is reported
+URLs are refused, because an SSH fetch always authenticates. A private
+repository the fetcher cannot be served a credential for is reported
 unreachable with Git's reason, and nothing is recorded for it
-(`ah_rest_server::workspace_feed`, "Whose credentials"; tested by
-`a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
+(`ah_rest_server::workspace_feed`, "Whose credentials, whose network"; tested
+by `a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
 `a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials`).
 
-Private repositories become reachable with scoped repository credentials:
-the credential a tenant's workspace references, released for that
-repository alone by the admission path planned with
-Workspace-and-Execution-Profiles WA5. Until then nothing releases one to the
-sweep. A single-tenant server's repositories are its operator's, and it
-fetches them with the operator's credentials.
+A tenant's private repository is reachable with that tenant's own credential
+(RSF-M2, decision (c) of 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the credential reference the tenant's workspace membership names
+for the repository, whose secret the operator keeps in the organization's
+own directory of the server's repository credential store
+(`<project-materializer-dir>/credentials/<org-id>/`). The fetcher serves it
+to one round's Git through a broker scoped to that repository's vetted URLs,
+never an argument, the environment, a file or a log, and never for another
+organization's remote ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"; tested by
+`a_tenants_private_remote_is_fetched_with_its_own_credential_only`). It is a
+credential the tenant's operator provisioned for that tenant, not the
+server's, so the rule above holds. Any credential reference in the tenant's own
+organization may be used; it need not be released through admission.
+_Approved 2026-12-01 by ZK (which credentials a tenant's private repository may use)._ A single-tenant server's repositories are
+its operator's, and it fetches them with the operator's credentials.
 
 ### The server's network position
 
@@ -1374,14 +1391,21 @@ URL a tenant supplies leaves from inside the server's network, which reaches
 what no tenant should: loopback services, the private network the server runs
 in, an internal anonymous Git server, the cloud instance-metadata service at
 `169.254.169.254`. Letting the tenant choose that destination is a server-side
-request forgery (SSRF), so a multi-tenant server fetches a tenant's URL only
-from **globally routable** addresses, unless its operator allow-lists the host
-or network. This is the network counterpart of
+request forgery (SSRF), so a multi-tenant server connects to a destination a
+tenant supplies (a URL it fetches, or a host and port it opens a connection to)
+only at **globally routable** addresses, unless its operator allow-lists the
+host or network. This is the network counterpart of
 [the server's own credentials](#the-servers-own-credentials).
 
-One classifier decides what is global, for every server-side fetcher of a
-supplied URL (`ah_rest_server::outbound_address`; the GitLab install flow's
-`platform_base_url` guard uses it too). Not global, and refused: `0.0.0.0/8`,
+One classifier decides what is global, for every server-side connection to a
+supplied destination (`ah_rest_server::outbound_address`): the repository state
+fetcher below, the egress proxy of the project materializers' fetches
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+channels' install validation and workers, which connect to a tenant's IMAP and
+SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+once, refuses it when any resolved address is not global and not allow-listed,
+and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`), link-local (`169.254.0.0/16`, the metadata address
 included, and `fe80::/10`), carrier-grade NAT `100.64.0.0/10`, the IETF
@@ -1398,9 +1422,12 @@ IPv4 address they embed (IANA's IPv4 and IPv6 special-purpose address
 registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
-The workspace feed's commit sweep is the one such fetcher of tenant URLs
-today ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). Before a
-repository's network commands run, the sweep resolves its host once and
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, applies the rule to tenant repository URLs
+([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: the feed's commit sweep, which did
+this before RSF-M2, now runs no fetch of its own). Before a
+repository's network commands run, the fetcher resolves its host once and
 refuses the repository when **any** resolved address is not global and not
 allow-listed: it is reported unreachable with the host, the address and its
 class and the configuration key that would admit it, the refusal is logged,

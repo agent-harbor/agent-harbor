@@ -482,25 +482,40 @@ class QueueTests(Harness, unittest.TestCase):
         if not ah.exists():
             ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
             ah.chmod(0o755)
-        fallback = [
-            sys.executable,
-            "-c",
-            f"import json, sys; open({str(self.control / 'tmux.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))",
-            "{host}",
-            "{window}",
-            "{message}",
-        ]
-        # fleet-campaign send for another host: recorded, and refused while
-        # control/fleet-down exists (an SSH hop the host's key cannot make).
-        remote = [
+        # fleet-campaign send, for this host (tmux.jsonl) and another
+        # (fleet.jsonl): recorded. control/<log>-down makes it fail having
+        # typed nothing (a window that is not there, an SSH hop the key cannot
+        # make); control/<log>-stuck makes it fail as fleet-campaign does when
+        # the text stays in the composer after its Enters.
+        def fleet_send(log: str, down: str) -> list[str]:
+            return [
+                sys.executable,
+                "-c",
+                "import json, os, sys\n"
+                f"if os.path.exists({str(self.control / down)!r}): sys.exit({down!r} + ': Permission denied (publickey).')\n"
+                f"open({str(self.control / log)!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
+                f"stuck = {str(self.control / (log + '-stuck'))!r}\n"
+                "if os.path.exists(stuck) and sys.argv[2] in open(stuck).read().split(): sys.exit("
+                "'fleet-campaign send: the note is still in the composer on ' + sys.argv[2] + "
+                "' after Enter, C-m and Enter; not delivered')",
+                "{host}",
+                "{window}",
+                "{message}",
+            ]
+
+        fallback = fleet_send("tmux.jsonl", "tmux-down")
+        remote = fleet_send("fleet.jsonl", "fleet-down")
+        # fleet-campaign status: recorded, and prints control/screen (the
+        # tail of the session's pane) when it exists.
+        check = [
             sys.executable,
             "-c",
             "import json, os, sys\n"
-            f"if os.path.exists({str(self.control / 'fleet-down')!r}): sys.exit('Permission denied (publickey).')\n"
-            f"open({str(self.control / 'fleet.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))",
+            f"open({str(self.control / 'check.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
+            f"p = {str(self.control / 'screen')!r}\n"
+            "print(open(p).read() if os.path.exists(p) else '')",
             "{host}",
             "{window}",
-            "{message}",
         ]
         config = dict(
             checkout=checkout,
@@ -513,6 +528,8 @@ class QueueTests(Harness, unittest.TestCase):
             daemon_socket=self.daemon_socket,
             notify=fallback,
             remote_notify=remote,
+            notify_check=check,
+            notify_check_delay=0,
             # Generous: on a host at load ~40 a fake's Python start alone has
             # taken over 10 s, which read as a hub timeout (2026-11-25).
             notify_timeout=30,
@@ -542,6 +559,13 @@ class QueueTests(Harness, unittest.TestCase):
 
         return [c["message"] for c in self.ah_calls(address)]
 
+    def full_notice(self, line: str) -> str:
+        """The whole notice a one-line notice names (``Full notice: <host>:<path>``), or the line itself."""
+
+        self.assertNotIn("\n", line, "a notice is sent as one line")
+        match = re.search(r"Full notice: [^:\s]+:(\S+\.txt)$", line)
+        return Path(match.group(1)).read_text(encoding="utf-8") if match else line
+
     def tmux_calls(self) -> list[list[str]]:
         """The local tmux fallback's invocations: [host, window, message]."""
 
@@ -552,6 +576,12 @@ class QueueTests(Harness, unittest.TestCase):
         """The hub-independent fallback's invocations for another host: [host, window, message]."""
 
         path = self.control / "fleet.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def check_calls(self) -> list[list[str]]:
+        """The composer checks the queue ran after a delivery through ah: [host, window]."""
+
+        path = self.control / "check.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def store_remote(self) -> Path:
@@ -664,7 +694,7 @@ class QueueTests(Harness, unittest.TestCase):
         """§5: a driver learns of its landing without polling ``agents``."""
 
         shas = [self.push(self.session(name), (f"{name}.rs", f"fn {name}\n")) for name in ("one", "two")]
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         for i, name in enumerate(("one", "two")):
             q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
         self.assertTrue(q.step())
@@ -739,7 +769,7 @@ class QueueTests(Harness, unittest.TestCase):
         a, b = self.session("a"), self.session("b")
         asha = self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
         self.assertEqual(self.landed_snapshots(self.base), [asha])
@@ -756,13 +786,14 @@ class QueueTests(Harness, unittest.TestCase):
 
         self.set_repo_config('public_history = "true"\n')
         one = self.push(self.session("one"), ("one.rs", "x\n"))
-        q = self.make_queue(alert="ops-host:ops@mgr")
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
         q.step()
         self.assertEqual(self.agents(), self.base, "nothing landed")
         self.assertEqual(self.gate_log(), [], "nothing was gated")
         self.assertIsNone(self.bounce("one", one), "and no candidate is bounced for it")
         self.assertEqual(q.state["queue_error"]["codes"], ["public_history_malformed"])
         [alert] = self.sent("ops-host:ops@mgr")
+        alert = self.full_notice(alert)
         self.assertIn("public_history", alert)
         self.assertIn("config.toml", alert)
         self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
@@ -805,7 +836,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_to_a_session_on_another_host_goes_through_the_hub_by_handle(self) -> None:
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         self.assertTrue(q.step())
         tip = self.agents()
         calls = self.ah_calls()
@@ -818,7 +849,8 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(call["base"])
         self.assertTrue(call["message"].startswith(f"landing queue: feat @ {sha[:12]} landed"), call["message"])
         self.assertEqual(self.tmux_calls(), [], "no tmux or ssh for a session on another host")
-        self.assertEqual(self.fleet_calls(), [], "the hub delivered it: no fallback")
+        self.assertEqual(self.fleet_calls(), [], "no fleet-campaign route is configured")
+        self.assertEqual(self.check_calls(), [], "checking another host's composer needs SSH, which the queue was not given")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
     def test_a_notice_neither_route_delivers_is_counted_and_the_landing_stands(self) -> None:
@@ -828,43 +860,142 @@ class QueueTests(Harness, unittest.TestCase):
         q = self.make_queue()
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base), [sha])
-        self.assertEqual(len(self.ah_calls()), 1)
-        self.assertEqual(self.tmux_calls(), [], "the local tmux fallback is for a session on the queue's host only")
+        self.assertEqual(len(self.ah_calls()), 1, "the hub is tried once fleet-campaign typed nothing")
+        self.assertEqual(self.tmux_calls(), [], "the local route is for a session on the queue's host only")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
         self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 0)
 
-    def _hub_fails_then_fleet_campaign_delivers(self, control: str, reason: str) -> None:
-        """2026-11-24: high-mem-server:mgr-consent@agent-upgrades missed notice
-        after notice (503 origin_no_answer, then 409 "waiting behind an earlier
-        ordered input"), and a manager relayed them by hand."""
+    # -- notices are one line, through the session's window (2026-11-27/29/30) --
+    #
+    # Three landing notices were typed into a driver's Claude Code composer
+    # and never submitted: nixos-ci-bare-004:notif-routing@voice-mgr on
+    # 2026-11-27 (this host's daemon) and 2026-11-29 (the hub), and
+    # nixos-ci-bare-003:mobile-pwa@voice-mgr on 2026-11-30 (the hub, which
+    # did not answer in 60 s). Each was a multi-line text. The driver sat
+    # idle for hours, and no other note could reach it, because the text in
+    # its composer makes fleet-campaign send refuse to type.
 
-        (self.control / control).write_text("host-feat:feat@mgr\n")
+    def test_a_session_on_another_host_is_told_through_its_window_before_the_hub(self) -> None:
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        [(host, window, text)] = self.fleet_calls()
+        self.assertEqual((host, window), ("host-feat", "feat@mgr"), "the handle's host and window")
+        self.assertTrue(text.startswith(f"landing queue: feat @ {sha[:12]} landed"), text)
+        self.assertEqual(self.ah_calls(), [], "fleet-campaign confirmed it: the hub is not asked")
+        self.assertEqual(self.check_calls(), [], "fleet-campaign send checks its own composer")
+        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+
+    def test_the_hub_is_asked_only_when_fleet_campaign_typed_nothing(self) -> None:
+        (self.control / "fleet-down").write_text("")
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        [call] = self.ah_calls()
+        self.assertEqual(call["handle"], "host-feat:feat@mgr")
+        self.assertNotIn("\n", call["message"], "one line")
+        self.assertEqual(self.check_calls(), [["host-feat", "feat@mgr"]], "then its composer is checked")
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_a_notice_left_in_the_composer_is_not_sent_again_and_its_manager_is_told(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        sha = self.push(repo, ("one.rs", "x\n"))
         q = self.make_queue()
         logged: list[str] = []
         q.log = logged.append
         self.assertTrue(q.step())
-        [call] = self.ah_calls()
-        self.assertEqual(call["handle"], "host-feat:feat@mgr", "the hub is tried first")
-        [(host, window, text)] = self.fleet_calls()
-        self.assertEqual((host, window), ("host-feat", "feat@mgr"), "the handle's host and window")
-        self.assertTrue(text.startswith(call["message"]), "the whole notice")
-        self.assertIn(reason, text, "it says why the hub did not deliver it")
-        self.assertIn(call["operation_id"], text, "a later copy from the hub is known for the same notice")
-        self.assertEqual(self.tmux_calls(), [])
-        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 1)
-        self.assertEqual(q.metrics["landing_notify_failures_total"], 0, "the notice was delivered")
-        self.assertTrue(any("sent it to host-feat:feat@mgr instead" in line for line in logged), logged)
+        self.assertEqual(self.ah_calls("host-one:one@mgr"), [], "a second copy would only pile onto the first")
+        copies = [text for host, window, text in self.fleet_calls() if (host, window) == ("host-boss", "boss")]
+        self.assertEqual(len(copies), 1, self.fleet_calls())
+        self.assertIn("host-one:one@mgr", copies[0])
+        self.assertIn("composer", copies[0], "the manager is told why: it is typed and not submitted")
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        self.assertTrue(any("still in the composer" in line for line in logged), logged)
         self.assertEqual(self.landed_snapshots(self.base), [sha])
 
-    def test_a_notice_the_hub_cannot_take_to_its_host_goes_by_fleet_campaign(self) -> None:
-        self._hub_fails_then_fleet_campaign_delivers("origin-no-answer", "origin_no_answer")
+    def test_a_notice_the_hub_typed_and_did_not_submit_is_found_in_the_composer(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet-down").write_text("")
+        sha = self.push(repo, ("one.rs", "x\n"))
+        landing_line = f"landing queue: one @ {sha[:12]} landed on agents in"
+        (self.control / "screen").write_text(
+            "● Done.\n"
+            "────────────────────────────────────────\n"
+            f"❯ {landing_line} 0123456789ab. Its merge:\n"
+            "  0123456789ab. Gate: 12 s for the landing push.\n"
+            "────────────────────────────────────────\n"
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+        )
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        self.assertEqual(len(self.ah_calls("host-one:one@mgr")), 1)
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        [copy] = self.sent("host-boss:boss")
+        self.assertIn("composer", copy)
 
-    def test_a_notice_waiting_behind_an_earlier_input_goes_by_fleet_campaign(self) -> None:
-        self._hub_fails_then_fleet_campaign_delivers("behind", "waiting behind an earlier ordered input")
+    def test_the_composer_reads_as_holding_a_notice_only_when_its_text_is_there(self) -> None:
+        sent = "landing queue: feat @ 0123456789ab landed on agents in 0123456789ab. Its merge: 0123456789ab."
+        rule = "─" * 40
+        cases = {
+            "empty": (f"● Done.\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on\n", False),
+            "wrapped": (f"{rule}\n❯ {sent[:50]}\n  {sent[50:]}\n{rule}\n", True),
+            "pasted": (f"{rule}\n❯ [Pasted text #1 +3 lines]\n{rule}\n", True),
+            "older copy in the transcript only": (f"❯ {sent}\n● Merged.\n{rule}\n❯ \n{rule}\n", False),
+            "no composer drawn": ("· Working… (12s · esc to interrupt)\n", False),
+        }
+        for name, (screen, holds) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(lq.composer_holds(screen, sent), holds, screen)
 
-    def test_a_handle_the_hub_does_not_know_is_still_tried_by_its_window(self) -> None:
-        self._hub_fails_then_fleet_campaign_delivers("unknown", "(HTTP 404)")
+    def test_a_session_on_the_queue_s_host_is_told_through_its_window_before_its_daemon(self) -> None:
+        repo = self.session("local", register=False)
+        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test")
+        q = self.make_queue()
+        sha = self._land_local(repo, "one")
+        self.assertTrue(q.step())
+        [(host, window, text)] = self.tmux_calls()
+        self.assertEqual((host, window), ("Gate-Host.lan", "local@mgr"))
+        self.assertTrue(text.startswith(f"landing queue: local @ {sha[:12]} landed"), text)
+        self.assertEqual(self.ah_calls(), [], "fleet-campaign confirmed it: the daemon is not asked")
+        # Its window is not there: the daemon, then the composer is checked.
+        (self.control / "tmux-down").write_text("")
+        self._land_local(repo, "two")
+        self.assertTrue(q.step())
+        self.assertEqual([c["base"] for c in self.ah_calls()], ["http://127.0.0.1:4242"])
+        self.assertEqual(self.check_calls(), [["Gate-Host.lan", "local@mgr"]])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+
+    def test_every_notice_is_one_line_and_a_longer_one_is_kept_in_a_file_it_names(self) -> None:
+        bad = self.push(self.session("bad"), ("bad.rs", "LINT\n"))
+        q = self.make_queue()
+        q.step()
+        record = self.bounce("bad", bad)
+        self.assertEqual(record["reason"], lq.RED)
+        [(_, _, text)] = self.fleet_calls()
+        self.assertNotIn("\n", text, "one line: a multi-line paste is what stayed in the composer")
+        self.assertIn(f"bad @ {bad[:12]} did not land", text)
+        self.assertIn("Fix the failure on your branch", text, "what to do stays in the line")
+        match = re.search(r"Full notice: gate-host:(\S+\.txt)", text)
+        self.assertIsNotNone(match, text)
+        full = Path(match.group(1)).read_text(encoding="utf-8")
+        self.assertIn("--> bad.rs:1:1", full, "the diagnostics are in the file")
+        self.assertTrue(full.startswith(f"landing queue: bad @ {bad[:12]} did not land"), full)
+
+    def test_a_landing_notice_is_one_line_with_its_merge_and_the_r2_reminder(self) -> None:
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        [(_, _, text)] = self.fleet_calls()
+        self.assertNotIn("\n", text)
+        self.assertIn(f"feat @ {sha[:12]} landed", text)
+        self.assertIn("Its merge:", text)
+        self.assertIn("(R2)", text)
+        self.assertNotIn("Full notice", text, "it fits on its line: no file")
 
     def test_with_no_hub_a_notice_to_another_host_goes_by_fleet_campaign(self) -> None:
         self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
@@ -873,9 +1004,8 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.ah_calls(), [])
         [(host, window, text)] = self.fleet_calls()
         self.assertEqual((host, window), ("host-feat", "feat@mgr"))
-        self.assertIn("no --hub is configured", text)
 
-    def test_the_hub_independent_fallback_can_be_turned_off(self) -> None:
+    def test_the_hub_independent_route_can_be_turned_off(self) -> None:
         (self.control / "origin-no-answer").write_text("*\n")
         self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
         q = self.make_queue(remote_notify=None)
@@ -900,6 +1030,8 @@ class QueueTests(Harness, unittest.TestCase):
             self.assertEqual(lq.main([*base, "--remote-notify", "fleet-campaign send {host} {window} {message}"]), 0)
         self.assertIsNone(configs[0].remote_notify, "off by default: the queue has no SSH key (decision 7)")
         self.assertEqual(configs[1].remote_notify, ["fleet-campaign", "send", "{host}", "{window}", "{message}"])
+        self.assertEqual(configs[0].notify_check, ["fleet-campaign", "status", "{host}", "{window}"])
+        self.assertGreater(configs[0].notify_check_delay, 0, "the hub types asynchronously: look after it has")
 
     def test_a_notice_that_hangs_times_out_and_is_counted(self) -> None:
         (self.control / "ah-sleep").write_text("5")
@@ -917,44 +1049,32 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(repo, "merge", "-q", "--no-edit", "origin/agents")
         return self.push(repo, (f"{name}.rs", f"fn {name}\n"))
 
-    def test_a_session_on_the_queue_s_host_is_told_through_its_daemon_then_tmux(self) -> None:
+    def test_with_no_window_route_a_session_on_the_queue_s_host_is_told_through_its_daemon(self) -> None:
         repo = self.session("local", register=False)
         lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test")
-        q = self.make_queue()
+        q = self.make_queue(notify=None)
         sha = self._land_local(repo, "one")
         self.assertTrue(q.step())
         calls = self.ah_calls()
         self.assertEqual([(c["server"], c["base"]) for c in calls], [(None, "http://127.0.0.1:4242")],
                          "the running daemon's REST address, so ah never starts a daemon; the qualifier matches without case or domain")
-        self.assertEqual(self.tmux_calls(), [], "the daemon accepted it")
-        # The daemon has no transport to the session: the notice goes to its tmux window.
-        (self.control / "refuse").write_text("*\n")
-        sha2 = self._land_local(repo, "two")
-        self.assertTrue(q.step())
-        # A conflict may hide a delivery: no tmux, it counts as failed.
-        (self.control / "refuse").unlink()
+        self.assertTrue(calls[0]["message"].startswith(f"landing queue: local @ {sha[:12]} landed"))
+        self.assertEqual(self.check_calls(), [["Gate-Host.lan", "local@mgr"]], "its composer is checked")
+        # A conflict may hide a delivery: it counts as failed.
         (self.control / "conflict").write_text("*\n")
-        sha3 = self._land_local(repo, "three")
+        self._land_local(repo, "two")
         self.assertTrue(q.step())
-        # The daemon does not know the session (another daemon's): tmux.
+        # No daemon on the host: nothing, and ah is not asked to start one.
         (self.control / "conflict").unlink()
-        (self.control / "unknown").write_text("*\n")
-        sha4 = self._land_local(repo, "four")
-        self.assertTrue(q.step())
-        # No daemon on the host: tmux, and ah is not asked to start one.
         self.daemon_socket.unlink()
-        sha5 = self._land_local(repo, "five")
+        self._land_local(repo, "three")
         self.assertTrue(q.step())
-        self.assertEqual(self.landed_snapshots(self.base), [sha, sha2, sha3, sha4, sha5])
-        self.assertEqual(len(self.ah_calls()), 4, "no prompt without a daemon")
-        tmux = self.tmux_calls()
-        self.assertEqual([t[:2] for t in tmux], [["Gate-Host.lan", "local@mgr"]] * 3, tmux)
-        for sent, landed in zip(tmux, (sha2, sha4, sha5)):
-            self.assertTrue(sent[2].startswith(f"landing queue: local @ {landed[:12]} landed"), sent[2])
-        self.assertEqual(q.metrics["landing_notify_failures_total"], 1, "only the conflict")
+        self.assertEqual(len(self.ah_calls()), 2, "no prompt without a daemon")
+        self.assertEqual(self.tmux_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 2)
 
     def test_a_notice_never_stops_the_queue(self) -> None:
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         before = q.metrics["landing_notify_failures_total"]
         q._send("host-x:x\x00@mgr", "a NUL in the handle reaches argv", "test notice", "landed", "a" * 40)
         self.assertEqual(q.metrics["landing_notify_failures_total"], before + 1)
@@ -973,29 +1093,34 @@ class QueueTests(Harness, unittest.TestCase):
         a, b = self.session("a"), self.session("b")
         self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
         q.step()  # b waited behind a (§3.2), and now conflicts with agents
         calls = self.ah_calls("host-b:b@mgr")
         self.assertEqual(len(calls), 1, calls)
-        self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, calls[0]["message"]))
         self.assertEqual(calls[0]["server"], "test-hub")
+        # The id is bound to the whole notice, which the line names by that id.
+        match = re.search(r"Full notice: gate-host:(\S+)\.txt", calls[0]["message"])
+        self.assertIsNotNone(match, calls[0]["message"])
+        full = Path(match.group(1) + ".txt").read_text(encoding="utf-8").strip()
+        self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, full))
+        self.assertEqual(Path(match.group(1)).name, calls[0]["operation_id"])
 
     def test_a_landing_another_instance_already_recorded_is_neither_counted_nor_announced(self) -> None:
         """§5.2: a failover's second instance lands the identical merge; it records nothing more."""
 
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
-        q1 = self.make_queue("q1")
+        q1 = self.make_queue("q1", remote_notify=None)
         self.assertTrue(q1.step())
         tip = self.agents()
-        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
+        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state", remote_notify=None)
         merged = [lq.Merged(lq.Candidate("feat", sha, "host-feat:feat@mgr", 0), tip)]
         q2.record_landed(merged, tip, lq.GateTime(1.0, 1.0, 0))
         self.assertEqual(q2.metrics["landing_landed_total"], 0)
         self.assertEqual(len(self.ah_calls("host-feat:feat@mgr")), 1, "one notice, from the instance that recorded it")
         # A restarted queue recovering a batch its predecessor recorded does the same.
-        q3 = self.make_queue("q3", state_dir=self.tmp / "q3-state")
+        q3 = self.make_queue("q3", state_dir=self.tmp / "q3-state", remote_notify=None)
         q3.state["in_flight"] = {"base": self.base, "tip": tip, "merged": [{"branch": "feat", "sha": sha, "session": "host-feat:feat@mgr", "merge": tip}]}
         q3.recover()
         self.assertEqual(q3.metrics["landing_landed_total"], 0)
@@ -1007,12 +1132,12 @@ class QueueTests(Harness, unittest.TestCase):
         a, b = self.session("a"), self.session("b")
         self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
-        q1 = self.make_queue("q1")
+        q1 = self.make_queue("q1", remote_notify=None)
         q1.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q1.step()
         q1.step()  # b waited behind a (§3.2), and now conflicts with agents
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
-        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
+        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state", remote_notify=None)
         bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.agents(), session="host-b:b@mgr", at="later")
         q2.publish_bounces([bounce])
         self.assertEqual(q2.metrics.get(f'landing_bounces_total{{reason="{lq.CONFLICT}"}}', 0), 0)
@@ -1188,7 +1313,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
         (self.origin / "move-to").write_text(interloper)
         self.interlopers.add(interloper)
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         q.step()
         self.assertEqual(self.landed_snapshots(self.base), [sha])
         self.assertEqual(self.out(self.origin, "rev-parse", "agents^1"), interloper)
@@ -1595,7 +1720,7 @@ class QueueTests(Harness, unittest.TestCase):
         b = self.session("b")
         a = self.session("a")
         self.push(a, ("README.md", "from a\n"))
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         q.step()
         landed = self.agents()
         self.assertNotEqual(landed, self.base)
@@ -1804,7 +1929,7 @@ class QueueTests(Harness, unittest.TestCase):
         repo = self.session("one", register=False)
         lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
         self.push(repo, ("one.rs", "x\n"))
-        self.make_queue().step()
+        self.make_queue(remote_notify=None).step()
         self.assertEqual(len(self.sent("host-one:one@mgr")), 1)
         self.assertEqual(self.sent("host-boss:boss"), [])
 
@@ -1939,13 +2064,14 @@ class QueueTests(Harness, unittest.TestCase):
 
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
         one = self.push(self.session("one"), ("one.rs", "x\n"))
-        q = self.make_queue(alert="ops-host:ops@mgr")
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
         q.step()
         self.assertIsNone(self.bounce("one", one), "a refusal of the queue's own push bounces no candidate")
         self.assertEqual(self.agents(), self.base)
         self.assertEqual(q.suspect, 0, "nor does it count as a candidate's red")
         self.assertEqual(q.state["queue_error"]["codes"], ["committed_lock_sibling_pin_stale"])
         [alert] = self.sent("ops-host:ops@mgr")
+        alert = self.full_notice(alert)
         self.assertIn("committed_lock_sibling_pin_stale", alert)
         self.assertIn("repro lock refresh", alert, "the alert carries the check's own remedy")
         self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
@@ -1973,13 +2099,14 @@ class QueueTests(Harness, unittest.TestCase):
 
         (self.control / "refuse-own").write_text(HOOK_CONTRACT_REFUSAL)
         one = self.push(self.session("one"), ("one.rs", "x\n"))
-        q = self.make_queue(alert="ops-host:ops@mgr")
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
         q.step()
         self.assertIsNone(self.bounce("one", one))
         self.assertEqual(q.suspect, 0, "not a candidate's red")
         self.assertEqual(q.state["queue_error"]["codes"], ["hook_contract_mismatch"])
         self.assertEqual(len(self.gate_log()), 1, "only a push the remote rejected is pushed again at once")
         [alert] = self.sent("ops-host:ops@mgr")
+        alert = self.full_notice(alert)
         self.assertIn("hooks ensure --vcs", alert, "the alert carries the dispatcher's own remedy")
 
     def test_a_push_the_remote_rejected_once_is_pushed_again_not_bounced(self) -> None:
@@ -2072,13 +2199,14 @@ class QueueTests(Harness, unittest.TestCase):
     def test_a_push_the_remote_keeps_rejecting_is_a_queue_error(self) -> None:
         (self.origin / "reject").write_text("99")
         one = self.push(self.session("one"), ("one.rs", "x\n"))
-        q = self.make_queue(alert="ops-host:ops@mgr")
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
         q.step()
         self.assertIsNone(self.bounce("one", one))
         self.assertEqual(self.agents(), self.base)
         self.assertEqual(q.suspect, 0)
         self.assertEqual(q.state["queue_error"]["codes"], ["remote_rejected"])
         [alert] = self.sent("ops-host:ops@mgr")
+        alert = self.full_notice(alert)
         self.assertIn("[remote rejected]", alert, "the alert names the remote's refusal")
 
         (self.origin / "reject").write_text("0")
@@ -2232,7 +2360,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_sibling_that_cannot_be_pinned_is_a_queue_error_not_a_red(self) -> None:
         remote, (old, _) = self.sibling("pkgs")
-        q = self.make_queue(alert="ops-host:ops@mgr")
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
         here = self.clone(remote, "pkgs")
         # A file both pins share: git would carry the edit across a checkout,
         # so only the queue's own refusal keeps the sibling untouched.
@@ -2261,7 +2389,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_restart_records_a_batch_that_landed_and_abandons_one_that_did_not(self) -> None:
         sha = self.push(self.session("feat"), ("f.rs", "x\n"))
-        q = self.make_queue()
+        q = self.make_queue(remote_notify=None)
         q.step()
         landed = self.agents()
         # Pretend the queue died after its push, before recording.
@@ -2932,6 +3060,8 @@ class UnitFileTests(unittest.TestCase):
             "host": socket.gethostname(),
             "notify": "fleet-campaign send {host} {window} {message}",
             "remote_notify": "",
+            "notify_check": "fleet-campaign status {host} {window}",
+            "notify_check_delay": 10.0,
             "alert_session": None,
             "no_lock_records": False,
             "no_lease": False,
@@ -2944,11 +3074,14 @@ class UnitFileTests(unittest.TestCase):
 
     def test_land_queue_service_caps_the_gate_s_memory(self) -> None:
         """nixos-ci-bare-004 (31 GB) ran out of memory on 2026-11-27 at 11:44 with
-        the service at 11.7 GB: no limit, CARGO_BUILD_JOBS=32."""
+        the service at 11.7 GB: no limit, CARGO_BUILD_JOBS=32. A gate at eight
+        jobs then peaked at 12-14 GB, and MemoryHigh=10G throttled it until its
+        git calls timed out (memory.pressure full ~88%, 2026-11-27 to -29), so
+        the service has a hard limit only."""
 
         unit = read_unit(self.SERVICE)
-        self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), ["10G"])
-        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["14G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), [])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["20G"])
         self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
         self.assertIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
 

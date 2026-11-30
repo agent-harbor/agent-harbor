@@ -487,7 +487,7 @@ export function createHomePageVM(
           : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
       branch: chosen?.branch || repo?.defaultBranch || 'main',
       agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
-      ...(options?.extras ? { extras: options.extras } : {}),
+      ...(options?.extensions ? { extensions: options.extensions } : {}),
       accountChoices: options?.accountChoices ?? [],
       ...(options?.fleetServer
         ? {

@@ -136,6 +136,13 @@ consume only it.
 | `run-finished`  | totals, or the cancellation                                                    |
 | `diagnostic`    | a runner or backend message not tied to one test                               |
 
+Every event carries an `id` that increases within its test run. The server
+stores a run's events with the run, before it relays them, and keeps them as
+long as the run; `Last-Event-ID` resumes from that store, across server
+restarts, with no gap or duplicate
+([REST-Service/API.md](REST-Service/API.md) resumes session streams the same
+way) (☐ Proposed 2026-11-30).
+
 Every event carries `testRunId`, `platform` (the feature set) and `backend`. A
 runner whose native output differs is adapted by its extension, not by Agent
 Harbor. A runner that produced a trace as a local file publishes it before
@@ -176,9 +183,23 @@ trait TestExecutionBackend {
     async fn discover(&self, src: &ResolvedSource, platform: &Platform) -> Result<TestCatalog>;
     /// Start one platform run; events flow until `run-finished` or cancellation.
     async fn run(&self, req: PlatformRunRequest) -> Result<EventStream<TestRunEvent>>;
+    /// Reattach to a platform run this backend started: its events after `after`.
+    async fn resume(&self, platform_run: PlatformRunId, after: Option<EventId>) -> Result<EventStream<TestRunEvent>>;
     async fn cancel(&self, platform_run: PlatformRunId) -> Result<()>;
 }
 ```
+
+**Run state.** A platform run is `queued`, `running`, `finished`, `cancelled`
+or `lost`; a test run is active while any of its platform runs is, and ends
+with the last. The server records the platform run, its backend and its
+state before it calls `run`. After a restart it calls `resume` for each
+platform run it had active, with the last event it stored; a backend that no
+longer knows the run, or does not answer within
+`[test-execution] reattach-timeout` (default 5 minutes), ends it `lost` with
+a `run-finished` that says so. Nothing is rerun by itself. `cancel` is
+idempotent: cancelling a run that has already ended changes nothing, and a
+run that ends while being cancelled keeps the outcome it reported first
+(☐ Proposed 2026-11-30).
 
 **Selection.** For each requested platform Agent Harbor picks a backend: the
 request's `backend` if given; else the first backend in the configured preference
@@ -257,7 +278,9 @@ Serves: RTX-AREQ1, RTX-AREQ4.
 Serves: RTX-AREQ1, RTX-AREQ3.
 
 With `reuse: "certified"` (the default), a test that a backend can prove passed
-on that platform at that tree (a Reprobuild test certificate) is reported
+on that platform at that tree (a Reprobuild test certificate, signed and bound
+to its inputs as `reprobuild-specs/Test-Certificates.md` defines; the backend
+verifies it before it reports reuse) is reported
 `passed` with `reused: true` and the certificate's reference, and is not run. A
 recorded request never reuses: a certificate has no trace. `reuse: "never"`
 always runs.

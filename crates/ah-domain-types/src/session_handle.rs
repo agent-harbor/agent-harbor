@@ -182,12 +182,133 @@ impl fmt::Display for HandleScopeKind {
     }
 }
 
-/// Whether `text` can qualify a handle: non-empty, and free of whitespace,
-/// control characters, `:`, `/`, `~` and `@`. A device name or a scope slug
+/// Whether `text` can qualify a handle: non-empty, free of whitespace,
+/// control characters, `:`, `/`, `~` and `@`, and not the reserved
+/// [`RESPONSIBILITY_PREFIX`] (in any case). A device name or a scope slug
 /// passes; the characters refused would make `<qualifier>:<name>` ambiguous
-/// or read as a path.
+/// or read as a path, and the reserved word would read as a responsibility
+/// (SH-AREQ9).
 pub fn is_valid_qualifier(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(is_qualifier_char)
+    !text.is_empty() && text.chars().all(is_qualifier_char) && !is_reserved_qualifier(text)
+}
+
+/// The prefix of a responsibility reference, `responsibility:<label>`
+/// (`specs/Session-Handles.md` SH-AREQ9). It is reserved: it is never a
+/// qualifier, so a reference that starts with it is never read as a full
+/// handle (SH-AREQ7 step 2 comes before step 3).
+pub const RESPONSIBILITY_PREFIX: &str = "responsibility";
+
+/// The `host` qualifier a device whose folded name is the reserved
+/// [`RESPONSIBILITY_PREFIX`] gets instead (SH-AREQ9).
+pub const RESERVED_HOST_QUALIFIER: &str = "host-responsibility";
+
+/// Whether `text` is the reserved [`RESPONSIBILITY_PREFIX`], compared as
+/// qualifiers compare (case-insensitively, RFC 4343).
+pub fn is_reserved_qualifier(text: &str) -> bool {
+    text.eq_ignore_ascii_case(RESPONSIBILITY_PREFIX)
+}
+
+/// Why a workspace, project or organization slug cannot qualify a handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedScopeSlug;
+
+impl fmt::Display for ReservedScopeSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{RESPONSIBILITY_PREFIX}` is reserved: it starts a responsibility reference \
+             (`{RESPONSIBILITY_PREFIX}:<label>`), so it cannot name a workspace, project or \
+             organization"
+        )
+    }
+}
+
+impl std::error::Error for ReservedScopeSlug {}
+
+/// Refuse a workspace, project or organization slug that is the reserved
+/// [`RESPONSIBILITY_PREFIX`] (SH-AREQ9), so a scope created later can never
+/// make `responsibility:<label>` read as a full handle. Surrounding
+/// whitespace is ignored, as slug creation trims it.
+pub fn check_scope_slug(slug: &str) -> Result<(), ReservedScopeSlug> {
+    if is_reserved_qualifier(slug.trim()) {
+        Err(ReservedScopeSlug)
+    } else {
+        Ok(())
+    }
+}
+
+/// A responsibility label (SH-AREQ9): a slug of SH-AREQ2's grammar without
+/// `@`, such as `main-manager`. It is bound to a handle on the hub, and
+/// `responsibility:<label>` names the session that holds that handle now.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ResponsibilityLabel(String);
+
+/// Why a text is not a responsibility label. Like [`SessionNameError`], the
+/// message names the rule and never repeats the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponsibilityLabelError {
+    /// The text breaks the name grammar.
+    Name(SessionNameError),
+    /// The text holds an `@`.
+    HoldsAt,
+}
+
+impl fmt::Display for ResponsibilityLabelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(error) => {
+                write!(
+                    f,
+                    "a responsibility label is a session name without '@': {error}"
+                )
+            }
+            Self::HoldsAt => f.write_str("a responsibility label cannot hold '@'"),
+        }
+    }
+}
+
+impl std::error::Error for ResponsibilityLabelError {}
+
+impl ResponsibilityLabel {
+    /// Accept `text` as a label exactly as given, or say which rule it
+    /// breaks.
+    pub fn parse(text: &str) -> Result<Self, ResponsibilityLabelError> {
+        SessionName::parse(text).map_err(ResponsibilityLabelError::Name)?;
+        if text.contains('@') {
+            return Err(ResponsibilityLabelError::HoldsAt);
+        }
+        Ok(Self(text.to_string()))
+    }
+
+    /// The label as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The reference that names its holder, `responsibility:<label>`.
+    pub fn reference(&self) -> String {
+        format!("{RESPONSIBILITY_PREFIX}:{}", self.0)
+    }
+}
+
+impl fmt::Display for ResponsibilityLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for ResponsibilityLabel {
+    type Error = ResponsibilityLabelError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<ResponsibilityLabel> for String {
+    fn from(value: ResponsibilityLabel) -> Self {
+        value.0
+    }
 }
 
 fn is_qualifier_char(ch: char) -> bool {
@@ -197,7 +318,8 @@ fn is_qualifier_char(ch: char) -> bool {
 /// The qualifier of a `host` scope named `device_name`: the name with every
 /// character [`is_valid_qualifier`] refuses (whitespace, `:`, `/`, `~`, `@`,
 /// control characters) replaced by `-`, or `unknown-device` when nothing is
-/// left, folded to lowercase. A device name the operator set by hand
+/// left, folded to lowercase. A device whose folded name is the reserved
+/// [`RESPONSIBILITY_PREFIX`] gets [`RESERVED_HOST_QUALIFIER`] (SH-AREQ9). A device name the operator set by hand
 /// (`AH_DEVICE_NAME="Work Mac"`) still yields a qualifier that
 /// `<qualifier>:<name>` parses back. Host names compare case-insensitively
 /// ([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)), so a typed
@@ -213,6 +335,8 @@ pub fn qualifier_from_device_name(device_name: &str) -> String {
     let trimmed = mapped.trim_matches('-');
     if trimmed.is_empty() {
         "unknown-device".to_string()
+    } else if is_reserved_qualifier(trimmed) {
+        RESERVED_HOST_QUALIFIER.to_string()
     } else {
         trimmed.to_string()
     }
@@ -312,7 +436,16 @@ pub enum SessionRef {
         /// The name.
         name: SessionName,
     },
-    /// Not a handle: an id, an id prefix, or something unknown.
+    /// `responsibility:<label>` (SH-AREQ9): the session holding the handle
+    /// the label is bound to. Read before a full handle, whose qualifier is
+    /// never the reserved prefix.
+    Responsibility {
+        /// The label.
+        label: ResponsibilityLabel,
+    },
+    /// Not a handle: an id, an id prefix, or something unknown. A reference
+    /// that starts with the reserved prefix but whose label is not a valid
+    /// label is this too, never a full handle.
     NotAHandle,
 }
 
@@ -320,6 +453,17 @@ impl SessionRef {
     /// Read `text`. Surrounding whitespace is not trimmed: a reference is
     /// an argument or a matched token, never free text.
     pub fn parse(text: &str) -> Self {
+        // SH-AREQ7 step 2: the reserved prefix, in any case (qualifiers
+        // compare case-insensitively, so `Responsibility:x` is not a full
+        // handle either).
+        if let Some((prefix, label)) = text.split_once(':') {
+            if is_reserved_qualifier(prefix) {
+                return match ResponsibilityLabel::parse(label) {
+                    Ok(label) => Self::Responsibility { label },
+                    Err(_) => Self::NotAHandle,
+                };
+            }
+        }
         if let Some(rest) = text.strip_prefix('@') {
             return match SessionName::parse(rest) {
                 Ok(name) => Self::Short { name },
