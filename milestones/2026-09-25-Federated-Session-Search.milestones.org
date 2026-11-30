@@ -139,6 +139,7 @@
     - [ ] Asynchronous Streaming Protocol: Implement SSE (`text/event-stream`) and NDJSON streaming on `GET /api/v1/search/sessions` in `ah-rest-server`.
     - [ ] Emit search hits immediately as they arrive (`event: hit`) from local node scanners, local indices, or remote executors, followed by completion summary (`event: done`).
     - [ ] Ensure UI surfaces can progressively populate search results without blocking on the slowest node.
+    - [ ] Carry `tier` and `phrase` on every hit and order a merged list by tier, then phrase, then most recent update, never comparing `score` across sources (spec §5, "Ordering across sources").
 
 *** Verification
     - test_name: test_session_search_hit_serialization_distinguishes_native_from_harbor
@@ -147,6 +148,10 @@
 
     - test_name: test_native_hit_of_a_read_only_source_is_not_resumable
       description: A Zed or VS Code Copilot Chat hit carries resumable false and forkable true; a Claude Code or Codex hit carries resumable true.
+      status: pending
+
+    - test_name: test_merged_hits_order_by_tier_not_by_source_score
+      description: A native hit with a weak scattered match and score 0.95 sorts after a server hit with a created match and score 0.88.
       status: pending
 
     - test_name: test_rest_search_sessions_streams_hits_asynchronously

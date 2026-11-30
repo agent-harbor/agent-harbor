@@ -367,7 +367,9 @@ pub enum SessionSearchHit {
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
         matched_snippet: String,
-        score: f32,
+        score: f32,                   // orders hits of this source only
+        tier: MatchTier,              // created | authored | observed | scattered
+        phrase: bool,                 // the whole query matched as a phrase
         has_filesystem_snapshots: bool, // the session's own snapshot state
         /// The session's provenance, where it has one (an imported
         /// session's; Fleet-Session-Archive.md §3): absent otherwise.
@@ -398,7 +400,9 @@ pub enum SessionSearchHit {
         created_at: Option<DateTime<Utc>>,
         updated_at: DateTime<Utc>,
         matched_snippet: String,
-        score: f32,
+        score: f32,                   // orders hits of this source only
+        tier: MatchTier,
+        phrase: bool,
         has_filesystem_snapshots: bool, // false
         resumable: bool,               // the agent resumes in place (§7.1); false for a read-only source
         forkable: bool,                // true: a fork converts the session (§7.2)
@@ -413,6 +417,8 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - `has_filesystem_snapshots` is the session's own snapshot state, never how it was created ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow), "Session properties"): `false` for an imported session, which ran outside Agent Harbor, and for a direct or continuation session, until a snapshot is taken of it.
 - A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - Absent optional fields keep the type compatible with hits produced before import existed. A hit has no `imported` flag since FSA10; a hit of an earlier server carries `imported`, which a client ignores. A client tells a hit with provenance by its `native_session_id`.
+
+**Ordering across sources.** Hits come from rankers that do not share a scale: the server's index (Fleet-Session-Archive.md §4, "Ranking"), the local history index and each native scanner. A hit's `score` therefore orders hits of the source that produced it and is never compared with another source's. Every source classifies its best match into the tiers of Fleet-Session-Archive.md §4 (`created`, `authored`, `observed`, `scattered`) and says whether the whole query matched as a phrase; a native scanner classifies by the record it matched in, as that section does for turns. A merged list, in the client or a server that merges, orders by tier, then a phrase before words, then the most recently updated session, so the order does not depend on which sources answered first or how each scales its score.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
 
@@ -433,6 +439,8 @@ An `agent_native` hit and an imported `agent_harbor` hit for the same session, t
   "updated_at": "2026-09-25T09:15:22Z",
   "matched_snippet": "User: Please investigate the database migration retry loop failure in...",
   "score": 0.88,
+  "tier": "authored",
+  "phrase": true,
   "has_filesystem_snapshots": false,
   "resumable": true,
   "forkable": true
@@ -454,6 +462,8 @@ An imported session, served from the server's index:
   "updated_at": "2026-09-25T09:15:22Z",
   "matched_snippet": "gh pr create --repo example-org/infra ...",
   "score": 0.91,
+  "tier": "created",
+  "phrase": false,
   "has_filesystem_snapshots": false,
   "native_session_id": "5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f",
   "native_file_path": "/home/dev/.claude/projects/-home-dev-work-infra/5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f.jsonl",
