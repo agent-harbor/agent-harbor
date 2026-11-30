@@ -24,4 +24,4 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
   `ah session prompt` the answer). Context compacted since you parked a question? Add
   `--with-request` to `ah feedback show`. Guide:
   `ah-lib/skills/agentic-development/Notifications.md`.
-- **Custom form?** A fork writes it from `feedback-kit.md`.
+- **Custom form?** A fork writes it from `feedback-kit.md` and creates it with your task and `sessionId`, so the answer comes to you.

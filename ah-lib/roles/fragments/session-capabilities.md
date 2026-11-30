@@ -89,6 +89,9 @@ of kilobytes, so none of these is expensive.
   and its templates (`assets/feedback-kit/templates/`). The fork writes the
   content directory, renders it in a headless browser and reviews the
   screenshots (`ah-lib/guides/Visual-Design-Iteration.md`), creates the
-  request and returns only its id; you wait for the answer as usual, your
-  context free of HTML. A plain-text `question`, `options`, `confirmation` or
+  request under your task with your session as its `sessionId` (name both,
+  `$AH_TASK_ID` and `$AH_SESSION_ID`, in the fork message), so the answer and
+  its `feedback.responded` come to you, and returns only its id; you wait for
+  the answer as usual, your context free of HTML. Without a fork, write the
+  form yourself, or ask a plain request when one can carry the question. A plain-text `question`, `options`, `confirmation` or
   `information` request needs no fork.
