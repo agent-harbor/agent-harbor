@@ -114,3 +114,15 @@
   The project's order of authority does not settle it: the paragraph is part
   of an approved authoritative requirement, which only the operator changes
   (Spec-Driven-Development.md, rule 6).
+
+* Update, 2026-11-30: the two design sections follow the areq
+
+  =4129e0057= rewrites § "Selected strategy" and
+  =Credential-Switching-Measurement.md= § "Re-running on a pinned-version
+  change": a version no row covers is switched as =substitution= decides
+  (substitution under =unrestricted=, stop and resume under =recorded=), and
+  the measurement protocol points to § Selected strategy instead of saying
+  "is substituted (M6)". What remains is the _Observed_ paragraph of
+  ACS-AREQ1 (* Decision needed), and the code gaps already planned as
+  ACS-M3 (stop and resume) and ACS-M4 (each row's rule and evidence, and the
+  gate that checks them).
