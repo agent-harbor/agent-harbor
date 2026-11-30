@@ -464,9 +464,13 @@ It clears with a reason:
 | `clear_reason`      | When                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `operator_returned` | The verdict has not been `away` for `fleet.balance.away.return-confirm` (default `10m`) outside quiet hours. A response inside quiet hours does not end the window |
-| `capacity_used`     | `U` and `U_C` are both 0 for `fleet.balance.window`, with away work running                                                                                        |
-| `capacity_gone`     | The same with no away work running (executors went offline, quota ran out)                                                                                         |
+| `capacity_gone`     | `U` and `U_C` are both 0 for `fleet.balance.window`, with no away work running (executors went offline, quota ran out)                                            |
 | `disabled`          | `fleet.balance.away.enabled` turned false                                                                                                                          |
+
+Away work that takes all the spare capacity does not clear the condition: using
+the capacity is what it is for, so it holds, and a level-triggered binding's
+campaign keeps running until the operator returns, the capacity is gone or the
+policy is disabled (☐ Proposed 2026-11-30).
 
 ### Rate limits
 
@@ -477,7 +481,7 @@ It clears with a reason:
 - **Updates** are published at most once per `fleet.balance.away.update-interval`
   (default `30m`), and only when the spare sessions changed by at least one
   or the perishable quota changed.
-- **Restarts.** After a clear for `capacity_used` or `capacity_gone`, the
+- **Restarts.** After a clear for `capacity_gone`, the
   condition may start again in the same window no sooner than
   `fleet.balance.away.restart-after` (default `1h`) and at most
   `fleet.balance.away.max-starts-per-window` (default `3`) times.
