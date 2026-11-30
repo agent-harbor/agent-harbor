@@ -2800,3 +2800,20 @@
     - test_name: test_enforced_view_reads_no_excluded_object_through_an_alternate
       description: A cache bare holds objects of a selected public repository and an excluded private one; the enforced view clones the selected repository self-contained, and =git cat-file -p <excluded blob id>= inside the view fails. Control: a cache bare holding only the selected repository's objects stays an alternate.
       status: pending
+
+** WA10: Workspace identities keep their owner after deletion and migration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA1
+   :complexity: small
+   :END:
+
+   [[file:../specs/Workspaces.md][Workspaces.md]] § "Enrollment" and § "=ah workspace delete=", and [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Identity" (Migration).
+
+*** Deliverables
+    - [ ] A permanent tombstone per deleted =ws_<ULID>= (organization, owning team) and a durable deletion record; registration refuses an ID held or ever held by another team and any tombstoned ID. Today =DELETE /api/v1/workspaces/{id}= (=crates/ah-rest-server/src/handlers/workspaces.rs=) removes the catalog row, the workspace-deleted event is in-process only, and =CatalogConflict::IdBoundElsewhere= checks live rows only.
+
+*** Verification
+    - test_name: test_deleted_workspace_id_is_never_registered_again
+      description: Team A's workspace is deleted without =--clean=; a copy carrying its marker is registered by team B of the same organization and then by team A; both are refused with the =enroll --new= hint, and A's tasks still name the deleted ID with no live row. After a server restart the workspace's scheduled automations stay retired. Control: a never-deleted provisional ID registers with its team.
+      status: pending
