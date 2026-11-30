@@ -168,8 +168,12 @@ repositories at:
 
 ### Document the Fingerprint
 
-Add the key fingerprint to your documentation so users can verify they have
-the correct key.
+The fingerprint is the trust anchor. The key file on the repository host proves
+nothing by itself: whoever can replace the repository can replace the key file
+beside it. Publish the fingerprint where the repository host cannot change it:
+the installation page of the documentation (its source lives in this
+repository) and the installers, which compare the downloaded key against it
+before they trust it.
 
 To obtain the fingerprint from your GPG key:
 
@@ -196,16 +200,26 @@ Agent Harbor packages are signed with the following GPG key:
 
 ## Step 4 — Verify Signatures Locally
 
-After a release, verify that packages are correctly signed.
+After a release, verify that packages are correctly signed by the published
+key. Every check below uses a keyring that holds only the downloaded key, after
+its fingerprint has been compared with the published one, so a signature by any
+other key fails.
+
+```bash
+# The fingerprint from the installation page, without spaces
+EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D
+curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o gpg-key.asc
+gpg --show-keys --with-colons gpg-key.asc | awk -F: '$1 == "fpr" {print $10; exit}' \
+  | grep -qx "$EXPECTED" || { echo "unexpected signing key"; exit 1; }
+gpg --dearmor -o agent-harbor.gpg gpg-key.asc
+```
 
 ### Verify APT Repository Signature
 
 ```bash
-# Download and display the public key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --show-keys
-
-# Verify the InRelease file (signed repository metadata)
-curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease | gpg --verify
+# Verify the InRelease file (signed repository metadata) with that key only
+curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease \
+  | gpgv --keyring ./agent-harbor.gpg
 
 # Verify a .deb package signature
 curl -fsSL https://apt.agent-harbor.com/pool/main/a/agent-harbor/agent-harbor_1.0.0_amd64.deb -o test.deb
@@ -215,13 +229,10 @@ dpkg-sig --verify test.deb
 ### Verify YUM Repository Signature
 
 ```bash
-# Download and display the public key
-curl -fsSL https://yum.agent-harbor.com/gpg-key.asc | gpg --show-keys
-
-# Verify the repomd.xml signature
+# Verify the repomd.xml signature with the checked key only
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml.asc -o repomd.xml.asc
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml -o repomd.xml
-gpg --verify repomd.xml.asc repomd.xml
+gpgv --keyring ./agent-harbor.gpg repomd.xml.asc repomd.xml
 
 # Verify an .rpm package signature
 curl -fsSL https://yum.agent-harbor.com/packages/agent-harbor-1.0.0.x86_64.rpm -o test.rpm
@@ -230,11 +241,19 @@ rpm -K test.rpm
 
 ### Test Installation in Containers
 
+Each recipe compares the key's fingerprint before trusting it, and the client
+configuration checks the signed repository metadata. Run each one a
+second time against a repository signed by a different key, and once with a
+tampered package: both must fail.
+
 ```bash
 # Test APT installation
-docker run --rm -it ubuntu:24.04 bash -c '
+docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D ubuntu:24.04 bash -c '
+  set -e
   apt-get update && apt-get install -y curl gpg
-  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
+  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
+  gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg /tmp/gpg-key.asc
   echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" \
     > /etc/apt/sources.list.d/agent-harbor.list
   apt-get update
@@ -242,9 +261,12 @@ docker run --rm -it ubuntu:24.04 bash -c '
   ah --version
 '
 
-# Test YUM installation
-docker run --rm -it fedora:40 bash -c '
-  rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Test YUM installation (the served .repo file sets repo_gpgcheck=1)
+docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D fedora:40 bash -c '
+  set -e
+  curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
+  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
+  rpm --import /tmp/gpg-key.asc
   curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
   dnf install -y agent-harbor
   ah --version
@@ -378,10 +400,10 @@ gpg --list-secret-keys --keyid-format long
 
 1. Verify the public key matches the private key used for signing
 2. Check that the package wasn't modified after signing
-3. Ensure the correct key is imported on the verification machine:
-   ```bash
-   curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --import
-   ```
+3. Ensure the verification keyring holds the published key: repeat the
+   fingerprint comparison at the start of Step 4. Never import a key you have
+   not compared, and never verify against your default keyring, which may hold
+   other keys.
 
 ## References
 
