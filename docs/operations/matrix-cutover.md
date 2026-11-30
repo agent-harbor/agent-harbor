@@ -45,10 +45,16 @@ unencrypted. A future `Matrix-Channel-E2EE.milestones.org` initiative
 will add olm/megolm support (per-device keys, key backup, verification
 flows). Until then:
 
-- The bot cannot be invited to rooms with `m.room.encryption` state.
-  Attempts to join such rooms will succeed, but every received event
-  will be `m.room.encrypted` with no `body` field → mention detection
-  fails silently → no agent invocation fires.
+- The bot works only in rooms without `m.room.encryption` state, and
+  enforces it. It reads a room's state before joining and declines an
+  invite to an encrypted room. When a bound room's state gains
+  `m.room.encryption` (encryption is turned on, which cannot be
+  undone), the worker suspends the room's binding, records the reason
+  in the install's `health.last_error`, and dispatches nothing more
+  from that room. Before every send it checks the room's state again
+  and sends nothing into an encrypted room, so a reply composed before
+  the change is dropped rather than sent in plaintext. The tenant
+  rebinds in a fresh unencrypted room.
 - Tenants MUST be told up front that AH-bound rooms are unencrypted.
   Document this in your tenant onboarding flow.
 - Do NOT install the bot into rooms that previously enabled
