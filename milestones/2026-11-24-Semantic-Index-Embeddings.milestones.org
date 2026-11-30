@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SIE3's providers, trusted endpoint, per-model vectors and keyword-only notices are in place, but no local model reaches the natural-language target (0.57 against 0.73 at recall@10); the target is measured again with the larger model of SIE4, which waits for the operator to name the GPU host and its free GPU memory. SIE5 (workspace-wide search) needs the wiring of SIE3, not its target; whether it starts before SIE3 closes is for the manager to decide.
+  :next_steps: SIE3's providers, trusted endpoint, per-model vectors and keyword-only notices are in place, but no local model reaches the natural-language target (0.57 against 0.73 at recall@10). SIE4's host is named (gpu-server-002, GPU 1, about 16 GB), and its self-hosted Qwen3-Embedding-0.6B reaches 0.81 through the OpenAI-compatible provider; whether SIE3's criterion is amended to accept that, and whether SIE5 starts before SIE3 closes, is for the manager to decide.
   :last_updated: 2026-11-29
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
@@ -23,7 +23,7 @@
   | Milestones      | Host                | Why                                                                          |
   |-----------------+---------------------+------------------------------------------------------------------------------|
   | SIE1, SIE2, SIE3, SIE5 | `xps-nixos`  | Linux, spare CPU; no GPU needed (the local ONNX model runs on CPU)          |
-  | SIE4            | a GPU server (to be named by the operator) | Hosts the endpoint; the voice campaign already uses one GPU server, so the host and its free GPU memory are chosen first |
+  | SIE4            | `gpu-server-002`, GPU 1 only, about 16 GB of GPU memory | Hosts the endpoint. Named by the operator and main-manager on 2026-11-29: GPU 0 belongs to another workload, and GPU 1 is shared with the voice campaign's speaches and kokoro containers, so SIE4 is capped at about 16 GB there. SIE4's GPU runs wait while the inference-node campaign's (IN11) llama.cpp, vLLM or SGLang benchmarks run on the host |
   | SIE6            | `xps-nixos`         | After SIE3 and SIE5                                                          |
 
   *External steps, approved before the campaign starts.* SIE4 changes the machine configuration of a GPU server in

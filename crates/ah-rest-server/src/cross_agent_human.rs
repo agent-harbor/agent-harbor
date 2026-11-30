@@ -309,6 +309,9 @@ pub async fn handle_cross_agent_request(
         tenant_ctx.org_id().as_str().to_string(),
         allow_unscoped,
         Some(workspace_root_buf.clone()),
+    )
+    .with_configured_responsibilities(
+        crate::session_handles::ResponsibilityContext::of(state, tenant_ctx).configured,
     );
     let directory = populate_directory(&sources, task_id.as_deref()).await;
     let resolved = directory.resolve(&request.recipient);

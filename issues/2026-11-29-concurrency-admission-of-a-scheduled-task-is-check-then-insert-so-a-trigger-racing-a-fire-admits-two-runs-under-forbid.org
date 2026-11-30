@@ -134,6 +134,23 @@
   `scheduled_task_runs` row", and the =has_in_flight_run= /
   =spawn_fire= sequence) are unchanged at =1281895a2=. Nothing was run.
 
+  2026-11-29, round 3 (batch z4ah11): a third deep-think review of the
+  cluster, at =8b3c12e15= (=agents=), raised it again (rated high), with
+  the remedy of serializing admission per schedule in one transaction
+  (re-read the row, decide overlap, record the run or skip, advance the
+  timer cursor), a caller idempotency key for manual triggers, and, for
+  =Replace=, telling a requested cancellation apart from confirmation that
+  the old run can no longer write. An independent reader upheld this half
+  at =8b3c12e15= (gap, medium). The review's second half, that the
+  § "Scheduler runtime" pseudocode's =Forbid= branch runs =continue= before
+  =store.advance_next_fire=, holds for the text only: the Runner advances
+  the schedule after a =Forbid= skip
+  (=crates/ah-scheduled-tasks-runtime/src/runner.rs= =process_due_row=,
+  =record_fire(&row, fire_at, RunState::Skipped, true)= under the comment
+  "Advance the schedule ... so the row's next_fire_at moves past
+  `fire_at`"). The pseudocode was corrected to match the Runner in the
+  same batch; that is a text correction and not part of this record.
+
 * Related
 
   - [[file:2026-11-18-the-scheduled-task-forbid-trigger-test-gets-200-instead-of-409-under-a-loaded-full-suite-run.org]] (a =Forbid= trigger admitted under load).

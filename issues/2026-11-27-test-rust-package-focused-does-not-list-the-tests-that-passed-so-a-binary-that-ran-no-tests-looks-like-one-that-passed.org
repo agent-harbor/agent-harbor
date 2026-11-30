@@ -1,0 +1,31 @@
+#+TITLE: test-rust-package-focused does not list the tests that passed, so a binary that ran no tests looks like one that passed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 95cba1f11b (=sds3-macos=, macOS arm64)
+  :area: Justfile (=test-rust-package-focused=); .config/nextest.toml (=[profile.default]= =status-level = "leak"=, =final-status-level = "skip"=; =[profile.single]=)
+  :END:
+
+* Expected
+
+  After =just test-rust-package-focused <crate> --test <bin> ...=, the log
+  shows which of the requested binaries ran and how many tests each ran, so
+  "every suite in the list passed" can be checked from it.
+
+* Observed
+
+  The profile hides passing tests ("Don't show output for passing tests",
+  =status-level = "leak"=). The log ends with one line,
+  =Summary [ 91.213s] 22 tests run: 22 passed, 1 skipped=, across six binaries.
+  A binary that compiled to zero tests (=sds3_keying_end_to_end= is
+  =#![cfg(target_os = "linux")]=, so it has none on macOS) is indistinguishable
+  from one that ran and passed. It was found only by reading the test source.
+
+* Decision needed
+
+  Print a per-binary count (nextest's =--status-level pass=, or a
+  post-run =list= of the requested binaries with their test counts), or have
+  the recipe warn when a requested =--test= binary contains no tests on the
+  host.

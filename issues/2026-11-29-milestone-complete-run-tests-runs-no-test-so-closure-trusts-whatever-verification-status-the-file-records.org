@@ -1,0 +1,195 @@
+#+TITLE: =ah milestone complete --run-tests= runs no test, so closure trusts whatever verification status the file records
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e154 (=agents=); measured with ah 0.6.17-dev (channel release)
+  :area: crates/ah-cli/src/milestone.rs, specs/CLI/milestone.md, specs/CLI/review.md, ah-lib/specs/Milestones-Files.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-ah-lib-workflows-part-2, external deep-think review, checked 2026-11-29 (batch z3ap33)
+  :END:
+
+* Observed
+
+  The CLI specification says the flag runs the tests before closing.
+  =specs/CLI/milestone.md= § "ah milestone complete", OPTIONS:
+
+  #+begin_quote
+  --run-tests           Also run tests referenced by verification criteria before
+                        closing (recommended in CI / autonomous runs)
+  #+end_quote
+
+  =specs/CLI/review.md= § "ah review milestone" documents the same flag
+  ("Also run referenced tests before closing."), and =ah review
+  milestone= passes it to the same function. =ah milestone check
+  --run-tests= is documented the same way.
+
+  The code runs nothing. =crates/ah-cli/src/milestone.rs=,
+  =complete_milestone=, gate 3 accepts a criterion when
+  =verification_is_passing(&v.status)= holds for the recorded status,
+  and then:
+
+  #+begin_src rust
+  if run_tests {
+      println!("\n  (--run-tests) referenced tests would run here before closing.");
+  }
+  #+end_src
+
+  =check_milestone= prints "Running test: <name>" for each criterion
+  above a =// TODO: integrate with project test runner= and runs nothing
+  either.
+
+  So the only thing the closure gate knows about a test is the =status:=
+  string in the milestone file. Nothing ties that string to the commit it
+  was measured at, and nothing re-measures it at closing. The workflow
+  writes the status before later commits land:
+  =ah-lib/workflows/milestone-execution/coordination.md= tells the
+  coordinator to "Build and run the milestone's verification criteria,
+  and record their real results", and its reason is that "every later
+  decision trusts this record". Reviewers then fix and commit after that
+  (=review.md= § "What blocking means for a milestone": "verify, then
+  fix, then commit, then report"). A status recorded before a reviewer's
+  commit is still read as current when the milestone closes.
+
+  Measured below: a milestone whose only criterion is a test that always
+  fails closes with exit 0 under =--run-tests=.
+
+* Expected
+
+  =specs/CLI/milestone.md= § "ah milestone complete" and
+  =specs/CLI/review.md= § "ah review milestone": with =--run-tests=, the
+  referenced tests run before closing. A gate that is "the boundary gate
+  in every orchestrator instead of trusting an agent" (same section)
+  refuses when one of them fails.
+
+  The binding of a recorded status to a commit is not specified.
+  Proposed: a gate that does not run the tests says so in its output and
+  in its documentation, and does not present a recorded status as
+  measured.
+
+* Evidence
+
+  Measured on Linux (x86_64) with the installed =ah 0.6.17-dev=. The
+  =--run-tests= branch at =8b3c12e154= is the one quoted above. The probe
+  script makes a scratch git repository with a lint-clean milestones
+  file. Its one verification criterion =the_probe_criterion_fails= is
+  recorded =status: passed=, and the test in =tests/probe_test.rs= is
+  =assert!(false, "this test always fails")=.
+
+  #+begin_example
+  $ ah milestone complete M1 milestones/Probe.milestones.org --run-tests
+  Completing milestone M1 in: milestones/Probe.milestones.org
+
+    [1/4] Structural lint... ✓ milestones/Probe.milestones.org
+
+  ✓ 1 file(s) checked, no issues found
+  PASS
+    [2/4] Deliverable completeness... PASS
+    [3/4] Verification criteria... PASS
+
+    (--run-tests) referenced tests would run here before closing.
+    [4/4] Per-entry specification approval... PASS
+
+  All gates passed. Milestone M1 status set to `completed`.
+  exit 0
+  $ grep -n ':status:' milestones/Probe.milestones.org
+  8:  :status: in_progress
+  25:   :status: completed
+  #+end_example
+
+  The probe script, run with =bash=:
+
+  #+begin_src sh
+  #!/usr/bin/env bash
+  # `ah milestone complete --run-tests` closes a milestone whose only criterion is a test that always fails.
+  set -euo pipefail
+  d=$(mktemp -d); cd "$d"; git init -q; export GIT_AUTHOR_NAME=p GIT_AUTHOR_EMAIL=p@p GIT_COMMITTER_NAME=p GIT_COMMITTER_EMAIL=p@p
+  mkdir -p milestones tests
+  printf '#[test]\nfn the_probe_criterion_fails() {\n    assert!(false, "this test always fails");\n}\n' > tests/probe_test.rs
+  cat > milestones/Probe.milestones.org <<'EOF'
+  #+TITLE: Probe Milestones
+
+  * Document
+    :PROPERTIES:
+    :next_steps: Close M1.
+    :last_updated: 2026-11-29
+    :current_milestone: M1
+    :status: in_progress
+    :END:
+
+    Probe plan.
+
+  * Introduction
+    :PROPERTIES:
+    :initiative_goals: Probe the closure gate.
+    :related_specs: none
+    :END:
+
+    Probe.
+
+  * Milestones
+
+  ** M1: Probe milestone
+     :PROPERTIES:
+     :status: in_progress
+     :END:
+
+     Probe.
+
+  *** Deliverables
+      - [X] Probe deliverable
+
+  *** Verification
+      - test_name: the_probe_criterion_fails
+        description: Always fails when run
+        file: tests/probe_test.rs
+        status: passed
+  EOF
+  git add -A; git commit -qm probe
+  set +e; ah milestone complete M1 milestones/Probe.milestones.org --run-tests; echo "exit $?"
+  grep -n ':status:' milestones/Probe.milestones.org
+  #+end_src
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  documents) found the quotes. It corrected the review's claim, and this
+  record applies the corrections. The review also said that test-name
+  uniqueness and renames are unspecified. They are specified:
+  =ah-lib/specs/Milestones-Files.md= makes test pointers unique across
+  the document and command pointers unique within a milestone, and =ah
+  lint --check-tests= fails when a non-pending test cannot be found in
+  its =file=. The review's request for a =skipped= status is dropped:
+  =coordination.md= says to report a criterion that cannot be run rather
+  than mark it. The checker rated the remainder a medium gap. The flag
+  stub found in that check is what this record measures.
+
+  Searched =issues/= at =8b3c12e154= and every version of every file
+  ever under =issues/= on =agents= (2902 blobs, =git cat-file --batch=),
+  and =agent-harbor-pm= =issues/= on =latest=, for =run-tests=,
+  =re-verif=, =stale verification= and =verification status=. The only hit is
+  =2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=,
+  which quotes the =--run-tests= line of =ah review milestone= as a flag
+  that is accepted. It does not say the flag does nothing. No milestone
+  plans the test run (=grep -rn run-tests milestones/= finds nothing).
+
+* Suggested direction
+
+  Either run the referenced tests (each criterion's =file= and
+  =test_name= already locate the test, and a command pointer is
+  already executable) and refuse on failure, or remove the flag and
+  state in both CLI specs that the gate reads recorded statuses only.
+  The first makes the gate what its documentation says. The second is
+  honest but leaves the stale-status window open. Recording with each
+  status the commit it was measured at would narrow that window either
+  way, and is a change to =Milestones-Files.md= § Verification that the
+  owner decides.
+
+* Related
+
+  - =specs/CLI/milestone.md= § "ah milestone check", § "ah milestone complete".
+  - =specs/CLI/review.md= § "ah review milestone".
+  - =ah-lib/specs/Milestones-Files.md= § Verification, § "Review Record".
+  - =ah-lib/workflows/milestone-execution/coordination.md=, =review.md=.
+  - =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=
+    (same command, different flags).

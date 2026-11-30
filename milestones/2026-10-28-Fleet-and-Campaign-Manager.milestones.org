@@ -2042,10 +2042,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: manager_conversation_kickoff_names_conversation_and_history
-      file: crates/ah-rest-server/tests/manager_conversations.rs
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: A message in a conversation whose fork has retired starts a fresh fork from the latest journal whose kick-off prompt names the conversation, its last turns and the history command.
-      status: pending
-      note: the kick-off is covered by `the_kickoff_lists_the_conversations_areqs_with_their_stages` and the rendering tests in `crates/ah-rest-server/src/manager_conversation_reply.rs`; this named test is not written yet
+      status: passed
+      note: beside `manager_conversation_stays_in_its_session_over_rest`, sharing its scripted session host (the module header says why it stands in for the proxy's scenario mock); nine turns, the last six inline by their headers, the latest journal entry in the fresh fork's seed
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
     - test_name: manager_conversation_settle_sinks_hides_and_reopens
       file: crates/ah-rest-server/tests/manager_conversations.rs
