@@ -101,6 +101,9 @@ _waiting on the user_. The model is defined once here so those metrics are consi
   [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md): the system kept the session working
   instead of letting it stall on the user. (An automatic loop-driver continuation needs no user
   action, so it was never idle to begin with.)
+  A session paused by a spend budget is idle too: it waits for a human approval from its
+  `BudgetCircuitBreakerTripped` to the `SessionResumed` that the approval emits
+  ([`Spend-Circuit-Breakers.md`](Spend-Circuit-Breakers.md)), however long that takes.
 - **Non-idle (active)**: any wall-clock time the session is not idle — the agent is working.
   This includes model/proxy waits (those are _agent wait time_, not _idle time_) **and any
   interval where the session would have awaited the user but the Manager continued it**.
@@ -166,8 +169,10 @@ feedback API.
   for model/proxy waits; feedback-request and Manager-reply lifecycle
   ([`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md)) for input waits.
 - **Cadence.** Event-driven (request start/end, feedback open/close).
-- **Unit.** Seconds, broken down by wait category.
-- **Rollup.** Summed per session; summed and averaged per project/global.
+- **Unit.** Seconds, broken down by wait category. A category's seconds are the union of its
+  wait intervals, so two model requests in flight at once count their overlap once; the plain
+  sum of request latencies is a separate measure, _request-seconds_.
+- **Rollup.** Per session as above; summed and averaged per project/global.
 
 ### Average session non-idle (active) time
 
