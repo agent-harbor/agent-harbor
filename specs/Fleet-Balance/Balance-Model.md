@@ -61,11 +61,17 @@ work requires
   any host can run does not take a capacity that only some hosts have. Spare
   left once the ready work is covered goes to `any`. One host is never counted
   twice towards the fleet total (☐ Proposed 2026-11-30).
-- Inference is fleet-wide. An account serves a session whatever executor the
-  session runs on
-  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). Inference supply is therefore
-  computed once, and each pool's share is proportional to its running and ready
-  work.
+- Inference is fleet-wide across executors: an account serves a session
+  whatever executor the session runs on
+  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). It is not fungible across
+  agent families: an account serves only work that may run on its agent
+  family, the agent the work pins or else its workspace's default agents
+  ([Model-Selection.md](../Model-Selection.md)). Inference supply is assigned
+  to running and ready work the way spare compute is, as a maximum flow from
+  each account to the work it may serve, and a pool's `I` is what reaches its
+  work. Quota no work may use is not supply; it is the family's surplus,
+  which [`inference.widen_agents`](Inference-Remedies.md#4-widen-agents) can
+  open to other work (☐ Proposed 2026-11-30).
 - _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
   operator answers a session whatever executor it runs on. It is computed once
   and shared across pools like inference.
@@ -155,8 +161,10 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   nothing and is listed under `unknown`. The fleet manager probes it before
   relying on it ([Fleet-Capacity.md → Know the quota before using it](../Fleet-Capacity.md#know-the-quota-before-using-it)).
 
-`I` is the sum over accounts. The breakdown keeps one row per account so that the
-CLI and the remedies can name the accounts that matter.
+`I` is the sum over the pools of what the accounts give their work ([Capacity
+pools](#capacity-pools)). The breakdown keeps one row per account, with its
+agent family, so that the CLI and the remedies can name the accounts that
+matter.
 
 ### Backlog supply `B`
 
