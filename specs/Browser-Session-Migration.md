@@ -124,13 +124,12 @@ unpartitioned.
 
 When sealed into the vault, the session travels inside the managed Agent Browser Profile's
 `acct/<account>/browser-profile` object (`ah-browser-profile-session/v1`: the profile metadata plus
-the decrypted session cookies), encrypted under the object's per-secret DEK and synced by
-`ah-vault-sync-client`. M21 settled that there is **no** second `acct/<account>/<provider>:browser-session`
-object per pair: one object per pair already round-trips through `push` and `pull` into a launchable
-profile, and any future `localStorage` / fingerprint capture extends that envelope. Before the
-object is sealed on `push` and before it is materialized on `pull`, the cookie jar is classified with
-`detect_migratability`; a `DeviceBound` jar is refused with its `DroppedItem`s recorded and never
-synced (see [Credential-Minting-and-Sync.md § Sync Policy by Credential Tier](Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)).
+the bundle's session state, its cookies and the `localStorage` and `IndexedDB` state it captured),
+encrypted under the object's per-secret DEK and synced by `ah-vault-sync-client`. There is **no**
+second `acct/<account>/<provider>:browser-session` object per pair. Before the object is sealed on
+`push` and before it is materialized on `pull`, the cookie jar is classified with
+`detect_migratability`. Only a `Migratable` jar is synced: a `DeviceBound` or `Unknown` jar is
+refused on `push` and on `pull`, with its `DroppedItem`s recorded (see [Credential-Minting-and-Sync.md § Sync Policy by Credential Tier](Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)).
 When shared with a team, the session is signed by the designated authorized refresher.
 
 ## Multi-Profile Personal Browser Discovery
@@ -239,12 +238,14 @@ daemon background sync):
    (`<AGENT_BROWSER_PROFILES_DIR>/<account-slug>/`), writing `metadata.json` with the bundle's
    `Fingerprint` and `authenticatedOrigins`.
 2. It seeds the profile's Chromium cookie store (`browsers/chromium/Cookies` in `--password-store=basic`
-   plaintext/v10 mode) and `localStorage` / `IndexedDB` state.
+   plaintext/v10 mode) and the `localStorage` / `IndexedDB` state the object carries. The session
+   state the profile held before is kept beside it until the migrated session is verified.
 3. On first session use, explicit `ah credentials verify --method web`, or interactive / CI
    verification via `ah ask --service <chatgpt|claude|gemini|grok> --browser-profile <account-slug>`,
    it runs the provider adapter's `verifyLogin` (and, for `ah ask`, executes a real prompt in the
    already-authenticated web session without a login ceremony). If the provider rejects the migrated
-   session, `VerifyStatus::Failed` is recorded, the injected session is discarded, and the account
+   session, `VerifyStatus::Failed` is recorded and the injected session is discarded. The profile's
+   previous session state is restored; when that state does not verify either, the account
    transitions to re-authentication (unattended if hard credentials are enrolled under
    `StoredFactors`, or raising a `LoginRequest` under `HumanAlways`).
 
