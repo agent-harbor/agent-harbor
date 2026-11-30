@@ -21,8 +21,8 @@ One cycle, in order (each step is idempotent, so a restart resumes):
    next round once there are ``--min-clusters`` of them (or no other work is in flight): the round is built
    clean from the latest text (``make_round4``) and reviewed with the original neutral prompts.
 
-State: ``<root>/rounds.json`` (name, root, stage: reviewing | confirming | done, pids) and
-``<root>/jobs.tsv`` (slug, kind, host, dir, status). The pipeline never runs ``ah ask`` itself: the review
+State, as org files with properties: ``<root>/rounds.org`` (name, root, stage: reviewing | confirming | done,
+pids) and ``<root>/jobs.org`` (slug, kind, host, dir, status). The pipeline never runs ``ah ask`` itself: the review
 driver does, under the approval file; it never approves a spec.
 
 Library use: ``select_next``, ``load_rounds``, ``save_rounds``, ``alive``.
@@ -41,11 +41,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_ledger  # noqa: E402
+import org_records  # noqa: E402
 import deferred_driver as dd  # noqa: E402
 import finding_states as fs  # noqa: E402
 import make_job_batches as mj  # noqa: E402
 
 DATA = HERE.parent
+JOB_COLUMNS = ["slug", "kind", "host", "dir", "status"]
 BRIEFS = DATA / "experiment" / "filing-briefs"
 
 
@@ -60,11 +62,20 @@ def alive(pid: int | None) -> bool:
 
 
 def load_rounds(path: Path) -> list[dict]:
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+    """The rounds: an org file, one heading per round (name, root, stage, pids as properties)."""
+    out = []
+    for r in org_records.read_file(path):
+        r.pop("heading", None)
+        for k in ("review_pid", "confirm_pid"):
+            if k in r:
+                r[k] = int(r[k]) if r[k].isdigit() else None
+        out.append(r)
+    return out
 
 
 def save_rounds(path: Path, rounds: list[dict]) -> None:
-    path.write_text(json.dumps(rounds, indent=1) + "\n", encoding="utf-8")
+    org_records.write_file(path, [{"heading": r["name"], **{k: ("" if v is None else v) for k, v in r.items()}}
+                                  for r in rounds])
 
 
 def select_next(ready: dict[str, dict], changed: set[str], min_clusters: int, idle: bool) -> list[str]:
@@ -84,9 +95,9 @@ class Pipeline:
         self.root.mkdir(parents=True, exist_ok=True)
         self.a = a
         self.questions: Path = a.questions
-        self.ledger: Path = DATA / "ledgers" / "finding-states.tsv"
-        self.rounds_path = self.root / "rounds.json"
-        self.jobs_path = self.root / "jobs.tsv"
+        self.ledger: Path = DATA / "ledgers" / "finding-states.org"
+        self.rounds_path = self.root / "rounds.org"
+        self.jobs_path = self.root / "jobs.org"
         self.hostfiles = self.root / "reports" / "hostfiles"
 
     # --- state -------------------------------------------------------------------------------
@@ -97,7 +108,7 @@ class Pipeline:
         return [r["name"] for r in self.rounds()]
 
     def jobs(self) -> list[list[str]]:
-        return dd.read_state(self.jobs_path)
+        return dd.read_state(self.jobs_path, JOB_COLUMNS)
 
     # --- 1. ledger ---------------------------------------------------------------------------
     def refresh_ledger(self) -> None:
@@ -124,7 +135,7 @@ class Pipeline:
             if r[4] == "running" and dd.report_ready(r[2], r[0]):
                 _run(str(HERE / "collect_report.sh"), str(self.root), r[2], r[0])
                 r[4] = "collected"
-        dd.write_state(self.jobs_path, state)
+        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
 
     def launch(self, kind: str, batch_dir: Path) -> bool:
         state = self.jobs()
@@ -143,7 +154,7 @@ class Pipeline:
         if res.returncode != 0:
             return False
         state.append([slug, kind, host, str(batch_dir), "running"])
-        dd.write_state(self.jobs_path, state)
+        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
         return True
 
     def launch_work(self) -> None:

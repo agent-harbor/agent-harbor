@@ -15,19 +15,32 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import org_records  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 HOSTS = ["nixos-ci-bare-002", "nixos-ci-bare-003"]  # bare-001 ran out of memory on 2026-11-30: no campaign sessions there
 
 
-def read_state(path: Path) -> list[list[str]]:
+COLUMNS = ["slug", "host", "project", "batch", "status"]
+
+
+def read_state(path: Path, columns: list[str] = COLUMNS) -> list[list[str]]:
+    """The driver's session table: an org file (`.org`: one heading per session, fields as properties) or an old TSV."""
+    if path.suffix == ".org":
+        return org_records.table_read(path, columns, columns[0])
     return [ln.split("\t") for ln in path.read_text().splitlines()] if path.is_file() else []
 
 
-def write_state(path: Path, rows: list[list[str]]) -> None:
-    path.write_text("".join("\t".join(r) + "\n" for r in rows))
+def write_state(path: Path, rows: list[list[str]], columns: list[str] = COLUMNS) -> None:
+    if path.suffix == ".org":
+        org_records.table_write(path, columns, rows)
+    else:
+        path.write_text("".join("\t".join(r) + "\n" for r in rows))
 
 
 def next_number(state: list[list[str]]) -> int:
@@ -62,7 +75,7 @@ def report_ready(host: str, slug: str) -> bool:
 
 def run(a) -> None:
     root = a.root
-    st_path = root / "driver-state.tsv"
+    st_path = root / ("driver-state.org" if (root / "driver-state.org").is_file() or not (root / "driver-state.tsv").is_file() else "driver-state.tsv")
     batches = [ln.split("\t")[:2] for ln in (root / "batches.tsv").read_text().splitlines()]
     n = next_number(read_state(st_path))
     while True:

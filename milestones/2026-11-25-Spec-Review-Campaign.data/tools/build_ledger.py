@@ -16,6 +16,7 @@ import argparse
 import json
 from pathlib import Path
 
+import deferred_driver as dd
 import finding_states as fs
 
 
@@ -26,9 +27,10 @@ def checked_keys(round_roots: list[Path], deferred: Path | None) -> set[tuple[st
             for f in json.loads(cf.read_text(encoding="utf-8"))["file_first"]:
                 keys.add((f["cluster"], fs.norm(f["title"])))
     if deferred is not None:
-        st = deferred / "driver-state.tsv"
-        done = {(r[2], r[3]) for r in (ln.split("\t") for ln in st.read_text().splitlines() if st.is_file())
-                if len(r) > 4 and r[4] == "collected"}
+        st = deferred / "driver-state.org"
+        if not st.is_file():
+            st = deferred / "driver-state.tsv"
+        done = {(r[2], r[3]) for r in (dd.read_state(st) if st.is_file() else []) if len(r) > 4 and r[4] == "collected"}
         for cf in (deferred / "filing").glob("*/batch-*/candidates.json"):
             c = json.loads(cf.read_text(encoding="utf-8"))
             if (c["project"], cf.parent.name) in done:

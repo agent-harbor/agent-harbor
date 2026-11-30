@@ -18,7 +18,8 @@ A bundle is **ready** for its next review when none of its latest round's findin
 ``checked``, ``awaiting-decision`` or ``edit-pending`` and fewer than ``bound`` are ``provisional``
 (operator decision Q-001, 2026-11-30: the bound is per reviewed bundle).
 
-The ledger is ``<ledgers>/finding-states.tsv``: round, cluster, key, severity, state, ref, updated.
+The ledger is ``<ledgers>/finding-states.org``; its properties are round, cluster, key, severity, state, ref,
+updated (an old ``.tsv`` ledger still loads).
 
 Library use: ``norm``, ``load``, ``save``, ``seed``, ``ingest``, ``backfill_checks``, ``readiness``.
 """
@@ -29,6 +30,8 @@ import json
 import re
 import time
 from pathlib import Path
+
+import org_records as org
 
 BLOCKING = {"unchecked", "checked", "awaiting-decision", "edit-pending"}
 STATES = BLOCKING | {"provisional", "resolved"}
@@ -42,8 +45,13 @@ def norm(title: str) -> str:
 
 
 def load(path: Path) -> dict[Key, dict]:
+    """The ledger: an org file (`.org`, the source of truth: one heading per finding, its fields as
+    properties) or, for old runs, a TSV."""
     rows: dict[Key, dict] = {}
-    if path.is_file():
+    if path.suffix == ".org":
+        for r in org.read_file(path):
+            rows[(r["round"], r["cluster"], r["key"])] = {k: r.get(k, "") for k in ("severity", "state", "ref", "updated")}
+    elif path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
             rnd, cl, key, sev, state, ref, upd = (line.split("\t") + [""] * 7)[:7]
             rows[(rnd, cl, key)] = {"severity": sev, "state": state, "ref": ref, "updated": upd}
@@ -52,6 +60,10 @@ def load(path: Path) -> dict[Key, dict]:
 
 def save(path: Path, rows: dict[Key, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix == ".org":
+        org.write_file(path, [{"heading": f"{cl}: {key}", "id": f"{rnd}/{cl}/{key}", "round": rnd, "cluster": cl,
+                               "key": key, **r} for (rnd, cl, key), r in sorted(rows.items())])
+        return
     path.write_text("".join("\t".join([*k, r["severity"], r["state"], r["ref"], r["updated"]]) + "\n"
                             for k, r in sorted(rows.items())), encoding="utf-8")
 

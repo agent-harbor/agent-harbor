@@ -67,6 +67,16 @@ class Ingest(unittest.TestCase):
 
 
 class Persist(unittest.TestCase):
+    def test_org_ledger_round_trips_and_a_hand_edit_is_read(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "finding-states.org"
+            rows = {}
+            fs.seed(rows, "r1", {"c": [F("Some title")]}, set())
+            fs.save(p, rows)
+            self.assertEqual(fs.load(p), rows)
+            p.write_text(p.read_text().replace(":STATE: unchecked", ":STATE: resolved"))
+            self.assertEqual(fs.load(p)[("r1", "c", "some title")]["state"], "resolved")
+
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "l" / "finding-states.tsv"
