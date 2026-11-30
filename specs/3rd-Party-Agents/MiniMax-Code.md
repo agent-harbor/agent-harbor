@@ -243,7 +243,7 @@ list is not documented _(measure in M1)_.
 
   ```yaml
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
-  permissionMode: bypassPermissions # default | auto | bypassPermissions | off
+  permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
   ```
 
@@ -465,7 +465,13 @@ region=cn`, an optional field of the onboarding descriptor). A China key
 | `--output-format=basic-text`  | `mcode exec --output-format text`           | Final text only; no live line stream |
 | `--output-format=json`        | `mcode exec --output-format json`           | One `ExecResult`                     |
 | `--output-format=stream-json` | `mcode exec --output-format stream-json`    | NDJSON events                        |
-| `--non-interactive`           | `mcode exec --permission full` (or `smart`) | `ask` is refused headless            |
+| `--non-interactive`           | `mcode exec --permission smart`             | `ask` is refused headless            |
+
+The permission level follows the launch's restriction, never its output
+format or interactivity: `--permission full` and `permissionMode:
+bypassPermissions` only for an unrestricted launch (Agent Harbor owns
+containment, and the launch has no tool allow-list); every other launch
+keeps `smart`, which refuses risky calls headless instead of approving them.
 
 | Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
 | ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
