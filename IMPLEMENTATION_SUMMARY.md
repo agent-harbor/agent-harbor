@@ -384,7 +384,8 @@ All required dependencies already present in `Cargo.toml`:
 
 - **Node.js** (v18+) - Required for TypeScript execution
 - **npx** - Node package runner (bundled with npm)
-- **tsx** - TypeScript executor (installed via npx)
+- **tsx** - TypeScript executor (a root devDependency, pinned in `yarn.lock`;
+  `npx` resolves the installed copy)
 
 ### Cloud Service Dependencies
 
