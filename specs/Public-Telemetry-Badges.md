@@ -727,7 +727,13 @@ A session feeds a badge only when its organization (`sessions.org_id`) neither o
 is hidden by the badge's owner. Changing an organization's opt-out deletes every
 materialized rollup in the same transaction; saving a user's configuration (its hidden
 organizations included) deletes that user's (§ "Rate Limiting & Pre-Computed
-Materialization").
+Materialization"). A materialization that read the opt-outs before such a change
+committed reads them again after storing its rollup; when they moved, it deletes the row
+and computes again, and never answers with what it computed under the old setting. After
+an opt-out or a hide, the origin serves no badge computed before it, and a shared cache
+may keep serving an earlier response for at most its `Cache-Control` lifetime
+(`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
+cannot be withdrawn.
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
