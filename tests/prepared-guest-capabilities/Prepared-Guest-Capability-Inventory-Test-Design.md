@@ -55,8 +55,11 @@ The generated inventory is intentionally cross-backend. Each record has:
 - `guest_id`: stable lease identity.
 - `backend`: one of `docker`, `incus`, `qemu-vm`, `macos-ssh-host`,
   `windows-ssh-host`, or `windows-winrm-host`.
-- `base_artifact_id`: immutable base image, snapshot, VM snapshot, or host
-  profile identity.
+- `base_artifact_id`: the base image, snapshot, VM snapshot, or host profile the
+  guest starts from. A scheme that names a content-addressed artifact (a Docker
+  image ID) identifies its contents; a scheme that names a snapshot or a profile
+  identifies only the name, and the executor that restores it must verify that
+  the named artifact is the one the inventory recorded before it runs anything.
 - `resource_id`: mutable runtime resource, host endpoint, image tag, or VM
   domain id.
 - `restore_mode` and `cleanup_mode`: the executor action required before and
