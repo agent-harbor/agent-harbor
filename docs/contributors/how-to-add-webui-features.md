@@ -32,28 +32,32 @@ users, the directory is empty and the dashboard works standalone.
 exist, so all capabilities default to `false`.
 
 **Route shells**: Platform routes live in the open-source repo as thin wrappers.
-They lazy-import the real page from `@agent-harbor/platform` and wrap it with
-`<PlatformOnly>`, which renders the children when the capability is present or
-an `<UpgradeCTA>` when it isn't:
+They import the real page statically from the `@agent-harbor/platform-contract/<feature>`
+seam and wrap it with `<PlatformOnly>`, which renders the children when the capability is
+present or an `<UpgradeCTA>` when it isn't. Which implementation the seam names is settled
+when the bundle is built: `webui/app/platform-contract-aliases.ts` points each entry of
+`PLATFORM_CONTRACT_COMPONENTS` at the platform submodule's file when that file exists, and
+otherwise the always-present open-source contract package (`js-libs/platform-contract`)
+supplies its fallback. A missing
+platform feature is therefore a build-time choice, and a page that fails to load at run time
+is an error, never an empty page:
 
 ```typescript
-// webui/app/src/routes/portal/team.tsx — stays in open-source repo
-import { lazy, Suspense } from 'solid-js';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+// webui/app/src/pages/portal/TeamPageView.tsx — stays in open-source repo
+import { TeamPage } from '@agent-harbor/platform-contract/team';
+import { PlatformOnly } from '../../components/platform/PlatformOnly';
 
-const TeamPage = lazy(() =>
-  import('@agent-harbor/platform/team/TeamPage')
-    .catch(() => ({ default: () => null }))
-);
-
-export default function TeamRoute() {
+export function TeamPageView(props: { vm: TeamPageVM }) {
   return (
     <PlatformOnly feature="teams" featureLabel="Team Management">
-      <Suspense><TeamPage /></Suspense>
+      <TeamPage api={props.vm.api} orgId={props.vm.orgId()} /* … */ />
     </PlatformOnly>
   );
 }
 ```
+
+A new platform feature adds its row to `PLATFORM_CONTRACT_COMPONENTS` and its fallback to
+`js-libs/platform-contract`.
 
 **Navigation**: The portal sidebar reads from `lib/nav-registry.ts`. Core items
 (Dashboard, API Keys, Usage) are always shown. Platform items (Team, Subscription,
