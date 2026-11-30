@@ -277,3 +277,25 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+
+** WBG-M13: A queued instruction can be sent with the pointer while the agent works
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =InstructionsCard= shows Stop in Go's place only while the agent works and the text area is empty; with text, Go sends the instruction as queued and Stop stays beside it as a secondary button ([[file:../specs/Design-System/WebUI/instruction-card.md][instruction-card.md]] CARD-23, CARD-33). Today the card's one button calls =onStop= whenever =isProcessing=.
+    - [ ] The task page passes the session's real processing state to the card (today =TaskDetailsPageView= passes =isProcessing={false}=), and a queued instruction shows as a pending row until the agent takes it.
+
+*** Verification
+    - test_name: a_pointer_user_can_queue_an_instruction_while_the_agent_works
+      description: The card with =isProcessing= true and text typed; clicking the primary button calls the submit handler and not =onStop=, and a separate Stop button calls =onStop=. Control: with an empty text area the slot's button is Stop and calls =onStop=.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/task-details/InstructionsCard.tsx - the Go/Stop handler.
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - =isProcessing={false}=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's card.
