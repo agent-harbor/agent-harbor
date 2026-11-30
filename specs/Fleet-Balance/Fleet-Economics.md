@@ -73,7 +73,11 @@ backlog could not keep busy (the next resource binds,
   smart plug the operator assigns to it. A measured draw replaces the entered
   average from the day it starts.
 - **Currency.** Each org has one reporting currency (`fleet.economics.currency`).
-  Inputs are recorded in it.
+  Inputs are recorded in it, except the subscription price, which the account
+  configuration keeps in US dollars (`plan_price_usd_month`). When the
+  reporting currency is not the dollar, the org records a dollar exchange
+  rate with its inputs, kept with their history like every input, and a
+  period converts each dollar figure at the rate that held then.
 - **Missing inputs.** A host without a purchase price contributes only its power
   and upkeep, and every figure that depends on it is marked incomplete. No input
   is ever guessed.
@@ -87,15 +91,20 @@ backlog could not keep busy (the next resource binds,
 For a period `P` (default the last 90 days):
 
 ```text
-owned_cost_h   = (purchase_price − residual) / service_life_months × months(P)
+owned_cost_h   = (purchase_price − residual) / service_life_months × months(P ∩ life_h)
                + power_kwh(P) × tariff
-               + upkeep_per_month × months(P)
-               + operator_hours × hourly_value × months(P)
+               + upkeep_per_month × months(P ∩ owned_h)
+               + operator_hours × hourly_value × months(P ∩ owned_h)
 delivered_h    = session-hours executor h ran in P
 capacity_h     = sustainable sessions of h × hours(P)      (Balance-Model.md § Compute supply)
 utilization_h  = delivered_h / capacity_h
 cost_per_sh_h  = cost_h / delivered_h
 ```
+
+`owned_h` is the time from the host's purchase date until it leaves the
+fleet, and `life_h` its first `service_life_months` from the purchase date:
+a host bought half-way through `P` is charged half of `P`'s depreciation,
+and a host past its service life is charged none.
 
 - **Cost per session-hour** is computed in the same way for managed and cloud
   executors (charges over delivered session-hours) and for subscriptions (price
