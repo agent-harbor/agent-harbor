@@ -571,6 +571,15 @@ timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
   credential-provenance signature. Admin-role changes are themselves signed links in the
   chain (with epoch + revocation), so the server can order and store the chain but never
   mint or alter membership/roles.
+- **No rollback.** Each link of the chain binds the previous link's hash, its
+  sequence number and the Team Key epoch. Every client persists, per team, the
+  head of the chain it has verified, and refuses a chain that does not extend
+  that head and a shared version wrapped under a Team Key epoch older than the
+  highest it has accepted. A client's first head for a team is the link that
+  admitted its user; a newly enrolled device takes its user's heads from the
+  approving device's signed enrollment grant, never from the server. A server
+  can withhold links, which delays a change until a client sees them, but
+  cannot move a client back to an earlier membership or Team Key.
 - **Server enforcement is advisory** (defense in depth + audit): the platform may
   reject writes from non-authorized identities, but the authoritative guarantees are the
   refresher signature and the admin-signed membership chain, neither of which it can
