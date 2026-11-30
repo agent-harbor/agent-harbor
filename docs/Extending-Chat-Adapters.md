@@ -274,7 +274,11 @@ export class MyServiceAdapter extends ChatServiceAdapter {
       try {
         const element = await frame.$(selector);
         if (element) {
-          return { status: 'authenticated' };
+          // Report who is signed in (service-specific: the account's email or
+          // handle, read from the user menu). Login acquisition compares it with
+          // the profile's expected account and refuses any other account
+          const username = await this.readAccountIdentifier(frame);
+          return { status: 'authenticated', username };
         }
       } catch {
         continue;
