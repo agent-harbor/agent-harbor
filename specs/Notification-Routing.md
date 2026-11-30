@@ -146,7 +146,7 @@ WebUI-edited preferences are fully expressive.
 | `chat_user_bindings.last_seen_at` | [External-Conversation-Routing.md](External-Conversation-Routing.md)                                          | Read by the presence resolver to find the chat channel the user last wrote from (`last_seen_channel`).                                                                                      |
 | AMPA `attention_capability`       | [Agent-Messaging-and-Presence-Adapters.md](Agent-Messaging-and-Presence-Adapters.md)                          | Unchanged. AMPA describes the per-network surface; Notification Routing decides which channel AH sends to.                                                                                  |
 | Human Feedback API                | [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)                                                 | Wrapped: a `feedback_request` becomes a `NotificationKind::FeedbackRequest`, and the existing REST endpoint becomes one of the response-ingestion paths.                                    |
-| AccountMenu presence sub-menu     | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
+| Account menu presence sub-menu    | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
 
 ## Notification Data Model
 
@@ -1708,7 +1708,7 @@ prove.
   Human Feedback mechanism is one `NotificationKind` and shares storage.
 - [Manager Agent](Manager-Agent.md) — the largest source of
   Notifications; reads inbox via the same REST surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu notification panel and
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu (to be built into the hamburger menu) and the
   per-user routing configuration UI consume this REST surface.
 - [Browser Automation](Browser-Automation/README.md) — exposes
   `requestHumanAttention` from automation scripts.
