@@ -317,7 +317,8 @@ _(source: `packages/local-runtime-v2/src/service/mcp/`)_
 _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
 
 1. **MiniMax account OAuth** (`mcode login` — region `cn` default, or
-   `--region global`; browser sign-in with a loopback callback). Stored in a
+   `--region global`; the user signs in in a browser through the device
+   authorization grant described below). Stored in a
    **plain file store** (no OS keychain; `createCredentialStore` returns
    `FileStore`):
    `<data-dir>/auth/<buildEnv>/<region>/<MCODE_OAUTH_CLIENT_ID>/auth.json`
