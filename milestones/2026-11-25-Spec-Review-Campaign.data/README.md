@@ -235,3 +235,15 @@ owner. `9bbae6a5` adds a known-gap entry (KG-11) to a ReproOS threat-model spec.
 its test is deferred because the code repository is public. Whether a spec may carry a register of known gaps, or must
 describe only the ideal design, is the owner's convention to settle; the campaign rule (ideal design only) and that
 register differ.
+
+### Final: the review loop is closed (2026-11-30)
+
+The last confirmation batch, `r10mc` (`bod-privacy-reliability-integration`), held 8 of 10 findings in full, six of
+them rediscoveries of records already filed or listed in a ledger, and made one spec commit whose gap record is the open issue
+named in its report. That back-office cluster is the one place the loop did not converge: it still turns up
+defects each round, which makes it the owner's backlog and not another review round.
+
+Every prepared cluster has a saved `--deep-think` review. Every batch of findings was confirmed by a fleet session,
+with provisional issues filed up to the bound and the rest in the ledgers. Spec commits (about 116 in eight audits)
+carry a recorded gap or the evidence that none is needed, except where noted for the owner (`9bbae6a5`). The
+recurring monitor and pipeline-tick jobs of the manager session are deleted; nothing in the campaign is running.
