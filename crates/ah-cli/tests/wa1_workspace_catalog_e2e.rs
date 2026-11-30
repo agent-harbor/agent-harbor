@@ -1612,7 +1612,7 @@ fn workspace_with(files: &[(&str, &str)]) -> WorkspaceFixture {
 }
 
 /// Real server and CLI. A DB workspace value set through the configuration API
-/// (`PUT /api/v1/extras/defaults` at the workspace scope, keyed by the
+/// (`PUT /api/v1/extensions/defaults` at the workspace scope, keyed by the
 /// workspace's identity) appears in a session's resolved configuration
 /// (`GET /api/v1/sessions/{id}/configuration`, the resolution the server's
 /// Extensions consumption reads) and in `ah config --explain` with its
@@ -1660,11 +1660,11 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
     for (uid, extra) in [(&uid_a, "wa1-probe-a"), (&uid_b, "wa1-probe-b")] {
         server
             .client(&admin)
-            .set_extra_defaults(&ah_rest_api_contract::SetExtraDefaultsRequest {
-                scope: ah_rest_api_contract::ExtraOptionsScope::Workspace,
+            .set_extra_defaults(&ah_rest_api_contract::SetExtensionDefaultsRequest {
+                scope: ah_rest_api_contract::ExtensionOptionsScope::Workspace,
                 workspace_id: Some(uid.clone()),
                 repo_id: None,
-                add: vec![ah_rest_api_contract::ExtrasWithEntry {
+                add: vec![ah_rest_api_contract::ExtensionsWithEntry {
                     name: extra.to_string(),
                     version: None,
                     options: None,
@@ -2080,11 +2080,11 @@ async fn e2e_wa1_unreachable_server_does_not_stall_every_command() {
     let (uid, _) = declared_identity(&fixture.root).expect("identity");
     server
         .client(&admin)
-        .set_extra_defaults(&ah_rest_api_contract::SetExtraDefaultsRequest {
-            scope: ah_rest_api_contract::ExtraOptionsScope::Workspace,
+        .set_extra_defaults(&ah_rest_api_contract::SetExtensionDefaultsRequest {
+            scope: ah_rest_api_contract::ExtensionOptionsScope::Workspace,
             workspace_id: Some(uid.clone()),
             repo_id: None,
-            add: vec![ah_rest_api_contract::ExtrasWithEntry {
+            add: vec![ah_rest_api_contract::ExtensionsWithEntry {
                 name: "wa1-probe-stale".to_string(),
                 version: None,
                 options: None,

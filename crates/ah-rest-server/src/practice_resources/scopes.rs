@@ -34,10 +34,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_domain_types::practice_owner::InstantiationScope;
-use ah_extras::EntitlementSource;
-use ah_extras::enablement::{ExtraFacts, resolve_enablement};
-use ah_extras::owned_parts::{EffectiveExtension, ScopeInput};
-use ah_extras::store::ExtensionStore as _;
+use ah_extensions::EntitlementSource;
+use ah_extensions::enablement::{ExtensionFacts, resolve_enablement};
+use ah_extensions::owned_parts::{EffectiveExtension, ScopeInput};
+use ah_extensions::store::ExtensionStore as _;
 use ah_local_db::{
     CatalogWorkspace, RepoRecord, RepoStore, TeamId, TenantContext, TenantId, WorkspaceCatalog,
 };
@@ -109,8 +109,8 @@ pub async fn org_scopes(
     // beneath them, as every server consumer resolves them.
     let store = Arc::new(
         tokio::task::spawn_blocking(|| {
-            ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-                ah_extras::store::extras_store_roots(),
+            ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+                ah_extensions::store::extensions_store_roots(),
             )
         })
         .await
@@ -211,7 +211,7 @@ async fn resolve_scope(
     state: &AppState,
     org_id: &str,
     candidate: &Candidate,
-    store: &Arc<ah_extras::builtin::InstalledWithBuiltins>,
+    store: &Arc<ah_extensions::builtin::InstalledWithBuiltins>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> Result<Vec<EffectiveExtension>> {
     let repo_key = candidate.repository.as_ref().map(|repo| repo.id.to_string());
@@ -252,7 +252,7 @@ fn resolve_scope_blocking(
     scope: &InstantiationScope,
     mut layers: Vec<config_core::InjectedLayer>,
     repo_file: Option<(i64, String)>,
-    store: &ah_extras::builtin::InstalledWithBuiltins,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
     entitlement: &(dyn EntitlementSource + Send + Sync),
 ) -> Result<Vec<EffectiveExtension>> {
     layers.extend(store.default_enablement_layer());
@@ -274,7 +274,7 @@ fn resolve_scope_blocking(
     let resolved = merge_database_layers(&layers)?;
     let merged = resolved.json;
 
-    let facts = |name: &str| ExtraFacts::from_store(store, name);
+    let facts = |name: &str| ExtensionFacts::from_store(store, name);
     let enablement = resolve_enablement(&merged, &[], &[], facts, entitlement, Some(org_id));
     let effective: Vec<String> = enablement
         .session_extras
@@ -282,12 +282,12 @@ fn resolve_scope_blocking(
         .chain(enablement.workspace_extras.iter())
         .cloned()
         .collect();
-    let manifest_of = |name: &str| -> Option<ah_extras::ExtraManifest> {
+    let manifest_of = |name: &str| -> Option<ah_extensions::ExtensionManifest> {
         let dir = store.extension_dir(name)?;
-        ah_extras::load_extra(&dir).ok().map(|extra| extra.manifest)
+        ah_extensions::load_extension(&dir).ok().map(|extra| extra.manifest)
     };
-    ah_extras::enablement::check_final_step(&effective, manifest_of, |name| {
-        ah_extras::enablement::describe_enablement_origin(
+    ah_extensions::enablement::check_final_step(&effective, manifest_of, |name| {
+        ah_extensions::enablement::describe_enablement_origin(
             name,
             &resolved.provenance,
             &[],
@@ -299,7 +299,7 @@ fn resolve_scope_blocking(
 
     let mut extensions = Vec::new();
     for name in effective {
-        let name = ah_extras::floor::ref_identity(&name);
+        let name = ah_extensions::floor::ref_identity(&name);
         let Some(manifest) = manifest_of(&name) else {
             // An enabled name with no installed manifest owns nothing.
             continue;
@@ -313,7 +313,7 @@ fn resolve_scope_blocking(
                 options
                     .iter()
                     .filter_map(|(key, value)| {
-                        crate::extras_consume::json_scalar_to_string(value)
+                        crate::extensions_consume::json_scalar_to_string(value)
                             .map(|text| (key.clone(), text))
                     })
                     .collect()

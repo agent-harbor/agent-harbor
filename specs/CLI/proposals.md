@@ -79,8 +79,12 @@ DESCRIPTION
   amount, the workspace artifact, the approval route (the escalation chain and
   the level approvers were told at), the decision, any escalations, where the
   effect stands (with its receipt once it ended), and the exact payload that is
-  sent to the connector if the proposal is approved. `--json` prints the REST
-  `Proposal` object.
+  sent to the connector if the proposal is approved, and the target the
+  approval approves (Department-SaaS-Connectors.md § Approval Proposals, "The
+  approved target"; proposed, not built). `--json` prints the REST `Proposal`
+  object. Only the session the proposal is bound to and the people who may
+  decide it can read it; anyone else gets "not found" (REST-Service/API.md
+  § Proposals, "Who may read"; proposed, not built).
 
   The receipt of an executed call carries the connector's whole answer
   (`execution.receipt.response` in `--json`), so this is how a session reads

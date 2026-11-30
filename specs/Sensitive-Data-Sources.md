@@ -40,14 +40,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Component                                                         | Status | Notes                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Chat/session history store and REST endpoints                     | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                                                                                            |
-| Data-source configuration and grants                              | ⚠      | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
+| Data-source configuration and grants                              | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
 | Composition with repository provider/account routing              | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                            |
-| Sandbox hiding of data-source stores                              | ⚠      | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
+| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
 | Daemon authentication, session capability tokens                  | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                                                                                             |
-| Step-up, read budgets, masking, audit                             | ⚠      | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
-| Authenticated endpoints (database and RPC brokers)                | ⚠      | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
-| History conversation model, `ah history`, `ah mcp history`        | ⚠      | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
-| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠      | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
+| Step-up, read budgets, masking, audit                             | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
+| Authenticated endpoints (database and RPC brokers)                | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
+| History conversation model, `ah history`, `ah mcp history`        | ⚠     | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
+| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠     | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
 
 ## Authoritative Requirements
 
@@ -318,7 +318,7 @@ Everything that is not communication history is a directory source:
 [data-sources."directory:finance"]
 path = "~/Documents/Finance"
 agent-access = "granted"
-allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it
+allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it; the session's egress is confined to match
 writable = false
 ```
 
@@ -473,6 +473,18 @@ A session `S` can read source `D` only when all three hold:
    `D`. Credential switching, forks and sub-sessions stay within it. An empty
    intersection fails closed with `disjoint-data-source-policy`, naming the
    source.
+
+**Egress of a governed source.** A source whose `allowed-accounts` or
+`allowed-providers` narrows the LLMs that may read it is granted only to a
+session whose sandbox profile confines network egress to those LLMs' endpoints
+and an explicit allowlist. A grant to a session with wider egress is refused,
+naming the source and the profile, unless the grant carries
+`accept-open-egress = true`. That flag is shown at the grant and audited with
+it, and it says that the session can send the source's content outside its
+allowed LLMs. This is how SDS-AREQ4's "no one of them can widen what another
+narrows" holds for egress: the sandbox profile cannot widen, through the
+network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
+[milestones](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org)).
 
 **The sandbox removes every other path.** All profiles hide a
 `sensitive-data` path set:
@@ -2372,6 +2384,9 @@ directory source a session is not granted, whatever the session is granted.
   services, with allowlists, dynamic approval, budgets and audit (SDS10).
   Verified on Linux; macOS is type-checked only and Windows has no sandbox
   endpoint path yet ([as implemented](#authenticated-endpoints-as-implemented-sds10)).
+- ☐ A governed source confines the session's egress to its allowed LLMs, with
+  an audited `accept-open-egress` opt-out per grant (SDS29;
+  [§ Session availability](#session-availability-three-conditions-all-required)).
 
 Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
 

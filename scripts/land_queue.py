@@ -19,6 +19,11 @@ Section numbers below (§N) refer to it. In short:
   ``scripts/hooks/clippy-push-gate.py`` rules of issue #688, which skip only
   when a tree's lint inputs are provably unchanged. The checkout is reused,
   so its target directory stays warm at the tip.
+* The gate's push runs under a RunQuota lease (§3.3, "The gate's lease"):
+  ``runquota jobserver`` reserves the gate's measured memory and hands cargo
+  a jobserver of the granted width, so on a loaded host the gate waits for
+  room instead of taking the host's memory. The gate's timeout and the hold
+  (§3.9) start when the lease is granted, not while the gate waits for it.
 * The push is never forced. It lands only if ``agents`` is still where the
   batch was merged onto, so two queue instances can never land a tree no
   gate saw (§3.4). A lost race is retried, not bounced.
@@ -35,7 +40,7 @@ Usage::
     land_queue.py register --branch B --session HOST:WINDOW@MANAGER [--store DIR]
     land_queue.py close --branch B [--store DIR]
     land_queue.py status [--branch B] [--store DIR]
-    land_queue.py run --checkout DIR --store DIR [--once] [--no-hold] [options]
+    land_queue.py run --checkout DIR --store DIR [--once] [--no-hold] [--no-gate-lease] [options]
     land_queue.py pre-push-check            # from the pre-push hook (prek)
 
 The module is also a library: ``Queue`` takes a ``Config`` and has no global
@@ -87,6 +92,79 @@ R2 = "R2"
 R3 = "R3"
 
 _ZERO_OID = re.compile(r"^0+$")
+
+# -- the gate's RunQuota lease (§3.3, "The gate's lease") ----------------------
+#: The memory the gate reserves. On nixos-ci-bare-004 (2026-11-27) the
+#: whole-workspace gate peaked at 11-14 GB: 11.7 GB at 32 cargo jobs, 11.3 GB
+#: at 8 under the MemoryHigh=10G the unit had then. The reservation is the upper end, so a
+#: grant means that much was free in the host's budget.
+GATE_LEASE_MEMORY = "14GiB"
+#: The width range the gate asks for: four slots at least, eight preferred
+#: (the unit's CARGO_BUILD_JOBS). cargo takes its parallelism from the
+#: bridge's jobserver, so the gate never runs wider than it was granted. The
+#: floor keeps a granted gate inside its timeout: the 45 minutes were measured
+#: at eight jobs, and a whole-workspace lint at one would overrun them.
+GATE_LEASE_WIDTH = "4:8"
+#: The stats key the daemon learns the gate's footprint under.
+GATE_LEASE_STATS_KEY = "agent-harbor/land-queue-gate"
+
+#: What the bridge prints when the daemon cannot grant the request at all (one
+#: larger than the host's budget, or denied after a reload): the only exit
+#: the queue answers by gating without a lease. Any other exit without a
+#: marker (a flag the bridge rejects, RUNQUOTA_STRICT's refusal) is the queue's
+#: own error (§3.5), never a silent unleased gate.
+_GATE_LEASE_REFUSAL = "no lease at width"
+
+#: The command the bridge launches in place of the push. The bridge starts
+#: its command only once the lease is granted, so this is the moment of the
+#: grant: it writes the marker, waits for the queue to answer with
+#: ``<marker>.go`` (the queue takes its hold first, so the hold is in place
+#: before the push's hooks run, as it was before the lease), then ``exec``s
+#: the push. The marker reads ``leased`` when the bridge set up a jobserver
+#: (``RUNQUOTA_JOBSERVER_FIFO``), ``unleased`` when it ran its command
+#: unchanged because no daemon could be used (none listening, or EACCES from
+#: a process that predates the ``runquota`` group), followed by the process
+#: group the push runs in. The bridge gives its command a group of its own,
+#: so the queue's kill of its own group does not reach the push; the queue
+#: kills this one too. The wait is bounded: a queue that stopped answering
+#: has its gate's process groups killed anyway.
+_GATE_LEASE_MARK = (
+    "import os, sys, time\n"
+    "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+    "    f.write(('leased' if os.environ.get('RUNQUOTA_JOBSERVER_FIFO') else 'unleased') + ' ' + str(os.getpgrp()))\n"
+    "deadline = time.monotonic() + 600\n"
+    "while not os.path.exists(sys.argv[1] + '.go'):\n"
+    "    if time.monotonic() > deadline:\n"
+    "        sys.exit('land-queue: the queue did not acknowledge the gate lease within 600 s')\n"
+    "    time.sleep(0.05)\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def gate_lease_prefix(runquota: str = "runquota", memory: str = GATE_LEASE_MEMORY,
+                      width: str = GATE_LEASE_WIDTH) -> list[str] | None:
+    """The bridge's argv up to its ``--``, or None when no usable ``runquota`` is found.
+
+    The probe asks for the verb, not the binary (reprobuild
+    ``docs/user-guide/runquota-in-justfiles.md``): a ``runquota`` that
+    predates ``jobserver`` prints its usage and exits 0 for any word, so only
+    the verb's own "missing command" message shows that the verb exists. The
+    probe passes the real flags, which the bridge parses before it looks for
+    a command, so a ``--mem`` or ``--width`` it would reject raises here, at
+    startup, instead of failing every gate. The probe takes no lease.
+    """
+
+    flags = ["--width", width, "--mem", memory, "--stats-key", GATE_LEASE_STATS_KEY]
+    try:
+        probe = subprocess.run([runquota, "jobserver", *flags], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    said = (probe.stdout + probe.stderr).strip()
+    if "runquota jobserver: missing command" in said:
+        return [runquota, "jobserver", *flags, "--"]
+    if said.startswith("runquota jobserver:"):
+        raise LandQueueError(f"the gate's lease flags are refused: {said.splitlines()[0]}")
+    return None
 
 
 class LandQueueError(Exception):
@@ -1184,6 +1262,13 @@ class Config:
     hold_gap_seconds: float = 10 * 60
     #: Environment for the gate's push and the lock command (default: inherited).
     env: dict[str, str] | None = None
+    #: The RunQuota bridge the gate's push runs under (§3.3, "The gate's
+    #: lease"): argv up to and including its ``--``, from
+    #: ``gate_lease_prefix``. None runs the push directly; ``run`` sets it
+    #: unless ``--no-gate-lease`` is given or no ``runquota`` is found.
+    gate_lease: list[str] | None = None
+    #: While a gate waits for its lease, how often the queue logs that it is waiting.
+    gate_lease_report_seconds: float = 5 * 60
     #: The GitHub App's private key (§6). With it, and a ``[github_app]``
     #: setting in the store, the queue's push to the target authenticates as
     #: the App's installation; without, as the host's own git credentials.
@@ -1216,6 +1301,9 @@ class GateResult:
     status: str  # "landed" | "red" | "lost" | "timeout" | "error" (the queue's own, §3.5)
     output: str
     log: Path | None
+    #: For an "error" the queue named itself (the gate's bridge, §3.3): its
+    #: codes and detail, instead of reading them from repro's refusal.
+    own: tuple[list[str], str] | None = None
 
 
 @dataclass
@@ -1255,12 +1343,20 @@ class Queue:
             "landing_hold_active": 0,
             "landing_holds_total": 0,
             "landing_hold_capped_total": 0,
+            # The gate's lease (§3.3): gates that ran without one (no daemon
+            # usable, or the daemon refused the request), and how long the
+            # last gate waited for its grant.
+            "landing_gate_unleased_total": 0,
+            "landing_gate_lease_refused_total": 0,
+            "landing_gate_lease_wait_seconds": 0,
         }
         # Counters are cumulative across restarts (§4): the state file keeps them.
         for key, value in self.state.get("counters", {}).items():
             if _is_counter(key) and isinstance(value, (int, float)):
                 self.metrics[key] = value
         self.hold_ref: str | None = None
+        #: Set by ``_run_gate`` when the gate's bridge failed for a reason of its own (§3.3).
+        self.gate_lease_error: str | None = None
         self.hold_base = ""
         #: The start of the current streak of holds (§3.9): holds less than a
         #: gap apart count as one, so the cap bounds back-to-back gates too.
@@ -1669,11 +1765,19 @@ class Queue:
             self.metrics["landing_gate_runs_total"] += 1
             suffix = f"-retry{attempt}" if attempt else ""
             log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
-            self.take_hold(base)
             try:
-                process, timed_out = self._run_gate(tip, log, env, started)
+                # The hold is taken inside, once the gate's lease is granted:
+                # a queue waiting for room on its host holds no one off.
+                process, timed_out, waited = self._run_gate(base, tip, log, env, started)
             finally:
                 self.release_hold()
+            # Time spent waiting for the lease is not gate time (§3.3): the
+            # timeout bounds a running gate, not a busy host.
+            started += waited
+            if self.gate_lease_error:
+                self.log(self.gate_lease_error)
+                return GateResult("error", log.read_text(encoding="utf-8", errors="replace"), log,
+                                  own=(["gate_lease_bridge_failed"], self.gate_lease_error))
             self.last_gate_seconds = time.monotonic() - started
             output = log.read_text(encoding="utf-8", errors="replace")
             if process.returncode == 0 and not timed_out:
@@ -1719,12 +1823,32 @@ class Queue:
             _watchdog_ping()
             time.sleep(min(1.0, max(0.0, end - time.monotonic())))
 
-    def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
-        """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
+    def _run_gate(self, base: str, tip: str, log: Path, env: dict[str, str],
+                  started: float, append: bool = False) -> tuple[subprocess.Popen[str], bool, float]:
+        """Runs the gate's push to completion or timeout, renewing the lease and the hold.
 
-        with open(log, "w", encoding="utf-8") as handle:
+        With ``gate_lease`` the push runs under the RunQuota bridge, behind a
+        marker command that records the grant (``_GATE_LEASE_MARK``). Until
+        the marker appears the gate is waiting for room on the host: the
+        timeout does not run and no hold is taken. Returns the process,
+        whether it timed out, and the seconds it waited for its lease.
+        """
+
+        push = ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"]
+        lease = self.c.gate_lease
+        marker = log.with_name(log.name + ".lease")
+        go = marker.with_name(marker.name + ".go")
+        if lease:
+            marker.unlink(missing_ok=True)
+            go.unlink(missing_ok=True)
+            argv = [*lease, sys.executable, "-c", _GATE_LEASE_MARK, str(marker), *push]
+        else:
+            argv = push
+        launched = time.monotonic()
+        self.gate_lease_error = None
+        with open(log, "a" if append else "w", encoding="utf-8") as handle:
             process = subprocess.Popen(
-                ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"],
+                argv,
                 cwd=self.c.checkout,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
@@ -1733,25 +1857,86 @@ class Queue:
                 start_new_session=True,
             )
             timed_out = False
+            granted: float | None = None
             next_renew = time.monotonic() + self.c.lease_renew_seconds
-            next_hold = time.monotonic() + self.c.hold_renew_seconds
+            next_hold = 0.0
+            next_report = time.monotonic() + self.c.gate_lease_report_seconds
             while process.poll() is None:
-                if time.monotonic() - started > self.c.gate_timeout:
+                now = time.monotonic()
+                if granted is None and (not lease or marker.exists()):
+                    granted = now
+                    if lease:
+                        self.log(f"the gate of {tip[:12]} got its RunQuota lease after {now - launched:.0f} s")
+                    self.take_hold(base)
+                    next_hold = now + self.c.hold_renew_seconds
+                    if lease:
+                        go.write_text("go\n", encoding="utf-8")
+                if granted is None:
+                    if now >= next_report:
+                        next_report = now + self.c.gate_lease_report_seconds
+                        self.log(f"the gate of {tip[:12]} has waited {now - launched:.0f} s for a RunQuota lease")
+                elif now - started - (granted - launched) > self.c.gate_timeout:
                     timed_out = True
                     _kill_group(process)
                     break
-                if time.monotonic() >= next_renew:
-                    next_renew = time.monotonic() + self.c.lease_renew_seconds
+                if now >= next_renew:
+                    next_renew = now + self.c.lease_renew_seconds
                     try:
                         self.acquire_lease()
                     except LandQueueError as error:
                         self.log(f"lease renewal failed: {error}")
-                if time.monotonic() >= next_hold:
-                    next_hold = time.monotonic() + self.c.hold_renew_seconds
+                if granted is not None and now >= next_hold:
+                    next_hold = now + self.c.hold_renew_seconds
                     self.renew_hold()
                 _watchdog_ping()
                 time.sleep(0.2)
-        return process, timed_out
+        if not lease:
+            return process, timed_out, 0.0
+        # The shim cannot exit without the go file except through its own
+        # deadline or a crash, so a marker the loop never saw means one of those.
+        waited = (granted if granted is not None else time.monotonic()) - launched
+        mark, _, group = (marker.read_text(encoding="utf-8").strip() if marker.exists() else "").partition(" ")
+        marker.unlink(missing_ok=True)
+        go.unlink(missing_ok=True)
+        if group.isdigit():
+            # The push's own process group (see _GATE_LEASE_MARK). The bridge
+            # ends it when it exits normally; after a timeout kill, or a
+            # bridge that died, it may still be running, unleased and
+            # unheld, and could land the batch behind the queue's back.
+            _end_group(int(group))
+        self.metrics["landing_gate_lease_wait_seconds"] = round(waited, 1)
+        if mark == "unleased":
+            # No daemon could be used: the bridge ran the push as it is, and
+            # its own warning (if any) is in the gate log.
+            self.metrics["landing_gate_unleased_total"] += 1
+            self.log(f"the gate of {tip[:12]} ran without a RunQuota lease (no usable daemon; see {log})")
+        elif not mark and not timed_out:
+            said = log.read_text(encoding="utf-8", errors="replace")
+            if process.returncode != 1 or _GATE_LEASE_REFUSAL not in said:
+                # Not the daemon's capacity answer: a flag the bridge rejects,
+                # RUNQUOTA_STRICT's refusal, a bridge that crashed. Running
+                # the gate unleased here would hide the fault; the batch is
+                # not to blame either. The queue's own error (§3.5).
+                first = said.strip().splitlines()[0] if said.strip() else f"exit {process.returncode}"
+                self.gate_lease_error = f"the gate's RunQuota bridge failed before the push: {first}"
+                return process, timed_out, waited
+            # The bridge exited without starting the push: the daemon refused
+            # the request (one larger than the host's budget, or denied after
+            # a reload). That is the queue's configuration, not the batch's
+            # verdict, so the gate runs once more without the bridge, and the
+            # refusal stays visible in the log and the metrics.
+            self.metrics["landing_gate_lease_refused_total"] += 1
+            self.metrics["landing_gate_unleased_total"] += 1
+            refusal = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            self.log(f"the gate of {tip[:12]} got no RunQuota lease "
+                     f"({refusal[0] if refusal else 'the bridge said nothing'}); gating it without one")
+            saved = self.c.gate_lease
+            self.c.gate_lease = None
+            try:
+                process, timed_out, _ = self._run_gate(base, tip, log, env, started + waited, append=True)
+            finally:
+                self.c.gate_lease = saved
+        return process, timed_out, waited
 
     # -- the hold (§3.9) ---------------------------------------------------------
 
@@ -2307,7 +2492,7 @@ class Queue:
                 candidates = self._retry_candidates([m.candidate for m in merged])
                 continue
             if result.status == "error":
-                codes, detail = own_refusal(result.output) or (["repro_check_refused"], "")
+                codes, detail = result.own or own_refusal(result.output) or (["repro_check_refused"], "")
                 self._own_error(merged, base, codes, detail, result.log)
                 return
             self._on_red(base, merged, result)
@@ -2791,6 +2976,26 @@ def _watchdog_ping() -> None:
     _sd_notify("WATCHDOG=1")
 
 
+def _end_group(pgid: int, grace: float = 10) -> None:
+    """Ends what is left of process group ``pgid``: SIGTERM, then SIGKILL after ``grace`` seconds."""
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _kill_group(process: subprocess.Popen) -> None:
     try:
         os.killpg(process.pid, signal.SIGTERM)
@@ -2961,6 +3166,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-lease", action="store_true")
     run.add_argument("--no-hold", action="store_true",
                      help="never hold the target while gating (§3.9); for a repository none of whose hooks read holds")
+    run.add_argument("--no-gate-lease", action="store_true",
+                     help="run the gate's push without a RunQuota lease (§3.3, \"The gate's lease\")")
+    run.add_argument("--gate-lease-memory", default=GATE_LEASE_MEMORY,
+                     help=f"the memory the gate's lease reserves, as runquota --mem takes it (default: {GATE_LEASE_MEMORY})")
+    run.add_argument("--gate-lease-width", default=GATE_LEASE_WIDTH,
+                     help=f"the gate's CPU width range, MIN[:PREF] (default: {GATE_LEASE_WIDTH})")
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
@@ -3010,6 +3221,12 @@ def main(argv: list[str] | None = None) -> int:
                     data = tomllib.loads(path.read_text(encoding="utf-8"))
                     print(f"  bounced {data['snapshot'][:12]} at {data['at']}: {data['reason']}")
         elif args.command == "run":
+            gate_lease = None
+            if not args.no_gate_lease:
+                gate_lease = gate_lease_prefix(memory=args.gate_lease_memory, width=args.gate_lease_width)
+                if gate_lease is None:
+                    print("land-queue: warning: no runquota with the jobserver verb on PATH; "
+                          "gates run without a RunQuota lease", file=sys.stderr)
             config = Config(
                 checkout=args.checkout.resolve(),
                 store=store.path.resolve(),
@@ -3034,6 +3251,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_lease=not args.no_lease,
                 hold=not args.no_hold,
                 app_key=args.app_key,
+                gate_lease=gate_lease,
             )
             Queue(config).run(once=args.once)
     except LandQueueError as error:

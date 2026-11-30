@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The Marketplace page's ViewModel (EX17; Department SaaS Connectors M6): the
- * open tab (Extras, Department Connectors), arrow-key movement between the
+ * open tab (Extensions, Department Connectors), arrow-key movement between the
  * tabs as the WAI-ARIA tabs pattern specifies, and the page's services.
  */
 
@@ -14,7 +14,7 @@ import type { MarketplaceServices } from './services';
 export type MarketplaceTab = 'extras' | 'department-connectors';
 
 export const MARKETPLACE_TABS: ReadonlyArray<{ id: MarketplaceTab; label: string }> = [
-  { id: 'extras', label: 'Extras' },
+  { id: 'extras', label: 'Extensions' },
   { id: 'department-connectors', label: 'Department Connectors' },
 ];
 

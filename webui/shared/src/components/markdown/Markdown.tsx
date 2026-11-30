@@ -26,7 +26,7 @@ import { scrollIntoView } from '../../lib/motion.js';
 export interface MarkdownProps {
   /** Markdown source. Treated as untrusted. */
   source: string;
-  /** Extra classes for the container. */
+  /** Extension classes for the container. */
   class?: string;
   /** Reflow hard-wrapped paragraphs (a single line break is a space); default false. */
   reflow?: boolean;

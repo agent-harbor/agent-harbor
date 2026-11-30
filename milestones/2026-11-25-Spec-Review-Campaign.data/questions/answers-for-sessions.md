@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint -->
 
 # Answers for sessions
 
@@ -828,3 +828,150 @@ proposals show` prints the target, and an approval approves that target.
     `MCR-Linux-Instruction0.md` XW-3 ("the recording is refused by name at the next check") refuses for the same event,
     and both detect it only after the fact. The finding's three options (`Q-945.md`) are the inputs.
   - The existing specs then point to the new one; no text in them duplicates it.
+
+### Q-950 — Lineage-scoped (2026-11-30)
+
+- Decision: a registered command's SDK token changes operations and runs only within its own lineage; a command that needs to signal a sibling declares it.
+- Applies to: `questions/inbox/d037.md` Q3 (specs/Graph-Workflows.md § Workflow runs). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-950.md`:
+  - **Drafted wording (option 2)**, replacing "creates, cancels, resumes and reconciles operations, delivers wait events, and starts and cancels runs":
+    > creates operations and starts runs, each of which inherits its path (above), and cancels, resumes, reconciles and delivers wait events only to operations and runs within its own lineage; acting on another lineage needs a `crossRun` capability the run's definition declares for that target, and every reconcile receipt names the execution and the evidence that resolved it.
+
+### Q-954 — Re-establish floor first (2026-11-30)
+
+- Decision: an add-on agent that has enrolment state but no sequence floor does not apply automatically: it first re-establishes the host's minimum sequence before applying any manifest.
+- Applies to: `questions/inbox/d040.md` Q2 (spec/ReproOS-Add-On-Mode-Threat-Model.md §6 T2 (residual R2)). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-954.md`:
+
+  **Drafted wording (option 2).** T2 becomes: "**Controlled** (C2, C59). An agent that has enrolment state but no sequence file does not apply automatically. It first obtains the host's minimum sequence from [the producer's signed recovery response / the sink's applied-sequence record], writes it as the floor, and only then reads manifests (C1xx)." R2 is then removed from §2 and T2.
+
+### Q-955 — Fail closed when relaxing (2026-11-30)
+
+- Decision: when the gateway cannot refresh its ratchet anchor and the pushed snapshot's rule is weaker than the stored pool anchor's, the push is rejected.
+- Applies to: `questions/inbox/d040.md` Q3 (spec/Push-Gateway-Wiring-And-Policy.md §4.2 Freshness). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-955.md`:
+
+  **Drafted wording (option 2).** Append to §4.2 "Freshness": "When the refresh fails and the pushed snapshot's rule is weaker than the stored pool anchor's, the push is rejected, and the report names the failed refresh. A stale anchor never loosens a rule; it can only keep one."
+
+### Q-952 — a multi-tenant Manager's ACP host runs on the tenant's executor (2026-11-30)
+
+- Decision: option (a), not the recommendation. On a hosted or multi-tenant server the long-lived Manager ACP host
+  follows session placement: it runs on the tenant's executor, and the server relays its ACP stdio. The
+  executor-side host mode and the relay are built now (not deferred); the host never runs on a multi-tenant server.
+- Applies to: agent-harbor `specs/Manager-Agent.md` § "The long-lived ACP agent host" (Start, and a new "Where"
+  item) and FM-AREQ51; `specs/Hosted-Tenant-Isolation.md` § "Hosted session placement" (cite the host);
+  `notes/manager-acp-host-launch.md`; the `ah agent start` long-lived ACP mode (an executor-side variant) and a
+  server-side relay; inbox d039 Q2. Needs a milestones entry for the executor host mode and the relay.
+- Redrafted wording (`specs/Manager-Agent.md` § "The long-lived ACP agent host", after "Start"):
+
+  > - **Where.** The long-lived host is placed like any session of its tenant. On a server with one tenant it runs
+  >   on the server as described above. On a hosted or multi-tenant server it runs on one of the tenant's own
+  >   executors ([Hosted-Tenant-Isolation.md § Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)),
+  >   started there by `ah agent start` in its executor-side long-lived ACP mode, and the server relays its ACP
+  >   stdio over the executor's connection; the server remains its only ACP client. A multi-tenant server never
+  >   starts a Manager ACP host itself.
+
+### Q-957 — Skip the bad marker (2026-11-30)
+
+- Decision: when a correlation marker's id does not decode, the index skips that marker (and records it) rather than freezing; later entries are still indexed.
+- Applies to: `questions/inbox/d042.md` Q2 (CTFS-Correlation-Marker-Contract.md §9, §11b.2). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-957.md`:
+
+  **Drafted wording** (§11b.2, replacing the freeze bullet):
+
+  > - **An undecodable id is left out of the index, and the index stays complete.** The marker has no key, so no lookup can ask for it. The writer reports it loudly with its geid, and the write and close still succeed.
+
+### Q-959 — RunQuota measures memory on the best basis each platform offers (2026-11-30)
+
+- Decision (operator: "The best API depending on the platform and the circumstances"): a tree's memory is taken on
+  the most accurate basis the platform and the situation offer, comparable to the host's used memory. RSS sums are
+  never used for sizing.
+- Applies to: runquota `spec/RunQuota-Observation-Store.md` § `ambient_samples` (the `self_*` bullet), runquota
+  `ambient.nim` and the clients' memory reports (today RSS), the record named in `Q-959.md`, inbox d043 Q1. The
+  implementation gap gets a plan item in RQE-M16 or a record.
+- Windows: the Q-959 research does not cover it. The implementer chooses between the private working set and the
+  private commit charge, measures it against the host's used memory, and records the choice in the spec's table.
+- Drafted wording (§ `ambient_samples`, replacing the `self_*` bullet):
+
+  > - `self_*` is the sum over concurrently live client-reported executions, each tree's memory taken on the same
+  >   basis as the host total, using the most accurate basis the platform and the situation offer (table below), so
+  >   that a page shared by several processes counts once in all. `foreign_*` is the residual after subtracting it
+  >   from the host total. A sum of resident set sizes is never used: it counts shared pages once per mapper.
+  >
+  > | Platform and situation                        | Basis                                                        |
+  > | --------------------------------------------- | ------------------------------------------------------------ |
+  > | Linux, the tree placed in a cgroup of its own | the cgroup's `memory.current`                                |
+  > | Linux, otherwise                              | the sum of `Pss` from `/proc/<pid>/smaps_rollup` per process |
+  > | macOS                                         | the sum of `phys_footprint` (libproc) per process            |
+  > | Windows                                       | to be chosen by the implementer and recorded here            |
+
+### Q-961 — lane workflows stay at `@dev`; runs record the resolved commit; a manual rerun can pin it (2026-11-30)
+
+- Decision (operator: "@dev, record resolved commit and add I way to rerun the workflow manually by pinning the
+  workflow revision to a specific commit"): option 2 plus a pinned manual rerun. Callers keep `@dev`; every run
+  records the reusable workflow's resolved commit in its result; a manual rerun can pin the lane to a given commit,
+  so a failed tuple is rerun against the same gate.
+- Applies to: codetracer `Cross-Repo-CI-Integration.md` (one owning place) and the `spec/Testing/Cross-Repo-Test-Catalog.md`
+  rows XRC-PYREC-01, XRC-RBREC-01, XRC-JSREC-01, XRC-BEAMREC-01, XRC-PHPREC-01, XRC-IMG-04, XRC-SNAP-03 and
+  XRC-LAUNCH-05 (they point at it); the lane workflows under `.github/workflows/`; inbox d044 Q1. The finding's second
+  half (redispatching the same SHA once its trigger-SHA lock is published) is decided by this too.
+- **Mechanism note for the implementer:** GitHub Actions accepts no expressions in a job's `uses:` ref
+  (<https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#jobsjob_iduses>), so a
+  dispatch input cannot change which revision of the reusable workflow's YAML runs. The pin therefore acts on the
+  lane's logic: the reusable workflow takes a `lane-revision` input and checks out its preflight, checkout and
+  aggregation scripts at that commit, and the YAML stays a thin wrapper. If that is not enough, the implementer
+  proposes another route (for example a caller-side dispatch workflow per pinned revision) and records it here.
+- Drafted wording (`Cross-Repo-CI-Integration.md`, replacing the recommendation's draft):
+
+  > A caller names a reusable lane workflow by `@dev`. Every run records, in its result, the commit its reusable
+  > workflow resolved to (`lane_workflow_revision`). A lane's logic (preflight, checkout of the tuple, result
+  > aggregation) lives in scripts the workflow checks out at its `lane-revision` input, which defaults to the commit
+  > the workflow itself resolved to. A manual rerun (`workflow_dispatch`) may set `lane-revision` to a recorded
+  > `lane_workflow_revision`, so a failed tuple is rerun against the same gate.
+
+### Q-966 — Save, then approve (2026-11-30)
+
+- Decision: Approve clicked during an inline edit of an AREQ card saves the edit first and then approves the card as edited; if the save fails or conflicts, nothing is approved.
+- Applies to: `questions/inbox/d045.md` Q3 (specs/Design-System/WebUI/right-sidebar.md RSB-16; specs/Task-Details-Review-Sidebar.md RS-AREQ11). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-966.md`:
+
+  **Recommendation:** 1. A reviewer who edits and then clicks Approve means to approve the edit, which is what "the card, as edited" in Manager-Agent.md suggests. Drafted wording for RSB-16, after "stay visible and enabled while editing.":
+
+  > Approve clicked while the field holds an unsaved edit approves the card as edited: the edit is saved first, and the approval carries the saved card as its expected value; if the save fails or conflicts, nothing is approved and the failure shows on the card (RSB-17). Reject clicked while editing discards the edit.
+
+  Gap plan once answered: a WBG milestone with the test "approve_during_an_edit_approves_the_edited_text" (control: approve with no edit).
+
+### Q-944 — recorder memory lives in a reserved area; the recorder-internal band is retired (2026-11-30)
+
+- Decision (operator: "When does a recorder allocates dynamic memory that must be recreated? We tend to instantiate a separate heap for the recorder which is placed in a reserved area. We assume that the reserved area is not part of the program state that must be recreated. We also try to avoid allocating dynamic memory in the recorders as much as possible."): recorder memory lives in a reserved area outside the program state that replay
+  recreates, and recorders avoid dynamic allocation. A recorder-internal call that allocates outside that area is a
+  defect to remove, not a result to record. The question as first asked (binding band entries to the issuing thread)
+  lapses with the band.
+- Applies to: codetracer-specs `spec/Recording-Backends/Multi-Core-Recorder/MCR-Recreation-API-v2.md` §1.4, §2.4 and
+  the `reconstructRecintMmap` lookup (`:266-283`, `:515`); `MCR-Emulator-Replay-Contract.md` (`:3845-3853`,
+  `:3930-3955`, `:4660-4672`); `MCR-Bootstrap-Determinism.md` §1A.9.7 (the reserved region captured at bootstrap);
+  `MCR-Recreation-API.md` owner decision #6; the macOS recorder hooks; inbox d035 Q2. The follow-up session first
+  inventories which macOS hook allocations (stubs, allocation regions) fall outside the reserved area.
+- Drafted wording (a short subsection in `MCR-Emulator-Replay-Contract.md`, beside the bootstrap capture of the
+  injected apparatus; for the session to place):
+
+  > **Recorder memory.** The recorder's own memory (its heap, stubs and allocation regions) lives in a region it
+  > reserves at bootstrap. The region is not program state: replay does not recreate it from recorded results, and
+  > the bootstrap places it at its captured address. Recorders avoid dynamic allocation; what they allocate comes
+  > from that region. A recorder-internal call that maps memory outside the region is a defect, not a recorded
+  > event, so no recorder-internal band exists.
+
+### Q-970 — One host per user (2026-11-30)
+
+- Decision: a user gets one ReproOS integration host, not one per desktop session; each desktop session's consent surface binds to it, and every session records the desktop it was created from.
+- Applies to: `questions/inbox/d046.md` Q5 (spec/ReproOS-Agent-Integration-Protocol.md § Parties; milestones/ReproOS-Agent-Harbor-Integration M0). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-970.md`:
+  - Drafted wording (§"Parties", host row, "Runs as"): "The desktop user, one instance per user; each desktop session's consent surface binds to it, and every session records the desktop it was created from. A surface shows and cancels only its own desktop's sessions."
+
+### Q-972 — Machine-checked known failure (2026-11-30)
+
+- Decision: while nim-shm-lease case B is undecided, the nim-shm-queue downstream lane treats exactly that one failure as known, checked by machine, and every other failure still gates promotion.
+- Applies to: `questions/inbox/d048.md` Q1 (spec/Test-Designs/Shm-Queue-Downstream-Lane.md § Known red). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-972.md`:
+
+  **Recommendation.** (a). Drafted wording for §"Known red", replacing its last paragraph: "Until case B is decided, the Linux leg treats exactly one failure as known: case B's `medWrite > PerturbLimitPermille` assertion in `nim-shm-lease`'s observation integration gate. The job passes with that failure alone, and it names the case B record in its summary. Any other failure, including case B failing on another assertion, fails the job. The exception ends when that record closes."

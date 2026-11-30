@@ -6,7 +6,7 @@
 //!
 //! No mocks: each case writes a real Extension (`extension.toml` with a
 //! `[[ui_plugins]]` part and its `ah-plugin.json`) to disk and loads it with
-//! the real `load_extra`; the part's requests come from the real
+//! the real `load_extension`; the part's requests come from the real
 //! `derive_part_requests`; the update decisions from the real
 //! `evaluate_update` over envelopes built from those requests.
 
@@ -18,9 +18,9 @@ use ah_extensions::capability::{
     CapabilitySubject, IntentSessionReach, PartType,
 };
 use ah_extensions::part_requests::derive_part_requests;
-use ah_extensions::schema::load_extra;
+use ah_extensions::schema::load_extension;
 use ah_extensions::update_policy::{
-    CheckStatus, ExtraRevision, HardCheck, PartRevision, ReleaseRelation, UpdateBlocker,
+    CheckStatus, ExtensionRevision, HardCheck, PartRevision, ReleaseRelation, UpdateBlocker,
     UpdatePolicies, UpdatePolicy, evaluate_update,
 };
 
@@ -54,7 +54,7 @@ fn extension(root: &Path, version: &str, capabilities: &str) -> std::path::PathB
 
 /// The UI plugin part's requests of the Extension at `dir`.
 fn ui_plugin_requests(dir: &Path) -> Vec<CapabilityRequest> {
-    let extra = load_extra(dir).expect("the Extension loads");
+    let extra = load_extension(dir).expect("the Extension loads");
     derive_part_requests(&extra)
         .expect("parts")
         .into_iter()
@@ -133,7 +133,7 @@ fn an_unknown_form_or_scope_fails_the_install_closed() {
     ] {
         let tmp = tempfile::tempdir().expect("tmp");
         let dir = extension(tmp.path(), "1.0.0", capabilities);
-        let error = load_extra(&dir).expect_err(capabilities);
+        let error = load_extension(&dir).expect_err(capabilities);
         assert!(
             format!("{error:#}").contains("capabilities.intents"),
             "the error names the field: {error:#}"
@@ -172,7 +172,7 @@ fn any_session_covers_the_viewed_session_and_not_the_reverse() {
 
 /// An installed and a candidate revision of the Extension, with the UI
 /// plugin's requests as each `ah-plugin.json` declares them.
-fn revisions(before: &str, after: &str) -> (ExtraRevision, ExtraRevision) {
+fn revisions(before: &str, after: &str) -> (ExtensionRevision, ExtensionRevision) {
     let tmp = tempfile::tempdir().expect("tmp");
     let revision = |version: &str, capabilities: &str, fill: &str| {
         let requests = ui_plugin_requests(&extension(tmp.path(), version, capabilities));
@@ -181,7 +181,7 @@ fn revisions(before: &str, after: &str) -> (ExtraRevision, ExtraRevision) {
         };
         let envelope =
             CapabilityEnvelope::new(subject(PartType::UiPlugin, "ci-status"), requests).unwrap();
-        ExtraRevision::new(
+        ExtensionRevision::new(
             subject(PartType::Payload, "package"),
             version,
             &fill.repeat(64),
@@ -196,7 +196,11 @@ fn revisions(before: &str, after: &str) -> (ExtraRevision, ExtraRevision) {
     )
 }
 
-fn decide(installed: &ExtraRevision, candidate: &ExtraRevision, policy: UpdatePolicy) -> bool {
+fn decide(
+    installed: &ExtensionRevision,
+    candidate: &ExtensionRevision,
+    policy: UpdatePolicy,
+) -> bool {
     let checks: BTreeMap<HardCheck, CheckStatus> = [
         HardCheck::SignatureAndContent,
         HardCheck::ImmutableVersion,

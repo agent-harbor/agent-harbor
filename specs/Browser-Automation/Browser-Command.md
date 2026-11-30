@@ -649,7 +649,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
   allows none). The launch can run the sandbox with less network than the
-  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  stored request: a third-party Extension set clamps it off, or, on Linux, an
   egress allowlist restricts it to named hosts, which the browser's
   `public`-or-`none` network cannot express, so it is none for the browser.
   A direct launch passes that narrowed value when it asks for its session.
