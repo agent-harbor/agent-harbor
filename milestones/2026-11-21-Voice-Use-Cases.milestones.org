@@ -1032,6 +1032,23 @@
       description: Per surface, start, end and indicator behaviour match the spec; the end events reach the read-back's end-of-input rule
       status: pending
 
+** VUC-W3: The suggestion pool that ships is ranked whole on real speech (Voice-Activation.md)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-S2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The pool grown by new 24-name batches toward the large set (Voice-Activation.md, "Before the naming step ships to users"), each run's disk use approved by the operator
+    - [ ] After the last batch, one whole-pool re-rank that includes every admitted name and a real person's recordings (=name-selection.md=, "Growing the pool", step 2); a name below the bar leaves the pool
+    - [ ] The run's report names the exact pool it covered; =check_name_pool.py= agrees with the spec's pool
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/wake-and-voice-id/check_name_pool.py
+      description: The admitted pool in Voice-Activation.md and name-selection.md agree, and every admitted name appears in the whole-pool re-rank's report with a real-recording result
+      status: pending
+
 ** VUC-T1: Corpus and baseline (Voice-Transcription.md)
    :PROPERTIES:
    :status: completed
