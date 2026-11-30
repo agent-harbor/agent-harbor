@@ -543,13 +543,16 @@
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
       load-fallback bindings are not held back (MAS-INV5, MAS-INV6 as amended).
+      The holder test compares the slot's own expected draw with the free
+      discretionary quota, net of the remaining draw of the sessions bound to
+      the account (Integration rule 2, SC-FT-23).
     - [ ] =[credentials.capacity-planner] mode= enforces at once (OD-16) and
       =ah credentials reserve [--model M] [--release M] [--hold ACCOUNT:UNITS --until T]=.
 
 *** Verification
     - test_name: test_reserve_worked_example_floor_and_hold
       file: crates/ah-capacity-planner/tests/reserve.rs
-      description: SEL-T-401..SEL-T-407, SEL-T-410, SEL-T-411, SEL-T-413: the worked example to the unit (210, 70, hold 210 on a1), monotone floor, zero hold at the last checkpoint, rolling window none, shared-window cap, infeasible flagged, the five release rules, stale-plan grace, q* at 0.9, 0.964, 0.978 and the 0.99 cap.
+      description: SEL-T-401..SEL-T-407, SEL-T-410, SEL-T-411, SEL-T-413: the worked example to the unit (251, 137, hold 251 on a1; level q_K = 0.95 for two checkpoints), monotone floor, zero hold at the last checkpoint, rolling window none, shared-window cap, infeasible flagged, the five release rules, stale-plan grace, q* at 0.9, 0.964, 0.978 and the 0.99 cap.
       status: pending
       allowed_mocks: none (pure functions)
       falsifying_mutation: MUT-19, MUT-21, MUT-27, MUT-28, MUT-30, MUT-31 turn it red.
