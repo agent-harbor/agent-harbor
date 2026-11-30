@@ -245,3 +245,12 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1057: a typed sudo password is cleared once the action it was typed for is sent.
 - 2026-12-01 — Q-1058: DeepReview becomes offering C8, worded after codetracer.com where the site covers it.
 - 2026-12-01 — Standing rule (operator, Q-1058): the live codetracer.com site is more vetted than the marketing and website specs; sessions editing them compare with the live site and lean toward it, without resetting the specs to the implementation, and record every difference.
+- 2026-12-01 — Q-1058 correction: DeepReview is a CodeTracer offering (C8 in CodeTracer's offering map), not an Agent Harbor one (operator: "Deep Review is a CodeTracer feature btw, now Agent Harbor's feature"; "now" read as "not", pending confirmation).
+- 2026-12-01 — Q-1060: a session paused at a budget cap resumes by itself once no cap blocks it; no approval needed.
+- 2026-12-01 — Q-1062: the hosted Admin Console runs the SSR build and works without JavaScript.
+- 2026-12-01 — Q-1063: paid tiers get admission caps on new metered spend, settable per organization and per user.
+- 2026-12-01 — Q-1064: the org-switch token epoch is kept per tenant, created on first use.
+- 2026-12-01 — Q-1065: every resource has an explicit owner chosen at creation, a team or the creator's personal profile, like GitHub; no team-less organization resources; existing no-team rows migrate to their creator's personal profile.
+- 2026-12-01 — Q-1066: at a Partner's exit, Schelling Point honours the resold customers' remitted terms.
+- 2026-12-01 — Q-1067: a reload sends a tab manifest so every open tab is restored.
+- 2026-12-01 — Q-1068: a workflow run stuck on an input-only blocker fails; its budgets can be raised.

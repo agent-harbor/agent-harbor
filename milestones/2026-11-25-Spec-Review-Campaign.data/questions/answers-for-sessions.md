@@ -1343,3 +1343,112 @@ read` and the chrome title `No known input required`." For `control-center-error
   `issues/2026-11-30-the-home-page-sells-deepreview-while-the-offering-map-site-map-and-rollout-name-no-deepreview-offering.md`,
   inbox re048 new:8 and d061 Q8. The session first reads codetracer.com's DeepReview text and records how it differs
   from the specs. The rejected draft ("DeepReview _(coming)_") is not applied.
+- **Correction, 2026-12-01 (batch 29):** the operator added "Deep Review is a CodeTracer feature btw, now Agent Harbor's feature". DeepReview is a **CodeTracer** offering, not an Agent
+  Harbor one: C8 in CodeTracer's offering map, page and rollout (all in codetracer-pm, as listed above), following
+  codetracer.com's presentation. The reading of "now" as "not" is the broker's interpretation, which fits the
+  CodeTracer offering map and codetracer.com, pending the operator's confirmation. Nothing about DeepReview goes into
+  Agent Harbor's specs or site.
+
+### Q-1060 — a budget pause releases automatically once no cap blocks (2026-12-01)
+
+- Decision: option (c), not the recommendation. The server re-evaluates `paused_by_budget` sessions when a window
+  rolls over or the policy changes, and resumes each session that no current cap blocks; no approval is needed. An
+  approval (a top-up) is still how a session resumes while a cap does block it.
+- Applies to: Inbox entry `re049/new:1` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d063/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The Spend-Circuit-Breakers milestone (M5) gets the re-evaluation and the event; its verification
+  entry: "a session paused by a daily cap resumes by itself after the UTC day rolls over, and no override row exists".
+- Drafted wording (replaces the round D2 paragraph of `specs/Spend-Circuit-Breakers.md`):
+
+  > A `paused_by_budget` session resumes by itself once no cap blocks it. The server re-evaluates every paused
+  > session's current caps, in the window instances of now, when a window it was paused by rolls over and when the
+  > policy changes; a session that no cap blocks has its budget hold cleared with a `budget_constraint_expired`
+  > record and no override row, and resumes. While a cap still blocks, a message, a Manager decision and a plain
+  > `POST /sessions/{id}/resume` are refused with `409 session_paused_by_budget`, and only an approval resumes it.
+
+  and round C step 2 drops its fallback: "When the policy no longer caps the window in the tripped unit, the session
+  is released automatically, as above."
+
+### Q-1062 — Hosted runs the SSR build (2026-12-01)
+
+- Decision: the hosted Admin Console runs the server-rendered (SSR) build, so it works without JavaScript, with progressive enhancement.
+- Applies to: Inbox entry `re049/new:3` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1062.md`:
+
+  **Drafted wording (option 1).** Topology § 2 row 5: "**WebUI** | The logged-in product UI, server-rendered with progressive enhancement (the SolidStart server build). It renders every route's initial data and handles the no-JavaScript `POST` fallbacks and step-up challenge pages of `Enterprise-Admin-Console.md` § 8.4, and proxies `/api/v1/*` to the access-point. Two delivery options — pick one, see § 4 + § 6." § 4 Option A: "the access-point runs the WebUI server build as a sidecar unit"; Option B: "Cloudflare Pages with Functions (the SolidStart `cloudflare-pages` preset)". § 1: "The marketing site is a static deployment on Cloudflare Pages; the WebUI runs on Pages Functions or beside the access-point."
+
+### Q-1063 — Admission caps (2026-12-01)
+
+- Decision: paid tiers get admission caps that admit no new metered compute or tokens once reached; per Q-987, the caps can be set per organization and per user.
+- Applies to: Inbox entry `re049/new:4` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1063.md`:
+
+  **Drafted wording (option 1).** Pager C bullet: "**Budget caps that stop new spend:** per-team and per-campaign caps admit no new metered compute or tokens once reached; a turn already running finishes, so spend can pass a cap by at most the work in flight. Seats and snapshot storage are billed as usual. Executors auto-stop after 30 idle minutes; every rate is on one published price book — the bill is reconstructible from the usage ledger, line by line." `Platform-Commercial.md`, new subsection under the metering section: "Customer spend caps (paid tiers): an `owner` or `billing_admin` sets a cap per organization, team or campaign and billing period over the compute and token meters. Admission reserves against every enclosing cap before a turn or an executor start (the Free-tier reserve-before-consume rule); a reservation that would exceed any cap is refused with `402 spend_cap_reached`. Admitted work finishes. Seat fees and storage are not capped."
+
+### Q-1064 — Per tenant on first use (2026-12-01)
+
+- Decision: the org-switch token epoch is kept per tenant, created on first use; the identity-level fast-reject stays as the guard against stale sessions.
+- Applies to: Inbox entry `re049/new:5` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1064.md`:
+
+  **Drafted wording (option 1)**, replacing the cache sentence of § 1.2: "For a human token the `token_epoch` passed in is the per-`(tenant, principal)` epoch of the session's binding for the resolved tenant. The session-validity cache holds one binding per `(principal_id, session_id, tenant_id)`: it is created the first time the session acts in that tenant, from the then-current `principal_entitlement.access_epoch`, and only for a session that passed the identity-level fast-reject; it is never rewritten. A bump of that tenant's epoch therefore fails the session there until it refreshes, while its bindings in other tenants stand." Plus an ECP M2 test: "a member of A and B switches to B, is removed from B, and is denied in B while still allowed in A; a session minted before a removal from B never binds B".
+
+### Q-1065 — every resource has an explicit owner: a team or the creator's personal profile (2026-12-01)
+
+- Decision (operator: "I think we want a model that's similar to Github. You always pick where resources go, but you can place them in your personal profile"): like GitHub's organization and personal accounts, every session, workspace, repository
+  and draft has an owner chosen at creation, either a team or the creator's personal profile. There is no team-less
+  organization resource, so the three readings of `team_id IS NULL` collapse into one model. A personal-profile
+  resource is visible to its owner, plus the operator access the platform's support rules allow; today's rule that
+  organization operators reach it is kept, **for the session to confirm** against the support rules.
+- Applies to: agent-harbor `specs/Organizations-and-Teams.md` § "Resource scoping and dashboards" (the
+  `OR team_id IS NULL` predicate), § "Identity and Active Team" (the operators-only rule), § "Membership and Access"
+  (the personal-workspace reading of the viewer gate), `specs/REST-Service/API.md` § Drafts, `specs/Fleet-Monitoring.md`,
+  the direct-route code (`with_org_level_access`), the creation paths (each asks where the resource goes), and
+  Inbox entry `re049/new:6` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.. Q-214 (an imported session's team, handed over to the Fleet-Session-Archive plan) is decided by the same
+  model: an imported session is placed in a team or the importer's personal profile.
+- **Migration:** existing rows with `team_id IS NULL` move to their creator's personal profile (`owner_user_id`);
+  a row with no recorded creator is listed for an organization owner to place.
+- Drafted wording (`Organizations-and-Teams.md` § "Resource scoping and dashboards", replacing the predicate
+  paragraph; the other two sections point to it):
+
+  > **Ownership.** Every resource is owned either by a team or by one member's personal profile, chosen when it is
+  > created; a creation that names neither is refused. A team-owned resource is reached through team membership, as
+  > described above. A personal-profile resource is visible to its owner only, and to organization operators under
+  > the support rules (§ Identity and Active Team); other members reach it only through
+  > a share. Lists filter on `owner_team_id = ? OR owner_user_id = ?` for the caller's active team and the caller.
+
+### Q-1066 — SP honours remitted terms (2026-12-01)
+
+- Decision: at a Partner's exit, Schelling Point honours the terms resold customers have already paid (remitted) for, until their migration or at the latest the Day-90 sunset, with the cost set off against the exiting Partner.
+- Applies to: Inbox entry `re049/new:7` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1066.md`:
+
+  **Drafted wording (option 1)**, new paragraph in program § 11 and PA § 14.7(d): "Resold customers. When a Resold customer migrates, and at the latest at the Day-90 sunset, billing for the AH portion moves to Schelling Point. AH entitlements whose wholesale price Partner has remitted continue to the end of their paid term without further charge and then renew at Schelling Point's standalone price; wholesale amounts Partner has not remitted remain due and are set off against Partner's final Commission Statement. Partner's administrative access to a migrated customer's organization ends at migration; the organization, its members and its data are kept. Referred customers are billed by Schelling Point throughout and are not affected."
+
+### Q-1067 — Tab manifest on reload (2026-12-01)
+
+- Decision: a page reload sends a manifest of the open tabs, so a reload with several tabs restores all of them.
+- Applies to: Inbox entry `re049/new:8` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d065/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1067.md`:
+
+  **Drafted wording for (b)** (D2, replacing the _page reloads_ and _what a reload is sent_ bullets):
+
+  > - _The page reloads._ A page keeps its tab manifest (each tab's session id and recording, in tab
+  >   order) in `sessionStorage` and presents it in the handshake with its new document id. The
+  >   server resumes every listed session that is still the client's and releases the client's
+  >   sessions the manifest does not list. A handshake with no manifest is treated as a manifest of
+  >   the first tab.
+  > - _What a reload is sent._ Each resumed tab's selection and last position. A tab's messages are
+  >   kept for its next socket while its session is kept.
+
+### Q-1068 — Fail input-only; raise budgets (2026-12-01)
+
+- Decision: a workflow run stuck on an input-only blocker fails instead of waiting forever, and its budgets can be raised to let it continue.
+- Applies to: Inbox entry `re049/new:9` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d066/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1068.md`:
+
+  **Drafted wording for (a)**, to replace the last sentence of the GW4 bullet in § Lowering and durable execution and to add one sentence to § Workflow runs:
+
+  > An unknown test, `until`, item list, carried value, deadline, correlation or input never selects the false branch. While any operand can still change (a deadline or correlation still to arrive, an operation not yet settled), it blocks (`condition_unknown`). When every operand is the run's input or a settled result, it never can, and the run settles `failed` with that `condition_unknown` as its error, keeping its operations' receipts.
+  >
+  > `POST /{runId}/budget` (`If-Match` its ETag; `{manager, supervisor}`) raises a frozen run's `maxDurationSeconds` or `maxCostTokens`, within every ancestor's budget, and the run resumes. A run that is `blocked` is otherwise left by `cancel`.
+
+  **Gap record once answered:** a GW milestone deliverable (GW4 follow-up or GW11) and a run-layer test in `crates/ah-rest-server/src/workflow_run_tests.rs`. The test runs a definition whose router tests an absent optional input field after an operation node has succeeded. Under (a) it expects `failed`; today it gets `blocked`. The control is the same definition with the field present.
