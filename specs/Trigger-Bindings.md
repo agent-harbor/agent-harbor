@@ -84,6 +84,17 @@ can add subscription setup, payload normalization, or richer authentication.
 Neither service is required for native bindings; do not assume their workflow
 formats or delivery guarantees match Agent Harbor's.
 
+**Checkpoints of a polled page.** A poll or a custom source returns a page of
+entries and a checkpoint. The cursor advances only past the longest prefix of the
+page whose every entry has a durable disposition: accepted, or rejected as invalid
+with its diagnostic persisted (a rejected entry never blocks the entries after
+it). A retryable refusal (intake full) ends the prefix: the cursor stays at the
+refused entry and the next poll asks again from there, and deduplication makes the
+re-read of accepted entries harmless. The page's own checkpoint is committed only
+when the whole page has a disposition. The cursor is written with a
+compare-and-swap on its previous value, so two pollers of one binding cannot both
+advance it.
+
 A custom source returns validated observations/events and a next checkpoint;
 a custom level predicate returns `true`, `false`, or `unknown`, scope key,
 observation revision, and supporting references. Observation workflows receive

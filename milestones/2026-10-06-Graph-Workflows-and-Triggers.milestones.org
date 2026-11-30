@@ -187,11 +187,15 @@
     - [ ] Define scoped triggers configuration, adapter manifests, event envelopes, mapping, schemas, and credential references.
     - [ ] Implement authenticated webhook intake, polling/internal-feed cursors, per-event launch intents, backlog, concurrency, and retention.
     - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
+    - [ ] Advance a polled cursor only past the prefix of a page whose entries are each accepted or rejected with a persisted diagnostic; a retryable refusal holds the cursor at the refused entry; write the cursor by compare-and-swap (spec § "Source adapters", "Checkpoints of a polled page").
     - [ ] Evaluate filters and mappings in the Graph Workflows operator vocabulary; a filter that is =unknown= (missing path, type mismatch) does not accept the event, and the decision is persisted with the envelope (spec § "Event envelope and mapping").
 
 *** Verification
     - test_name: e2e_gw_trigger_intake_redelivery_and_authority
       description: Real HTTP delivery/storage/execution verifies duplicate and distinct events, schema/auth refusal, scoped credentials, restart recovery, and backlog policies.
+      status: pending
+    - test_name: polled_page_cursor_stops_at_a_refusal_and_passes_a_rejection
+      description: A page of 100 entries whose entry 62 is malformed and whose intake fills at 80 advances the cursor to entry 80, records entry 62's rejection, and delivers 80-100 on the next poll without losing or duplicating a run.
       status: pending
 
 ** GW9: Triggered graphs, bridges, and practice integration
