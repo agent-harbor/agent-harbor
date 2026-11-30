@@ -15,14 +15,14 @@
   :related_specs: [[file:../specs/Phone-PWA.md][Phone-PWA.md]] (new), [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Dictation-Intents.md][Voice-Dictation-Intents.md]], [[file:../specs/Voice-Transcription.md][Voice-Transcription.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
-  The order (Zahary Karadjov, 2026-11-27, mobile-pwa question 2, Decision 1; relayed by voice-mgr):
+  The order (ZK, 2026-11-27, mobile-pwa question 2, Decision 1; relayed by voice-mgr):
   P1 (the PWA) and P2a (the Android terminal app) now, P2 (the Capacitor shell) later. It replaced
   his earlier "P1 PWA now, P2 Capacitor later" of the same day.
 
-  Approved by Zahary Karadjov 2026-11-27 (relayed by voice-mgr): "P1 PWA now, P2 Capacitor later",
+  Approved by ZK 2026-11-27 (relayed by voice-mgr): "P1 PWA now, P2 Capacitor later",
   and the rough-note mode, whose distil step needs the Manager owner's agreement. The specs of
   PHN-S1, the microphone header (=microphone=(self)=), the retention of notes (audio 30 days,
-  transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by Zahary Karadjov.
+  transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by ZK.
   The origin: option B (a public name with a publicly trusted certificate, pointing at the hub's
   private addresses), with option A (the private-root =home.arpa= name) as the stopgap.
 
@@ -49,7 +49,7 @@
    :END:
 
 *** Deliverables
-    - [x] New =specs/Phone-PWA.md=, approved 2026-11-27 by Zahary Karadjov
+    - [x] New =specs/Phone-PWA.md=, approved 2026-11-27 by ZK
     - [x] Communication-Channels.md § Rough Notes, and the phone as a memo surface
     - [x] Voice-Dictation-Intents.md § Distilling Notes, the rough-note clauses and the measurement
     - [x] Voice-Transcription.md: note drafts reuse the collection's directory modes and redaction
@@ -190,8 +190,8 @@
 *** Deliverables
     - [x] The fast loop (operator, 2026-11-27: "a locally running agent can upload a new build of the app, test on a locally connected phone, then iterate without any lengthy gated steps"): =scripts/phone-dev-loop.sh= / =just phone-dev=, a dev hub serving the CSR build from disk, one ssh session to the phone's host and =adb reverse=; Playwright drives Chrome on the phone through the forwarded adb server
     - [ ] The real-origin variant: =https://localhost-app.agent-harbor.com:<port>= through =adb reverse=, with a TLS front holding that name's certificate (DNS-01, the challenge delegated; waits for the challenge zone)
-    - [ ] The Android phone (m4) and the iPhone (m4), set up by the operator (Developer options and USB debugging; Trust and Safari's Web Inspector)
-    - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from m4 (Chrome remote debugging over adb; Safari Web Inspector)
+    - [ ] An Android phone and an iPhone on a developer's phone host, set up by their owner (Developer options and USB debugging; Trust and Safari's Web Inspector)
+    - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from that host (Chrome remote debugging over adb; Safari Web Inspector)
     - [ ] Measured: push latency, whether Chrome mints a WebAPK for the origin, and iOS audio when the screen locks during a call
 
 *** Verification
@@ -221,7 +221,7 @@
     - test_name: phn_t1_terminal_unit_tests
       file: apps/android-terminal/core/src/test/kotlin/com/agentharbor/terminal/core/CoreTest.kt
       description: JVM unit tests of the boot path (Home activity starts the service; nothing starts it from BOOT_COMPLETED), the policy set the Device Owner applies, the hub URL a pairing accepts, the watchdog and the heartbeat
-      status: passing (2026-11-29, 13 tests at 81c5f4b50f, including Home's screen-off action; Gradle on high-mem-server)
+      status: passing (2026-11-29, 13 tests at 81c5f4b50f, including Home's screen-off action; Gradle on a build executor)
     - test_name: phn_t1_terminal_on_device
       description: On the pilot phone after approval: a reboot returns to the app in Lock Task with the microphone service running, with no human; Home, Recents and the status bar are blocked
       status: passing (2026-11-29, Pixel 4 XL at 81c5f4b50f, capture enabled before pairing: the microphone service listened with the screen off for 2 h 57 min, 512,978 frames at the full 50 per second, no recorder restarts, battery 33.6-34.0 °C held at 79% by the cap; an unattended reboot returned to Lock Task with the service in the foreground and the screen off, heartbeats from 64 s after boot; HOME and APP_SWITCH key events left HomeActivity on top, a status-bar swipe opened no shade (status-bar disable2=0x17: shade and quick settings off), and the screen went off again after its timeout with capture running)
@@ -244,7 +244,7 @@
       description: A silenced fixture input restarts the pipeline within the limits; a stopped heartbeat is reported dead after 3 beats; a flat level is reported deaf; unplugging the charger raises "not charging" with a time estimate
       status: pending
 
-** PHN-T3: The pilot phone (Pixel 4 XL), prepared over USB (P2a)
+** PHN-T3: A pilot phone, prepared over USB (P2a)
    :PROPERTIES:
    :status: in_progress
    :depends_on: PHN-T1
@@ -253,7 +253,7 @@
 
 *** Deliverables
     - [x] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
-    - [x] The read-only inventory: model, Android version, users, account types, Battery Defender's state
+    - [x] The read-only inventory: model, Android version, users, account types, the charge cap's state
     - [x] Provisioned (2026-11-28): the account-owning apps uninstalled and the Google accounts removed over adb, the operator removed the screen lock, the app installed and made Device Owner
     - [ ] Paired and running for two weeks
 
