@@ -533,6 +533,13 @@ pub enum ChatStreamEvent {
         duration_ms: Option<u64>,
     },
 
+    /// Generation stopped before the service finished the response
+    /// (`stop_generation`, the service, or a lost session); the text emitted
+    /// so far is partial. Never reported as `Completed`
+    Stopped {
+        message_id: Option<String>,
+    },
+
     /// Stream failed
     Failed {
         error: String,

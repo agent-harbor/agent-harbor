@@ -372,10 +372,25 @@ async fn test_chatgpt_new_chat() {
 
 **Implementation**:
 
-1. Type prompt into input field
-2. Click send button
-3. Wait for streaming to complete (stop button disappears)
-4. Extract response text
+1. Record the assistant turns already on the page; none of them can be the
+   answer to this prompt
+2. Type prompt into input field and click send
+3. Confirm the submission: the prompt has left the composer and appears as a
+   new user turn, or generation has started. Until then nothing was sent; the
+   adapter may retry the send. Once a send may have been received but is not
+   confirmed, it is not retried until the page shows whether the prompt
+   arrived, so a prompt is never submitted twice
+4. Wait for a new assistant turn after that user turn, then for it to finish:
+   the stop button has gone and the turn shows the service's finished-message
+   controls (copy, regenerate)
+5. Extract the text of that turn
+
+The answer is that new turn and only that turn. When no new turn finishes
+within the timeout, the result is `ChatError::Timeout`, never an empty or
+earlier answer. When generation was stopped (by `stop_generation`, the service
+or a lost session) before the turn finished, the result is the stopped outcome
+of [ChatInterface-Design.md § Streaming Event Model](ChatInterface-Design.md#4-streaming-event-model),
+not a completed answer.
 
 **Test**: `test_chatgpt_submit_prompt`
 
@@ -411,7 +426,8 @@ async fn test_chatgpt_submit_prompt() {
 - [ ] Clicks send button
 - [ ] Waits for response completion
 - [ ] Extracts response text correctly
-- [ ] Handles timeout gracefully
+- [ ] Never returns an earlier assistant turn as the answer
+- [ ] Reports a timeout or a stopped generation as such, not as a response
 
 ---
 
@@ -426,7 +442,9 @@ async fn test_chatgpt_submit_prompt() {
 1. Set up DOM mutation observer
 2. Submit prompt
 3. Yield `TextDelta` and `TextReplace` events as [ChatInterface-Design.md § DOM Observation Strategy](ChatInterface-Design.md#dom-observation-strategy) describes
-4. Yield `ChatStreamEvent::Completed` when stop button disappears
+4. Yield `ChatStreamEvent::Completed` only when the new turn finishes as
+   M-ChatGPT-4 step 4 defines; yield `Stopped` when generation stopped before
+   that, and `Failed` when no new turn appeared or the timeout passed
 
 **Test**: `test_chatgpt_streaming`
 
@@ -465,7 +483,7 @@ async fn test_chatgpt_streaming() {
 
 - [ ] Yields Started event
 - [ ] Yields TextDelta events during generation
-- [ ] Yields Completed event when done
+- [ ] Yields Completed only for a finished new turn; Stopped or Failed otherwise
 - [ ] Stream can be collected into full response
 
 ---
