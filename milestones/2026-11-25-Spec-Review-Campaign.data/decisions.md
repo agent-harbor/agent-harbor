@@ -238,3 +238,10 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1053: with a fleet server unreadable, the empty-inbox statement names the unread server.
 - 2026-12-01 — Q-1055: the P3 layout gate also judges the `panel` size.
 - 2026-12-01 — Q-975 (partial; the question stays open on bundling): a content hash per source path is recorded at capture, and a missing source is loaded from disk only on a hash match, never written into the container.
+- 2026-12-01 — Q-1052: the GPUI window and the terminal control-center tab scroll and draw the whole launch form like the web; the fold, the held overview and the D75/D84 layout-judge allowances are retired.
+- 2026-12-01 — Q-1054: a session belongs to the branch it works on (its workspace and branch decide), not to `planId` or `sessionIds`; the codetracer-pm Agent Harbor front-end design follows WHOME-AREQ2 (Active Branches) instead of Initiatives.
+- 2026-12-01 — Q-975: a missing trace source is loaded from disk only when its content matches a hash recorded at capture, and replay never writes it into the container; completion before upload stays with `ct-mcr/export.md`.
+- 2026-12-01 — Q-989: an import inserts row by row in one transaction; refused rows are skipped and counted, foreign keys checked immediately, the original kept in quarantine.
+- 2026-12-01 — Q-1057: a typed sudo password is cleared once the action it was typed for is sent.
+- 2026-12-01 — Q-1058: DeepReview becomes offering C8, worded after codetracer.com where the site covers it.
+- 2026-12-01 — Standing rule (operator, Q-1058): the live codetracer.com site is more vetted than the marketing and website specs; sessions editing them compare with the live site and lean toward it, without resetting the specs to the implementation, and record every difference.
