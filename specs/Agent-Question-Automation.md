@@ -297,6 +297,13 @@ The answer reaches the held question by the route that parked it:
   answer marks the session attended; the Manager's does not. The recorder takes
   either frame on its control connection or on its session socket. Nothing is
   typed into the terminal, where it would be taken as the reply.
+  Both frames name the request the question is parked under, and the recorder
+  drives an answer only while that question is the one parked: an answer for
+  another request, or for a question already answered, is refused
+  (`question_answer_refused`) and nothing is typed. So an answer that arrives
+  after its question was answered never lands on the next question, and a
+  repeated frame is never driven twice. Success is reported for the request it
+  names.
   When the question is a native tool-approval dialog (a permission gate,
   § Answering a permission gate), the answer is first mapped onto the option it
   chooses by that section's rules. The pipe drives that option's label. An
@@ -602,7 +609,8 @@ the inbox has that answer driven into the agent's question, or is told why it wa
     request) is answered exactly as the task-scoped respond route answers it, on the session's
     task.
   - Any other `{requestId}` (a recorder-parked native question) is delivered to the session's
-    recorder as `DeliverQuestionAnswer(answer)`, through a new
+    recorder as `DeliverQuestionAnswer { request, answer }`, bound to the question as
+    § Delivering to a held question says, through a new
     `TaskController::deliver_question_answer` beside 9e9d7b0ff1's
     `deliver_manager_question_answer`, over the recorder's control connection or its session
     socket, whichever the executor reaches. The answer bytes are the text the pipe matches
@@ -615,9 +623,9 @@ the inbox has that answer driven into the agent's question, or is told why it wa
   re-read screen, emits `SessionResumed { deliverer: Human }`, and marks the session attended
   ([Halt-Discovery.md HD-AREQ2](Halt-Discovery.md#hd-areq2-a-session-that-stops-making-llm-requests-is-noticed-whatever-the-cause)).
   Nothing is typed into the terminal by the server.
-- **Acknowledgement.** The route answers once the recorder has reported: success when the
-  session's events show `SessionResumed { Human }` after the frame was sent; refusal when the
-  recorder reports it. Today `deliver_answer` returns `false` and says nothing, so the recorder
+- **Acknowledgement.** The route answers once the recorder has reported for `{requestId}`:
+  success when its `SessionResumed { Human }` names the request; refusal when the recorder
+  reports it. Today `deliver_answer` returns `false` and says nothing, so the recorder
   reports a refusal as a new session event `question_answer_refused { request, reason, message,
 deliverer }` (appended last to `SessionEvent`, so it is also in the session's history), sent
   when nothing is parked, when injecting the answer fails (the option is no longer visible), and
@@ -630,7 +638,7 @@ mapping and the `DeliverQuestionAnswer` frame
 (`crates/ah-rest-server/src/handlers/session_question_answer.rs`,
 `TaskController::deliver_question_answer`, `TaskExecutor::deliver_question_answer`). The
 executor sends the frame as it sends the Manager's `DeliverManagerQuestionAnswer`: on the
-recorder's control connection, else its session socket. ☐ Not built: the acknowledgement on `SessionResumed` and the
+recorder's control connection, else its session socket. ☐ Not built: the frame's request binding, the acknowledgement on `SessionResumed` and the
 `question_answer_refused` event; the route answers `accepted: true` once the recorder's socket
 took the frame, and `no_recorder` when it could not be reached.
 
