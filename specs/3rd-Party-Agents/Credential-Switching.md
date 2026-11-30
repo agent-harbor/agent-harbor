@@ -573,9 +573,18 @@ in local mode the device's proxy reaches the runner through the daemon,
 by the session binding it already holds (`SessionAccountBinding.session_id`).
 The runner answers `accepted` (and restarts), or `refused { reason }`
 (no resume declaration for the version, a restart already running, the
-runner is not the session's); on a refusal or no answer within 10 s the
-proxy answers the pending request with the provider's own answer and the
-session keeps its account (P6). The new binding is recorded with
+runner is not the session's). On a refusal the proxy answers the pending
+request with the provider's own answer and the session keeps its account
+(P6). No answer within 10 s is not a refusal: the proxy answers the
+pending request the same way, but the outcome is unknown, and the switch
+stays open under its `request_id` until the runner replacement's own
+outcome settles it (the hand-off file carries the `request_id`): the
+resume confirmed (`session.upgrade.completed`), the replacement failed or
+was rolled back (`session.upgrade.failed`), or no replacement of that
+`request_id` started within Live-Upgrades.md's stop and resume budgets.
+The proxy reads that outcome from the session's events, never from the
+missing answer, and starts no other switch of the session while one is
+open. The new binding is recorded with
 `SessionAccountSwitched(reason, method = "stop_and_resume")` when the
 resume is confirmed, not before.
 _Rejected:_ the proxy killing the agent itself (it holds none of what the
