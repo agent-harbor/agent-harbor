@@ -724,3 +724,66 @@ See each Q file for the owner and the evidence.
 - Drafted wording, verbatim from `Q-995.md`:
 
   **Drafted wording.** Schedule G § 4.1, second sentence: "Every target runs from the ticket's receipt; a reclassification under § 4.2 changes which severity's targets apply, not when they started." New § 9.3: "An SLA miss is a ticket that missed at least one of its targets; a ticket counts once toward § 9.2 however many of its targets it missed." PA § 9.2 points at Schedule G § 4 instead of restating the clock.
+
+### Q-934 — Bind the target (2026-11-30)
+
+- Decision: an approval binds the exact target it approved (integration action, Extension, credential), recorded on the proposal at creation; a proposal whose target changed is not executed under the old approval.
+- Applies to: `questions/inbox/d028.md` Q1 (specs/Department-SaaS-Connectors.md § Approval Proposals; specs/REST-Service/API.md § Proposals). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-934.md`:
+
+  **Drafted wording for option 1** (to append to § Approval Proposals,
+  "Execution"):
+
+  > A proposal records its **target** when it is held: the integration action
+  > registered under the tool's name (its name and a digest of its URL and
+  > headers), or the connector Extension's id and manifest digest, and the name
+  > and vault version of each executor credential the call would use. `ah
+proposals show` prints the target, and an approval approves that target.
+  > Before every send the server compares the target with what its store and
+  > vault hold; a difference refuses the send before anything is claimed (`409`,
+  > receipt `dispatch_failed`, reason naming what changed), and the proposal
+  > can only be rejected.
+
+### Q-935 — Bound session and deciders (2026-11-30)
+
+- Decision: a proposal's receipt is readable only by the session the proposal is bound to and by its deciders, not by any caller of the tenant.
+- Applies to: `questions/inbox/d028.md` Q2 (specs/REST-Service/API.md § Proposals; specs/CLI/proposals.md). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-935.md`:
+
+  **Drafted wording for option 1** (to append to
+  `specs/REST-Service/API.md` § Proposals, with a pointer from
+  `specs/CLI/proposals.md` § `ah proposals show`):
+
+  > A proposal, its receipt included, is readable by the session it is bound to
+  > and by the people who may decide it (the category's escalation chain and its
+  > grant holders). Any other session's `GET` answers `404`, and `list` omits
+  > the proposal.
+
+### Q-937 — Real PITR (2026-11-30)
+
+- Decision: the PostgreSQL deployment promises real point-in-time recovery: physical base backups plus archived WAL.
+- Applies to: `questions/inbox/d032.md` Q1 (deploy/postgres/BACKUP-SETUP.md; docs/PostgreSQL-Backup-Recovery.md § PITR). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, from `Q-937.md` (`deploy/postgres/BACKUP-SETUP.md`, a new section "Base backups and WAL"):
+
+  > Point-in-time recovery starts from a physical base backup and replays archived WAL up to a recovery target. A
+  > base backup is taken with `pg_basebackup -D - -Ft -X none` daily, and its label, start and stop LSN and timeline
+  > are stored beside it. WAL is kept from the start LSN of the oldest retained base backup; deleting a base backup
+  > releases the WAL before the next one, never by age alone. SQL dumps (`pg-backup.sh --type=full|tenant`) are
+  > exports: they restore a database as of the dump and cannot be the base for WAL replay. A restore test unpacks
+  > the newest base backup into an empty data directory with `restore_command` and `recovery_target_time` set to a
+  > time after the base backup, and checks a row written after it.
+
+  and in `docs/PostgreSQL-Backup-Recovery.md` § PITR step 4: "Restore the newest base backup taken before the target
+  time (`tar -xf` into the empty `PGDATA`); never a SQL dump."
+
+### Q-941 — Confine, with an audited opt-out (2026-11-30)
+
+- Decision: granting a source restricted to some LLM accounts confines the session's other egress to match by default; the user may accept open egress explicitly for that grant, and the acknowledgement is audited.
+- Applies to: `questions/inbox/d034.md` Q2 (specs/Sensitive-Data-Sources.md (SDS-AREQ3, SDS-AREQ4)). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-941.md`:
+
+  **Drafted wording (for (c)),** a new paragraph in § "Session availability: three conditions, all required":
+
+  > **Egress of a governed source.** A source whose `allowed-accounts` or `allowed-providers` narrows the LLMs that may read it is granted only to a session whose sandbox profile confines network egress to those LLMs' endpoints and an explicit allowlist. A grant to a session with wider egress is refused, naming the source and the profile, unless the grant carries `accept-open-egress = true`. That flag is shown at the grant and audited with it, and it says that the session can send the source's content outside its allowed LLMs.
+
+  The example comment would read: `# only the self-hosted model may read it; the session's egress is confined to match`.
