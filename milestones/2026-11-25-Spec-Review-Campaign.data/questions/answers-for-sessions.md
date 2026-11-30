@@ -1,3 +1,5 @@
+<!-- cspell:words capchas granual -->
+
 <!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint splitmix -->
 
 # Answers for sessions
@@ -1060,3 +1062,77 @@ proposals show` prints the target, and an approval approves that target.
 
   In `Configuration.md` § `[captcha-solver]`: the organization's layer sets the organization's cap, the user's layer
   the user's cap; each is checked on its own.
+
+- **Widened by the operator, 2026-11-30 (batch 24):** "the caps are not just for capchas. I meant for most kind of
+  caps". Every spend or usage cap Agent Harbor offers (model spend, captcha, compute and so on) can be set per
+  organization and per user, both enforced on the server, so an action must fit both. The captcha wording above is
+  the first instance. The cap specs this applies to (agent-harbor `origin/agents`):
+  - `specs/Spend-Circuit-Breakers.md` (model spend caps and their circuit breakers);
+  - `specs/Browser-Automation/Browser-Command.md` § "Solving a captcha" (the captcha cap above);
+  - `specs/Workspace-Templates.md` (`monthly_spend_cap_usd`, lines 309 and 446);
+  - `specs/Fleet-Balance/Compute-Remedies.md` (`monthly-cap` for compute remedies, lines 88 and 190);
+  - `specs/Cloud-VM-AWS-Account-Contract.md` (`budget.cap`, today per team, line 197);
+  - `specs/Configuration.md` (which configuration layers may set each cap);
+  - `specs/Department-SaaS-Connectors.md` (spend capabilities, line 4753) and `specs/REST-Service/API.md` (sessions
+    paused on a budget cap, line 3144).
+    `specs/Account-Limits-Dashboard.md` shows providers' own usage limits, which Agent Harbor does not set, so it is
+    out of scope. The platform specs were not searched here (the platform checkout was not available to this
+    session); the follow-up session searches them too. Each cap gains an organization value and a user value, with
+    a server-side ledger that reserves against both.
+
+### Q-977 — fine-grained steps are ordinary steps; line or column stepping is a replay policy (2026-11-30)
+
+- Decision (operator: "What is a refinement exactly? I think the recording should have the granual steps. It's a
+  movement policy in the replay engine whether step acts as a step over the line or a step within line."): the
+  recording stores each fine-grained (column-level) stop as an ordinary step; the separate column-refinement kind
+  (`DeltaColumn`, tag 7, "not a logical step") goes. Whether "Next" moves to the next line or to the next stop within
+  the line is a movement policy of the replay engine. `logicalStepCount` and step numbering count every fine-grained
+  step.
+- Applies to: codetracer-trace-format-spec `trace-events.md` § "Encoding Rules" and § "Recorder Integration — Staging
+  Values" (the refinement record), the replay engine's stepping specification (the session locates the section that
+  defines "Next"), the recorders that emit column stops, inbox d052 Q1. A format change: the session also states how
+  traces written with `DeltaColumn` are read.
+- Drafted wording (`trace-events.md` § "Encoding Rules", replacing the column-refinement paragraph):
+
+  > Every recorded stop is a step, whether the recorder stops once per line or at several columns of one line. A
+  > step is written as `AbsoluteStep` or `DeltaStep` by the rule above; there is no separate column record. The
+  > recording does not decide what "Next" means: the replay engine's movement policy chooses whether a step command
+  > moves to the next line or to the next stop within the line.
+
+  and in the replay stepping specification:
+
+  > **Movement policy.** "Next" moves by line (to the first step on a different line, or on a later call of the same
+  > line) or by stop (to the next step), as the user's stepping mode chooses. Step numbers count every step.
+
+### Q-978 — a writer is dead only when its process is gone (2026-11-30)
+
+- Decision (operator: "The reader should not end up concluding that the writer is dead in this situation. This is
+  the bug. We need a smarter protocol for figuring this stuff out."): a reader never declares a writer dead while the
+  writer's process exists. Liveness is decided by process identity (pid plus start time, or an OS process handle:
+  `pidfd` on Linux, a kqueue `EVFILT_PROC` filter on macOS, a process handle on Windows), never by heartbeat age
+  alone; the heartbeat reports only progress. A writer checks its slot before each seal and stops if it was marked
+  dead (self-fence), as a defence. **The protocol details need design by the spec owner**, above all the case the
+  heartbeat covers today: a writer in another pid namespace whose pid the reader cannot judge.
+- Applies to: codetracer-trace-format-spec `ctfs-container.md` § 6 writer liveness, the "Hosted" bullet
+  (lines 1318-1325), `codetracer-trace-format-nim`'s heartbeat thread, inbox d052 Q2.
+- Drafted wording (the "Hosted" bullet, replacing "The writer is dead when ... or when its heartbeat is older than
+  10 seconds ..."):
+
+  > The writer is dead only when its process is gone: a comparable pid and start time no longer name it, or the OS
+  > handle the reader holds on it (a `pidfd`, a kqueue process filter, a process handle) reports its exit. A stale
+  > heartbeat alone never makes a writer dead; it marks the writer as making no progress. A writer whose process the
+  > reader cannot judge (another pid namespace) is not taken over; how such a reader learns of its exit is to be
+  > designed. Before each seal a writer reads its own slot and stops if it has been marked dead.
+
+### Q-1203 — hosted CodeTracer sessions: UI heartbeat plus an idle budget (2026-11-30)
+
+- Decision: an open, visible tab with recent user input keeps a hosted CodeTracer session alive; a hidden or idle tab
+  suspends it after a configurable idle budget, and the session resumes from the tab.
+- Applies to: the hosted CodeTracer session specs (no keep-alive or idle rule exists yet; the session finds the owning
+  spec, likely the CodeTracer cloud or collaboration spec, and writes one), the web UI's heartbeat, and billing.
+- Drafted wording (for the owning spec, a new "Keep-alive" section):
+
+  > A hosted session stays running while one of its tabs is visible and has had user input within the idle budget
+  > (`session.idle-budget`, configurable). The tab sends a heartbeat while it is visible. A session whose tabs are
+  > all hidden or idle for longer than the idle budget is suspended, keeping its state; opening or touching its tab
+  > resumes it.
