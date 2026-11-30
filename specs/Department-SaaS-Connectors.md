@@ -4844,7 +4844,7 @@ operator approved the section once these were folded in:
 > Vendor and tool names in this section (Stripe, `gh`, `curl`, AWS) are
 > examples of the kinds of service and client it covers, not a list of
 > supported products.
-> The plan is milestones M9 to M15 in the
+> The plan is milestones M9 to M16 in the
 > [plan file](../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org).
 
 ### Why: the agent already knows the vendor's surface
@@ -4872,16 +4872,16 @@ One Extension may ship several surfaces for the same service. They share the
 operation names and the tiers of its `[connector_policy]`, so a refund is
 held the same way whether the agent used the SDK, the CLI or an MCP tool.
 
-**The centre is dynamic gating.** Every surface exists to do one thing that
-credentials cannot: let a person approve **an individual request on demand**,
-while the agent waits, and then let that exact request through once. To an
-agent it is a refused request that says it is waiting for a person and is
-answered when it is sent again; to the approver it is the one action, with its
-arguments, that they are asked about. Vendors' credentials narrow what an agent
-may touch, and [Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating)
-shows how little of the writes and money movements they can settle in advance;
-dynamic gating is how the rest is decided, and it is the part of this design
-that is new, not a fallback for coarse credentials.
+**The centre is dynamic approval.** Every surface exists to do one thing that a
+vendor's credentials rarely can: let a person approve **on demand**, while the agent
+waits, and then let the approved thing happen. It comes in two granularities. An
+**access request** (as `ah agent request-sudo` asks for a privileged command) widens
+the credential the agent's stock tool uses, for a time, and the agent then works with
+no per-call gate. A **held request** (the `428` exchange) is one individual action,
+approved on demand and run once, for what no scope can express: a payment, a send, a
+deletion. Both are decided by an operator, in structured terms, and neither needs the
+agent to learn anything but "ask, then retry"; see
+[Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating).
 
 ### What is reused, and what is new
 
@@ -5077,21 +5077,23 @@ proxy environment is the only mechanism; Windows is not supported.
 **The route map.** An Extension lists the routes of each gated host. A request is
 matched on the validated `CONNECT` host, then:
 
-| Field             | Meaning                                                                                                              |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                               |
-| `method`          | One method or a list.                                                                                                |
-| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).            |
-| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                   |
-| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                |
-| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).        |
-| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                         |
-| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                    |
-| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).              |
-| `operation`       | The operation name this route is.                                                                                    |
-| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`). |
-| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                     |
-| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                    |
+| Field             | Meaning                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                                                                                                                                     |
+| `method`          | One method or a list.                                                                                                                                                                                                      |
+| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).                                                                                                                  |
+| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                                                                                                                         |
+| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                                                                                                                      |
+| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).                                                                                                              |
+| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                                                                                                                               |
+| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                                                                                                                          |
+| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).                                                                                                                    |
+| `operation`       | The operation name this route is.                                                                                                                                                                                          |
+| `action`          | The verb of the [Negotiated Access Standard](Negotiated-Access-Standard.md#the-scope-entry) this route is (`read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin`). Required once a service takes Path B. |
+| `resource`        | A template over the path captures, the query and the body (`customer:{customer}`) naming the resource the request touches; compared with the credential's scope entries.                                                   |
+| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`).                                                                                                       |
+| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                                                                                                                           |
+| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                                                                                                                          |
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
@@ -5493,7 +5495,8 @@ operation = "acme.account.delete"      # forbidden: refused with the refusal id
 ```
 
 A route, command or tool entry carries no tier, no amount, no credential and no
-capability of its own: every one of those is the operation's, in
+capability of its own (its `action` and `resource` say what the request is, not what
+is allowed): every one of those is the operation's, in
 `[connector_policy]`, the capability registry and the org policy. A map can only
 say which operation a request is. `amount_unit` and `currency_field` are new
 optional members of a `write_gated_tools` rule, whose meaning waits on
@@ -5606,134 +5609,112 @@ signed, versioned and content-addressed, with these additions:
 
 ### Credential strategy and dynamic gating
 
-The operator's question (2026-12-01) was what the real problem is: agents need
-credentials with very detailed scopes, and if our software can mint them and place
-them in the workspace, a gate may not be needed. The vendor research
-([Connector Credential Matrix](Connector-Credential-Matrix.md)) answers it, and
-the answer puts **dynamic, on-demand approval of individual requests** at the
-centre of this design, not at its edge.
+The operator's direction (2026-12-01) is that the lightest design is to have each
+service offer granular credentials, to let a **broker** that holds the full
+credential **narrow** it for a session, and to let the agent use the **stock** CLI,
+SDK or API with the narrowed credential and no per-call gate. As long as a service
+does not offer that, **our broker implements it on the service's behalf**. The
+open standard that states this is [Negotiated Access Standard](Negotiated-Access-Standard.md);
+the vendor facts and each connector's path are in the
+[Connector Credential Matrix](Connector-Credential-Matrix.md#distance-to-the-standard).
+This section says how Agent Harbor's gate becomes that broker.
 
-**What a credential can and cannot say.** A vendor credential limits **what
-kind of thing** an agent may touch: read-only, one repository, one property, one
-site, one file. Almost no vendor lets a credential say **whether this
-particular action may happen now** (this refund, this merge, this envelope sent
-to this recipient), or caps an amount on it. A write scope covers every
-amount. That question belongs to a person deciding while the agent waits, and the
-[hold, approve and resume exchange](#surface-1-the-http-gate) (`428`, the proposal
-id, the identical re-send collecting the result, exactly once) is how it is asked
-of every surface: the HTTP gate, the shims, the wrapped MCP servers, and
-tools that speak the [Gated Actions Protocol](Gated-Actions-Protocol.md). Dynamic
-gating is not a fallback for services whose credentials are too coarse; it is the
-only mechanism that decides single actions, and the credential tiers only
-decide how much of the rest can be settled **statically**, before any request.
+**Two paths, one experience for the agent.**
 
-**The strategy follows the capability model.** The effect of a capability
-(`unattended`, `approval`, `denied`; [What each effect does](#what-each-effect-does-to-a-connector-call))
-is the administrator's decision, and the vendor's ability to mint a narrow
-credential decides which mechanism carries it:
+| Path                   | When                                                                        | The stock tool presents                                       | Enforcement                                                                                                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **V**, vendor-narrowed | The vendor can mint a narrower credential by API (the standard's level N3). | A narrowed **vendor** credential, minted per session.         | The vendor.                                                                                                                                                                 |
+| **B**, broker-issued   | Every other vendor.                                                         | A **broker-issued** credential with verb and resource scopes. | The broker's gate: it maps each request to a verb and a resource, checks it against the credential's scope entries, and calls the vendor with the full credential it holds. |
 
-| Effect of the capability | The vendor can mint a credential limited to the capability's resource and permission | Tier                                                                                                                                                                |
-| ------------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `unattended`             | yes                                                                                  | **A**: a native, short-lived (A1) or standing (A2) narrow credential is placed in the workspace; the real tool works with no gate.                                  |
-| `approval`               | yes                                                                                  | **B**: an approval mints a narrow credential for exactly the approved action and delivers it to the waiting retry; nothing is in the workspace before the decision. |
-| any                      | no                                                                                   | **C**: the broker holds the credential, and the HTTP gate or the wrapped MCP server forwards a read, holds a write and refuses the forbidden.                       |
-| `denied`                 | any                                                                                  | none: no credential, no route, no tool.                                                                                                                             |
+**The route maps become the broker's enforcement engine.** A route (and a shim's
+command, and a wrapped server's tool) already names an operation. It also gets an
+`action` (a verb) and a `resource` template, so the gate can reduce a request to
+"this verb on this resource" and compare it with the credential's scope entries:
 
-Tier C is what the rest of this section specifies, and it works with every
-vendor. Tiers A and B are optimizations that apply where the vendor can mint, and
-a tier is chosen **per service and per capability**, never per Extension: one
-connector can carry tier A for its reads, tier B for one write and tier C for the
-rest.
+```toml
+[[gate_routes]]
+host = "api.acme.example"
+method = "POST"
+path = "/v1/customers/{customer}/refunds"
+operation = "acme.refunds.create"
+action = "pay"                       # the standard's verb vocabulary
+resource = "customer:{customer}"      # a template over the captures, the query and the body
+```
 
-**Tier A, the credential in the workspace.** The launch (or the broker, for a
-refresh) mints a credential limited to the capability's permission and resource,
-with the shortest lifetime the vendor allows (at most one hour), and places it in
-the variable the vendor's own tool reads. No placeholder, no gate and no proxy are
-involved, so a real CLI or SDK that cannot be proxied (a request-signing scheme
-such as AWS Signature Version 4, a gRPC client, a certificate-pinning client)
-works. Its price is **exfiltration**: the credential is real, and an agent that is
-prompt-injected can send it anywhere it can reach. The mitigations, all required
-where they exist:
+A request inside a scope entry in mode `allow` runs with the full credential
+substituted, with no per-call gate; inside an entry in mode `hold` it is **held**
+for approval (the `428` exchange above); inside **no** entry it is refused with
+`403` and an `insufficient_scope` challenge naming the missing verb and resource and
+how to ask for it. Operations stay what the capability model, the proposals and the
+policies key on. The scope entries are the **session's** grant, and they are derived
+from the capabilities whose effect for the session is `unattended`.
 
-1. **Narrowest scope and resource** the vendor can express, read-only unless the
-   capability's effect is `unattended` for a write (a pre-shared file, a feature
-   branch under a ruleset), never a refresh token.
-2. **Shortest TTL**: the workspace holds only an access credential of at most one
-   hour; the broker holds any refresh credential and re-mints. A standing
-   credential (tier A2: no TTL available) is allowed only for read capabilities and
-   only with the vendor's IP restriction where one exists.
-3. **Egress limits**: in a session whose sandbox restricts the network, the
-   allowlist reaches the vendor's hosts and the LLM endpoint only, so the credential
-   can leave only to the vendor it is valid for. In a trusted-local session with an
-   open network this mitigation is absent, and tier A there is the accepted risk of
-   a local developer, stated to the owner at launch.
-4. **Where the tool can be proxied, tier C is the safer choice for an
-   `unattended` read** (the secret never enters the workspace), so tier A is used
-   where the gate cannot serve, not where it merely could.
-5. **Revocation at session end**: the launch revokes (or lets lapse) what it minted
-   and records it.
+**The session grant and the access request are the sudo broker's.** At launch the
+broker narrows each service's credential to the session's pre-approved scope (the
+capabilities that are `unattended` for the session, or named on the launch line). When
+the agent needs more, it asks (`ah agent request-access`, or the standard's request
+endpoint) and **blocks until an operator approves**, exactly as `ah agent request-sudo`
+blocks for a privileged command ([Sudo Broker](Sandboxing/Sudo-Broker.md)); on approval
+the broker widens the session's credential in place (Path B) or mints a wider vendor
+credential (Path V), and the agent **retries the stock command**. The approval uses the
+proposal store, the approver chain and the approval bus; the request shows the verbs,
+the resources, the limits and the lifetime in structured form, and the agent's reason
+as its claim.
 
-**Tier B, approval mints.** On approval the executor mints a credential that can do
-the approved action and little else (AWS: a session policy naming the action and
-the resource; GitHub: an installation token with only the permission and the
-repository; Google: `generateAccessToken` with the file's scope and a lifetime of
-minutes) and gives it to the waiting call: the identical re-send of an HTTP request
-carries it; a tool using the [Gated Actions Protocol](Gated-Actions-Protocol.md#credential-requests-optional)
-receives it from its credential request. Where the vendor offers no single-use
-credential, the credential is **time-bounded**, not single-use, and the spec says so
-to the approver: approving a tier-B call approves what the narrowed credential can do
-within its lifetime, so the minted permission must be exactly the action's. A vendor
-that cannot narrow to the action stays in tier C for that capability.
+**Approval has two granularities**, a new setting on a capability whose effect is
+`approval` (for the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+to settle, decision DI7):
 
-**Per-service choice.** The matrix gives, for each service and capability class, the
-tiers its credentials support. Counting the capability classes of read, write and
-money-publish-send (a class a service does not have is not counted):
+- **per scope**: the operator approves an access request, and the agent then uses the
+  stock tool inside the approved scope until it expires. Suited to reads and ordinary
+  writes the operator is content to enable for a time.
+- **per call**: every request in the scope is held for approval on demand, as now.
+  Suited to money, sends, publishes and deletions, where no scope can say "this one".
 
-| Population                         | Cells | A1 (short-lived minted) | A2 (standing narrow) | B (approval mints) | C (broker plus gate) |
-| ---------------------------------- | ----- | ----------------------- | -------------------- | ------------------ | -------------------- |
-| The 14 built-in connector services | 40    | 7 (17.5%)               | 4 (10%)              | 0                  | 29 (72.5%)           |
-| Those and GitHub, AWS and GCP      | 49    | 10 (20%)                | 4 (8%)               | 4 (8%)             | 31 (63%)             |
+**What a credential can and cannot say.** The research behind the matrix found that a
+vendor credential limits **what kind of thing** an agent may touch, almost never
+**whether this particular action may happen now** or up to what amount. That is why
+the per-call hold remains the centre for the actions that move money or cannot be
+undone, and why a broker-issued credential, which can carry a resource and a limit the
+vendor cannot, is the standard's answer for the rest.
 
-By class, for the 17 services: **reads** are in tier A for 13 of 17 (76%); **writes**
-for 1 of 17 in tier A and 3 of 17 in tier B (24% outside C); **money, publish and
-send** for 1 of 15 outside C. The built-in connector services alone are 10 of 14
-reads in tier A, 1 of 14 writes, and 0 of 12 money, publish and send. Static
-credentials therefore settle roughly the reads and a few writes; **well over half
-of the catalog's capability cells, and almost every write that moves money or
-publishes, are decided only by a person approving the request while it waits.**
-The counts rest on the matrix's verdicts and its "not verified" cells; they move
-as cells are verified, and the first milestone of this part re-derives them.
+**Where the vendors are.** The matrix measures each service against the standard's
+levels (N0 coarse scopes, N1 verb scopes by resource type, N2 pinned to instances by
+a person, N3 narrowed by API at run time). Of the 17 services researched, **4** are at
+N3 and take Path V (Google Workspace, GitHub, AWS, GCP); **5** are at N1 and **4** at
+N2 (the vendors have the scopes but not the runtime narrowing); **4** are at N0
+(QuickBooks Online, WordPress.com, DocuSign, PandaDoc). Of the **14** services of the
+built-in connectors, **1** takes Path V and **13** take Path B. Every service has a
+path: Path B needs nothing from the vendor.
 
-**The static and the dynamic parts, by service.** Static means a credential or a
-standing policy settles the action before any request; dynamic means the request is
-held until a person approves it. For each service the matrix's last table lists what
-stays dynamic with the best credential the vendor offers: for the finance and bank
-services, every write and every money movement; for the CRM, CMS and signature
-services, every write, every publish and every send; for the developer platforms,
-the merge, the release, the billable resource and the deletion. A service whose
-vendor has its own approval step for an agent's key (a payments vendor's approval
-rules for agent-tagged keys, a bank's approval for a send-money request) can use it
-as a second gate, never instead of ours.
+**What Path V costs.** A narrowed vendor credential in the workspace is a real
+credential, so a prompt-injected agent can send it anywhere it can reach. The
+mitigations, all required where they exist: the narrowest verbs and resources the
+vendor can express; the shortest lifetime (at most an hour, refreshed by the broker,
+never a refresh credential in the workspace); an egress allowlist to the vendor's
+hosts in a restricted sandbox; the vendor's own network restriction where it has one;
+and revocation of the lineage at the end of the session. In a trusted-local session
+with an open network the egress mitigation is absent and the operator is told at
+launch. Where the stock tool can be proxied, **Path B is the safer choice** (the
+vendor's credential never enters the sandbox) and Path V is used where it cannot (a
+request-signing scheme such as AWS Signature Version 4, a gRPC client, a certificate
+pinning client).
 
-**Declaring it.** A connector or Extension declares its tiers per capability, and the
-administrator's effect picks the tier among those the manifest supports:
+**Declaring it.** A connector declares, per capability, what each path needs:
 
 ```toml
 [[credential_tiers]]
 capability = "repo.read"
-tiers = ["A1", "C"]               # strongest-first; the effect and the minter choose
-minter = "github-app"             # a named minter (built in, or an Extension's, by digest)
+path = ["V", "B"]                 # strongest-first; the vendor's level and the effect choose
+minter = "github-app"             # Path V: a named minter (built in, or an Extension's, by digest)
 mint = { permissions = { contents = "read" }, resource = "repository", ttl_seconds = 3600 }
 env = { GH_TOKEN = "{credential}" }
 ```
 
-A `minter` is a program with a fixed interface (it receives the requested
-permission, resource and lifetime, and returns a credential and its expiry); it is
-code, so a third party's minter is a `process.execute` capability by digest like a
-shim. A manifest that lists tier A or B for a capability whose class is not `read`
-needs the administrator's explicit `standing-write` setting before tier A is used;
-tier B needs none, because a person approves. A `denied` capability is never given a
-credential, whatever the tiers.
+A `minter` is a program with a fixed interface (it receives a scope and a lifetime and
+returns a credential and its expiry); it is code, so a third party's minter is a
+`process.execute` capability by digest, like a shim. Path B needs no minter and no
+`[[credential_tiers]]` entry: the route map and `[connector_policy]` are enough.
 
 ### Decisions (drop-in)
 
@@ -5758,6 +5739,11 @@ milestones M9 to M14, are still **approval: pending**.
 - **DI5: who may declare a service's family name.** Only the built-in Extension
   of that name, or the namespace's existing publisher. _Approved 2026-12-01 by
   ZK (DI5)._
+- **DI7: the granularity of `approval`.** A capability whose effect is `approval` is
+  approved **per scope** (an access request widens the session's credential for a
+  time) or **per call** (each request is held). Agent-proposed default: per scope for
+  reads and ordinary writes, per call for money, send, publish and delete. Settled
+  by the owner of the capability section with the operator; approval pending.
 - **DI6: money.** The vendor's amount is in minor units and a currency, while the
   existing `amount_field` is a JSON number in USD. This is for the owner of
   [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
@@ -5770,20 +5756,21 @@ milestones M9 to M14, are still **approval: pending**.
 Estimates are engineer-weeks for a developer who knows the broker, gateway and
 executor code, and exclude review and landing. They are estimates, not commitments.
 
-| Surface or piece                                                                                                               | Estimate     | Cheapest reuse                                                       |
-| ------------------------------------------------------------------------------------------------------------------------------ | ------------ | -------------------------------------------------------------------- |
-| Manifest tables, validation, capability requests (no runtime)                                                                  | 1.5 to 2     | the `[connector_policy]` schema and its validator                    |
-| Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                    | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor            |
-| HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof | 5 to 7       | the broker, the destination lock, the proposal store, the effect log |
-| GraphQL and batch classification                                                                                               | 2 to 3       | the HTTP gate's hold and replay                                      |
-| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns               | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress        |
-| CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                       | 1 + 0.5 each | the HTTP gate                                                        |
-| CLI mode S: shim, gate service, command map, file copies, runners, installation                                                | 4 to 5       | the M7e sandbox and call broker                                      |
-| Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                | 2 to 3       | the registered-integration-action path                               |
-| Marketplace audit view, update authorization, namespace rule                                                                   | 2 to 3       | the Extensions Marketplace and per-plugin update authorization       |
-| Credential tiers A and B: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, session revocation | 4 to 6       | the vendors' own minting APIs and the proposal store                 |
+| Surface or piece                                                                                                                                                 | Estimate     | Cheapest reuse                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
+| Manifest tables, validation, capability requests (no runtime)                                                                                                    | 1.5 to 2     | the `[connector_policy]` schema and its validator                                     |
+| Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                                                      | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor                             |
+| HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof                                   | 5 to 7       | the broker, the destination lock, the proposal store, the effect log                  |
+| GraphQL and batch classification                                                                                                                                 | 2 to 3       | the HTTP gate's hold and replay                                                       |
+| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns                                                 | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress                         |
+| CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                                                         | 1 + 0.5 each | the HTTP gate                                                                         |
+| CLI mode S: shim, gate service, command map, file copies, runners, installation                                                                                  | 4 to 5       | the M7e sandbox and call broker                                                       |
+| Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                                                  | 2 to 3       | the registered-integration-action path                                                |
+| Marketplace audit view, update authorization, namespace rule                                                                                                     | 2 to 3       | the Extensions Marketplace and per-plugin update authorization                        |
+| Path B, broker-issued scoped credentials: scope entries, the handle, `action` and `resource` on maps, the scope check, session grant, `request-access`, ceilings | 6 to 8       | the gate, the proposal store, the Sudo Broker's policy engine, approval bus and audit |
+| Path V, vendor-narrowed credentials: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, lineage revocation                        | 3 to 4       | the vendors' own minting APIs                                                         |
 
-The sum is 25 to 35 engineer-weeks if all of it is built; the first two rows and
+The sum is 27 to 38 engineer-weeks if all of it is built; the first two rows and
 the HTTP gate give the largest part of the benefit for about 8 to 10 (10 to 14
 with steering).
 
@@ -5801,10 +5788,13 @@ file; decision DI3):
 5. **M13: remote upstream MCP.**
 6. **M14: distribution.** The Marketplace audit view, update authorization,
    namespace rule and a third-party route-only Extension installed end to end.
-7. **M15: credential tiers.** `[[credential_tiers]]`, the minter interface and
-   minters for the vendors that can mint (GitHub, AWS and Google first), the
-   per-session mint and revoke, and the re-verification of the matrix's cells
-   that a tier depends on.
+7. **M15: broker-issued scoped credentials and access requests (Path B).** The
+   scope entry, the handle, `action` and `resource` on the maps, the scope check,
+   the session grant and `ah agent request-access`, built on the Sudo Broker's
+   machinery. It serves every service, so it comes before Path V.
+8. **M16: vendor-narrowed credentials (Path V).** The minter interface and minters for
+   the services at the standard's level N3 (GitHub, AWS and Google first), and the
+   re-verification of the matrix cells they depend on.
 
 ### What this section changes in the rest of this specification
 

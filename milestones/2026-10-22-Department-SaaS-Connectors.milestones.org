@@ -4359,6 +4359,7 @@
     - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session (decision DI2, approved 2026-12-01 by ZK), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
     - [ ] Resolver steering on a restricted Linux session (approved 2026-12-01 by ZK (DI2); relay design agent-proposed, approval pending): the filtering resolver answers gated hosts with the netns loopback, `ah-gate-relay` reads the server name, connects through the broker with the gate secret and holds it out of the agent's reach, and closes connections with no or an unlisted server name.
     - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5 with the strict framing, header allowlist and duplicate-key refusals, canonical re-serialization, argument normalization, the `[AH_TKN_...]` refusal, the decision through `POST /api/v1/proposals`.
+    - [ ] `action` and `resource` templates on routes, so a request reduces to a verb and a resource (used by M15's scope check).
     - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
     - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
     - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
@@ -4575,43 +4576,83 @@
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: pending
 
-** M15: Credential Tiers (Minted Narrow Credentials and Approval-Minted Credentials)
+** M15: Broker-Issued Scoped Credentials and Access Requests (Path B)
    :PROPERTIES:
    :status: planned
-   :depends_on: M9, M10
+   :depends_on: M10
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's direction of that day (relayed by fm-mgr): research whether vendors can mint very narrowly scoped credentials, and fold the answer into the design: specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating, with the vendor facts in specs/Connector-Credential-Matrix.md. Approval pending. Estimate 4 to 6 engineer-weeks. Dynamic approval of individual requests stays the centre: this milestone settles only the part a credential can settle in advance.
+   Proposed 2026-12-01 from the operator's directions of that day (relayed by fm-mgr): the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. Approval pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
 
 *** Deliverables
-    - [ ] Re-verify, against each vendor's own page, the matrix cells a tier depends on (the read-only scopes and TTLs of the services whose tier is A or B), and re-derive the coverage counts.
-    - [ ] `[[credential_tiers]]` in the manifest and its validation, the tier selection from the capability's effect, and the refusal of tier A for a non-read capability without `standing-write`.
-    - [ ] The minter interface and minters for GitHub (installation tokens), AWS (session policy) and Google (`generateAccessToken`), with the mint, the placement in the tool's variable, and the revocation or lapse at session end.
-    - [ ] Tier B: the executor mints for exactly the approved action and the waiting call receives the credential; the receipt records what was minted, its permission and its lifetime.
+    - [ ] The scope entry (actions, resources, limits, mode) and the broker-issued credential (an opaque handle, decision NS2) placed in the stock tool's variable or file in the shape the service's profile declares, expiring, revoked at session end.
+    - [ ] `action` and `resource` on routes, commands and tool entries, and the gate's check of a request against the credential's scope entries: in scope runs with the full credential, in mode `hold` is held, outside every entry is `403` with an `insufficient_scope` challenge.
+    - [ ] The session grant at launch (`--allow-access`) from the capabilities that are `unattended` for the session, and `--allow-dynamic-access`.
+    - [ ] `ah agent request-access` and the standard's request endpoint: blocks to a bound, answers allow, deny or held, widens the credential in place on approval, with the Sudo Broker's decision values, approval bus, prompt augmentation and audit.
+    - [ ] Ceilings: the vendor credential's authority, the organization's and the standing deny list; a request beyond one is denied unasked.
 
 *** Verification
-    - test_name: test_credential_tier_follows_the_effect_and_the_vendor
-      file: crates/ah-extensions/tests/credential_tiers.rs
-      description: An unattended read of a service whose minter exists gets tier A; an approval capability gets tier B; a service with no minter, and any capability whose effect is denied, get C and none; tier A for a write needs standing-write.
+    - test_name: test_broker_credential_allows_in_scope_holds_hold_mode_and_refuses_the_rest
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: A stock HTTP client with the broker credential: a request inside an allow entry reaches the fixture vendor with the full credential and no hold; inside a hold entry it is held with 428; outside every entry, and an unmapped one, it gets 403 insufficient_scope naming the verb and resource.
       status: pending, not written yet
-    - test_name: test_tier_a_credential_is_short_lived_narrow_and_revoked_at_session_end
-      file: crates/ah-cli/tests/credential_tier_a.rs
-      description: Against fixture vendors, the workspace holds only a credential of the narrow permission and resource with the shortest lifetime, never a refresh credential, and the launch revokes or records the lapse at the end.
+    - test_name: test_access_request_widens_the_credential_in_place_after_approval
+      file: crates/ah-cli/tests/request_access.rs
+      description: The agent asks for more scope; the request blocks to its bound and answers held; the operator approves; the same stock tool call now succeeds with the same credential string; a denial and an expiry leave the scope as it was.
       status: pending, not written yet
-    - test_name: test_tier_b_mints_for_the_approved_action_only
-      file: crates/ah-rest-server/tests/credential_tier_b.rs
-      description: An approval mints a credential whose permission is the approved action and resource and nothing wider; the identical re-send receives it once; the receipt names the permission and lifetime.
+    - test_name: test_access_request_cannot_exceed_a_ceiling
+      file: crates/ah-cli/tests/request_access.rs
+      description: A request beyond the vendor credential's authority, the organization's ceiling or the deny list is denied without raising an approval.
+      status: pending, not written yet
+    - test_name: test_broker_credential_is_useless_outside_the_broker_and_revoked_at_session_end
+      file: crates/ah-cli/tests/scoped_credential_launch.rs
+      description: The handle sent directly to the fixture vendor is rejected; after the session ends, through the broker it is refused at once.
       status: pending, not written yet
 
 *** Spec Changes
+    - spec: specs/Negotiated-Access-Standard.md
+      sections: the whole document
+      summary: New vendor-neutral standard: granular scopes at the service, attenuation by a broker negotiated like sudo, the hold, approve and resume exchange as the transition and the per-call path.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
     - spec: specs/Department-SaaS-Connectors.md
-      sections: Drop-In Gated Executors (Credential strategy and dynamic gating)
-      summary: The capability's effect and the vendor's ability to mint select credential tier A, B or C per service and capability; dynamic approval decides the rest.
+      sections: Drop-In Gated Executors (Credential strategy and dynamic gating; the route map's action and resource)
+      summary: The gate becomes the broker's enforcement engine for Path B; the session grant and access request follow the Sudo Broker; approval gains a per-scope and a per-call granularity (DI7).
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: pending
     - spec: specs/Connector-Credential-Matrix.md
       sections: the whole document
-      summary: New research document: each vendor's scope granularity, runtime minting, TTL, resource pinning, caps and revocation, with the capabilities that still need dynamic gating.
+      summary: Research document: each vendor's scopes, minting, TTL, pinning, caps and revocation, its distance from the standard and its path, and what still needs dynamic gating.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M16: Vendor-Narrowed Credentials (Path V)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 (relayed by fm-mgr), approval pending. Estimate 3 to 4 engineer-weeks. For the services at the standard's level N3 the broker mints a narrowed vendor credential instead of issuing its own.
+
+*** Deliverables
+    - [ ] The minter interface and minters for GitHub (installation tokens), AWS (session policy) and Google (`generateAccessToken`), selected by `[[credential_tiers]]`, with the session's mint, refresh, placement and revocation of the lineage at session end.
+    - [ ] Re-verification, against each vendor's own page, of the matrix cells these minters depend on, and of each service's level.
+
+*** Verification
+    - test_name: test_vendor_narrowed_credential_is_a_subset_short_lived_and_revoked
+      file: crates/ah-cli/tests/vendor_narrowed_credential.rs
+      description: Against fixture vendors, the workspace holds only a credential for the session's scope and resource with the shortest lifetime, never a refresh credential; an access request mints a wider one; the lineage is revoked at the end.
+      status: pending, not written yet
+    - test_name: test_path_is_chosen_by_the_vendors_level
+      file: crates/ah-extensions/tests/credential_tiers.rs
+      description: A service with a minter takes Path V, one without takes Path B, a service that moves up a level changes path with no change to the agent's tool call.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Credential strategy and dynamic gating, `[[credential_tiers]]`)
+      summary: Path V, the minter interface and the declaration of which path a service takes.
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: pending

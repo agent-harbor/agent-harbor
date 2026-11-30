@@ -1,0 +1,449 @@
+---
+title: Negotiated Access Standard
+status: Draft
+last_updated: 2026-12-01
+---
+
+# Negotiated Access Standard (NAS)
+
+<!-- cspell:words idempotency idempotent unreachability elicit elicitation preflight sandboxed namespaced stdin canonicalization attenuable attenuation attenuate attenuated attenuates macaroons macaroon biscuit backchannel ciba httpapi downscoped downscoping downscope unattended datatypes ndss -->
+
+> **Status:** ☐ Proposed 2026-12-01. **approval: pending.** A vendor-neutral open
+> standard, written in this repository so that it can be reviewed here and then
+> moved to a neutral home (decision NS1). Agent Harbor's broker is one
+> implementation of it ([Agent Harbor as a host](#agent-harbor-as-a-host)); the
+> normative sections do not depend on Agent Harbor.
+> Tracked in [2026-12-01-Negotiated-Access-Standard.milestones.org](../milestones/2026-12-01-Negotiated-Access-Standard.milestones.org).
+> It follows from [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors),
+> and the vendor facts are in the [Connector Credential Matrix](Connector-Credential-Matrix.md).
+> It replaces the earlier draft titled "Gated Actions Protocol".
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in
+[RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and
+[RFC 8174](https://www.rfc-editor.org/rfc/rfc8174).
+
+## Summary
+
+An agent in a sandbox should be able to use the **stock** command-line tool, SDK
+or HTTP API of a service, with no per-call gate, and still be unable to do more
+than a person approved. The lightest standard that gets there has three parts,
+in this order of importance:
+
+1. **Granular scopes at the service.** A service offers credentials whose scopes
+   are both **verb-based and resource-based**: not only "may write" but "may
+   write to this repository, this property, this customer, up to this amount".
+2. **Attenuation, negotiated like sudo.** A **broker** holds the full credential
+   and **narrows** it: to what is pre-approved for a session at launch, and, when
+   the agent asks for more during the session, to what an operator approves then,
+   as Agent Harbor's [sudo broker](Sandboxing/Sudo-Broker.md) approves a privileged
+   command. The agent then uses the stock tool with the narrowed credential.
+3. **A hold for what a credential cannot say.** For a service that cannot yet mint
+   a narrowed credential, and for actions a person must decide one at a time (a
+   payment, a send), a request is **held** until a person approves it on demand and
+   is then resumed exactly once: the `428` exchange (a proposal id, the identical
+   re-send collecting the result, an idempotency key). This is the
+   **transition path**, and it stays for the actions no scope can express.
+
+Two paths reach the same result for the agent, chosen per service:
+
+| Path                   | When                                                                                                | What the agent's stock tool presents                                                                                        | Who enforces                                                                                                              |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **V**, vendor-narrowed | The service conforms to [the vendor requirements](#the-vendor-side-granular-scopes-and-attenuation) | A narrowed **vendor** credential, minted by the vendor for the session's scope.                                             | The vendor.                                                                                                               |
+| **B**, broker-issued   | The service does not conform                                                                        | A **broker-issued** granular credential (verb and resource scopes), which the stock tool presents in place of the vendor's. | The broker, which checks each request against the credential and makes the call with the full vendor credential it holds. |
+
+Either way the agent runs the stock tool. A tool that adopts the optional
+[tool-side declarations](#tool-side-declarations-and-discovery) can say more
+(operation classes, amounts) but is never required to.
+
+## Goals
+
+- A small contract a service can implement, a broker can implement for a service
+  that does not, and a tool never needs to know.
+- The agent uses stock tools; no custom executor, no new vocabulary for it to learn.
+- An approval is an operator decision, shown in structured terms (who, what, which
+  resource, how long), never in text the agent wrote.
+- Safe when the agent is wrong or hostile: a credential in the sandbox can do only
+  what was approved, for a short time, and is useless elsewhere.
+- Reuses what exists: token exchange, authorization details, attenuable tokens,
+  grant negotiation, and Agent Harbor's own sudo approval flow.
+
+## Non-Goals
+
+- A policy language. The broker's operator decides who approves what; the standard
+  carries the facts a policy needs and the answer.
+- An authentication protocol for people.
+- Replacing OAuth or any protocol cited in [Prior art](#prior-art); NAS profiles them.
+- Sandboxing the tool. The boundary is that the sandbox holds no credential with
+  more authority than the approved scope.
+
+## Terms
+
+| Term                | Meaning                                                                                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **service**         | A SaaS or platform whose API the agent uses (a payments service, a source host).                                                                     |
+| **broker**          | The process outside the sandbox that holds the full credential and issues narrower ones. May be the operator's, an organization's or Agent Harbor's. |
+| **full credential** | The credential the broker holds for a service: the authority from which every narrower one is derived. It is never given to the agent.               |
+| **scope entry**     | One permission: a set of **actions** (verbs) on a set of **resources**, with optional **limits**, and a **mode** (`allow` or `hold`).                |
+| **session grant**   | The scope entries pre-approved for a session at launch.                                                                                              |
+| **access request**  | The agent's request, during the session, for more scope; approved or denied by the operator.                                                         |
+| **held**            | The request was not decided yet; the same request may be sent again later.                                                                           |
+| **operator**        | The person (or policy) who decides an access request or a held request. Not the agent and not the tool.                                              |
+
+## Prior art
+
+NAS composes these. Versions are the ones read for this draft.
+
+| Prior art                                                                                                                                                                                              | What NAS takes from it                                                                                                                                                                             | Why it is not enough alone                                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [OAuth 2.0 Token Exchange, RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html)                                                                                                                      | Downscoping: a request for a token with a narrower `scope` and `resource` and a short lifetime in exchange for one already held; "more narrowly scoped for the downstream service".                | It exchanges tokens at an authorization server the vendor must run; most vendors do not. NAS makes the broker the exchanger for those.                   |
+| [OAuth 2.0 Rich Authorization Requests, RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)                                                                                                         | The shape of a scope entry: `authorization_details` objects with `type`, `actions`, `locations`, `datatypes`, `identifier`, `privileges`: **verb and resource together**.                          | A token request format; it says nothing about how a session's grant is chosen or extended.                                                               |
+| [Grant Negotiation and Authorization Protocol (GNAP), RFC 9635](https://www.rfc-editor.org/rfc/rfc9635.html)                                                                                           | Grant negotiation with a pending state, interaction and continuation: the model of an access request that waits for a person and is continued; token rotation and revocation.                      | A full authorization protocol with its own key proofs; NAS needs only its negotiation shape.                                                             |
+| [Macaroons (NDSS 2014)](https://research.google/pubs/macaroons-cookies-with-contextual-caveats-for-decentralized-authorization-in-the-cloud/) and [Biscuit](https://doc.biscuitsec.org/)               | Attenuation without the issuer: a holder appends caveats (restrictions) to a bearer token and cannot remove them; Biscuit documents offline attenuation under public-key verification.             | A token format, not a negotiation; extending scope needs the issuer. NAS allows an attenuable token as a credential format ([decision NS2](#decisions)). |
+| [GCP downscoped credentials (Credential Access Boundaries)](https://docs.cloud.google.com/iam/docs/downscoping-short-lived-credentials)                                                                | A vendor that already narrows a credential to chosen resources and an upper bound of permissions at run time.                                                                                      | Cloud Storage only, and the boundary is chosen by the caller of the exchange.                                                                            |
+| [AWS STS session policies, `AssumeRole`](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)                                                                                      | Intersection semantics: the session's authority is the intersection of the role's and the session policy, which "cannot grant more"; a short, bounded lifetime.                                    | Revocation is per role; there is no negotiation and no consent.                                                                                          |
+| [Bearer token usage, RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html) and [Step-up authentication, RFC 9470](https://www.rfc-editor.org/rfc/rfc9470.html)                                        | The refusal that says what is missing (`insufficient_scope`, a `WWW-Authenticate` challenge) so the client can ask for more and retry.                                                             | RFC 9470 is about the strength of a user's authentication; neither carries the approval.                                                                 |
+| [CIBA Core 1.0](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html) and [Device Authorization Grant, RFC 8628](https://www.rfc-editor.org/rfc/rfc8628.html)     | Decoupled approval by a person on another device: an opaque request id, `interval`, `binding_message`, and the poll states `authorization_pending`, `slow_down`, `expired_token`, `access_denied`. | They issue tokens; they know no resource or amount.                                                                                                      |
+| [428 Precondition Required, RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html) and the [Idempotency-Key header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) | The held request and its safe resumption: a 4xx that clients do not retry, and an idempotency key for exactly-once effects (draft 09).                                                             | A status and a header, not a protocol for the decision.                                                                                                  |
+| [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) and [elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)                      | `ToolAnnotations` for a tool's declared class; the accept, decline, cancel model of asking a person.                                                                                               | Annotations are advisory and untrusted; elicitation asks the session's user for input and has no hold, no idempotency and no credential.                 |
+| [git credential helpers](https://git-scm.com/docs/gitcredentials) and the `SSH_AUTH_SOCK` agent convention                                                                                             | Precedent for a stock tool finding its credential through the environment from an agent that holds the secret.                                                                                     | They hand out credentials; they decide no consent.                                                                                                       |
+| [Agent Harbor's Sudo Broker](Sandboxing/Sudo-Broker.md)                                                                                                                                                | The design NAS generalizes: a launch-time allowlist, a runtime request that blocks until a human decides, decision values with session and user persistence, an approval bus and an audit log.     | It gates privileged commands on one machine, not credentials to a service.                                                                               |
+
+## The vendor side: granular scopes and attenuation
+
+A service **conforms** at level N3 when it offers all of the following. The levels
+let a [matrix](Connector-Credential-Matrix.md#distance-to-the-standard) measure how
+far each service is.
+
+| Level | Requirement                                                                                                                                                          |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N0    | Coarse scopes only (a scope that covers every object and every verb).                                                                                                |
+| N1    | **Verb-granular** scopes per resource **type** (`invoices:read` apart from `invoices:write`).                                                                        |
+| N2    | N1, and a credential can be pinned to specific resource **instances** (one repository, one property, one customer), at least by a person at consent or sharing time. |
+| N3    | N2, and a **narrower credential can be minted at run time through an API** (R1 to R5 below), with no person.                                                         |
+
+The requirements of N3:
+
+1. **R1, verb and resource scopes.** A permission is an **action** on a
+   **resource**, expressed as an [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)
+   `authorization_details` object (`type`, `actions`, `locations`, `identifier`) or an
+   equivalent scope string with a resource suffix. Resource patterns support an
+   exact identifier and a documented prefix or collection form; a wildcard that
+   crosses a trust boundary (every tenant) is not offered.
+2. **R2, attenuation by API.** Given a credential, or a client credential with the
+   full authority, the service mints a credential that is **a subset** (intersection
+   semantics, as AWS session policies and Google's access boundaries): by
+   [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html) token exchange with
+   `authorization_details`, or by a documented equivalent. A request for more than
+   the holder's authority fails; it never widens.
+3. **R3, short life.** A requested lifetime down to minutes; single-use where it
+   makes sense (a one-time payment authority).
+4. **R4, limits.** Optional caveats on the credential that the service enforces:
+   a maximum amount, a rate, an expiry, an allowed network origin.
+5. **R5, revocation by lineage.** A credential, and every credential derived from
+   it, is revocable by API, effective at once; revoking a parent revokes its children.
+6. **R6, discovery and audit.** The service publishes the action and resource types
+   it supports (the `authorization_details_types_supported` metadata of
+   [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)), and records each
+   attenuation (who narrowed what, for which session) in its audit log.
+
+A service below N3 is served by Path B.
+
+## The broker and the credentials the agent holds
+
+### The scope entry
+
+A scope entry is the NAS form of an authorization detail:
+
+```json
+{
+  "service": "payments.example",
+  "actions": ["read", "create"],
+  "resources": ["customer:cus_123", "invoice:*"],
+  "limits": { "max_amount": { "value": 5000, "unit": "minor", "currency": "usd" } },
+  "mode": "allow"
+}
+```
+
+| Member      | Rule                                                                                                                                                                              |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service`   | The service the credential is for.                                                                                                                                                |
+| `actions`   | One or more verbs of the vocabulary: `read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin` (decision NS4). A service's own verbs map onto these.                |
+| `resources` | `type:id` patterns; `*` matches within one type only; no pattern crosses a tenant or an account.                                                                                  |
+| `limits`    | Optional: `max_amount`, `max_requests`, `expires`.                                                                                                                                |
+| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`. |
+
+A grant is a list of scope entries. The effective authority of a credential is
+**always a subset** of the full credential's, of the organization's ceiling, and of
+what the operator approved.
+
+### Path V: a narrowed vendor credential
+
+For a service at N3 the broker mints a narrowed vendor credential for the grant by
+the vendor's own attenuation API, places it where the stock tool reads it (an
+environment variable such as `GH_TOKEN`, a file, or a credential-process helper in
+the manner of [git credential helpers](https://git-scm.com/docs/gitcredentials)),
+and refreshes it before it expires. The vendor enforces it; the broker holds the
+parent and revokes the lineage at the end of the session. A vendor whose minting
+is real but not N3 (a longer minimum lifetime, a revocation by role) is used on this
+path with the limits stated to the operator in the approval.
+
+### Path B: a broker-issued credential
+
+For a service that does not conform, **the broker implements the standard on the
+vendor's behalf**:
+
+1. The broker issues the agent its own granular credential for the session: an
+   opaque bearer handle (`nas_...`) whose scope entries, lifetime and session are
+   held by the broker, or an attenuable token ([decision NS2](#decisions)). The
+   handle is placed in the variable or file where the stock tool expects the
+   vendor's credential, in a form the tool accepts (a prefix or shape declared by
+   the service's profile).
+2. The stock tool presents it to the vendor's host; the request reaches the
+   broker, which sits in the network path (a proxy, or a resolver-steered relay, as
+   in [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)).
+3. **The enforcement engine** maps the request to a verb and a resource: the
+   service's **route map** (for HTTP), **command map** (for a shim) or **tool map**
+   (for an MCP server) extracts the action and the resource identifiers from the
+   method, the path, the query and the body. Each map entry therefore carries, besides
+   an operation name, an `action` and a `resource` template
+   (`resource = "customer:{customer}"`).
+4. The broker checks the request against the credential's scope entries: inside
+   a scope entry in mode `allow`, it substitutes the **full vendor credential** and
+   makes the call; in mode `hold`, it holds the request (the core exchange);
+   **outside every entry** it refuses with `403`, `WWW-Authenticate: Bearer
+error="insufficient_scope"` (RFC 6750) and a body that names the missing action and
+   resource and how to [request access](#session-grants-and-access-requests-negotiated-like-sudo).
+   An unmapped request is outside every entry.
+5. A vendor credential is never in the sandbox; a broker handle is useless
+   outside the broker, expires, and is revoked at the end of the session at once.
+
+Path B needs no change at the vendor and no change in the stock tool.
+
+### Which path a service takes
+
+The broker takes Path V for a service at N3, and Path B otherwise; the
+[matrix](Connector-Credential-Matrix.md#distance-to-the-standard) records each. A
+service that moves up a level moves paths without any change for the agent or the
+operator.
+
+## Session grants and access requests, negotiated like sudo
+
+The mechanism is Agent Harbor's [Sudo Broker](Sandboxing/Sudo-Broker.md), applied to
+credentials:
+
+| Sudo broker                                                                                                    | Here                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--allowed-sudo-commands`: commands that run without prompting                                                 | `--allow-access`: the **session grant**, the scope entries pre-approved at launch; the launch narrows each service's credential to them.                                                         |
+| `--allow-dynamic-sudo`: the agent may request more at runtime                                                  | `--allow-dynamic-access`: the agent may **request** more scope at runtime.                                                                                                                       |
+| `ah agent request-sudo --command ... --reason ...`: blocks, grants permission, the agent then runs the command | `ah agent request-access --service ... --actions ... --resources ... --reason ...`: blocks until decided; on approval the broker widens the credential and the agent **retries the stock tool**. |
+| The policy engine and its decision values                                                                      | The same: `Allow` (this request, for its lifetime), `AllowPersist{Session}`, `AllowPersist{User}`, `Deny`, `DenyPersist{Session}`.                                                               |
+| The approval bus shared with the sandbox's access requests                                                     | The same bus: the approver sees a structured request.                                                                                                                                            |
+| Prompt augmentation telling the agent how to ask                                                               | The same: the agent's preamble names the services, the pre-approved scope and the request command.                                                                                               |
+| The audit log                                                                                                  | The same, with the service, the scope entries, the reason, the decision and the lifetime.                                                                                                        |
+
+**The access request.** `POST /negotiated-access/v1/requests` on the broker's
+endpoint ([discovery](#tool-side-declarations-and-discovery)), or the command above:
+
+```json
+{
+  "request_id": "6f1c0c9e-5b0d-4c5b-9c1e-2f0f6c3f7a10",
+  "service": "source.example",
+  "scope": [{ "actions": ["update"], "resources": ["repo:example/widgets"] }],
+  "ttl_seconds": 3600,
+  "reason": "push the fix branch and open a pull request"
+}
+```
+
+The answer is `allow` (with what was granted, which may be narrower, and the new
+expiry), `deny` (a code and reason), or `held` (the operator has not decided: a
+`proposal` id, `retry_after`). The call blocks for the bounded wait the broker allows
+and then answers `held`; the agent asks again with the same `request_id` and gets the
+decision ([the re-send of the core exchange](#the-hold-approve-and-resume-exchange);
+GNAP's pending state and continuation are the model). On `allow` the credential the
+stock tool already uses is **widened in place** (Path B: the broker's handle) or
+**replaced** (Path V: a new narrowed vendor credential written where the tool reads
+it); the agent runs the stock command again.
+
+**Monotonic ceilings.** A request can only ask for scope inside, in this order, the
+**vendor's** full authority, the organization's **ceiling** for the session, and the
+operator's **standing deny list**; a request beyond a ceiling is denied without
+asking. A `deny` for a scope is not retried within the request's lifetime.
+
+**What the operator sees.** A structured request: the service, the actions, the
+resources, the limits, the lifetime, the agent session and the agent's reason (shown
+as the agent's claim, never trusted), and for a held request the exact arguments. The
+buttons are the sudo broker's: approve once, approve for the session, deny.
+
+## The hold, approve and resume exchange
+
+Where no scope can express the decision, the broker holds **an individual request**
+until the operator approves it **on demand**, and then resumes it exactly once. It
+is the path for:
+
+- a scope entry in mode `hold` (a payment, a send, a publish, a deletion);
+- a service on Path B whose request the route map cannot reduce to a resource;
+- a service that cannot narrow a credential (the transition), where the broker holds
+  every write of a stock tool and forwards it with the full credential.
+
+The exchange is the `428` one of
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors),
+stated here once for any host:
+
+1. **Held.** The held request gets, at once, status `428 Precondition Required`
+   ([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html)) with a proposal id, a
+   `Retry-After`, and a body that tells the agent to send **the identical request
+   again** after it is decided. A bounded `wait` (the `Prefer: wait` idea of
+   [RFC 7240](https://www.rfc-editor.org/rfc/rfc7240#section-4.3), at most 25
+   seconds by default) lets a request approved while the client waits be released
+   without a second request. The held response is never a `2xx` and never a status
+   clients retry.
+2. **The re-send collects the result.** The identical request (same method, host,
+   path, query, headers that change the effect, and body) is answered by the
+   proposal's state: `428` again (no second proposal), the **recorded result** of the
+   approved call (the effect ran once, when the approval came), or `403` with the
+   decision when it was denied, cancelled or expired.
+3. **Exactly once.** The idempotency key of the proposal is sent to the service
+   where it honours one ([Idempotency-Key](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/):
+   the same key and payload repeat the outcome, another payload is refused); a call
+   whose outcome is unknown is reported `ambiguous` and is never re-sent.
+4. **Decision states** are `pending`, `approved`, `denied`, `expired`, `cancelled`
+   and `ambiguous`, polled with the discipline of
+   [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628.html) (`slow_down`).
+
+For a tool that is not an HTTP client the held result is an exit status `75`
+(`EX_TEMPFAIL`) with a message naming the proposal, or an MCP tool result with
+`isError: true` and the proposal in `_meta`.
+
+## Tool-side declarations and discovery
+
+These parts are **optional**: a stock tool needs none of them. A tool that adopts
+them lets a broker classify it without a map and ask for access itself.
+
+**Discovery.** A broker that supports NAS sets, in the environment of a session's
+processes:
+
+| Variable                     | Meaning                                                                                               |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `NEGOTIATED_ACCESS_ENDPOINT` | `unix:<absolute path>` (preferred) or `http://127.0.0.1:<port>/`. Absent or empty means no broker.    |
+| `NEGOTIATED_ACCESS_TOKEN`    | Optional session bearer; it identifies the session and carries no authority beyond asking the broker. |
+
+`GET /negotiated-access/v1` returns the broker's description (`versions`,
+`features`, `limits`, `max_wait_seconds`).
+
+**Operations and classes.** A tool declares the operations it can perform and a
+class for each: `read`, `write`, `money` (a write with an `amount`) or `forbidden`,
+in an MCP tool `_meta["io.negotiated-access/v1"]` member beside the standard
+`annotations` (an unannotated tool is `write`), or in a CLI manifest printed by
+`<tool> --negotiated-access-describe` and shipped as
+`share/negotiated-access/<tool>.json` so it can be read without running the tool. The
+record carries `operation`, `class`, `idempotent`, `effects`, and for `money` an
+`amount` path with its unit and currency; the broker reads it in place of a map. A
+declaration is an assertion: the broker's effective class is the **strictest** of the
+tool's declaration, the MCP annotations, the broker's own map and its policy, and a
+tool it does not trust is at most `write`.
+
+**Consent and credential requests from the tool.** A tool that adopts NAS MAY, before
+an operation, call `POST /negotiated-access/v1/consent` with the operation, its
+arguments, an idempotency key and optionally a credential request, and receives
+`allow`, `deny` or `held` by the exchange above. A tool holds no credential of its own
+for a service the broker serves; the broker either performs the call, injects a
+placeholder, or issues a narrowed credential.
+
+## Without a broker
+
+When `NEGOTIATED_ACCESS_ENDPOINT` is unset or empty a tool behaves **exactly as it
+does today**: no call, no warning, its own credentials, unchanged output and exit
+status. When it is set and the broker cannot be reached, a tool fails closed for
+`write`, `money` and unclassified operations and may proceed for `read`, says why, and
+never falls back to credentials of its own. A tool's own confirmation (`--yes`) is
+not consent under NAS.
+
+## Security considerations
+
+- **A handle is not a secret that matters.** A broker-issued credential works only
+  through the broker, only for its session, scope and lifetime, and is revoked at
+  once; copying it out of the sandbox gains nothing beyond what was approved. A
+  narrowed vendor credential (Path V) **is** a real vendor credential: its blast radius
+  is its scope, its lifetime and the vendor's network restrictions, which the broker
+  sets as narrowly as the vendor allows, and the operator sees it as such.
+- **Exfiltration.** Where the sandbox restricts egress to the vendor's hosts, a stolen
+  credential can leave only to the vendor it is valid for. Where it does not, a Path V
+  credential is exposed for its lifetime.
+- **Requests are claims.** The agent's `reason`, a tool's `summary` and `title` are
+  never trusted for display; the operator sees structured fields.
+- **No widening.** Every issuance is monotonic: subset of the full credential, of the
+  ceiling and of the approval. A broker MUST refuse a request that widens, and a
+  service MUST (R2).
+- **Replay and time of use.** A request grant binds the digest of its scope; a held
+  request binds the canonical digest of the request, so the approved request is the
+  request that runs.
+- **A fake broker.** A hostile process that sets the endpoint variable for a child can
+  answer `allow` and grant nothing: only the real broker holds a credential.
+- **Denial of service.** The broker rate-limits requests per session and caps pending
+  ones.
+- **Privacy.** Arguments reach the broker and the operator; a tool marks sensitive
+  paths and a broker stores them as little as it can.
+
+## Conformance and reference implementation
+
+Three parties are tested, each with language-neutral vectors and a test kit:
+
+- **A service** (N0 to N3): against a sandbox account, the kit checks that an
+  attenuated credential cannot exceed its parent, that a short life is honoured, that
+  limits are enforced, that revoking a parent revokes its children at once, and that
+  the discovery metadata lists the action and resource types.
+- **A broker**: scope subset on every issuance, the access-request exchange (allow,
+  deny, held, re-send, expiry), widening in place, the `insufficient_scope` refusal,
+  the held-request exchange (`428`, one proposal for identical re-sends, exactly once,
+  `ambiguous` never re-sent), the ceilings, no credential in the sandbox, and an
+  unmapped request outside every scope.
+- **A tool** (optional declarations): no call without the variable, the declared
+  classes, fail closed when the broker is unreachable, unchanged behaviour without one.
+
+The reference implementation is Agent Harbor's broker with the library the kits share
+(Rust, with bindings for Python and TypeScript), a fixture service at each level and a
+fixture stock tool; its licence and home are decisions NS1 and NS3.
+
+## Agent Harbor as a host
+
+| NAS                                      | Agent Harbor                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Broker, full credential                  | The credential vault and the per-session egress broker ([Credential Vault Acquisition and Egress Brokering](Department-SaaS-Connectors.md#credential-vault-acquisition-and-egress-brokering)).                                                                                                                                                                                        |
+| Path B enforcement engine                | The HTTP gate and its **route maps**, the shims' command maps and the wrapped MCP servers' tool maps of [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors): each entry gains an `action` and a `resource` template, so a map reduces a request to a verb and a resource, and the gate checks the credential's scope entries instead of asking per call. |
+| Session grant, access request, decisions | The Sudo Broker's launch flags, `request-*` command, policy engine, decision values, approval bus and audit log, with the proposal store and approver chain for the approval ([Approval Proposals](Department-SaaS-Connectors.md#approval-proposals)).                                                                                                                                |
+| Mode `hold`, the core exchange           | The proposals, the `428` answer, the fingerprint and the replay already specified for the HTTP gate.                                                                                                                                                                                                                                                                                  |
+| Effects and limits                       | The capability model's effects (`unattended`, `approval`, `denied`), limits and presets, with a new granularity for `approval`: **per call** (hold each request) or **per scope** (an access request).                                                                                                                                                                                |
+| Path V                                   | Minters for the services at N3 ([Credential strategy](Department-SaaS-Connectors.md#credential-strategy-and-dynamic-gating)).                                                                                                                                                                                                                                                         |
+
+This section is the only part of this document that names Agent Harbor.
+
+## Decisions
+
+All **approval: pending**.
+
+- **NS1: where the standard lives.** This repository now, then a neutral repository
+  under an open foundation once it has a second implementer (proposed); a neutral
+  repository from the start; or an extension of an existing project.
+- **NS2: the broker's credential format.** An opaque handle with its scope held by
+  the broker (proposed: widening in place is a broker-side change, revocation is
+  instant, nothing to leak but a handle), or an attenuable token (macaroon or
+  Biscuit style) that a tool could narrow further offline but whose widening needs a
+  new token.
+- **NS3: licence.** Apache-2.0 for the code and CC BY 4.0 for the document (proposed).
+- **NS4: the verb vocabulary.** `read`, `create`, `update`, `delete`, `send`,
+  `publish`, `pay`, `admin` (proposed), against a smaller set (`read`, `write`,
+  `money`) matching the declaration classes.
+- **NS5: how a credential is delivered to a stock tool.** An environment variable or
+  file, with a credential-process helper for tools that support one (proposed), so
+  that widening and refresh reach a tool that has already started.
+- **NS6: the default granularity of `approval`.** Per scope for reads and ordinary
+  writes, per call for `money`, `send`, `publish` and `delete` (proposed).
+- **NS7: first adopters.** One service we do not operate, asked to implement the
+  vendor requirements, and one command-line tool, to test the optional declarations.
+
+## Cross-References
+
+- [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors): the gate, route maps and held-request exchange that Path B and the transition path use.
+- [Connector Credential Matrix](Connector-Credential-Matrix.md): each service's distance from this standard and which path it takes.
+- [Sudo Broker](Sandboxing/Sudo-Broker.md): the access-request design NAS reuses.
+- [Extensions](Extensions.md): how a service's profile, maps and a tool's manifest are distributed.
