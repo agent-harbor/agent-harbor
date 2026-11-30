@@ -53,7 +53,7 @@ coding-agent fleet**:
 
 - **Declarative multi-tier budgets**: Organization, department/team, role
   (`implementer`, `reviewer`, `manager`, `researcher`, `verifier`), campaign/task,
-  and branch/session budgets over rolling windows (**daily**, **weekly**,
+  and branch/session budgets over UTC calendar windows (**daily**, **weekly**,
   **monthly**) and lifecycle scopes (**per-campaign**, **per-branch**), expressed in
   both **USD** and **tokens** (plus subscription quota equivalents) in
   `.agents/config.toml` and the layered org/team database configuration.
@@ -146,7 +146,7 @@ coding-agent fleet**:
 | Subsystem                                                                         | Current Implementation                                                                                                                | Gap Closed by This Spec                                                                                                                                             |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Cost & token calculation (`crates/ah-llm-cost`)                                   | Complete leaf crate: `UsageBreakdown`, `CostBreakdown`, `PriceTable` (`data/price-table.toml`), `CacheClassifier`, `PlanQuota`.       | Reused directly as the pricing engine for real-time proxy and manager circuit-breaker evaluation.                                                                   |
-| Task admission budget (`crates/ah-rest-server/src/budget.rs`)                     | `TaskBudget` (`tokens` or `usd`) checked at `spawnSession` and `ask` against derived session event totals plus static role estimates. | Extended from static admission-only checks to live per-turn proxy enforcement, hierarchical scopes (org/department/role/campaign/branch), and rolling time windows. |
+| Task admission budget (`crates/ah-rest-server/src/budget.rs`)                     | `TaskBudget` (`tokens` or `usd`) checked at `spawnSession` and `ask` against derived session event totals plus static role estimates. | Extended from static admission-only checks to live per-turn proxy enforcement, hierarchical scopes (org/department/role/campaign/branch), and UTC calendar windows. |
 | Org spend authority (`crates/ah-org-context/src/lib.rs`)                          | Parses `[org.spend]` per-role monthly USD envelopes and resolves `spend.approve` grants and `[org.escalation]` chains.                | Connected to live budget-override approvals (`--approve-budget`) and Smart Inbox escalation items.                                                                  |
 | Delegated-agent cost gate (`crates/ah-delegated-agent-session/src/quota_gate.rs`) | Monthly cent ledger (`delegated_agent_cost_ledger`) and `paused_due_to_cost_budget` flag for outbound AMPA bots.                      | Unified with the fleet-wide spend ledger so coding sessions, Manager loops, and delegated agents share one hierarchical budget model.                               |
 | Session lifecycle (`crates/ah-rest-api-contract`)                                 | `SessionStatus` covers `Starting`, `Running`, `AwaitingInput`, `Completed`, `Failed`, `Cancelled`.                                    | Adds `SessionStatus::PausedByBudget` (`paused_by_budget`) and `SessionEvent::BudgetCircuitBreakerTripped` / `SessionEvent::SpendWarning`.                           |
@@ -175,7 +175,7 @@ layers) and in the org/team database configuration layers
 
 ```toml
 [spend]
-# Rolling window caps for the workspace / organization scope (USD and/or tokens).
+# UTC calendar window caps for the workspace / organization scope (USD and/or tokens).
 daily_usd = 150.00
 weekly_usd = 600.00
 monthly_usd = 2000.00
