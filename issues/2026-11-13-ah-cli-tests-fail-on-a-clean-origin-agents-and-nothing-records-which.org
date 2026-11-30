@@ -148,7 +148,8 @@
   - =issues/2026-10-18-what-is-left-of-the-shared-rust-test-failure-layer.org=
     (the earlier per-cause inventory of the darwin shard; the method used there).
   - =issues/2026-10-22-the-m23-real-browser-forwarding-tests-fail-when-the-electron-automation-host-exits-under-load.org=
-    and =issues/2026-10-23-remote-agent-matrix-real-agent-cells-fail-intermittently-in-a-full-ah-cli-run.org=
+    and the =remote_agent_matrix= records now in agent-harbor-pm, one per
+    cell (=issues/2026-10-23-the-remote-matrix-cursor-consent-cell-fails-intermittently-under-load-or-without-a-genuine-request-permission.md=, =issues/2026-10-23-the-remote-matrix-codex-decisiveness-cell-intermittently-writes-no-marker-in-a-full-run.md=, =issues/2026-10-23-the-remote-matrix-qwen-native-tui-cell-intermittently-exits-1-in-a-full-ah-cli-run.md=)
     (earlier records touching the browser and =remote_agent_matrix= groups).
   - =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org=
     (the =--check-viewer= shim environment; the =cli_doc_flag_parity= mismatch

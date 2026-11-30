@@ -151,6 +151,14 @@ impl ResolvedPriority {
 /// one hop.
 pub const LAUNCH_SESSION_REGISTERED_ENV: &str = "AH_LAUNCH_SESSION_REGISTERED";
 
+/// The session whose row the recording launcher that re-exec'd this process
+/// registered for it ([`LAUNCH_SESSION_REGISTERED_ENV`]), while this process
+/// still has the variable (it is scrubbed before the agent starts).
+#[must_use]
+pub fn launch_registered_session_id() -> Option<String> {
+    non_empty_env(LAUNCH_SESSION_REGISTERED_ENV)
+}
+
 /// The task-manager socket a recorder exports to the command it records, next
 /// to [`SESSION_ID_ENV`] (`ah_tui::record`, whenever the recorder reports to a
 /// task manager).

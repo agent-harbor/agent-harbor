@@ -33,6 +33,8 @@ agentharborfs-core = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-logging = { workspace = true }
+# codesign -dvvv parsing, shared with the post-deploy check (install.rs).
+ah-macos-install-check = { workspace = true }
 ah-recorder = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 chrono = "0.4"

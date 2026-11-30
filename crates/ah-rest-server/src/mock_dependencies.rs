@@ -379,6 +379,7 @@ impl MockServerDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
@@ -1106,7 +1107,7 @@ impl SessionStore for ScenarioSessionStore {
 
         if let Some(status) = &filters.status {
             items.retain(|session| {
-                session.status.to_string().to_lowercase() == status.to_lowercase()
+                ah_rest_api_contract::session_status_filter_matches(status, &session.status)
             });
         }
 
@@ -2556,6 +2557,7 @@ impl RealAgentDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),

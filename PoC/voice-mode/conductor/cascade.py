@@ -37,6 +37,7 @@ transcript, response_done (completed | cancelled | failed), error, closed.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import itertools
 import json
 import re
@@ -44,11 +45,25 @@ import re
 import aiohttp
 
 from stt import HttpSTT
-from talkers import Talker
+from talkers import Talker, TalkerEvent
 
 NO_THINKING = {"enable_thinking": False}
 SYSTEM_NOTE = "(System note: {text})"
 AUDIO_CHUNK = 4800  # bytes of 24 kHz PCM16 per audio event (100 ms), as the Realtime talker streams
+
+# The prepared reply whose events are being held back (prepare_response), set in
+# the reply's own task and so inherited by its speaker task (asyncio copies the
+# context into a task it creates: https://docs.python.org/3/library/asyncio-task.html#creating-tasks).
+_PREPARING: contextvars.ContextVar[_Prepared | None] = contextvars.ContextVar("cascade_preparing", default=None)
+
+
+class _Prepared:
+    """A reply made before it is heard: its events, held until release, then live."""
+
+    def __init__(self):
+        self.events: list[TalkerEvent] = []
+        self.live = False
+        self.task: asyncio.Task | None = None
 
 
 class SentenceSplitter:
@@ -97,6 +112,7 @@ class CascadedTalker(Talker):
         self.http: aiohttp.ClientSession | None = None
         self.stt: HttpSTT | None = None
         self.session = {"model": self.name, "x_clients": 1}
+        self.prepared: _Prepared | None = None  # a reply made ahead (prepare_response), until released
 
     async def connect(self, timeout=15):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=timeout))
@@ -149,6 +165,66 @@ class CascadedTalker(Talker):
         except Exception as e:  # noqa: BLE001 - reported to the caller, see above
             out["error"] = f"{type(e).__name__}: {e}"[:300]
         return out
+
+    # -- a prepared reply (Voice-Channel.md, "The prepared opening") -----------
+    def _emit(self, kind, **kw):
+        """As Talker._emit, except inside a prepared reply not yet released: held back."""
+        holder = _PREPARING.get()
+        if holder is not None and not holder.live:
+            holder.events.append(TalkerEvent(kind, **kw))
+            return
+        super()._emit(kind, **kw)
+
+    async def prepare_response(self):
+        """Make the next reply now, unheard: the chat model and TTS run as for respond(),
+        but no event reaches the conductor until release_prepared(). The call's opening
+        is made this way while the call rings (question 17, A, approved 2026-11-28), so it
+        plays the instant the user answers. Its words join the conversation when made,
+        as any reply's do, so the call goes on from the opening."""
+        if self.active is not None and not self.active.done():
+            self._emit("error", text="Conversation already has an active response")
+            return
+        holder = _Prepared()
+        token = _PREPARING.set(holder)
+        try:
+            await self.respond()  # the reply's task copies this context, so its events are held
+        finally:
+            _PREPARING.reset(token)
+        holder.task = self.active
+        self.prepared = holder
+
+    def prepared_done(self) -> bool:
+        """Whether a prepared reply exists and is fully made (its audio included)."""
+        p = self.prepared
+        return p is not None and p.task is not None and p.task.done()
+
+    def prepared_failed(self) -> bool:
+        """Whether the prepared reply was made and failed (no reply, or a failed one)."""
+        p = self.prepared
+        if not self.prepared_done():
+            return False
+        done = next((e for e in reversed(p.events) if e.kind == "response_done"), None)
+        return done is None or done.status != "completed"
+
+    async def release_prepared(self) -> bool:
+        """Play the prepared reply: its held events go to the conductor in order, and
+        what is still being made follows live. A prepared reply that failed is made
+        again, live, from the same conversation (the opening's note is already in it).
+        False when nothing was prepared; each prepared reply is released once."""
+        p, self.prepared = self.prepared, None
+        if p is None:
+            return False
+        done = p.task is not None and p.task.done()
+        failed = done and not any(e.kind == "response_done" and e.status == "completed" for e in p.events)
+        if failed:
+            p.events = []
+            await self.respond()
+            return True
+        for event in p.events:
+            self.queue.put_nowait(event)
+        p.events = []
+        p.live = True  # no await since the flush: nothing can slip in between
+        return True
 
     # -- the user's turn ------------------------------------------------------
     async def begin_user_audio(self):

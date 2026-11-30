@@ -28,7 +28,9 @@
 //!    registered author is labelled by its author key, an unregistered one
 //!    per `unresolved-authors` (`"other"` folds every unknown author of a
 //!    repository into the one label `_unresolved`). A counted commit whose
-//!    features name two authors is an identity conflict.
+//!    features name two authors is an identity conflict. Every unregistered
+//!    author is also listed with one sample commit ([`UnresolvedAuthor`]),
+//!    for the forge import (VAM-M4) to ask the forge about.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -105,7 +107,34 @@ pub struct Counts {
     pub identity_conflicts: u64,
     /// Those commits, at most [`MAX_LISTED_CONFLICTS`] of them.
     pub conflicts: Vec<IdentityConflict>,
+    /// The counted commits' authors the registry did not resolve, by
+    /// (mailmapped, normalized) email, at most [`MAX_UNRESOLVED_AUTHORS`];
+    /// never exported.
+    pub unresolved: BTreeMap<String, UnresolvedAuthor>,
 }
+
+/// An author a pass could not resolve: what the forge import asks the forge
+/// about (`specs/VCS-Activity-Metrics.md` § "Forge import", "when a pass
+/// finds an unknown email").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnresolvedAuthor {
+    /// The email after `.mailmap`, normalized.
+    pub email: String,
+    /// The `repo` label of the first counted commit seen with it.
+    pub repo: String,
+    /// That commit (the sample a forge is asked about).
+    pub commit_id: String,
+    /// The email as that commit carries it, before `.mailmap`.
+    pub raw_email: String,
+    /// How many counted commits carry it (the import asks about the most
+    /// active first).
+    pub commits: u64,
+}
+
+/// The most unresolved authors a pass lists: bounded like the conflicts, so
+/// a repository with thousands of contributors cannot grow the list without
+/// end (the import asks at most `forge-import-max-requests` a run anyway).
+pub const MAX_UNRESOLVED_AUTHORS: usize = 10_000;
 
 /// The most identity conflicts a pass lists (the count is exact): enough to
 /// find the features to fix, bounded so a misconfigured registry cannot
@@ -371,10 +400,30 @@ pub fn count(
     // counted, and listed while the list has room.
     let mut identity_conflicts = 0u64;
     let mut conflicts: Vec<IdentityConflict> = Vec::new();
+    let mut unresolved: BTreeMap<String, UnresolvedAuthor> = BTreeMap::new();
     let mut label_of = |facts: &CommitFacts, remote: usize| -> Option<String> {
         let email = remotes[remote].mailmap.email(&facts.author_name, &facts.author_email);
         let features = CommitFeatures::new(&facts.author_email, &email, facts.signing_key.clone());
         let resolution = authors.registry().resolve(&features);
+        if resolution.author.is_none() && !features.email.is_empty() {
+            let room = unresolved.len() < MAX_UNRESOLVED_AUTHORS;
+            match unresolved.get_mut(&features.email) {
+                Some(known) => known.commits += 1,
+                None if room => {
+                    unresolved.insert(
+                        features.email.clone(),
+                        UnresolvedAuthor {
+                            email: features.email.clone(),
+                            repo: remotes[remote].repo.clone(),
+                            commit_id: facts.commit_id.clone(),
+                            raw_email: facts.author_email.trim().to_string(),
+                            commits: 1,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
         if let (Some((author, kind)), Some((other, other_kind))) =
             (&resolution.author, &resolution.conflict)
         {
@@ -499,6 +548,7 @@ pub fn count(
     }
     counts.identity_conflicts = identity_conflicts;
     counts.conflicts = conflicts;
+    counts.unresolved = unresolved;
     // Zeros: every active pair has all three windows; every line series of
     // a pair has all three windows.
     for (repo, author) in &pairs {

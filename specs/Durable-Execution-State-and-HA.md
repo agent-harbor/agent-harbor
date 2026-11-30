@@ -1341,18 +1341,20 @@ the lease/`resource_generation` change** that produced the descriptor:
 
 ```rust
 trait SafetyDescriptorStore {
+    // Keyed by `ExecutorKey` = `(cell_id, executor_id, org_id)`, the key of
+    // `executor_gateways`: an executor id alone does not name one executor.
     // Conditional put fenced on the descriptor generation. Driven from the
     // `descriptor_pending` outbox intent that the lease's `resource_generation`
     // change wrote in the same Postgres transaction (see "Atomic with the lease"
     // below); the generation CAS makes it idempotent so the store can never point
     // at a generation the lease layer never had.
-    async fn put_if_generation(&self, executor_id: ExecutorId, expected: Generation,
+    async fn put_if_generation(&self, key: &ExecutorKey, expected: Generation,
         desc: SignedSafetyDescriptor) -> Result<Generation, SafetyStoreError>;
-    async fn get(&self, executor_id: ExecutorId)
+    async fn get(&self, key: &ExecutorKey)
         -> Result<Option<SignedSafetyDescriptor>, SafetyStoreError>;
     // Invalidate at teardown (terminal generation) so a delayed stop cannot
     // target a replacement resource that reused the executor id.
-    async fn invalidate(&self, executor_id: ExecutorId, at: Generation)
+    async fn invalidate(&self, key: &ExecutorKey, at: Generation)
         -> Result<(), SafetyStoreError>;
     // Reconcile descriptors back into Postgres on primary recovery.
     async fn import_on_recovery(&self, cursor: Option<String>)
@@ -1433,7 +1435,9 @@ without a durable record):
 
 The safety controller rejects an action whose expected `resource_generation`
 doesn't match the descriptor (so a delayed stop can't hit a replacement
-resource that reused the executor id), and **only the safety controller holds
+resource that reused the executor id) or whose capability's `org_id` is not
+the descriptor's (so a stop authorized in one organization can't load another
+organization's descriptor), and **only the safety controller holds
 provider credentials** (not gateways or browser-facing replicas). Flow:
 verify capability → load descriptor → conditional `request/{action_id}.json`
 → `202` → provider call keyed by `action_id` → append `result/...` → import

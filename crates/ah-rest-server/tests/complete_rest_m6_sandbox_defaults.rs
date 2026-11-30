@@ -157,6 +157,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
         checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),

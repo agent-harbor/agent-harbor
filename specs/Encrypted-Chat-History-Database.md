@@ -1773,8 +1773,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       lacks is answered honestly: the answer says which part of the query
       the store cannot serve, instead of returning a silently incomplete
       result. Changing the setting rebuilds the affected index tables. The
-      default is a measured recommendation, recorded with the numbers of
-      FSA13's re-run, not a final choice.
+      default is option (b), chosen by the operator on the numbers of
+      FSA13's re-run (2026-11-29, below).
     - **Identifier parts (operator direction, 2026-11-25).** camelCase,
       PascalCase, snake_case and kebab-case terms (and dotted or path
       segments where that is cheap) are indexed both whole and as their
@@ -1788,6 +1788,21 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     - **FSA13's re-run adds option (d)**: words plus identifier parts, with
       its size, latency, and which of the substring queries that option (a)
       misses it recovers.
+    - **The default is option (b) (operator requirement, 2026-11-29,
+      Zahary Karadjov, relayed by fsa-mgr).** A new store builds `words` and
+      `full-trigrams`: stemmed words plus a trigram table over all the
+      text. Measured, that is about 3.5 MB per session, about 119 GB for
+      the fleet's 34,000 sessions, and it answers every query class; its
+      p95 on SQLite at fleet size is at most about 372 ms. The features
+      stay configurable per store (`[history] index-features`). The
+      PostgreSQL latency issue for (b) stays open as recorded. The one
+      SQLite class over the 300 ms target, (b)'s `prefixes` (372 ms), is a
+      known gap rather than a target met: what keeps it over is mapping
+      the smallest word's segments to their records (a table page each)
+      and FTS5 reading the substring's trigram posting lists whole ("The
+      bounded candidate lookup" below), and the switch rule was already
+      chosen by measurement, so bringing it under needs a change to the
+      lookup itself, not a cheap one.
     - **As implemented (2026-11-25; amendments to the bullets above, to be
       confirmed by the operator).**
       - **The setting** is `[history] index-features` (a list of `words`,
@@ -1795,8 +1810,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         `ah_domain_types::history_index_features`), carried to the server as
         `ServerConfig::history_index_features`. Absent, a store keeps the
         features it was built with; a new store builds `words` and
-        `full-trigrams` (today's behaviour) until the measurement records a
-        recommendation. A search reports its store's features, the query
+        `full-trigrams`, option (b), the operator's default (2026-11-29). A search reports its store's features, the query
         words it cannot serve fully (`unserved`: the word, the feature that
         would serve it, a reason) and, with `vocabulary-trigrams`,
         did-you-mean suggestions; `GET /api/v1/search/sessions` carries them
@@ -2110,8 +2124,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       (the lookup rule's reads of the index), the ranking of at most 2,000
       candidates, and reading the 20 shown entries. **Met at fleet size on
       SQLite in every query class but two: option (b)'s `prefixes` (p95
-      372 ms) and option (a)'s `id-substring:whole-part` (303 ms), at
-      34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
+      372 ms, the default's one known gap, operator 2026-11-29) and option
+      (a)'s `id-substring:whole-part` (303 ms), at 34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
       bounded lookup on PostgreSQL" above).** Measured 2026-11-26; the host
       was loaded throughout, so every number is pessimistic:
       - Before, on FSA13's store (173 entries), option (b): median 0.7 to
@@ -2226,10 +2240,127 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       in a debug build or on a loaded host, so the grace is a bounded 2 s
       (it was 300 ms). The first open of a store written in an earlier
       segment format rebuilds every record's segments before it serves:
-      325 s for this host's store, so searches answer "still opening"
-      for that long after an upgrade, about an hour at the hub's size.
-      Serving from the earlier segments meanwhile is recorded as
-      `issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`.
+      325 s for this host's store, so searches answered "still opening"
+      for that long after an upgrade, about an hour at the hub's size
+      (`issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`).
+      Since 2026-11-27 an upgrade from the previous format serves at once
+      (next item); a store of an older format, or one whose index features
+      change, is still rebuilt before it serves.
+    - **A segment-format upgrade keeps search available (operator
+      decision, 2026-11-26, Zahary Karadjov, relayed by fsa-mgr; options 1
+      and 2 of that issue combined).** Each record carries the segment
+      format version it was indexed with. When a store opens over records
+      of the previous format, it serves at once: the previous format's
+      segment tables and their query path stay in place, and the records
+      are rebuilt into the current format one at a time in the background,
+      in bounded, resumable transactions. While the rebuild runs, a search
+      queries the current tables for the records already rebuilt and the
+      previous tables for the rest, merges the two candidate sets and ranks
+      the union once. Results stay complete, and an upgrade never makes a
+      search answer "still opening". The previous tables are dropped only
+      once every record is rebuilt.
+      - **Ranking across the two formats.** Each format's lookup yields
+        candidates with that format's evidence (tier, text classes, recency).
+        The previous format's evidence is mapped onto the current ranking's
+        inputs where they exist, and missing inputs take the neutral value;
+        the union is then ranked by the current ranker. A record found in
+        both sets during its own rebuild counts once, with its current-format
+        evidence. Scores may differ slightly from the current format's
+        during the window, which is accepted; the set of records found does
+        not.
+      - **Disk cost.** Both indexes are present at once during the rebuild:
+        at most the previous format's tables plus the current format's, so
+        up to about twice the index size until the old tables are dropped
+        (for this host's store, its 2.3 GB index temporarily up to about
+        4.6 GB).
+      - **Lifetime of the previous format's path.** The previous format's
+        query path is kept for one format change only. It is removed in the
+        first release that no longer reads the previous format, so at most
+        two formats are ever served.
+      - **Test.** A store written in the previous format is searched before,
+        during (rebuild paused part-way) and after a forced rebuild, and each
+        search finds the same records.
+      - **As built (2026-11-27, SQLite; `history::fts_segment_upgrade`).**
+        Format 2 and format 3 differ in the word table only: format 2 kept
+        one `history_words` row per segment (rowid `seg`, the segment's whole
+        text), format 3 one row per text class (rowid `seg * 4 + class`).
+        `history_segments`, the full-trigram table and the vocabulary are the
+        same in both, so the upgrade keeps them and rebuilds the word rows
+        alone.
+        - _Per-record version._ `history_segments` carries a `format` column,
+          written by every index write; a store from before it gains the
+          column with the store's recorded format as its default (no row is
+          rewritten). A record's segments are all in one format. The
+          store-level marker is the `history_meta` key
+          `segment-index-upgrade` (`from=2`), present while the previous
+          tables are.
+        - _Open._ A store recording format 2 with the features wanted is not
+          rebuilt before it serves: one transaction renames the format-2 word
+          table `history_words_v2`, creates an empty format-3 one, adds the
+          column (2 for every existing row) and a partial index of the
+          format-2 segments, and records format 3 and the marker. A store of
+          an older format, or with other features wanted, is still rebuilt
+          whole as before (the feature-change rebuild is unchanged).
+        - _Background rebuild._ The server starts it after its background
+          open (`ah-rest-server` `start_segment_upgrade`); the store's
+          `finish_segment_upgrade` rebuilds at most 64 records, or about
+          4 MiB of payload, per transaction, with SQLite's writer left free
+          between them: each record's format-3 word rows are written from its
+          payload and its segments marked format 3. The work left is the set
+          of format-2 segments itself, so a stopped rebuild resumes with the
+          next batch in any process. When none is left, `history_words_v2`,
+          the partial index and the marker are dropped in one transaction.
+          The CLI does not run the rebuild; its searches read both formats
+          until a server finishes it.
+        - _Writes during the window._ A write that removes some of a format-2
+          record's segments (a live append rewrites the header) or adds to
+          it rebuilds the record first, so no record is split; one that
+          removes every segment (a replace, a delete) removes the full-trigram
+          rows only. The format-2 rows of a rebuilt or removed record stay in
+          `history_words_v2` until it is dropped, and every read ignores
+          them: format-2 evidence counts only for a segment whose `format` is 2.
+        - _Search and the evidence mapping._ The session index, the
+          chat-history search over records and the adapter conversations'
+          narrowing each read, in one read transaction (one snapshot, so a
+          batch that commits between two reads cannot hide a record from
+          both), the current word table for format-3 segments and
+          `history_words_v2`, through the same lookup code with format 2's
+          row-to-segment mapping, for format-2 segments. The full-trigram
+          rows serve both. The format-2 query path that ranked from the
+          transcripts was removed when format 3 replaced it, so "kept" here
+          means the same statements over the renamed table, not that path.
+          Format-2 rows carry no text class: a word they hold maps to the
+          observed class (the middle of the ranking's inputs: below authored
+          and created text, above the URL list), and so does the whole
+          query's phrase; tier and recency are read as for any record. The
+          union is ranked by the current ranker. A record is in one format at
+          a time, so it is counted once, with its current evidence once it is
+          rebuilt. Excerpts and hit details decode the payload and read
+          either format.
+        - _Disk cost._ Only the word table is doubled during the window (the
+          full-trigram table and the vocabulary are shared), so the peak is
+          the previous word table plus the current one beside the shared
+          tables, below the decision's bound of twice the index. Measured on
+          the test's synthetic store (24 short sessions and 3 conversations,
+          its page statistics): the word tables went from 24 KiB to 40 KiB at the peak,
+          the whole index 1.19 to 1.36 times its size in the current format
+          across the four feature sets, and back after the drop; a store that
+          small is page-granular, so the ratio is the measurement's, not a
+          prediction. Scaled by the sizes measured at 34,000 sessions (the
+          word table 130 MB of a 641 MB index with option (b)), the window
+          adds about a fifth of the index with `full-trigrams`, and up to the
+          whole index with words alone.
+        - _PostgreSQL._ PostgreSQL has no segment format: its index layout
+          changes by schema migration, an entry records the features it was
+          indexed with, and an entry indexed before a layout change is in the
+          backlog and rebuilt by the ordinary catch-up (as migration
+          `20261126001000_history_index_segments` did). Until the catch-up
+          reaches it, such an entry is not found by the session index. No
+          two-layout serving is built there; a PostgreSQL layout change that
+          must keep search complete needs its own decision.
+        - _Test._ `ah-local-db` `sds3_segment_format_upgrade` (four feature
+          sets) and `ah-rest-server`'s
+          `a_segment_format_upgrade_never_makes_the_index_still_opening`.
 
   - **Own sources are derived from the records in `history.sqlite` too.**
     Keeping a conversation row in `conversations` for every coding entry
@@ -3146,13 +3277,61 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS and Windows launchers do not set it yet
-(Outstanding Tasks of SDS3).
+storage is out of reach. The macOS launcher does not set it yet (Outstanding
+Tasks of SDS3); Windows is below.
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
 could read it whenever the key is kept in a file. It is now in
 `SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Built on Windows (2026-11-27, SDS3 Windows driver, eli-pc).** The Windows
+launcher never set the marker: `ah-sandbox-windows`'s two production launch
+paths (`ah_sandbox_windows::run_in_job_object_with_dlls`, used by `ah agent
+start`'s sandboxed launch, and `run_in_job_object_with_dlls_and_winfsp_overlay`
+/ `_and_safety_net`, used by `ah sandbox`) build the child's environment from
+a plain `Vec<(String, String)>` the caller assembles, with no allowlisting
+step comparable to Linux's setup helper. Both call sites now push
+`AH_AGENT_SANDBOX=1` last, after every other variable the surrounding code
+sets, so neither an inherited value nor an earlier push in the same function
+can remove it (`crates/ah-cli/src/agent/start.rs`, `crates/ah-cli/src/sandbox.rs`).
+`ah-sandbox-windows`'s own `SandboxSession::env_vars()` (a separate,
+currently-unused-by-production helper exercised only by
+`ah-sandbox-windows-e2e-tests`) does not set it; a caller of that path must
+push it itself the same way, since nothing below it does.
+
+**The Windows Credential Manager's reach was measured (found by the
+measurement, not fixed; recorded as an issue).** Unlike the Linux sandbox,
+which denies a sandboxed process's filesystem reads of files outside the
+pre-approved set, the Windows sandbox is a Job Object plus (optionally) DLL
+interpose hooking: the sandboxed child runs under the SAME Windows user
+token as the launcher (no AppContainer SID, no integrity-level drop, no
+restricted token). `ah-sandbox-windows` does implement an AppContainer
+profile path (`appcontainer.rs`, `launch_process_appcontainer`), which would
+carry a distinct, lower-privilege token, but nothing in `ah-cli` or
+`ah-server` calls it: both production launch paths above go through the
+plain Job Object path. The DLL interpose shim hooks only the filesystem,
+network and process-creation APIs it needs for policy enforcement
+(`crates/ah-sandbox-interpose-shim/src/hooks_fs.rs`, `hooks_net.rs`,
+`hooks_proc.rs`); it hooks nothing in `advapi32.dll`'s credential API
+(`CredReadW`, `CredWriteW`, `CredEnumerateW`). A process with the launcher's
+own token can therefore call `CredReadW` directly, with no interception
+possible through either boundary, and read back any credential the user's
+logon session holds — including a daemon key kept in the Windows Credential
+Manager by `[history] key-storage`, regardless of `AH_AGENT_SANDBOX`, which
+only this crate's own code consults. Unlike `daemon-db.key` on Linux, a
+Credential Manager entry is not a path the Windows sandbox's drive
+substitution or WinFsp overlay can hide, because it is reached through an rpc
+to a system service, not through the file system at all: the fix Linux used
+(`SENSITIVE_STATE_FILE_NAMES`) has no Windows equivalent today. This was
+measured by static review of the launch paths and the shim's hook set, not by
+writing or reading a real Credential Manager entry (this host's standing
+rule against touching the real Credential Manager). No code change follows
+from this measurement alone, since it is a platform capability gap, not a
+local bug: recorded as
+`issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`
+for the operator's decision on switching keying on in release builds for
+Windows (the plan step 9 openers list, read-side).
 
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent

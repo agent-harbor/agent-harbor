@@ -1155,6 +1155,9 @@ impl HostedPlatformStore {
         if slug.is_empty() {
             return Err("organization slug cannot be empty".to_string());
         }
+        // Session-Handles.md SH-AREQ9: `responsibility` is never a qualifier.
+        ah_domain_types::session_handle::check_scope_slug(&slug)
+            .map_err(|reserved| reserved.to_string())?;
 
         let mut guard = self.inner.lock().await;
         let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();
@@ -2504,6 +2507,10 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// Each organization's plan-worth listing, kept for a while: the REST
+    /// route serves it and the usage summary prices subscription requests
+    /// with it (`crate::account_limits::plan_worth`, AL-AREQ12).
+    pub plan_worth: Arc<crate::account_limits::plan_worth::PlanWorthCache>,
 
     /// The open session watch streams, counted per credential and per session
     /// (`specs/REST-Service/API.md` § Session watch streams, `crate::watch`).

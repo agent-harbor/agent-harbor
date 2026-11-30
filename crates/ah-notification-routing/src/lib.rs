@@ -106,7 +106,7 @@ pub use agent_session_inbound::{
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
-    MonitorPresence, open_read_only_pool,
+    MonitorObservation, MonitorPresence, PresenceRecord, open_read_only_pool,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,

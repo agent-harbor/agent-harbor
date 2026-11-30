@@ -57,6 +57,12 @@ pub struct UiRoot {
     pub editor_placement: Option<String>,
     /// `[session-viewer]` configuration section (Click-To-Open-File M5).
     pub session_viewer: Option<SessionViewer>,
+    /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
+    /// the terminal workspace tool's command when `workspace-tools.terminal`
+    /// is unset; an explicit `workspace-tools.terminal` wins. See
+    /// `specs/Configuration.md` § `[workspace-tools]` Section and
+    /// [`crate::workspace_tools`].
+    pub tui_user_shell: Option<String>,
     /// M13 — the OS account agent sessions are spawned as
     /// (`agent-session-user`).
     ///

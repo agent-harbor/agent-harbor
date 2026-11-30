@@ -1880,7 +1880,7 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.312). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
 The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
@@ -3134,7 +3134,21 @@ when, and only when, one of three **cumulative** counters changes
 - **output was produced** by a monitored command, in any quantity worth a
   line;
 - a **new command** was run. Running the _same_ command again is not
-  progress — that is the loop detector's business.
+  progress — that is the loop detector's business. A run is seen by either
+  of two sources: the command-trace shim's report of the command's shell,
+  or the agent's own command tool call in its native session file (Claude
+  Code's `Bash`, Codex's `exec_command`, Gemini CLI's `run_shell_command`,
+  …: `AgentActivity::CommandRun`). Each source decides "the same command"
+  against its own previous run, because the two spell one run differently
+  (the shell and its wrapper, the command string the agent wrote), and the
+  counter is the number of runs either source saw as new. The session file
+  is what makes this hold where the shim cannot see the agent's commands:
+  on macOS Claude Code's binary is signed with the hardened runtime, so
+  dyld never loads the shim into it, and a session whose every command was
+  invisible to the shim was told, while it ran a command a minute, that it
+  had run none. A command tool call is still a model turn as well, and is
+  counted as one; the loop detector counts the shim's reports alone, so one
+  run is never two repeats.
 
 What deliberately does **not** move it: model turns and file reads. Those are
 counted instead, and they are what the classification is made of —
@@ -3156,7 +3170,9 @@ looks exactly like one that is stuck — and the recorder has no turn-end
 signal to separate them. What the two rules leave is the case worth
 reporting: the agent is doing things and none of them changes anything. A
 new instruction from a human resets the baseline, which is the same signal
-from the other side.
+from the other side. The new baseline is taken at the counters as they stand,
+so what the session wrote, printed or ran before the instruction is not
+taken for progress after it.
 
 A concluded stall is published as one class-1 `thinking.stall`, with the
 same once-and-retracted contract and the same substrate-only summary as
