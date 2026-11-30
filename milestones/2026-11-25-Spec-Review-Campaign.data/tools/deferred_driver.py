@@ -14,6 +14,7 @@ Library use: ``pending``, ``choose``. ``--once`` runs one pass, otherwise it loo
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import time
@@ -46,7 +47,7 @@ def write_state(path: Path, rows: list[list[str]], columns: list[str] = COLUMNS)
 def next_number(state: list[list[str]]) -> int:
     """The largest slug number used so far (slugs look like d082 or d082b). Counting rows instead would
     reuse a number after rows are removed, and a reused slug overwrites that session's host directory."""
-    nums = [int("".join(c for c in r[0] if c.isdigit()) or 0) for r in state]
+    nums = [int(m.group(1)) if (m := re.search(r"(\d+)[a-z]?$", r[0])) else 0 for r in state]
     return max(nums, default=0)
 
 
@@ -92,7 +93,7 @@ def run(a) -> None:
             if host is None or launched >= a.burst or sum(r[4] == "running" for r in state) >= a.max_running:
                 continue
             n += 1
-            slug = f"d{n:03d}"
+            slug = f"{a.prefix}{n:03d}"
             res = subprocess.run([str(HERE / "launch_filing.sh"), str(root), b[0].replace("/", "__"),
                                   b[1], host, slug, "10"])
             if res.returncode == 0:
@@ -107,6 +108,7 @@ def run(a) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, required=True)
+    ap.add_argument("--prefix", default="d", help="slug prefix: each round's driver uses its own, so slugs never collide")
     ap.add_argument("--per-project", type=int, default=2)
     ap.add_argument("--burst", type=int, default=3, help="launches per pass")
     ap.add_argument("--max-running", type=int, default=9, help="sessions running at once, all hosts")
