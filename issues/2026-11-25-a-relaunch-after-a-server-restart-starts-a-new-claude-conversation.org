@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: resolved
   :resolved: 2026-11-28
-  :fixed_by: <fix-commit>
+  :fixed_by: 3c5c69761603292f2901d0d38fb037d28d2754fb
   :recorded: 2026-11-25
   :observed_in: agent-harbor @ 29b9d93a1a (origin/agents) plus an unrelated admission fix in `ah-execution-profiles`; Claude Code 2.1.322; Linux
   :area: session continuation after a restart (the Dormant session's wake-up into a workspace branched from its own)
