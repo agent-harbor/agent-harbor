@@ -32,28 +32,32 @@ users, the directory is empty and the dashboard works standalone.
 exist, so all capabilities default to `false`.
 
 **Route shells**: Platform routes live in the open-source repo as thin wrappers.
-They lazy-import the real page from `@agent-harbor/platform` and wrap it with
-`<PlatformOnly>`, which renders the children when the capability is present or
-an `<UpgradeCTA>` when it isn't:
+They import the real page statically from the `@agent-harbor/platform-contract/<feature>`
+seam and wrap it with `<PlatformOnly>`, which renders the children when the capability is
+present or an `<UpgradeCTA>` when it isn't. Which implementation the seam names is settled
+when the bundle is built: `webui/app/platform-contract-aliases.ts` points each entry of
+`PLATFORM_CONTRACT_COMPONENTS` at the platform submodule's file when that file exists, and
+otherwise the always-present open-source contract package (`js-libs/platform-contract`)
+supplies its fallback. A missing
+platform feature is therefore a build-time choice, and a page that fails to load at run time
+is an error, never an empty page:
 
 ```typescript
-// webui/app/src/routes/portal/team.tsx — stays in open-source repo
-import { lazy, Suspense } from 'solid-js';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+// webui/app/src/pages/portal/TeamPageView.tsx — stays in open-source repo
+import { TeamPage } from '@agent-harbor/platform-contract/team';
+import { PlatformOnly } from '../../components/platform/PlatformOnly';
 
-const TeamPage = lazy(() =>
-  import('@agent-harbor/platform/team/TeamPage')
-    .catch(() => ({ default: () => null }))
-);
-
-export default function TeamRoute() {
+export function TeamPageView(props: { vm: TeamPageVM }) {
   return (
     <PlatformOnly feature="teams" featureLabel="Team Management">
-      <Suspense><TeamPage /></Suspense>
+      <TeamPage api={props.vm.api} orgId={props.vm.orgId()} /* … */ />
     </PlatformOnly>
   );
 }
 ```
+
+A new platform feature adds its row to `PLATFORM_CONTRACT_COMPONENTS` and its fallback to
+`js-libs/platform-contract`.
 
 **Navigation**: The portal sidebar reads from `lib/nav-registry.ts`. Core items
 (Dashboard, API Keys, Usage) are always shown. Platform items (Team, Subscription,
@@ -177,7 +181,13 @@ that uses Effect.
 
 ### Tests
 
-Add type-level and method-signature tests in `js-libs/rest-client/tests/`.
+Add type-level and method-signature tests in `js-libs/rest-client/tests/`, and a drift
+guard that holds each new hand-written type in `src/types.ts` equal to its schema in
+`public-repo/api/openapi.json`, which is generated from `ah-rest-api-contract`, the types
+the server serializes. `js-libs/rest-client/tests/usage-summary.test.ts` is the pattern:
+it parses the real `types.ts` and the real `openapi.json` and mocks nothing. A field the
+server renames then fails this test even when the client, its mocks and the E2E fixtures
+still agree with each other.
 
 ## Step 4: ViewModel — Pure Presentation Logic
 
@@ -321,11 +331,24 @@ The View component is a thin SolidJS wrapper that:
 // webui/app/src/components/layout/ExecutorSummary.tsx
 
 import { Show, createResource, createMemo } from 'solid-js';
-import { apiClient } from '~/lib/api';
+import { apiClient, type ExecutorSummaryResponse } from '~/lib/api';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
 
+const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = { total: 0, available: 0, byOs: {} };
+
+// A rejected resource rethrows on every read, so the fetcher settles every
+// outcome: a failed request renders the empty summary, never a crash.
+async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
+  try {
+    return await apiClient.getExecutorSummary();
+  } catch (error) {
+    console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
+    return EMPTY_EXECUTOR_SUMMARY;
+  }
+}
+
 export const ExecutorSummary = () => {
-  const [data] = createResource(() => apiClient.getExecutorSummary());
+  const [data] = createResource(fetchExecutorSummary);
 
   const vm = createMemo(() => new ExecutorSummaryVM(data() ?? null));
 
@@ -348,6 +371,12 @@ export const ExecutorSummary = () => {
   );
 };
 ```
+
+A resource whose fetcher can reject must not be read before its `.error` is checked:
+`data() ?? null` and `<Show when={data()}>` throw on a rejected resource
+([Resource-backed stories and Solid's rethrow](how-to-run-all-test-suites-to-fix-issues.md#resource-backed-stories-and-solids-rethrow)).
+Either settle every outcome in the fetcher, as above, or test `data.error` and
+`data.loading` first and render distinct error and loading states.
 
 ### Design system
 
@@ -543,7 +572,7 @@ When adding a new feature, use this checklist:
 
 - [ ] **Spec**: Feature documented in `specs/WebUI-PRD.md`
 - [ ] **REST API**: Backend endpoint exists (or created) with Rust tests
-- [ ] **REST Client**: TypeScript types + client method + re-exports
+- [ ] **REST Client**: TypeScript types + client method + re-exports, with an `openapi.json` drift guard
 - [ ] **ViewModel**: Pure TypeScript class with exported helpers
 - [ ] **ViewModel Tests**: All getters, helpers, and edge cases covered
 - [ ] **View Component**: SolidJS component using Tailwind dark theme

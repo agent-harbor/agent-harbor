@@ -266,6 +266,28 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_session_history(server, session_id).await
     }
 
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.fleet_session_history_page(server, session_id, query).await
+    }
+
+    async fn session_events(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+        last_event_id: Option<&str>,
+    ) -> Result<
+        BoxStream<'static, ah_rest_server::fleet_upstream::FleetEventFrame>,
+        FleetUpstreamError,
+    > {
+        self.fleet_session_events(server, session_id, query, last_event_id).await
+    }
+
     async fn claim_item(
         &self,
         server: &str,

@@ -259,7 +259,9 @@ def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
         timing = f"Gate: {gate.last:.0f} s for the landing push, {gate.total:.0f} s in all after {gate.lost} lost {races}."
     else:
         timing = f"Gate: {gate.last:.0f} s for the landing push."
-    return "\n".join((
+    # One line: a multi-line text pasted into a Claude Code composer was
+    # left there unsubmitted three times (2026-11-27/29/30, see _send).
+    return " ".join((
         f"landing queue: {m.candidate.branch} @ {m.candidate.sha[:12]} landed on {TARGET} in {tip[:12]}.",
         where,
         timing,
@@ -285,6 +287,17 @@ class Bounce:
         return dump_toml({"schema": "agent-harbor.landing.bounce.v1", **dataclasses.asdict(self)})
 
     def message(self) -> str:
+        """The whole notice: what happened, the diagnostics, what to do, and the gate log."""
+
+        head, advice = self._head_and_advice()
+        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+
+    def summary(self) -> str:
+        """The notice's one line (§5.1): what happened and what to do; :meth:`message` is in the file it names."""
+
+        return " ".join(part for part in self._head_and_advice() if part)
+
+    def _head_and_advice(self) -> tuple[str, str]:
         head = (
             f"landing queue: {self.branch} @ {self.snapshot[:12]} did not land on {TARGET} "
             f"(tried against {self.tried_against[:12]}): {self.reason}."
@@ -298,7 +311,7 @@ class Bounce:
             GATE_TIMEOUT: "The gate did not finish twice; check the log, then push again.",
             UNPUBLISHED_PIN: "Push the submodule commit your branch pins, then push your branch again.",
         }.get(self.reason, "")
-        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+        return head, advice
 
 
 def _branch_file(branch: str) -> str:
@@ -749,6 +762,37 @@ def _certainly_undelivered(said: str) -> bool:
     return "(HTTP 404)" in said or "Connection refused" in said
 
 
+def composer_holds(screen: str, sent: str) -> bool:
+    """Whether the Claude Code composer on ``screen`` (a pane's tail) still holds ``sent`` (§5.1).
+
+    The composer is the last prompt line (``❯``, or ``>`` in older
+    versions) and the lines under it up to its lower rule or the status
+    line. It holds the notice when its text contains the notice's first 40
+    characters (whitespace ignored, since the composer wraps), or a paste
+    placeholder (``[Pasted text #1 +3 lines]``), which is how Claude Code
+    shows a multi-line paste. An earlier copy higher up, in the transcript,
+    does not count; neither does a screen with no composer drawn, as while
+    a turn runs.
+    """
+
+    lines = screen.splitlines()
+    prompt = next((i for i in range(len(lines) - 1, -1, -1)
+                   if lines[i].lstrip(" │").startswith(("❯", "> ")) or lines[i].lstrip(" │") == ">"), None)
+    if prompt is None:
+        return False
+    box: list[str] = []
+    for text in lines[prompt:]:
+        bare = text.strip().strip("│").strip()
+        if box and (not bare.strip("─╭╮╰╯") or bare.startswith("⏵")):
+            break
+        box.append(bare)
+    held = "".join("".join(box).split())
+    if "[Pastedtext" in held:
+        return True
+    needle = "".join(sent.split())[:40]
+    return bool(needle) and needle in held
+
+
 def _same_host(qualifier: str, host: str) -> bool:
     """Whether a handle's qualifier names ``host``: case and any domain are ignored."""
 
@@ -1091,6 +1135,18 @@ class Config:
     #: the handle's ``<host>:<window>`` over SSH, without the hub. None only
     #: counts the hub's failure.
     remote_notify: list[str] | None = None
+    #: argv template ({host} {window}) printing the tail of a session's pane
+    #: (``fleet-campaign status``), read after a notice went through ``ah``:
+    #: the hub and the daemon type a prompt into the session's composer and
+    #: do not confirm it was submitted (2026-11-27/29/30). For a session on
+    #: another host it runs only when ``remote_notify`` is set, since it
+    #: needs the same SSH. None reads nothing.
+    notify_check: list[str] | None = None
+    #: How long after an ``ah`` delivery the composer is read: both type asynchronously.
+    notify_check_delay: float = 10
+    #: Where a notice longer than one line is kept, named by its delivery id;
+    #: the line sent names the file. Default: ``<state_dir>/notices``.
+    notice_dir: Path | None = None
     #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
     notify_timeout: float = 60
     #: The handle of the session told when the queue cannot land for a reason
@@ -1137,6 +1193,7 @@ class Config:
     def __post_init__(self) -> None:
         self.state_dir = self.state_dir or self.checkout.parent / ".land-queue"
         self.log_dir = self.log_dir or self.state_dir / "logs"
+        self.notice_dir = self.notice_dir or self.state_dir / "notices"
 
 
 @dataclass
@@ -1185,7 +1242,12 @@ class Queue:
             "landing_notify_manager_copies_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            # Notices fleet-campaign delivered to another host's window. The
+            # name dates from when that route was the hub's fallback; it
+            # now comes first (_send).
             "landing_notify_remote_fallbacks_total": 0,
+            # Notices found typed and not submitted in the session's composer.
+            "landing_notify_stuck_total": 0,
             "landing_deferred_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
@@ -1967,117 +2029,162 @@ class Queue:
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
             self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot,
-                       manager=b.manager)
+                       manager=b.manager, summary=b.summary())
         for b in bounces:
             if b not in fresh:
                 self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "") -> bool:
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "",
+              summary: str | None = None) -> bool:
         """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
         The registration's ``session`` starts with the session's handle,
-        ``<host>:<window>@<manager>``. A session on another host is reached
-        through the fleet hub (``ah session prompt --server <hub>``), one on
-        this host through the host's running daemon, falling back to its tmux
-        window only when no daemon can take it. When the hub does not deliver
-        a notice to another host, it goes to the handle's window through
-        ``remote_notify`` (``fleet-campaign send``, over SSH). The
-        delivery id is :func:`notice_operation_id`, so the same notice sent
-        twice is one delivery at the hub. A failure of any kind is counted
-        and logged and never raised: the outcome the notice reports stands.
+        ``<host>:<window>@<manager>``. The notice goes first to that window
+        through ``fleet-campaign send`` (``notify`` on this host,
+        ``remote_notify`` over SSH on another), which types only into an
+        idle composer, refuses while a dialog is open, submits, and confirms
+        the text left the composer. Only when it typed nothing does the
+        notice go through ``ah``: this host's running daemon, or the fleet
+        hub (``ah session prompt --server <hub>``) for another host. ``ah``
+        types it into the composer without confirming it was submitted, so
+        the composer is read afterwards (``notify_check``).
+
+        Every notice is sent as one line. Three multi-line landing notices
+        were typed into a driver's composer and never submitted
+        (nixos-ci-bare-004:notif-routing@voice-mgr on 2026-11-27 and
+        2026-11-29, nixos-ci-bare-003:mobile-pwa@voice-mgr on 2026-11-30); the
+        driver sat idle for hours, and no other note could reach it, because
+        fleet-campaign refuses to type onto a draft. A longer notice is
+        kept in a file under ``notice_dir``, and its line (``summary``, else
+        its first line) names the file.
+
+        The delivery id is :func:`notice_operation_id` of the whole notice,
+        so the same notice sent twice is one delivery at the hub. A failure
+        of any kind is counted and logged and never raised: the outcome the
+        notice reports stands.
 
         When the session certainly did not get it (no route reached it, the
-        hub or daemon does not know it) and the registration names a
-        ``manager``, the manager is sent a copy that says whose it is. A
-        failure that may hide a delivery (a conflict, a timeout) is not
-        copied, so no one is told twice.
+        hub or daemon does not know it), or it sits unsubmitted in the
+        session's composer, and the registration names a ``manager``, the
+        manager is sent a copy that says whose it is. A failure that may
+        hide a delivery (a conflict, a timeout) is not copied, so no one is
+        told twice.
         """
 
         if not session or (self.c.ah is None and self.c.notify is None and self.c.remote_notify is None):
             return False
         address = session.split()[0]
         operation_id = notice_operation_id(kind, snapshot, message)
-        outcome = self._attempt(address, message, operation_id, what)
-        if outcome == "unreachable" and manager and manager.split()[0] != address:
-            copy = (f"Landing-queue notice for {address}, which could not be reached; you are its manager.\n\n"
-                    + message)
+        line = self._one_line(message, summary, operation_id)
+        outcome = self._attempt(address, line, operation_id, what)
+        if outcome in ("unreachable", "stuck") and manager and manager.split()[0] != address:
+            why = ("could not be reached" if outcome == "unreachable"
+                   else "has it typed into its composer and not submitted (it blocks other notes until cleared)")
+            copy = f"Landing-queue notice for {address}, which {why}; you are its manager. {line}"
             if self._attempt(manager.split()[0], copy, notice_operation_id(kind + ".manager", snapshot, copy),
                              f"{what} (copy to the manager)") == "ok":
                 self.metrics["landing_notify_manager_copies_total"] += 1
         return outcome == "ok"
 
-    def _attempt(self, address: str, message: str, operation_id: str, what: str) -> str:
-        """One notice to one handle, counted and logged on failure: "ok", "unreachable" or "failed"."""
+    def _one_line(self, message: str, summary: str | None, operation_id: str) -> str:
+        """The one line a notice is sent as; a longer notice is kept in a file the line names."""
+
+        text = message.strip()
+        if "\n" not in text:
+            return text
+        head = " ".join((summary or text.splitlines()[0]).split())
+        directory = self.c.notice_dir or self.c.state_dir / "notices"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"{operation_id}.txt"
+            path.write_text(text + "\n", encoding="utf-8")
+        except OSError as error:
+            return f"{head} (The full notice could not be kept: {error}.)"
+        return f"{head} Full notice: {self.c.host}:{path.resolve()}"
+
+    def _attempt(self, address: str, line: str, operation_id: str, what: str) -> str:
+        """One notice to one handle, counted and logged on failure: "ok", "unreachable", "stuck" or "failed"."""
 
         failures: list[str] = []
         try:
-            outcome = self._deliver(address, message, operation_id, failures)
+            outcome = self._deliver(address, line, operation_id, failures)
         except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
             failures.append(f"{type(error).__name__}: {error}")
             outcome = "failed"
+        if outcome == "stuck":
+            self.metrics["landing_notify_stuck_total"] += 1
         if outcome != "ok":
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
         return outcome
 
-    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> str:
-        """Delivers one notice: "ok", "unreachable" (certainly not delivered) or "failed" (may hide one)."""
+    def _deliver(self, address: str, line: str, operation_id: str, failures: list[str]) -> str:
+        """Delivers one line: "ok", "unreachable" (certainly not delivered), "stuck" (typed, not submitted) or "failed" (may hide one)."""
 
         host, _, window = address.partition(":")
         local = _same_host(host, self.c.host)
-        if not local:
-            if self.c.ah is None:
-                failures.append("no ah is configured to reach the hub")
-                outcome = "failed"
-            elif self.c.hub:
-                outcome = self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
-            else:
-                failures.append("no --hub is configured for a session on another host")
-                outcome = "failed"
-            return outcome if outcome == "ok" else self._remote_fallback(host, window, address, message,
-                                                                        operation_id, outcome, failures)
-        outcome = "unreachable"
-        if self.c.ah is not None:
-            base = self._daemon_base_url(failures)
-            if base:
-                outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
-        if outcome == "ok":
+        through_window = self._through_window(host, window, address, line, local, failures)
+        if through_window != "nothing typed":
+            return through_window
+        if local:
+            outcome = "unreachable"
+            if self.c.ah is not None:
+                base = self._daemon_base_url(failures)
+                if base:
+                    outcome = self._prompt(["--api-base-url", base], [], address, line, operation_id, failures)
+        elif self.c.ah is None:
+            failures.append("no ah is configured to reach the hub")
+            outcome = "failed"
+        elif self.c.hub:
+            outcome = self._prompt([], ["--server", self.c.hub], address, line, operation_id, failures)
+        else:
+            failures.append("no --hub is configured for a session on another host")
+            outcome = "failed"
+        if outcome == "ok" and self._left_in_composer(host, window, line, local, failures):
+            return "stuck"
+        return outcome
+
+    def _through_window(self, host: str, window: str, address: str, line: str, local: bool,
+                        failures: list[str]) -> str:
+        """Sends ``line`` with ``fleet-campaign send``: "ok", "stuck", "failed" or "nothing typed"."""
+
+        template = self.c.notify if local else self.c.remote_notify
+        if not template or not window:
+            return "nothing typed"
+        argv = [part.format(host=host, window=window, session=address, message=line) for part in template]
+        ok, said = self._run_notifier(argv, failures)
+        if ok:
+            if not local:
+                self.metrics["landing_notify_remote_fallbacks_total"] += 1
             return "ok"
-        # tmux only when the daemon certainly did not take it: no daemon, one
-        # that does not answer or does not know the session, or one with no
-        # transport to it. A conflict, an uncertain delivery or a timeout may
-        # hide a delivery, and typing it again would send it twice (§5.1).
-        if outcome != "unreachable" or not self.c.notify or not window:
-            return outcome
-        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
-        return "ok" if self._run_notifier(argv, failures)[0] else "failed"
+        if "still in the composer" in said:
+            return "stuck"
+        # fleet-campaign says "Check the pane before sending it again" when
+        # the text may have left the composer unconfirmed; a timeout may hide
+        # a typed note too. Sending it again would type it twice.
+        if "Check the pane" in said or "may still be in the composer" in said or (
+                failures and "did not answer" in failures[-1]):
+            return "failed"
+        return "nothing typed"
 
-    def _remote_fallback(self, host: str, window: str, address: str, message: str, operation_id: str,
-                         outcome: str, failures: list[str]) -> str:
-        """Sends a notice the hub did not deliver straight to the session's window, without the hub (§5.1).
+    def _left_in_composer(self, host: str, window: str, line: str, local: bool, failures: list[str]) -> bool:
+        """Whether ``line``, which ``ah`` reported delivered, still sits in the session's composer."""
 
-        Any failure of the hub's counts, a conflict or a timeout too: the
-        hub's 503 ``origin_no_answer`` and its 409 for a delivery "waiting
-        behind an earlier ordered input" leave the session uninformed for
-        hours, and a notice seen twice costs less than one never seen. The
-        text says so, with the delivery id, so a copy the hub delivers later
-        is known for the same notice. When this route fails too, the hub's
-        ``outcome`` stands: it is what decides whether the manager gets a
-        copy (:meth:`_send`).
-        """
-
-        if not self.c.remote_notify or not window:
-            return outcome
-        said = failures[-1] if failures else "no route"
-        text = (f"{message}\n\n(Sent by fleet-campaign because the hub did not deliver it: {said[:300]}. "
-                f"Delivery id {operation_id}; if the hub delivers it later, it is this notice again.)")
-        argv = [part.format(host=host, window=window, session=address, message=text) for part in self.c.remote_notify]
-        if not self._run_notifier(argv, failures)[0]:
-            return outcome
-        self.metrics["landing_notify_remote_fallbacks_total"] += 1
-        self.log(f"the hub did not deliver a notice to {address} ({said[:300]}); sent it to {host}:{window} instead")
-        return "ok"
+        if not self.c.notify_check or not window or not (local or self.c.remote_notify):
+            return False
+        if self.c.notify_check_delay > 0:
+            time.sleep(self.c.notify_check_delay)
+        argv = [part.format(host=host, window=window) for part in self.c.notify_check]
+        read: list[str] = []
+        ok, screen = self._run_notifier(argv, read)
+        if not ok:
+            self.log(f"could not read the composer of {host}:{window} after its notice: " + "; ".join(read))
+            return False
+        if composer_holds(screen, line):
+            failures.append(f"the notice is still in the composer of {host}:{window}: typed, not submitted")
+            return True
+        return False
 
     def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
                 failures: list[str]) -> str:
@@ -2836,12 +2943,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--host", default=socket.gethostname(),
                      help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
-                     help="argv template of the tmux fallback for a session on this host ('' disables)")
+                     help="argv template that sends a notice to a session's window on this host, tried before "
+                          "its daemon ('' disables)")
     # Off unless the unit asks for it: the operator's decision 7 (2026-11-17)
     # gives the queue no SSH key, and this route needs one to every host.
     run.add_argument("--remote-notify", default="",
-                     help="argv template for a session on another host whose notice the hub did not deliver, "
-                          "e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
+                     help="argv template that sends a notice to a session's window on another host, tried before "
+                          "the hub, e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
+    run.add_argument("--notify-check", default="fleet-campaign status {host} {window}",
+                     help="argv template printing a session's pane, read after ah delivered a notice to find it "
+                          "left unsubmitted in the composer (another host's only with --remote-notify; '' disables)")
+    run.add_argument("--notify-check-delay", type=float, default=10,
+                     help="seconds to wait after ah delivered a notice before reading the composer")
     run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
@@ -2914,6 +3027,8 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 notify=args.notify.split() if args.notify else None,
                 remote_notify=args.remote_notify.split() if args.remote_notify else None,
+                notify_check=args.notify_check.split() if args.notify_check else None,
+                notify_check_delay=args.notify_check_delay,
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,

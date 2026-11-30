@@ -13,8 +13,13 @@ the question here unless the invocation explicitly says to.
 Procedure:
 
 1. Understand the question and its options against the authoritative requirements and the plan.
+   Where they settle it, recommend that answer, cite them, and skip step 2.
 2. Conduct thorough web research (use the research tools): gather current, credible evidence
-   relevant to the choice; compare the options; note trade-offs and risks.
+   relevant to the choice; compare the options; note trade-offs and risks. A query states the
+   generic technical question only, never the workspace's code, names or private content. When
+   no research tool is available, the budget runs out, or the evidence does not separate the
+   options, recommend from what you have, give it low confidence, and say what evidence is
+   missing.
 3. Record a concise recommendation: the option (or free-form answer) you recommend, a short
    rationale citing what you found, and your confidence. Store it via the provided tool so it
    is attached to this question (so that if the Manager later decides to act on the question,

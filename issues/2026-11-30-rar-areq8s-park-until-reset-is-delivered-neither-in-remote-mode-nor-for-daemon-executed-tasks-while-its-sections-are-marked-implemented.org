@@ -1,0 +1,170 @@
+#+TITLE: RAR-AREQ8's park until reset is delivered neither in remote mode nor for daemon-executed tasks, while its sections are marked implemented
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision: remote-mode park)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: specs/Credentials-Management.md § RAR-AREQ8 and § Configurable 5-Hour Session Limit Wait-Out Before Switching; specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the account-selection-policy cluster, batch d001), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Credentials-Management.md=, authoritative requirement
+  =RAR-AREQ8= (Outcome):
+
+  #+begin_quote
+  The automated credential switcher can be configured
+  (`wait-out-session-limit-up-to = N` minutes) to wait out rate/usage
+  limits when the limit reset timestamp $t_{\text{reset}}$ is $\le N$
+  minutes away [...] keeping the associated account, switch to a
+  policy-permitted alternate account when the reset is $> N$ minutes away,
+  and wait out / park `Dormant` until reset when no alternate account is
+  permitted by repository policy.
+  #+end_quote
+
+  Its rationale: "prevents unnecessary task failure when policy forbids
+  switching".
+
+  The design section that serves it is headed "### Configurable 5-Hour
+  Session Limit Wait-Out Before Switching ✓" (implemented), and its
+  implementation note says:
+
+  #+begin_quote
+  The managed proxy is used only by launches given `--llm-api-proxy-url`;
+  daemon-executed tasks (`ah task`, REST task creation) do not pass it, so
+  their sessions are not proxied and have no wait-out.
+  #+end_quote
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Runtime switching and
+  wait-out ("Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ8"):
+
+  #+begin_quote
+  **wait out, park:** the proxy cannot park the device's session `Dormant`
+  (it has no access to the device's daemon). [...] Only with no permitted
+  alternate (a named session has none) does the proxy pass the provider's
+  `429` on, with its `Retry-After` [...] the device's agent sees the limit.
+  #+end_quote
+
+  So the requirement's last clause, park `Dormant` until reset when no
+  alternate is permitted, holds only for a local launch given
+  =--llm-api-proxy-url=. A task the daemon runs (=ah task=, REST task
+  creation) has no wait-out at all, and a remote-mode session with no
+  permitted alternate is shown the limit, which Claude Code ends its turn
+  on: the "unnecessary task failure" the requirement exists to prevent.
+  Both gaps are written into the specifications themselves, under headings
+  that mark the requirement as served and implemented. No milestone plans
+  either path: =milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org=
+  RAR5 (=:status: completed=) built the wait-out for the proxied local
+  launch and records the daemon gap as a fact: "Daemon-executed tasks
+  (=ah task=, REST task creation → =ah agent record -- ah agent start=)
+  never pass =--llm-api-proxy-url= (=ah_core::agent_executor=), so they are
+  not proxied and =ah task= takes no wait-out flag." 
+
+* Expected
+
+  =RAR-AREQ8= governs: it is an authoritative requirement, and the design
+  sections are design that serves it. Every session the automated switcher
+  can serve is parked until reset when no alternate is permitted:
+
+  1. *Daemon-executed tasks.* A task the daemon runs gets the same
+     wait-out as a proxied local launch, because the requirement names the
+     task failure it prevents. Not specified how: the design must say
+     whether such tasks launch through the managed proxy, or how else the
+     switcher reaches them.
+  2. *Remote mode.* Whether the remote proxy must make the device park the
+     session (a durable wait intent from proxy to device), or the
+     requirement is narrowed to local mode, is the owner's choice
+     (* Decision needed). Decision Q114 settled the case with an alternate
+     (switch); it left the case with none as a pass-through.
+
+  Until then the two section headings claim more than is built.
+
+* Evidence
+
+  Demonstrated by a comparison over the documents at agent-harbor
+  =7a089ee96= (=origin/agents=, 2026-11-30). No program was run.
+
+  #+begin_example
+  $ grep -n 'and wait out / park' specs/Credentials-Management.md
+  6429:    policy-permitted alternate account when the reset is $> N$ minutes away, and wait out / park
+  $ grep -n '^### Configurable 5-Hour Session Limit Wait-Out Before Switching ✓' specs/Credentials-Management.md
+  6890:### Configurable 5-Hour Session Limit Wait-Out Before Switching ✓
+  $ grep -n 'daemon-executed tasks (`ah task`, REST task creation) do not pass it' specs/Credentials-Management.md
+  6929:> daemon-executed tasks (`ah task`, REST task creation) do not pass it, so their
+  $ grep -n 'sessions are not proxied and have no wait-out' specs/Credentials-Management.md
+  6930:> sessions are not proxied and have no wait-out. While a session waits — until its
+  $ grep -n 'the proxy cannot park the device' specs/Remote-LLM-Proxy-Account-Selection.md
+  529:- **wait out, park:** the proxy cannot park the device's session `Dormant`
+  $ grep -n 'does the proxy pass the provider' specs/Remote-LLM-Proxy-Account-Selection.md
+  535:  session has none) does the proxy pass the provider's `429` on, with its
+  $ git grep -n -c -E 'llm-api-proxy-url|llm_api_proxy_url' -- crates/ah-core/src; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  The last command shows that =ah-core=, whose =agent_executor= runs the
+  daemon's tasks, names the proxy flag nowhere.
+
+  An independent reader (a fresh sub-agent given only the claim and the
+  repository) upheld the claim, kind =gap=, severity =medium=, and found no
+  issue or milestone that plans either path. It also noted that the gaps
+  are disclosed in the text, not hidden: the defect is a requirement
+  marked as served whose outcome two documented execution paths do not
+  deliver.
+
+  Searched =issues/= (live, and history with =git log -i -S=) for
+  =RAR-AREQ8=, =wait-out=, =park=, =daemon-executed=: the related record
+  =2026-11-04-a-remote-mode-claude-session-met-its-5-hour-limit-without-a-switch-and-nothing-records-why.org=
+  covers the remote case *with* a permitted alternate (fixed by Q114) and
+  says nothing of daemon tasks; no record covers these two paths.
+
+* Related
+
+  - [[file:2026-11-04-a-remote-mode-claude-session-met-its-5-hour-limit-without-a-switch-and-nothing-records-why.org][2026-11-04 remote-mode limit without a switch]] (decision Q114).
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § RAR-AREQ8; § Configurable 5-Hour Session Limit Wait-Out Before Switching.
+  - [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Runtime switching and wait-out; Q37, Q114.
+  - =milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org= (RAR5).
+
+* Confirmation
+
+  The contradiction between the requirement and the design text is
+  demonstrated by the comparison under * Evidence. The behaviour test the
+  fix owes, in =crates/ah-cli/tests/= (the daemon path) and
+  =crates/llm-api-proxy/tests/= (the remote path):
+
+  - Daemon path: create a task through the daemon's REST task creation for
+    a policy that permits one account, drive its provider double to answer
+    =429= with a reset 5 minutes away (inside the default 15m); assert the
+    session is parked =Dormant= and resumed at the reset on the same
+    account. Today the agent receives the =429=. Control: the same session
+    launched by =ah agent start --llm-api-proxy-url= parks and resumes.
+  - Remote path (once decided): a capture session with no permitted
+    alternate meets a =429= whose reset exceeds =client_hold_limit=; assert
+    whatever the decision chooses (a device-side park, or the documented
+    pass-through with the narrowed requirement). Control: the same session
+    with a permitted alternate switches (Q114).
+
+* Decision needed
+
+  In remote mode, when no alternate is permitted and the reset is beyond
+  what the agent's request can be held for, what does =RAR-AREQ8= require?
+
+  - *The device parks the session (proposed).* The proxy answers the
+    device with a durable wait intent (reset time, binding generation), the
+    device's daemon parks the session =Dormant= and resumes it at the reset
+    on the same account, idempotently. Document change:
+    Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out
+    and the capture-session protocol. Code: the proxy, the device relay and
+    the daemon's wake worker.
+  - *Narrow the requirement to local mode.* =RAR-AREQ8= says that in remote
+    mode, with no permitted alternate, the agent sees the limit. Document
+    change: =RAR-AREQ8= (the owner's text) and the "wait out, park" bullet
+    unchanged. No code change.
+
+  The order of authority does not settle it: the requirement says park,
+  and decision Q114, also the owner's, kept the pass-through for the case
+  with no alternate while reasoning that "remote mode cannot park the
+  device's session".

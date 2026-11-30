@@ -1,0 +1,67 @@
+#+TITLE: x86_64-windows has no tarball realization for shfmt, tmux or any AI-agent CLI in repro's dev-env on eli-pc
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ sds3-windows (SDS3 Windows driver, eli-pc)
+  :area: repro.nim dev-env tool provisioning (x86_64-windows); upstream package catalogs (reprobuild-packages / reprobuild-llm-agent-packages)
+  :END:
+
+* Observed
+
+  Every =repro exec= / =just= invocation on eli-pc (not specific to any one
+  recipe) prints, among others:
+
+  #+begin_example
+  repro dev-env: warning: tarball provisioning could not realize shfmt (tool-resolution failed: package "shfmt" has no tarball realization for x86_64-windows requested by uses "shfmt >=3.12": no tarball realization satisfies range '>=3.12' for x86_64-windows (offered: unversioned)); that tool will resolve from the ambient PATH if it is there at all.
+  repro dev-env: warning: tarball provisioning could not realize tmux (tool-resolution failed: package "tmux" has no tarball realization for x86_64-windows requested by uses "tmux >=3.6": no tarball realization satisfies range '>=3.6' for x86_64-windows (offered: 3.6a)); that tool will resolve from the ambient PATH if it is there at all.
+  repro dev-env: warning: tarball provisioning could not realize claude-code (tool-resolution failed: package "claude-code" has no tarball realization for x86_64-windows requested by uses "claude-code >=2.1": no tarball realization satisfies range '>=2.1' for x86_64-windows (offered: unversioned)); that tool will resolve from the ambient PATH if it is there at all.
+  repro dev-env: warning: tarball provisioning could not realize codex (...)
+  repro dev-env: warning: tarball provisioning could not realize goose (...)
+  repro dev-env: warning: tarball provisioning could not realize opencode (...)
+  repro dev-env: warning: tarball provisioning could not realize copilot (...)
+  repro dev-env: warning: tarball provisioning could not realize codex-acp (...)
+  #+end_example
+
+  =tmux= does offer *some* x86_64-windows realization (=3.6a=), just not one
+  satisfying the =>=3.6= range this dev-env asks for, so it is a version gap
+  there rather than a total absence; the rest (=shfmt=, every agent CLI) have
+  none at all for this platform. None of this failed a build in this
+  driver's own work (none of these tools were load-bearing for the SDS3
+  Windows suites), so it was not chased further — flagging it rather than
+  silently living with it, since the next Windows session hits the same
+  noise and has no way to tell, from the warning alone, which of these gaps
+  (if any) is fatal to what they are doing versus merely cosmetic (see the
+  companion issue: for =prek= specifically, it is fatal).
+
+* Expected
+
+  Either these packages get real =x86_64-windows= tarball realizations (or,
+  for =tmux=, one that satisfies the pinned range) in whichever catalog
+  provisions them, or the warnings distinguish "this tool will not resolve on
+  this platform at all" from "resolve from PATH, which is fine here" so a
+  session does not have to guess.
+
+* Notes
+
+  - Companion issue: =issues/2026-11-29-prek-has-no-x86-64-windows-tarball-realization-and-is-absent-from-path-on-eli-pc.org=
+    (same symptom shape, but fatal: no PATH fallback exists for =prek= on
+    this host, where several of these other tools do happen to be present on
+    PATH already via Scoop).
+  - Checked =metacraft-labs/reprobuild-pm= before filing (its =issues/=
+    directory, code search for each package name together with
+    "x86_64-windows", and the =Profile-Packages-Drive-Nix= milestone, which
+    does discuss =tmux=, =claude-code=, =codex= and =goose= at length). None
+    of that is this gap: the milestone's content is about the Nix/Home
+    Manager profile-package catalog (licensing, provenance, closure
+    manifests, catalog definitions for the nine coding agents) and does not
+    mention =repro='s own dev-env tool-resolution tarball-realization
+    coverage for =x86_64-windows= specifically. The closest tangential
+    finding there,
+    =issues/2026-11-18-nine-agents-source-available-without-from-source-realization.md=,
+    is about missing from-source realizations generally, not this
+    platform's tarball gap.
+  - Not reproduced on any other platform by this driver (Windows-only
+    session); no claim is made about Linux/macOS coverage of these same
+    packages.

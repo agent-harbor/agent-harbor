@@ -85,8 +85,8 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
 opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
-only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
-the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+with its listing only to an `entitlement_aware` device; what an older device receives is in
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement). A host that does not advertise the capability does not gate.
 
 ## Which account a session gets
 
@@ -147,8 +147,11 @@ In order; the first that applies wins:
    - each candidate's `concurrent_sessions` is its **live load**: the open
      capture sessions of every device bound to it and used within the last
      30 minutes, the session being opened excluded. Unnamed openings are
-     serialized from their selection to their issue, so concurrent openings
-     count each other and the cap holds under concurrency;
+     serialized from their selection to their issue, and every move of a
+     live session (a runtime switch's choice of alternate and its re-bind, a
+     lost-account move, an operator switch) takes the same turn, so
+     concurrent openings and moves count each other and neither the cap nor
+     the alternates' admission is overrun under concurrency;
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the
@@ -606,10 +609,13 @@ provider that goes through the replay:
   windows of the account that answered last. A named session's `429` is the
   provider's own, unchanged.
 
-A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
-refreshed and the `401` passed on (not the organization refusal, § The
-organization refusal). Only the account-bound headers change on a
-replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
+A `401` to a login the proxy refreshes, other than the organization refusal
+(§ The organization refusal), is not a switch: the login is refreshed, and a
+held login's `401` is passed on (Q21) while a Google login's request is
+replayed once with the new token
+([Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody)).
+Only the account-bound headers change on a replay; the body is the one the
+agent sent. Only a `401`, `403` or `429` is
 replayed, and only after its whole body (at most 64 KiB) has been read and
 before any byte of it is passed on; a response already streaming to the agent
 is never replayed.
@@ -717,8 +723,9 @@ Not counted, because the proxy caused them or the provider did not send them:
   `403` as on a `401` ([§ The organization refusal](#the-organization-refusal)).
 
 A `401` to a login the proxy refreshes (held, Google, an exchanged Cursor
-token) is counted too, and Q21 is unchanged: the login is refreshed and the
-`401` passed on, except the organization refusal
+token) is counted too: the login is refreshed, and the `401` is passed on
+(Q21) or, for a Google login, the request replayed once with the new token,
+except the organization refusal
 ([§ The organization refusal](#the-organization-refusal)). A refresh that
 works is followed by a success, which ends
 the episode; one that does not leaves the `401`s coming.
@@ -1368,8 +1375,8 @@ The index of every decision is in
   first request is made again on the next account
   ([Credentials-Management.md § A limit met at start](Credentials-Management.md#a-limit-met-at-start));
   remote mode keeps Q94's roll-over, which already serves the request on a
-  free account before the agent sees the `429`. Rationale: `ai --ah-lite -p
-hi claude` started on an account `ah credentials status` showed at 100 %
+  free account before the agent sees the `429`. Rationale: a host-home `ah claude
+-- -p hi` started on an account `ah credentials status` showed at 100 %
   of its week while 19 others had no data, and failed; the scored policy
   read a spent quota as "no telemetry" and the tie fell to the most recently
   used account, which is the one that just spent its quota. Full rules:

@@ -5,6 +5,8 @@
 > TDM-AREQ8 restate the operator's own requirements; TDM-AREQ2 to
 > TDM-AREQ7 are approved as drafted. Two questions stay open
 > ([Open Questions](#open-questions)): the approval does not answer them.
+> The source and target rechecks of Protocol step 7 and their part of
+> test 4 are Proposed.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -196,6 +198,20 @@ Session ids, conversation ids and recording sequence numbers are kept as
 they are. Ids are UUIDs, or provider-derived ids that are unique within
 their tenant, so a moved item keeps every link that names it: a
 continuation's parent, a pull request's session, a conversation alias.
+
+**A partial selection keeps its links honest.** `--members` and `--since`
+select part of a tenant: `--since` takes the items whose last change is at or
+after the time, and sessions are limited to the teams the exporting member
+may read (§ Identity mapping). A moved item that names an item left out of the
+selection keeps the id. The link resolves when the target already holds that
+item, and otherwise stays unresolved, as an archive import leaves a parent the
+tenant does not hold (Fleet-Session-Archive.md §3); the verification lists
+the unresolved links. Nothing outside the selection is pulled in to close it,
+because that could move what the exporter may not read (TDM-AREQ5). A
+`history_sync_cursors` row moves only when the selection holds every
+conversation of its source up to the row's position; otherwise it is left
+out, and the target's adapter reads that source again from the start
+(☐ Proposed 2026-11-30).
 
 **Derived data is rebuilt, not moved.** The session index entries of the
 recorded sessions (Fleet-Session-Archive.md §4) and the FTS5 indexes
@@ -455,7 +471,16 @@ The same archive travels by either transport:
 7. **Finish.** The move is closed and its import key is destroyed.
    Deleting the moved items from the source is a separate, explicit act
    (`ah tenant move finish --delete-source`), and only a verified move
-   offers it.
+   offers it. It first verifies the move again, as
+   [Verification](#verification) describes, and deletes nothing unless
+   the target answers and the move is verified at that moment. The source
+   then deletes item by item. In the transaction that
+   deletes an item, it rechecks the item against the manifest: the same
+   recording generation, the same plaintext hash and, for a recording,
+   the exported `acknowledged_seq`. An item that changed since the
+   export is kept and reported, and a repeated move brings it over
+   (TDM-AREQ6). A session marked `live-at-source` is never deleted by
+   the move.
 
 ### Import decisions
 
@@ -590,7 +615,12 @@ exercise the real stores and keys; no store is mocked.
    An interrupted recording resumes at its last frame.
 4. **Verification.** One item corrupted on the target makes `verify` report
    that item and leaves the move unverified. `finish --delete-source` is
-   refused.
+   refused. In a verified move, a recording that gained a frame after the
+   export, a conversation updated after it, and a `live-at-source`
+   session all survive `finish --delete-source`, which reports them. An
+   item removed or corrupted on the target after a successful `verify`,
+   or an unreachable target, makes `finish --delete-source` delete
+   nothing.
 5. **Isolation.** Tenants A and B each have their own database. A move
    into tenant A leaves tenant B unable to see any moved item through any
    route, and leaves another member of A unable to see the moved member's
@@ -602,6 +632,11 @@ exercise the real stores and keys; no store is mocked.
    tenant's history key, its derived subkeys, or the daemon's master key.
 7. **Catalog completeness.** Every relation with a tenant column, in both
    dialects, is classified as moved, derived or not moved.
+8. **Partial selection.** A move with `--since` and one member, where a
+   selected session's parent and a conversation alias's conversation fall
+   outside the selection: the import succeeds, the links keep their ids,
+   `verify` lists them as unresolved, and a completed `history_sync_cursors`
+   row whose earlier conversations were not selected is not moved.
 
 ## Open Questions
 

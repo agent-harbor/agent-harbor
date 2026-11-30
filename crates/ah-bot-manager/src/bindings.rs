@@ -170,6 +170,15 @@ impl ChatBindingStore {
     ) -> Result<ChatUserBinding, ChatBindingError> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.begin_tenant_operation(org_id).await?;
+        // Write first: the lookup below is followed by an UPDATE or INSERT,
+        // and a deferred SQLite transaction that read first fails at once
+        // with SQLITE_BUSY when another connection holds the write lock
+        // (`crate::sqlite_writer`).
+        crate::sqlite_writer::take_writer(
+            tx.as_mut(),
+            "UPDATE chat_user_bindings SET bound_at = bound_at WHERE 1 = 0",
+        )
+        .await?;
 
         // Look up any existing row (active OR revoked) for the same
         // (channel_type, platform_user_id, org_id) tuple.  The
@@ -866,5 +875,31 @@ mod tests {
         }
         exercise(&db_set).expect("db seen-set");
         exercise(&mem_set).expect("memory seen-set");
+    }
+    /// specs/State-Persistence.md, "A transaction that will write must write
+    /// first": the user-binding upsert takes the SQLite writer with its first statement, so a
+    /// concurrent writer that commits while it waits delays it instead of
+    /// failing it with SQLITE_BUSY (a deferred transaction that read first
+    /// could not be promoted once that commit landed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upsert_waits_for_a_concurrent_sqlite_writer() {
+        use crate::sqlite_writer::test_support::{file_db, hold_writer, release_later};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = file_db(&dir).await;
+        let store = ChatBindingStore::new(Arc::clone(&db));
+        let blocker = hold_writer(&db, "CREATE TABLE writer_first_probe (x INTEGER)").await;
+        let (bound, ()) = tokio::join!(
+            store.upsert(
+                "telegram",
+                "tg-user",
+                "tg-chat",
+                "11111111-1111-1111-1111-111111111111",
+                "user-a"
+            ),
+            release_later(blocker)
+        );
+        bound.unwrap_or_else(|error| {
+            panic!("a write-first upsert must wait for the active writer: {error}")
+        });
     }
 }

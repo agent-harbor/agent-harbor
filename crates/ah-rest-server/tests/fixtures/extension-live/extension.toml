@@ -1,0 +1,12 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name = "live-panel"
+version = "0.1.0"
+description = "An Extension with one UI plugin and one agent skill, for the install tests"
+
+[[skills]]
+path = "skills/x8c-live/SKILL.md"
+
+[[ui_plugins]]
+path = "plugin"

@@ -118,6 +118,7 @@ async fn repository_set_takes_the_remotes_that_matter_with_excludes_and_tiers() 
             org_id: ORG.to_string(),
             workspace_id: "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6".to_string(),
             url: enrolled.bare.display().to_string(),
+            credential: None,
         }],
     };
     let config = FetcherConfig {

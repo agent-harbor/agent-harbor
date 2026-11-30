@@ -22,8 +22,13 @@ anyhow = { workspace = true }
 # SHA-256 of an SSH key blob that is its fingerprint (VAM-M3).
 base64 = { workspace = true }
 glob = { workspace = true }
+# The forge import's HTTP client (VAM-M4), the workspace's rustls build.
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The SHA-1 of a version 4 OpenPGP public key packet is its fingerprint
+# (RFC 9580 § 5.5.4): GitLab lists GPG keys as armored blocks only (VAM-M4).
+sha1 = "0.10"
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -31,6 +36,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-process-output = { workspace = true }
+# The forge import test's local stand-in for the GitHub and GitLab APIs.
+axum = "0.8"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 toml = { workspace = true }

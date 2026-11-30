@@ -172,7 +172,11 @@ All repositories provide packages for:
 
 ## Manual GPG Key Verification
 
-For users who want to verify the GPG key before trusting it:
+For users who want to verify the GPG key before trusting it. The fingerprint to
+compare against is the one published on the
+[installation page](https://docs.agent-harbor.com/getting-started/installation)
+(its source is `apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx`),
+not on the repository host that serves the key:
 
 ### APT
 
@@ -180,11 +184,8 @@ For users who want to verify the GPG key before trusting it:
 # Download the key
 curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
 
-# Show the key fingerprint
+# Show the key fingerprint; it must match the installation page's
 gpg --show-keys agent-harbor.asc
-
-# Expected fingerprint (verify this matches):
-# [FINGERPRINT WILL BE ADDED AFTER KEY GENERATION]
 
 # After verification, import the key
 sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
@@ -196,7 +197,7 @@ sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
 # Download the key
 curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
 
-# Show the key fingerprint
+# Show the key fingerprint; it must match the installation page's
 gpg --show-keys agent-harbor.asc
 
 # After verification, import the key

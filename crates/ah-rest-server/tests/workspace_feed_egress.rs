@@ -20,8 +20,9 @@
 //! * The HTTP front is the same minimal server the credentials tests use (see
 //!   its module documentation); past it, Git's own `http-backend` serves.
 //! * Two tests resolve host names through a fixed table
-//!   ([`TableResolver`], handed to the producer's resolver seam
-//!   `CommitProducer::with_resolver`) instead of the system resolver: DNS
+//!   ([`TableResolver`], handed to the resolver seam of the repository state
+//!   fetcher the producer consumes, `Egress::with_resolver`) instead of the
+//!   system resolver: DNS
 //!   rebinding is a name whose answer changes between the check and the
 //!   connection, which the system resolver cannot be made to do, and a name
 //!   that is allow-listed by name needs an answer the host's resolver does
@@ -36,6 +37,8 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/feed_fetcher.rs"]
+mod feed_fetcher;
 #[path = "common/git_http_server.rs"]
 mod git_http_server;
 
@@ -47,8 +50,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ah_local_db::{Database, PoolConfig, WorkspaceFeedStore};
 use ah_rest_server::outbound_address::{HostResolver, OutboundAllowList};
-use ah_rest_server::workspace_feed::{CommitProducer, RepositoryUrlPolicy, TrackedRepository};
+use ah_rest_server::workspace_feed::{CommitProducer, TrackedRepository};
 use failure_log::FailureLog;
+use feed_fetcher::FeedFetcher;
 use git_http_server::{GitHttpServer, ServerOptions, bare_repository};
 // Only the Linux-gated sandbox cell pushes a commit; ungated, the import is
 // unused on macOS and `-D warnings` fails the test build there.
@@ -99,9 +103,21 @@ fn allow(entries: &[&str]) -> OutboundAllowList {
 
 /// A multi-tenant producer with `allow` as its operator allow-list.
 fn hosted(db: &Arc<Database>, cache: &Path, allow: OutboundAllowList) -> CommitProducer {
-    CommitProducer::new(db.clone(), cache)
-        .with_url_policy(RepositoryUrlPolicy::NetworkOnly)
-        .with_fetch_allow_list(allow)
+    hosted_with(db, cache, allow, None)
+}
+
+/// [`hosted`], resolving repository hosts through `resolver` when given.
+fn hosted_with(
+    db: &Arc<Database>,
+    cache: &Path,
+    allow: OutboundAllowList,
+    resolver: Option<Arc<dyn HostResolver>>,
+) -> CommitProducer {
+    let mut fetcher = FeedFetcher::new(db, cache).network_only().allow(allow);
+    if let Some(resolver) = resolver {
+        fetcher = fetcher.resolver(resolver);
+    }
+    CommitProducer::new(db.clone(), fetcher.build())
 }
 
 /// A resolver answering from a fixed table, counting its lookups (see
@@ -179,7 +195,10 @@ async fn a_multi_tenant_sweep_refuses_a_loopback_repository_by_default() {
 
     // Control: a single-tenant server fetches its operator's loopback forge.
     let local_cache = tempfile::tempdir().expect("cache");
-    let local = CommitProducer::new(db.clone(), local_cache.path());
+    let local = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, local_cache.path()).build(),
+    );
     let reports = local.sweep(std::slice::from_ref(&internal)).await;
     log.record(format_args!("single-tenant: {reports:#?}"));
     assert!(
@@ -356,8 +375,12 @@ async fn the_fetch_is_pinned_to_the_vetted_addresses() {
     let resolver = TableResolver::new(&[("localhost", "127.0.0.2")]);
 
     let cache = tempfile::tempdir().expect("cache");
-    let producer = hosted(&db, cache.path(), allow(&["127.0.0.2"]))
-        .with_resolver(Arc::clone(&resolver) as Arc<dyn HostResolver>);
+    let producer = hosted_with(
+        &db,
+        cache.path(),
+        allow(&["127.0.0.2"]),
+        Some(Arc::clone(&resolver) as Arc<dyn HostResolver>),
+    );
     let reports = producer.sweep(std::slice::from_ref(&rebinding)).await;
     let (allowed_requests, internal_requests) = (allowed.take_requests(), internal.take_requests());
     log.record(format_args!(
@@ -415,8 +438,12 @@ async fn a_redirect_to_a_refused_host_is_not_followed() {
     let resolver = TableResolver::new(&[("forge.feed.test", "127.0.0.1")]);
 
     let cache = tempfile::tempdir().expect("cache");
-    let producer = hosted(&db, cache.path(), allow(&["forge.feed.test"]))
-        .with_resolver(resolver as Arc<dyn HostResolver>);
+    let producer = hosted_with(
+        &db,
+        cache.path(),
+        allow(&["forge.feed.test"]),
+        Some(resolver as Arc<dyn HostResolver>),
+    );
     let reports = producer.sweep(std::slice::from_ref(&redirected)).await;
     let (front_requests, refused_requests) = (front.take_requests(), refused.take_requests());
     log.record(format_args!(

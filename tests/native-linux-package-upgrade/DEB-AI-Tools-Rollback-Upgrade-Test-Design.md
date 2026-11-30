@@ -84,7 +84,11 @@ The host harness accepts
   The activation command starts the successor daemon and fails during
   pre-drain runner adoption validation before publishing the N+1 current
   pointer. The proof requires the daemon PID/version to remain the original N
-  daemon after the failed package-manager attempt.
+  daemon after the failed package-manager attempt, and evidence that this fault
+  fired: the successor's `daemon hot-upgrade fault injection: failing during
+  pre-drain runner adoption validation` message, in the apt/dpkg output or in a
+  daemon log captured from that attempt. A maintainer-script or dpkg failure
+  without that message does not demonstrate the fault and fails the proof.
 
 - `after-successor-before-publication` is the post-takeover publication-failure
   proof. The faulted N+1 upgrade runs:
@@ -122,8 +126,9 @@ The proof verifies:
   the N activation root.
 - The faulted apt N+1 upgrade fails or leaves incomplete dpkg configuration
   with error evidence from apt/dpkg.
-- In `before-adoption` mode, current metadata remains N, the old daemon
-  PID/version remains N, the old codex child and runner stay alive under N, and
+- In `before-adoption` mode, the failed attempt's evidence carries the
+  pre-drain adoption-validation fault message, current metadata remains N, the
+  old daemon PID/version remains N, the old codex child and runner stay alive under N, and
   new post-failure direct and recorded `codex` launches still use N.
 - In `after-successor-before-publication` mode, current metadata remains N,
   apt/dpkg evidence reports successor daemon takeover and rollback success, the

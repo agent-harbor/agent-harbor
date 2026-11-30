@@ -28,7 +28,7 @@ then writes the brief and the talker summary with the model
         --workspace '~/ah/llm-ha' [--question HA-Q1] [--kind call_request] --out OUT_DIR
     brief_from_session.py ... --situation-only     # the record alone, no model
 
-OUT_DIR gets situation.json, brief.md and summary.txt (0600). Nothing is
+OUT_DIR gets situation.json, brief.md, summary.txt and terms.json (0600). Nothing is
 sent to the session; what the operator decides on the call is relayed, if
 he confirms it afterwards, by the session's own manager.
 """
@@ -262,7 +262,8 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
         # "Withdrawal" finds "withdrawn"), case-insensitively, as the last resort.
         words = [w.lower()[:7] for w in re.findall(r"[A-Za-z]{5,}", question.header)]
         excerpts = spec_context(snap.root, words, max_chars=max_chars, ignore_case=True, prefix=True)
-    owner = f"{session.window} {session.name}" + (f"@{session.manager}" if session.manager else "")
+    # By name: a window id ("arch:ai:5.0") is read out as noise (window 4a: "archai50").
+    owner = session.name + (f", run by {session.manager}," if session.manager else "")
     record = {
         "id": f"{session.name}-{qid}",
         "title": f"{session.name}: {question.header}",
@@ -275,7 +276,8 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
             "what_happened": f"{qid}: {question.text}",
             "repos": [{"name": snap.repo, **({"branch": snap.branch} if snap.branch else {}), "head": snap.revision,
                        "note": f"read-only snapshot of {snap.workspace}, taken {snap.taken_at}"}],
-            "sessions": [{"id": session.window, "agent": session.name, "state": f"waiting on question {qid}",
+            # By name only: the window id reaches speech otherwise (window 4a: "archai50").
+            "sessions": [{"id": session.name, "agent": session.name, "state": f"waiting on question {qid}",
                           "task": f"the work in {session.cwd or snap.workspace}"}],
             "logs": [{"source": f"{e.path}, {e.heading}", "excerpt": e.text} for e in excerpts],
             "figures": {"snapshot taken": snap.taken_at, "snapshot revision": snap.revision},
@@ -283,8 +285,10 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
             "recommendation": {"option": recommended,
                                "reason": "the session recommends it; its reasons are in the option's description"}
             if recommended else None,
-            "unknowns": [f"The session also waits on {q.id or q.header}: {q.text} It is not this call's "
-                         f"decision." for q in others]
+            # The session's other questions stay out: in window 4a MiniCPM-o took one of them
+            # ("Premain plan") for the next item. Only that there are others is said.
+            "unknowns": ([f"The session has {len(others)} other questions waiting; they are not this call's "
+                          "decisions and are not discussed on it."] if others else [])
             + [f"Anything in the workspace after the snapshot ({snap.taken_at})."],
         },
     }
@@ -297,13 +301,31 @@ class Written:
     summary: str  # the talker summary, led by the plain words
     tokens: int  # the talker item's tokens
     within_limit: bool
+    # The glossary terms the brief uses (glossary.used_in), each once, in glossary
+    # order: the writers were told to keep them, and the call's Bulgarian STT prompt
+    # leads with them (terms.json; VUC, agreed 2026-11-28).
+    terms: list[str] = field(default_factory=list)
 
 
-def write(client, record: dict, kind: str, count) -> Written:
+def glossary_terms(root: Path) -> list[str]:
+    """The terms of the snapshot's glossary (specs/Glossary.md), or none without one."""
+    import glossary  # noqa: PLC0415 - beside ../brief
+
+    path = root / "specs" / "Glossary.md"
+    try:
+        return glossary.terms(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return []
+
+
+def write(client, record: dict, kind: str, count, terms=()) -> Written:
     """The model's part (../brief/writer.py): the brief, its plain words
     (../brief/plain.py: no identifiers, inserted first), then the talker
     summary, which leads with the plain words. `count` gives a summary's
-    talker tokens."""
+    talker tokens. `terms`: the project's glossary terms (glossary_terms); those
+    the brief uses are kept as they are in the plain words (the operator after
+    window 4b, 2026-11-28)."""
+    import glossary  # noqa: PLC0415
     import plain as pl  # noqa: PLC0415 - the writer's modules, beside ../brief
     import writer  # noqa: PLC0415
 
@@ -313,9 +335,18 @@ def write(client, record: dict, kind: str, count) -> Written:
     if title != brief.title:
         markdown = markdown.replace(f"# Call brief: {brief.title}", f"# Call brief: {title}", 1)
         brief.title = title
-    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief))
-    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count)
-    return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
+    used = glossary.used_in(list(terms), markdown)
+    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief, terms=used))
+    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count, terms=used)
+    return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within, terms=used)
+
+
+def save(out: Path, written: Written):
+    """A written brief's files in `out`, each 0600: brief.md, summary.txt and
+    terms.json (a JSON list; ../conductor/call_server.py's dir_brief_provider reads them)."""
+    _write_private(out / "brief.md", written.markdown)
+    _write_private(out / "summary.txt", written.summary)
+    _write_private(out / "terms.json", json.dumps(written.terms, ensure_ascii=False))
 
 
 def _write_private(path: Path, text: str):
@@ -340,6 +371,9 @@ def main(argv=None) -> int:
     ap.add_argument("--llm", help="the writer's model base URL (default: ../brief/llm.py's)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--situation-only", action="store_true", help="write situation.json only, no model")
+    ap.add_argument("--glossary", action="append", default=[],
+                    help="a glossary whose terms the plain words keep (default: the snapshot's specs/Glossary.md); "
+                         "may be given more than once")
     opts = ap.parse_args(argv)
 
     session = find_session(parse_harvest(Path(opts.harvest).read_text()), opts.session)
@@ -357,10 +391,14 @@ def main(argv=None) -> int:
     from tokens import TalkerTokenizer  # noqa: PLC0415
 
     client = Client(opts.llm) if opts.llm else Client()
-    written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens)
-    _write_private(out / "brief.md", written.markdown)
-    _write_private(out / "summary.txt", written.summary)
-    print(f"brief.md, summary.txt ({written.tokens} talker tokens"
+    terms = glossary_terms(snap.root)
+    for path in opts.glossary:
+        import glossary  # noqa: PLC0415 - beside ../brief
+
+        terms += [t for t in glossary.terms(Path(path).read_text(encoding="utf-8")) if t not in terms]
+    written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens, terms=terms)
+    save(out, written)
+    print(f"brief.md, summary.txt, terms.json ({written.tokens} talker tokens"
           f"{'' if written.within_limit else ', OVER the limit'}) in {out}")
     return 0 if written.within_limit else 2
 

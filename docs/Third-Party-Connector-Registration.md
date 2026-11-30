@@ -13,7 +13,7 @@ and so is a rule you would otherwise only learn about from a support ticket.
 ## Connector hosts must be ASCII after IDNA mapping
 
 <!-- cSpell:ignore ｅxample -- a DELIBERATE homograph: this document
-     demonstrates the refusal, so the fullwidth character must render as itself.
+     demonstrates the mapping, so the fullwidth character must render as itself.
      Scoped to this file so a stray fullwidth `e` elsewhere still fails. -->
 
 **The rule:** a connector host must be pure ASCII after IDNA mapping.
@@ -25,12 +25,12 @@ normally is not, and then the A-label is refused too).
 
 Concretely:
 
-| Presented connector host                                  | Registrable |
-| --------------------------------------------------------- | ----------- |
-| `connector.example.com`                                   | yes         |
-| `connector.xn--caf-dma.test` (the A-label of `café.test`) | **no**      |
-| `connector.café.test`                                     | **no**      |
-| `connector.ｅxample.com` (a fullwidth `e`)                | **no**      |
+| Presented connector host                                  | Registrable                     |
+| --------------------------------------------------------- | ------------------------------- |
+| `connector.example.com`                                   | yes                             |
+| `connector.xn--caf-dma.test` (the A-label of `café.test`) | **no**                          |
+| `connector.café.test`                                     | **no**                          |
+| `connector.ｅxample.com` (a fullwidth `e`)                | yes, as `connector.example.com` |
 
 A refused host reports which code point it was refused for, and the refusal
 message names this section.

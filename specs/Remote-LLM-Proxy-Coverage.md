@@ -29,7 +29,7 @@
 > logins, Qwen Code's API keys and Copilot CLI's GitHub tokens (E32); Goose's Gemini and
 > Copilot providers are not served yet, and the Antigravity GUI is refused in remote mode
 > (Q56) and stays a gap.
-> An agy launched with its `--app_data_dir` (as `ai --ah-lite` launches it) reads the
+> An agy launched with its `--app_data_dir` (as the fleet launches it) reads the
 > placeholder from that directory since Q58
 > ([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees), E33).
 > G13 (native Windows devices) follows decision Q97 and is implemented, with its

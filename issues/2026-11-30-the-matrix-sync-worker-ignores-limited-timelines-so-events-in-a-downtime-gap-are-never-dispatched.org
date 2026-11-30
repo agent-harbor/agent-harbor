@@ -1,0 +1,65 @@
+#+TITLE: The Matrix sync worker ignores limited timelines, so events in a downtime gap are never dispatched
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/matrix_inbound.rs, crates/ah-bot-manager/src/adapters/matrix, docs/operations/matrix-cutover.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  After a restart the worker resumes =/sync= from the stored =next_batch=. When
+  the gap is long, the homeserver returns each busy room's timeline with
+  =limited: true= and only its newest events; the events before them are
+  reachable only through =/rooms/{roomId}/messages= from the timeline's
+  =prev_batch=. Nothing in the Matrix code reads =limited= or =prev_batch=, and
+  =/messages= is never called, so invocations sent during the downtime are
+  skipped. Separately (read, not run): a failed dispatch is logged and the
+  cursor still advances past it.
+
+* Expected
+
+  =docs/operations/matrix-cutover.md= § "since-token persistence", as amended in
+  this batch (commit =9ba4f5fed=): for a limited timeline "the worker pages back
+  with =GET /_matrix/client/v3/rooms/{roomId}/messages?dir=b&from=<prev_batch>=
+  until it reaches an event it has already processed", deduplicates by
+  =event_id=, and persists the cursor "only after every event of that response
+  has been dispatched or durably queued".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it in part (mistake, medium): the claimed crash window between saving
+  the cursor and accepting events does not exist, because events are dispatched
+  before the cursor is saved.
+
+  #+begin_example
+  $ git grep -n 'limited\|prev_batch' 0ea27574f -- crates/ah-rest-server/src/matrix_inbound.rs crates/ah-bot-manager/src/adapters/matrix; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  The client's =sync()= sends only =timeout= and =since= (no filter raising the
+  timeline limit). That a long gap yields =limited: true= is the Matrix
+  client-server API's documented behaviour, not observed here. Searched
+  =issues/= and its history for =prev_batch=, =limited timeline=, =Matrix=: the
+  Matrix hits are unrelated (appservice tokens, anti-halting).
+
+* Related
+
+  - =issues/2026-11-30-matrix-appservice-transactions-are-checked-against-the-as-token-instead-of-the-hs-token.org=
+    (same adapter, different defect).
+
+* Confirmation
+
+  The search demonstrates the missing handling. The test the fix owes, in
+  =crates/ah-rest-server/tests/= beside the Matrix M3 tests, with the homeserver
+  mocked (the third party the testing strategy allows mocking): a =/sync=
+  answer whose room timeline is =limited: true= with =prev_batch=, and a
+  =/messages= page holding two mentions before it; the assertion is that both
+  are dispatched once and in order, then the timeline's own event. Variant: a
+  dispatch that fails leaves =matrix_since_token= unchanged. Control: an
+  unlimited timeline. Today the two earlier mentions are never dispatched.
