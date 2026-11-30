@@ -1,0 +1,105 @@
+#+TITLE: The command allowlist dedups entries by command, so parallel calls of one command lose a route and a late corroboration recreates a spent one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f3
+  :area: crates/ah-cmdtrace-allowlist/src/lib.rs (Allowlist::insert, Allowlist::take_match), specs/Proxy-Driven-Command-Routing.md § Entry model, § Corner cases
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the llm-request-capture-active-proxy cluster, batch d016), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Proxy-Driven-Command-Routing.md=, "Management", as amended by
+  =857d949341= on branch =spec-review-d016=:
+
+  #+begin_quote
+  An insert naming a pending entry's id corroborates that entry and adds none; one
+  naming an id already consumed is refused, because the set remembers each consumed
+  id until its entry's `expires_at`; distinct ids are distinct entries even when
+  their signatures are equal. The signature is what an exec is matched against,
+  never the entry's identity.
+  #+end_quote
+
+  and § Corner cases: "Parallel / multiple tool_uses in one response.
+  Insert all of them; each is its own entry and is independently consumed
+  on match, so two calls of the same command route two execs."
+
+  =Allowlist::insert= refuses any entry whose =command= equals an existing
+  one, whatever its =tool_use_id=, and =take_match= removes the matched
+  entry without remembering it. Two tool calls of =git status= in one
+  response therefore yield one entry: the first exec routes, the second
+  runs on the launcher's host. A corroborating ACP insert of an action the
+  shim already consumed is accepted as new, so a later unrelated exec of
+  the same command routes on it. The crate's own tests
+  =insert_is_idempotent_by_signature= and
+  =insert_idempotency_keys_on_command_only= pin the signature key.
+
+* Expected
+
+  The amended text above. Before the amendment the spec stated both
+  "=insert(entry)= (idempotent by signature)" and "each is independently
+  consumed on match", which cannot hold together for two calls of one
+  command.
+
+* Evidence
+
+  Demonstrated by a test, =crates/ah-cmdtrace-allowlist/tests/allowlist_entries_are_keyed_by_tool_use_id.rs=,
+  on branch =provisional/allowlist-entries-are-keyed-by-tool-use-id=,
+  commit =90acc3ee24= (one commit on =origin/agents= =0ea27574f3=). It was
+  built with =rustc= 1.95.0 from the Nix store and the gcc 15.2.0 wrapper
+  as linker, outside the repository's dev shell (the crate has no
+  dependencies; =cargo= was not on the host's =PATH=), on x86_64 Linux,
+  2026-11-30:
+
+  #+begin_example
+  $ rustc --edition 2021 --crate-type rlib --crate-name ah_cmdtrace_allowlist src/lib.rs -o $D/libah_cmdtrace_allowlist.rlib
+  $ rustc --edition 2021 -C linker=$CC --test tests/allowlist_entries_are_keyed_by_tool_use_id.rs --extern ah_cmdtrace_allowlist=$D/libah_cmdtrace_allowlist.rlib -o $D/t
+  $ $D/t
+  running 3 tests
+  test a_corroboration_of_a_pending_action_adds_no_entry ... ok
+  test two_parallel_calls_of_one_command_route_two_execs ... FAILED
+  test a_late_corroboration_of_a_consumed_action_is_refused ... FAILED
+  ---- two_parallel_calls_of_one_command_route_two_execs stdout ----
+  panicked at tests/allowlist_entries_are_keyed_by_tool_use_id.rs:27:5:
+  a second tool action with the same command must be its own entry
+  ---- a_late_corroboration_of_a_consumed_action_is_refused stdout ----
+  panicked at tests/allowlist_entries_are_keyed_by_tool_use_id.rs:41:5:
+  a corroborating insert of a consumed action must not recreate it
+  test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+  #+end_example
+
+  #+begin_example
+  $ grep -n "pub fn insert" -A4 crates/ah-cmdtrace-allowlist/src/lib.rs
+  105:    pub fn insert(&mut self, entry: AllowlistEntry) -> bool {
+  106-        if self.entries.iter().any(|e| e.command == entry.command) {
+  107-            return false;
+  108-        }
+  109-        self.entries.push(entry);
+  #+end_example
+
+  An independent reader (a fresh sub-agent given only the claim and the
+  repository) upheld the finding and found the two pinning tests.
+
+  Searched =issues/= (live and history) for =ah-cmdtrace-allowlist=,
+  =take_match=, "idempotent by signature", "parallel tool" and
+  "Proxy-Driven-Command-Routing": no record of this defect.
+
+* Related
+
+  - [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven-Command-Routing.md]] § Entry model, § Sourcing per path, § Corner cases.
+
+* Confirmation
+
+  Confirmed by the failing test under * Evidence; the fix makes it pass.
+  The fix keys =insert= on =tool_use_id= (making it required, per the
+  amended entry model), remembers consumed ids until their entry expires,
+  replaces the two tests that pin the signature key, and brings the
+  branch's commit onto =agents= with the fix; rerun it with
+  =cargo test -p ah-cmdtrace-allowlist= in the dev shell. Not covered: the
+  shim's RPC path and the proxy/ACP writers, which call this crate; an
+  end-to-end cell with two parallel identical tool calls on an SSH-remote
+  session would cover them.
