@@ -94,7 +94,7 @@ a LAN name, an overlay name, an address), and its CA permits all of them. A
 device accepts the CA when, beyond the fingerprint check:
 
 - it is a CA with a critical name-constraints extension that permits at least
-  one DNS subtree and no subtree of another kind;
+  one DNS subtree and no subtree of a kind other than DNS and iPAddress;
 - the host of the configured proxy URL is permitted: a DNS host equal to (or
   under) a permitted DNS subtree, an IP host as a single-address permitted
   iPAddress subtree;

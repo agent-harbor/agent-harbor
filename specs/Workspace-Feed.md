@@ -75,8 +75,7 @@ and commits — which is what keeps the feed from becoming a tax on every other 
 
 **The fetch half is the repository state fetcher's** (planned for RSF-M2 and
 approved 2026-11-19 by operator, relayed by fm-mgr, this wording 2026-11-24,
-R8; implemented in RSF-M2, the description below amended in RSF-M2, approval
-pending operator review). The producer's fetching was generalized into the
+R8; implemented in RSF-M2, the description below amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._). The producer's fetching was generalized into the
 workspace-level [repository state fetcher](Repository-State-Fetcher.md), and
 the feed is one of its consumers. The producer runs no `git fetch` or
 `git ls-remote` of its own: it records from the fetcher's model when the
@@ -137,8 +136,7 @@ each repository of the closure with a non-empty `track` is swept. A workspace
 whose accepted commit nobody resolved yet has nothing to sweep. The server plans
 with its built-in plain Git materializer, as previews do; planning through the
 materializer a workspace names is planned with the Reprobuild adapter
-(Workspace-and-Execution-Profiles WA2b). As amended in RSF-M2 (approval
-pending operator review): the producer starts with the server's repository
+(Workspace-and-Execution-Profiles WA2b). As amended in RSF-M2 (_Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the producer starts with the server's repository
 state fetcher, which fetches every repository of each enrolled workspace's
 closure (the same planning, every branch); it records at once, then whenever
 the fetcher reports a change to a declared repository's remote, and again
@@ -154,8 +152,7 @@ A multi-tenant server never fetches a tenant's URL with its own credentials
 (Hosted-Tenant-Isolation, "The server's own credentials"): a tenant naming a
 private repository the server's account can read would otherwise receive its
 history in their log. Every Git process of its fetcher, the producer's reads
-of the fetcher's mirrors included (amended in RSF-M2, approval pending
-operator review), starts from an empty
+of the fetcher's mirrors included (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._), starts from an empty
 environment that keeps only `PATH`, the locale, the TLS trust anchors and the
 egress proxy, with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty, private
 directory removed after the operation that made it, `GIT_CONFIG_NOSYSTEM=1` and
@@ -167,7 +164,7 @@ scp-like form) are refused: SSH always authenticates, so an anonymous SSH
 fetch reaches nothing, and the server has no trusted host key to check a
 tenant's host against; its SSH command is still pinned to offer no identity
 and trust no host key, as a second wall. Such a server reaches public
-repositories, and, as amended in RSF-M2 (approval pending operator review),
+repositories, and, as amended in RSF-M2 (_Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._),
 a tenant's private HTTP(S) repository whose membership names a credential
 reference the tenant's organization keeps in the server's repository
 credential store: the fetcher fetches it with that secret alone, served to
