@@ -352,8 +352,9 @@ install sends nothing more (`specs/External-Conversation-Routing.md`
 ## 8. Webhook auto-disable rescue
 
 GitLab permanently disables a webhook after 40 consecutive delivery
-failures (temporary disable kicks in at 4). The AH server tracks the
-counter via `record_webhook_delivery_result` and surfaces:
+failures (temporary disable kicks in at 4). The AH server counts the
+deliveries it receives and fails to dispatch
+(`record_webhook_delivery_result`) and surfaces:
 
 - `install_metadata.last_error = "webhook degraded"` at 3 consecutive
   failures (heads-up — operator should investigate before GitLab's
@@ -362,9 +363,16 @@ counter via `record_webhook_delivery_result` and surfaces:
   30 consecutive failures (~10 more failures until GitLab disables
   the hook).
 
-When the operator confirms GitLab disabled the webhook (visible in
-the GitLab group's `Settings → Webhooks` console as a yellow/red
-state), the rescue procedure is:
+A delivery that never reaches AH (a network outage, AH down, a TLS
+certificate GitLab refuses) is counted by GitLab only, so these
+states stay clear while GitLab disables the hook. Watch GitLab's own
+record of the hook too: the group's (or project's) `Settings →
+Webhooks` console shows a disabled hook as a yellow/red state, and an
+external monitor can poll the same hook through GitLab's API, which
+keeps working while AH is down.
+
+When the operator confirms GitLab disabled the webhook, the rescue
+procedure is:
 
 1. Diagnose + fix the underlying issue (network outage, AH downtime,
    misconfigured TLS cert, etc.).

@@ -3041,6 +3041,39 @@ mod workspace_breaker_tests {
         assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
         assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
 
+        // The tripped epochs from a window start on: the December trip, not
+        // November's (tripped too, but before the bound), and no armed or
+        // unlimited epoch. Filtered to this run's workspace, because the
+        // PostgreSQL database may hold other runs' rows.
+        let tripped_since = |bound: i64| {
+            let ws = ws.clone();
+            async move {
+                store
+                    .list_tripped_since(bound)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.reading.workspace_uid == ws)
+                    .map(|row| row.reading.window_start_ms)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(tripped_since(DECEMBER_MS).await, [DECEMBER_MS], "{backend}");
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS, DECEMBER_MS],
+            "{backend}: both epochs are tripped"
+        );
+        assert!(
+            store.record(&reading(&ws, DECEMBER_MS, armed, 20_000_000, 950)).await.unwrap(),
+            "{backend}: a raised ceiling re-arms December"
+        );
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS],
+            "{backend}: an armed epoch is not listed"
+        );
+
         // An unlimited window records no ceiling.
         let other = format!("ws-{backend}-{run}-unlimited");
         let unlimited = WorkspaceBreakerState::Unlimited;

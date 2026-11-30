@@ -1,0 +1,69 @@
+#+TITLE: An acknowledgement before or during a notification's delivery is lost
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor spend-otel @ 514e4e0ed0f (landed on agents), SQLite notification store, debug build
+  :area: crates/ah-notification-routing/src/store.rs (NotificationStore::acknowledge_notification), crates/ah-notification-routing/src/router.rs (BasicNotificationRouter publish, steps 1 and 4)
+  :END:
+
+* Observed
+
+  =BasicNotificationRouter= stores a notification (publish step 1) before
+  it selects a sink, creates the delivery row and calls the sink (step 4:
+  =create_delivery=, =update_delivery_state(Delivering)=, =sink.deliver=,
+  then =update_delivery_state(Delivered)=, unconditionally). The
+  notification is readable by id, and listable, from step 1 on.
+
+  =NotificationStore::acknowledge_notification= picks the delivery to move
+  to =acknowledged= from the deliveries that exist when it runs:
+
+  - none yet (the ack lands between step 1 and =create_delivery=): no
+    delivery is acknowledged; for =expect_response = false= the parent is
+    set to =completed=, and =POST /api/v1/notifications/{id}/acknowledge=
+    answers =204=. The router then creates the delivery and moves it to
+    =delivered=. Nothing records the acknowledgement any more.
+  - one in =delivering=: it is set to =acknowledged=, and the router's
+    =update_delivery_state(Delivered)= after =sink.deliver= returns
+    overwrites it (inferred from the code; not reproduced).
+
+  Seen on 2026-11-29 in the Spend Circuit-Breakers round H1 review: the
+  integration test =test_an_unacknowledged_trip_page_escalates_down_the_chain=
+  (=crates/ah-rest-server/tests/sdk_budget.rs=) acknowledged a trip page as
+  soon as its row was listable. The route answered =204= and the page's only
+  delivery (=webui_inbox=) stayed =delivered= (the review's first run of the
+  test). The trip page is published off a spend lock on a task of its own,
+  which widens the window. The test now waits for the delivery before acknowledging.
+
+  It matters beyond the test: the trip escalation of Spend Circuit-Breakers
+  M7 reads "acknowledged" from the deliveries (an =acknowledged= or
+  =responded= delivery), so a lost acknowledgement lets the page escalate to
+  the next person although its recipient took it.
+
+* Expected
+
+  specs/Public/Notification-Routing.md § "Inbox State Machine" and the
+  =/acknowledge= paragraph ("=/acknowledge= moves a delivery to
+  =acknowledged=, a terminal delivery state") give an acknowledged delivery
+  as terminal. An acknowledgement the route accepts with =204= is recorded,
+  and a later transition of the router does not move a terminal delivery
+  back to =delivered=.
+
+  Not specified, for the Notification Routing owners to decide: what an
+  acknowledgement of a notification with no delivery yet does (refuse it
+  with a conflict, record it on the parent and apply it to the delivery when
+  it is created, or acknowledge the delivery the router is about to create).
+
+* Suggested direction
+
+  Make the router's =delivered= transition conditional on the delivery not
+  being terminal (a compare-and-set in =update_delivery_state=, in both the
+  SQLite and PostgreSQL inbox backends), and decide the no-delivery case
+  above.
+
+* Related
+
+  - specs/Spend-Circuit-Breakers.md § "Workspace-Template Circuit Breaker",
+    item 10, "Escalation" (the "Acknowledged" sub-bullet).
+  - milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org, M7 round H1.

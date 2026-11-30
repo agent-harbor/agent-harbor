@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: five gaps between the fault-injection, forking and agent-home specs and the code (AFG-M1 to AFG-M5).
+  :executive_summary: Planned: six gaps between the fault-injection, forking and agent-home specs and the code (AFG-M1 to AFG-M6).
   :current_milestone: AFG-M1
   :END:
 
@@ -130,3 +130,23 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code, which accepts any index in range.
+
+** AFG-M6: A credential-switch order names exactly one file
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The shim's =NativeLoginWriter::try_apply= refuses an order whose =files= has more than one entry with =several_files=, before anything is written ([[file:../specs/3rd-Party-Agents/Credential-Switching-Shim.md][Credential-Switching-Shim.md]] § Protocol). Today it validates every file and then renames each in turn, so a failure after the first rename answers =failed= while the agent reads a mixed login.
+
+*** Verification
+    - test_name: an_order_with_two_files_is_refused_and_writes_nothing
+      description: An order naming two files under the session root is answered failed with reason several_files and both files keep their bytes. Control: the same order with one file is applied.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-credentials/src/switch_shim.rs - =NativeLoginWriter::try_apply=, =write_prepared=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which applies both files.

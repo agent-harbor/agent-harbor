@@ -207,10 +207,14 @@
 *** Deliverables
     - [ ] The evaluation of a stronger local model run on CPU, for example Qwen3-Embedding-0.6B as ONNX, in hybrid mode, with its reindex time on the same host and threads as all-MiniLM-L6-v2's.
     - [ ] The decision whether it becomes the offline default, weighing recall against reindex time, recorded in =specs/Semantic-Index.md= with the measurements.
+    - [ ] Providers may embed queries and documents differently (a query instruction, as Qwen3-Embedding expects), evaluated for the candidates that need it. Today =EmbeddingProvider= embeds both the same way. Added 2026-11-30 by memory-mgr from SIE4's findings.
 
 *** Verification
     - test_name: sie7_local_candidate_results_are_recorded
       description: The candidate's result and reindex time are committed beside all-MiniLM-L6-v2's in the spec's results, from runs of the evaluation on one host.
+      status: pending
+    - test_name: sie7_query_instruction_is_evaluated
+      description: For each candidate whose model card asks for a query instruction, the evaluation is run with queries embedded with it and without it, and both results are recorded in the spec.
       status: pending
 
 *** Key Source Files
