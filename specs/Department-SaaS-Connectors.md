@@ -3295,7 +3295,10 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   field is a JSON number in USD ([Approval Proposals](#approval-proposals)),
   so the server gives the policy the step's amount as `currency = "USD"`, in
   cents. An entry whose limits are in another currency does not cover the step,
-  which then goes to a person (APR-AREQ9: not converted).
+  which then goes to a person (APR-AREQ9: not converted). _(A rule may instead
+  state its amount in a vendor's minor units and currency; see
+  [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
+  agent-proposed 2026-12-01, approval pending.)_
 - **`counterparties`, `sites` and `templates`** apply to no connector
   capability, because no rule identifies a counterparty, a site or a template
   the server could check.
@@ -3771,6 +3774,7 @@ write_gated_tools = [
 | `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
 | `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
 | `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
+| `amount`                       | Agent-proposed 2026-12-01, approval pending: `{ unit, currency?, currency_field?, minor_exponent? }`, the amount's unit and currency when they are not USD; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).                                                                                                                                                            |
 | `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
 | derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
 | `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -4066,6 +4070,116 @@ call to the server of its own, as APR-AREQ9 requires. The uploads change
 nothing about the limit § Credential withholding records: the agent's uid
 writes the log, so a hostile agent can alter a record before it is
 uploaded.
+
+### Amounts in minor units and other currencies
+
+> **Status:** agent-proposed 2026-12-01 for decision DI6 of
+> Drop-In Gated Executors (a section proposed 2026-12-01, approval pending). **approval: pending.**
+> Until it is approved, a call whose amount is not in USD is refused.
+
+A vendor's own API, command-line tool and MCP server state money as an
+integer of the currency's minor unit with a currency code (a refund of
+`1999` with `currency = "eur"`). `amount_field` is a JSON number in USD
+([Approval Proposals](#approval-proposals)). A `write_gated_tools` rule may
+state its amount in the vendor's form instead:
+
+```toml
+{ tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.amount", amount = { unit = "minor", currency_field = "$.currency" }, artifact_dir = "departments/finance/outbox/refunds" }
+```
+
+1. **The declaration.** `amount` has `unit`, `major` or `minor`, and exactly
+   one of `currency`, a fixed ISO 4217 code, and `currency_field`, a field path
+   with the grammar of `amount_field`. A rule with `amount_field` and no
+   `amount` keeps today's meaning, `unit = "major"` and `currency = "USD"`, so
+   no built-in manifest changes. A rule with `amount` takes the amount fields
+   as a rule with `amount_field` does (§ The connector entries of the
+   registry). The unit and the currency are the operation's, declared once on
+   its rule; where one operation is reached through several surfaces whose
+   arguments differ, each surface's map entry gives only the path of its
+   amount and currency (§ Drop-In Gated Executors).
+2. **The step's amount.** The server turns the amount into an integer number
+   of the currency's minor units, as APR-AREQ4's `maxPerStepMinor` is stated:
+   a `major` amount is multiplied by ten to the currency's ISO 4217 exponent
+   (USD 2, JPY 0, KWD 3) and must then be a whole number; a `minor` amount
+   must be a JSON integer, or a string of ASCII digits in a form body. The
+   currency is upper-cased and must be a three-letter code of the server's
+   ISO 4217 table. An amount over 10^12 major units, a missing or unknown
+   currency, or an amount that is not such an integer refuses the call, and
+   nothing is held or recorded, as § Approval Proposals refuses a bad amount.
+3. **A vendor's own exponent.** A vendor that departs from ISO 4217 for a
+   currency (it takes two decimal places where the standard has none) states
+   it on the rule, `minor_exponent = { HUF = 2 }`, and the server converts the
+   vendor's minor units to the standard's before anything compares them.
+   Without the entry, the standard's exponent applies.
+4. **No conversion between currencies** (APR-AREQ9). `maxPerStepMinor`,
+   `periodCap` and `currency` of a workspace entry, a session grant and the
+   organization cap apply to a step only when their currency is the step's.
+   A step in another currency is outside them, so that entry or grant does not
+   settle it, and it goes to a person. The organization cap's period counter
+   counts each currency apart.
+5. **Routing.** A spend envelope states USD (`MonthlyUsd`), so it never
+   covers an amount in another currency. Such a proposal is routed to the
+   **last level** of its chain, whose people decide it without an envelope
+   check, and the route records `routing.outcome = currency_not_enveloped`.
+   The alternative, `envelope_exhausted` (nobody may approve it until
+   envelopes state currencies, a change of
+   [Organizational Context](Organizational-Context.md)), would leave every
+   such call undecidable.
+
+The situation each choice leaves:
+
+- **The finance approver** sees a euro refund at the top of the chain until a
+  workspace administrator writes euro limits; a lower level never decides it,
+  because no envelope of theirs can say how much it is.
+- **The workspace administrator** writes limits once per currency they want
+  settled by the policy.
+- **The agent** sees no difference.
+- Converting at a market rate instead would let a limit settle an amount that
+  nobody priced when the limit was written, and would put a rate source in the
+  executor's trust base; APR-AREQ9 already refuses it.
+
+### Approval per scope
+
+> **Status:** agent-proposed 2026-12-01 for decision DI7 of
+> Drop-In Gated Executors (a section proposed 2026-12-01, approval pending), on the operator's
+> ruling that a per-scope approval value exists. **approval: pending.**
+
+An `approval` effect means a person decides **each call**, and every
+existing entry keeps that meaning. A workspace entry whose effect is
+`approval` may add `approvalScope = "grant"`; absent, it is `"call"`.
+
+- **`"call"`**: as today. Each held call is a proposal a person decides.
+- **`"grant"`**: a person may answer a held call, or an access request of the
+  agent (Drop-In Gated Executors (a section proposed 2026-12-01, approval pending), the session
+  grant), with a **session capability grant** (APR-AREQ4, APR-AREQ9 item 4)
+  instead of a decision on the one call. The grant names the entry's
+  capability, or a member of it, with limits, an expiry no later than the
+  session's end and a cancel window. Calls the grant covers are then settled
+  by it as the generic layer already says: announced, after the cancel window,
+  and audited as uses of the grant. The person who grants must hold every
+  capability the grant reaches, as for any grant.
+
+The value is a property of the entry, not a fourth effect, because the
+effect a call resolves to is still `approval`, and `resolve_effect`, the
+strictest-effect rule, the organization cap and the gateway's copy do not
+change. A session grant can already cover a held call today; the value
+decides whether a person is offered that answer for the capability and whether
+an access request may ask for it. With `"call"`, an access request that reaches
+the capability is answered by holding its calls one by one.
+
+- **The organization cap** may state `approvalScope = "call"` on a key, and a
+  workspace entry under it may then not state `"grant"` (`400`).
+- **No default changes.** `standard` and the other presets state no
+  `approvalScope`, so every capability stays per call until an administrator
+  writes `"grant"`. The drop-in section's suggestion, per scope for reads and
+  ordinary writes and per call for money, sends, publishes and deletions, maps
+  to the classes as per scope for `read`, `local`, `draft` and `record`, and
+  per call for `outward`, `spend` and `binding`; it can be offered as a new
+  preset if the operator wants it as a default.
+- **A tightening ends it.** A change that makes a capability `denied`, or
+  removes `"grant"`, revokes the session grants it issued for that capability,
+  as "When the store changes" (§ Capability sets) applies a tightening at
+  once.
 
 ### Every connector call has a session
 
