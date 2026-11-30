@@ -1848,8 +1848,13 @@ token, so an agent cannot approve its own request):
 `{"decision": {"action": "allow" | "allow-for-session" | "deny"}}`. An
 unanswered request is refused when the timeout passes (30 seconds, the
 Approval Bus's default; `ServerConfig::endpoint_approval_timeout`), and so is
-one whose surface cannot be reached. An approval for the session admits the
-same canonical operation again without asking.
+one whose surface cannot be reached. A session has at most one endpoint
+approval pending at a time, across all its connections and sources, as the
+Approval Bus asks one question at a time: a dynamic operation that arrives
+while another is pending is refused at once, audited, and not announced. A
+pending request waits without holding a daemon thread, so pending approvals
+cannot exhaust the daemon for other sessions. An approval for the session
+admits the same canonical operation again without asking.
 
 **Audit.** Every connection, every operation decision and every exchange's
 usage is a record of verb `data-source.endpoint` in the hash-chained policy
@@ -1897,11 +1902,6 @@ returned. It never holds a literal value, a result, or the credential.
   SHA-256 of the statement's canonical text, literals included, so a reader
   of the audit log who guesses a low-entropy literal can confirm the guess.
   The audit view is human-UI-only.
-- **Approval requests are not rate-limited.** Each pending request holds a
-  daemon worker thread until it is answered or times out, and a session can
-  open many connections; a session with `allow-dynamic` can flood the
-  approval surface for the length of the timeout
-  ([issue](../issues/2026-10-24-endpoint-approval-requests-are-not-bounded-per-session.org)).
 - **Same-user processes.** The broker refuses connections without the
   session's token, but a same-user process can read the token from the
   agent's environment, as it can read the vault's files and guess its
