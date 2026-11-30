@@ -361,9 +361,14 @@ Create a secrets file at `/etc/secrets/agent-harbor.env` (encrypted with sops):
 ```bash
 AH_JWT_SECRET=your-secret-key-here
 AH_API_KEY=your-api-key-here
-# Optional: Override database URL with credentials
-AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 ```
+
+The secrets file does not name the database: the server reads it from
+`settings.databaseUrl` alone, and that value is also what decides the
+default `deploymentMode`. The generated configuration lives in the
+world-readable Nix store, so `settings.databaseUrl` carries no password:
+connect over the Unix socket with peer authentication, as the example
+above does.
 
 ## Configuration Options
 
