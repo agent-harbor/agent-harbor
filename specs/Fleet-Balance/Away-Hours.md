@@ -111,7 +111,7 @@ S       = spare compute: Σ spare_sessions over the online executors, from
           their measured busy cores and memory (Balance-Model.md → Compute
           supply); the history sample's `spare_compute`
 W       = running_work: sessions working, not waiting on the operator
-C       = compute supply, sustainable sessions (running sessions + S)
+C       = compute supply, sustainable sessions (W + S)
 I_away  = inference supply that the operator's own hours do not need (below)
 
 P       = peak_sessions: the most sessions the fleet ran at once over the

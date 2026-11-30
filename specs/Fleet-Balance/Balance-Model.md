@@ -101,8 +101,14 @@ spare_cpu      = max(0, cores × (1 − min_headroom) − busy_cores)
 spare_sessions = min(floor(spare_cpu    / cpu_per_session),
                      floor(spare_memory / memory_per_session),
                      free_slots)                      (only when a cap is configured)
-C_executor     = running_sessions + spare_sessions
+C_executor     = working_sessions + spare_sessions
 ```
+
+- `working_sessions` are the executor's sessions that are not waiting on the
+  operator. A waiting session uses almost no CPU, so its idle cores are already
+  in `spare_cpu`; its memory and slot are already out of `spare_memory` and
+  `free_slots`. Counting it again would let `C` exceed what the executor can
+  run (☐ Proposed 2026-11-30).
 
 - `busy_cores` and `min_headroom` (`fleet.capacity.min-headroom`) are Signal 1's
   measure and threshold. The model defines no CPU measure of its own: it keeps
@@ -116,7 +122,7 @@ C_executor     = running_sessions + spare_sessions
   each one added (`fleet.balance.footprint-window`, default 7 days). An executor with
   fewer than 5 observed sessions uses the fleet median, and the fleet uses the
   priors `1.0` core and `4 GiB`.
-- A `full` executor contributes its running sessions and no spare. An `unknown`
+- A `full` executor contributes its working sessions and no spare. An `unknown`
   executor contributes nothing and is listed under `unknown`.
 
 ### Inference supply `I`
