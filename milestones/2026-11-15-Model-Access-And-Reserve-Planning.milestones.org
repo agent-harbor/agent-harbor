@@ -465,6 +465,12 @@
       experiment, not a decision about which model reads the words.
     - [ ] Hand the estimator's burn to EWS8's gate through the one entry point; any
       rung EWS8 used a stand-in for is replaced and named in this entry's notes.
+    - [ ] The opening's optional =burn_hint= (=burn_p90=, =total_p90=,
+      =model_version=) at the proxy host: each number clamped from below at one
+      fifth of the host's own 0.9 figure for the stratum, an unknown
+      =model_version= ignored, live burn replacing the hint after 30 minutes
+      (Credentials-Management.md § Placement, "Admission, horizon and pace at
+      both sites"; SC-AD-03, SEL-T-708, MUT-37).
 
 *** Verification
     - test_name: test_estimator_total_function_and_pinball

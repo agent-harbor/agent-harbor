@@ -4438,9 +4438,11 @@ at most 1 MiB); a host without one uses rungs 2 to 4. The opening request gains,
 the optional fields `launch_class` (`interactive` by default), `deferral_age_ms`, and `burn_hint`
 (`burn_p90`, `total_p90`, `model_version`), the numbers the device's own estimator computed from
 the task description, so that no description and no feature leaves the device toward the proxy.
-The proxy clamps a hint from below at one fifth of its own 0.9 burn for the stratum and ignores a
-hint with an unknown `model_version`, so a device cannot buy admission with a forged estimate beyond that bound; the
-live burn it observes replaces the hint after 30 minutes. Fail-open is per mechanism: a missing
+The proxy clamps each number of a hint from below at one fifth of its own 0.9 figure for the
+stratum (`burn_p90` at its burn, `total_p90` at its total), so the candidate's projected spend $E_c$
+is never below one fifth of the one the proxy computes itself, and ignores a hint with an unknown
+`model_version`; a device therefore cannot buy admission with a forged estimate beyond that bound.
+The live burn it observes replaces the hint after 30 minutes. Fail-open is per mechanism: a missing
 reading makes the gate `Unavailable` (the cap), a missing estimate rung 4, a missing plan the
 current `Auto` for holds, and none of the three affects the others.
 
