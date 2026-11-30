@@ -61,7 +61,7 @@
 
 *** Deliverables
     - [x] Question 2 §§ 9.2-9.3 (the onset rule for leader triggers only; household enrollment, D5), applied 2026-11-27
-    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by Zahary Karadjov; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text went to VUC, their owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § A-B); VUC applies it
+    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by ZK; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text went to VUC, their owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § A-B); VUC applies it
 
 *** Verification
     - test_name: just lint-specs
@@ -199,7 +199,7 @@
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p1_results.py
       description: Recomputes every figure from the stored results; refuses a corpus whose hash differs from the pre-registration
-      threshold: preregistration.md § Proposed thresholds, approved as a ranking 2026-11-29 by Zahary Karadjov (question 3)
+      threshold: preregistration.md § Proposed thresholds, approved as a ranking 2026-11-29 by ZK (question 3)
       status: pending
 
 ** VA-P2: Verifier bench (rules, agent, rules-then-agent)
@@ -454,7 +454,7 @@
 *** Outstanding Tasks
     - [ ] Operator: choose the phone, give its Android version, approve the install (D8)
 
-** VA-I10: The living-room Pi endpoint (VAD-forward)
+** VA-I10: The VAD-forward endpoint service for small Linux boards
    :PROPERTIES:
    :status: planned
    :depends_on: VA-I1 VA-P1
@@ -462,14 +462,15 @@
    :END:
 
 *** Deliverables
-    - [ ] An endpoint service for the OSMC Pi 2 in VAD-forward mode (Voice-Apps.md § Endpoints too slow for a spotter; chosen 2026-11-29 by the operator, question 8): the RØDE through ALSA, Silero VAD (sherpa-onnx 1.10.46, the last armv7l wheel for Python 3.9 that needs only glibc 2.29), speech segments to the hub over the paired link, the 30 s Health heartbeat, and half duplex while its speaker plays
+    - [ ] An endpoint service for small Linux boards in VAD-forward mode (Voice-Apps.md § Endpoints too slow for a spotter, approved 2026-11-29 by ZK, voice-apps q8): a USB microphone through ALSA, a VAD, speech segments to the hub over the paired link, the 30 s Health heartbeat, and half duplex while its local speaker plays. It reads its entry in =voice-endpoints.toml= (§ Endpoint configuration)
     - [ ] The hub side: the per-endpoint 30 s segment ring and the spotter that VA-P1 picks among C2–C4
-    - [ ] The spoken line: pause Kodi when it plays, otherwise duck the receiver and play on the speaker on the RØDE's jack (the "duck" answers, 2026-11-29; duck.py's watched test sets the numbers)
-    - [ ] Installed in a folder under /home/osmc plus one systemd unit (User=osmc, CPU and memory limits); nothing system-wide otherwise; rollback is disable, remove the unit and the folder
+    - [ ] The spoken-line strategies =pause=, =duck=, =local= and =screen=, and the takeover methods =cec=, =receiver= and =tv=, each skipped with a registry note when the endpoint cannot honour it (§ Device classes)
+    - [ ] Installed in a folder under the board user's home plus one systemd unit that runs as that user (CPU and memory limits); nothing system-wide otherwise; rollback is disable, remove the unit and the folder
+    - [ ] First deployment: the operator's living-room board, declared in his dotfiles (=stow/agent-harbor/.config/agent-harbor/voice-endpoints.toml=)
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/living-room endpoint fixture test
-      description: Corpus fixtures in place of the microphone on bare-001 give the same segments as the Pi; on the Pi, a watched run only, under the CPU limit while Kodi plays a video
+      description: Corpus fixtures in place of the microphone give the same segments on a build host as on the board; on the board, a watched run only, under the CPU limit while its media player plays a video
       status: pending
 
 *** Outstanding Tasks
