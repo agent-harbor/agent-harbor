@@ -491,8 +491,10 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `sk-ant-oat01-…` token carrying only the `user:inference` scope (`/api/oauth/profile` rejects it
      with a scope error), Agent Harbor pairs the browser profile's `Local State`
      (`profile.info_cache`) email with a 1-token Haiku inference probe and records the returned
-     `anthropic-organization-id` response header to confirm that each profile minted a distinct,
-     working subscription token before sealing it into the vault alongside the `SessionBundle`.
+     `anthropic-organization-id` response header to confirm that each profile minted a working token
+     before sealing it into the vault alongside the `SessionBundle`. An organization is not an
+     account: the seats of one Team or Enterprise organization share its id, so the organization and
+     the profile's email together tell one account from another.
    - **As implemented (M20 chunk 3).** `--mint-tokens` runs the
      [CDP-attached consent mint](#cdp-attached-consent-mint-cm3) once per newly imported
      `(profile, provider)` pair, strictly one after another, each in that pair's own managed Agent
@@ -504,10 +506,11 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `BrowserSession` account `<slug>` is never overwritten. Tokens are sealed in one vault unlock
      after the batch.
    - **Probe and duplicates.** Each token is probed before it is stored (see the probe above). If
-     two pairs of the same provider in one run report the same organization, the later one is
-     `duplicate-org`: its token is discarded, not stored, and the outcome names the first account
-     (`duplicateOf`). Two profiles signed into the same subscription therefore yield one token
-     account, not two. A pair whose consent page is in an unexpected state, whose profile is not
+     two pairs of the same provider in one run report the same organization and their profiles
+     carry the same signed-in email, the later one is `duplicate-org`: its token is discarded, not
+     stored, and the outcome names the first account (`duplicateOf`). Two profiles signed into the
+     same account therefore yield one token account, not two, while two seats of one organization
+     yield two. A pair whose profile has no signed-in email is never discarded as a duplicate. A pair whose consent page is in an unexpected state, whose profile is not
      signed in, or whose probe fails is `failed` with the CM3 error and its manual fallback; the
      other pairs still run.
    - **Terminal state.** The CDP path starts no interactive CLI and allocates no PTY, and the
