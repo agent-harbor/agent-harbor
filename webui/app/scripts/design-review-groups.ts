@@ -534,7 +534,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     entries: [
       { title: 'Pages/Settings' },
       { title: 'Components/Settings/ExtensionsDefaultEditors', sizes: COMPONENT },
-      { title: 'Components/Portal/ChannelSettings', sizes: COMPONENT },
     ],
   },
 
