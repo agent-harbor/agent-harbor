@@ -1,0 +1,297 @@
+{
+ "files": [
+  {
+   "bytes": 1861,
+   "cluster": "platform-admin-operations",
+   "format": "F",
+   "lens": "cost",
+   "path": "platform-admin-operations/F.cost.txt",
+   "sha256": "32654b51f22e25850cdf510fee0e1e628c35bfea5d10126d9b4c5bcb8622383d"
+  },
+  {
+   "bytes": 1872,
+   "cluster": "platform-admin-operations",
+   "format": "F",
+   "lens": "security",
+   "path": "platform-admin-operations/F.security.txt",
+   "sha256": "07ac8b11eaeecaca91fe55461f799ff0b8208cc37482053efef5cf7366aa0e3f"
+  },
+  {
+   "bytes": 1889,
+   "cluster": "platform-admin-operations",
+   "format": "F",
+   "lens": "sre",
+   "path": "platform-admin-operations/F.sre.txt",
+   "sha256": "bd6c7d4f1372294944d09ab2bd725872180ded1f3f83e52233a6be879b9106e5"
+  },
+  {
+   "bytes": 1730,
+   "cluster": "platform-admin-operations",
+   "format": "F",
+   "lens": "base",
+   "path": "platform-admin-operations/F.txt",
+   "sha256": "9a3991dbbd4056988b07706c9ad568f7439c0e6c787d1fad8b29d9629b60c057"
+  },
+  {
+   "bytes": 1923,
+   "cluster": "platform-admin-operations",
+   "format": "P",
+   "lens": "cost",
+   "path": "platform-admin-operations/P.cost.txt",
+   "sha256": "7a722d4891498a0792e7b0bfec3a9cde1db7af78d3ac8ce73d3aa5684f887650"
+  },
+  {
+   "bytes": 1934,
+   "cluster": "platform-admin-operations",
+   "format": "P",
+   "lens": "security",
+   "path": "platform-admin-operations/P.security.txt",
+   "sha256": "ee52dc33f59b0f9d989ad423ac92ce64be6ebbfa49bc68387632866e3d5d8e7a"
+  },
+  {
+   "bytes": 1951,
+   "cluster": "platform-admin-operations",
+   "format": "P",
+   "lens": "sre",
+   "path": "platform-admin-operations/P.sre.txt",
+   "sha256": "aa95d8754a2a0e7a29ece644879c435947f825a26e0e6c7a82022d0645c92ce1"
+  },
+  {
+   "bytes": 1792,
+   "cluster": "platform-admin-operations",
+   "format": "P",
+   "lens": "base",
+   "path": "platform-admin-operations/P.txt",
+   "sha256": "beb57b84bb80569a103a88f4e7741034876b68be2e187ccbe56ce2fad573ab5f"
+  },
+  {
+   "bytes": 1836,
+   "cluster": "platform-admin-operations",
+   "format": "Z",
+   "lens": "cost",
+   "path": "platform-admin-operations/Z.cost.txt",
+   "sha256": "71651d91cf870181bcacd6962385acfe18ae3e9ef392b3b67ed5d04f55285549"
+  },
+  {
+   "bytes": 1847,
+   "cluster": "platform-admin-operations",
+   "format": "Z",
+   "lens": "security",
+   "path": "platform-admin-operations/Z.security.txt",
+   "sha256": "146ab0531ecd25c131707ed34f438915c11393c8d91af6645f61e96725f391a6"
+  },
+  {
+   "bytes": 1864,
+   "cluster": "platform-admin-operations",
+   "format": "Z",
+   "lens": "sre",
+   "path": "platform-admin-operations/Z.sre.txt",
+   "sha256": "1a8f73f7ae023904d1bd1a4cd3ef4c3eae6c6f3f21bf9744ca22d21e30c824c9"
+  },
+  {
+   "bytes": 1705,
+   "cluster": "platform-admin-operations",
+   "format": "Z",
+   "lens": "base",
+   "path": "platform-admin-operations/Z.txt",
+   "sha256": "86a4890fcdf992d2bd9c1226f81674f50d4d54acdcd8c772b30e25fc710a9c54"
+  },
+  {
+   "bytes": 1889,
+   "cluster": "rb-store-and-local-caching",
+   "format": "F",
+   "lens": "cost",
+   "path": "rb-store-and-local-caching/F.cost.txt",
+   "sha256": "d3aa674f3ff27dfd9708862ff6655910a0f08f385ad59763e69194d64398d739"
+  },
+  {
+   "bytes": 1900,
+   "cluster": "rb-store-and-local-caching",
+   "format": "F",
+   "lens": "security",
+   "path": "rb-store-and-local-caching/F.security.txt",
+   "sha256": "98e10e47419a312b6592009d3198b9fa72ce6a63179c1019844fc5d86d1ed585"
+  },
+  {
+   "bytes": 1917,
+   "cluster": "rb-store-and-local-caching",
+   "format": "F",
+   "lens": "sre",
+   "path": "rb-store-and-local-caching/F.sre.txt",
+   "sha256": "3cbde4ec1833375d1e5bbd09d08c8231dd2d3ed5560d650be07bcd8c2213a9f0"
+  },
+  {
+   "bytes": 1758,
+   "cluster": "rb-store-and-local-caching",
+   "format": "F",
+   "lens": "base",
+   "path": "rb-store-and-local-caching/F.txt",
+   "sha256": "ab5f0a9cb505e87aa268f4b2620ba384861dfa0eb8fd20423f73d192af45163d"
+  },
+  {
+   "bytes": 1951,
+   "cluster": "rb-store-and-local-caching",
+   "format": "P",
+   "lens": "cost",
+   "path": "rb-store-and-local-caching/P.cost.txt",
+   "sha256": "828a90f4b9da5442ead4a88a1f9abc2efb02b34404081fcfe04bd2ece59595fc"
+  },
+  {
+   "bytes": 1962,
+   "cluster": "rb-store-and-local-caching",
+   "format": "P",
+   "lens": "security",
+   "path": "rb-store-and-local-caching/P.security.txt",
+   "sha256": "9c00ff6ca338f3e625f594be8b2b4bc427203f97c7d49c636bf7a13833bbc541"
+  },
+  {
+   "bytes": 1979,
+   "cluster": "rb-store-and-local-caching",
+   "format": "P",
+   "lens": "sre",
+   "path": "rb-store-and-local-caching/P.sre.txt",
+   "sha256": "62a5729d21bbc0dafc7671ed463191d0d251c15860bcc5ecbe53321f9d153141"
+  },
+  {
+   "bytes": 1820,
+   "cluster": "rb-store-and-local-caching",
+   "format": "P",
+   "lens": "base",
+   "path": "rb-store-and-local-caching/P.txt",
+   "sha256": "67b1bf3a629bf1e0bd8c11ecae9810044c22f4a0445201b7ee2917185344b0ba"
+  },
+  {
+   "bytes": 1864,
+   "cluster": "rb-store-and-local-caching",
+   "format": "Z",
+   "lens": "cost",
+   "path": "rb-store-and-local-caching/Z.cost.txt",
+   "sha256": "8d88a1932edcc2d463614fcbb16f26752bff358e261fc429e9a07df7c15b9e7d"
+  },
+  {
+   "bytes": 1875,
+   "cluster": "rb-store-and-local-caching",
+   "format": "Z",
+   "lens": "security",
+   "path": "rb-store-and-local-caching/Z.security.txt",
+   "sha256": "becf1e8caf4800023fad97621e03e7ae552964bfb097575831027f9655ebe0ba"
+  },
+  {
+   "bytes": 1892,
+   "cluster": "rb-store-and-local-caching",
+   "format": "Z",
+   "lens": "sre",
+   "path": "rb-store-and-local-caching/Z.sre.txt",
+   "sha256": "2412853a44c2beb6dd10e26e68751ac66d31e4f6a89f2c87e5b50df4c672cc2d"
+  },
+  {
+   "bytes": 1733,
+   "cluster": "rb-store-and-local-caching",
+   "format": "Z",
+   "lens": "base",
+   "path": "rb-store-and-local-caching/Z.txt",
+   "sha256": "4961e0d4329340cfd9a6046e6ea3309c85258583a4be606476f43f254a2793ed"
+  },
+  {
+   "bytes": 1840,
+   "cluster": "runquota-observation-store",
+   "format": "F",
+   "lens": "cost",
+   "path": "runquota-observation-store/F.cost.txt",
+   "sha256": "65dc6ab585f461c0d1c79cc52e71a7f5c2ce1692297d7e6de9cd7e611b6c2bc8"
+  },
+  {
+   "bytes": 1851,
+   "cluster": "runquota-observation-store",
+   "format": "F",
+   "lens": "security",
+   "path": "runquota-observation-store/F.security.txt",
+   "sha256": "a8634e9d66c04c5cc3e419e493685a6d8a1537e9d76bcad4c5ef8650a1641f7a"
+  },
+  {
+   "bytes": 1868,
+   "cluster": "runquota-observation-store",
+   "format": "F",
+   "lens": "sre",
+   "path": "runquota-observation-store/F.sre.txt",
+   "sha256": "488b90e1938c64188eaf03618e2d0de815a67c6c58e53d41c8c080e56265a1bb"
+  },
+  {
+   "bytes": 1709,
+   "cluster": "runquota-observation-store",
+   "format": "F",
+   "lens": "base",
+   "path": "runquota-observation-store/F.txt",
+   "sha256": "0f8494bd3381270c2bbe5b0df32e79b0c4e4fbf3fa5b84834ef8983b82b718ca"
+  },
+  {
+   "bytes": 1902,
+   "cluster": "runquota-observation-store",
+   "format": "P",
+   "lens": "cost",
+   "path": "runquota-observation-store/P.cost.txt",
+   "sha256": "750f189e356ddd90c6dd6db69d4d37fcc7cfa63191d52d00ce19f5797604fa5e"
+  },
+  {
+   "bytes": 1913,
+   "cluster": "runquota-observation-store",
+   "format": "P",
+   "lens": "security",
+   "path": "runquota-observation-store/P.security.txt",
+   "sha256": "fe4bfab2ab2de1d8412f0991783ba72a1218438dc1aea72c271a04493cc1b51f"
+  },
+  {
+   "bytes": 1930,
+   "cluster": "runquota-observation-store",
+   "format": "P",
+   "lens": "sre",
+   "path": "runquota-observation-store/P.sre.txt",
+   "sha256": "75c1c54041542a93f4577aa7737c3689eab53a5b1ef3ec551097e817a018f334"
+  },
+  {
+   "bytes": 1771,
+   "cluster": "runquota-observation-store",
+   "format": "P",
+   "lens": "base",
+   "path": "runquota-observation-store/P.txt",
+   "sha256": "dda1aa7d658a067a8823598ab7678586813750c7f0ad01dadb2bb89bf52946df"
+  },
+  {
+   "bytes": 1815,
+   "cluster": "runquota-observation-store",
+   "format": "Z",
+   "lens": "cost",
+   "path": "runquota-observation-store/Z.cost.txt",
+   "sha256": "53b8d56d562658aa2f26f52a710148a5503700ba94245e27366e2947d5629556"
+  },
+  {
+   "bytes": 1826,
+   "cluster": "runquota-observation-store",
+   "format": "Z",
+   "lens": "security",
+   "path": "runquota-observation-store/Z.security.txt",
+   "sha256": "5b4a354fd7bb831e52fb45b1605bbfd70672be9d83f721bd8e92a029803c416b"
+  },
+  {
+   "bytes": 1843,
+   "cluster": "runquota-observation-store",
+   "format": "Z",
+   "lens": "sre",
+   "path": "runquota-observation-store/Z.sre.txt",
+   "sha256": "c6333899834c524d32695939ac065330f77f269d0a7cb8a1426930a021ffbd41"
+  },
+  {
+   "bytes": 1684,
+   "cluster": "runquota-observation-store",
+   "format": "Z",
+   "lens": "base",
+   "path": "runquota-observation-store/Z.txt",
+   "sha256": "cacb7217c7a6a9222f6672fad344f95db465eda5d333d0360d33362cc6e31c49"
+  }
+ ],
+ "master_table_sha256": "27164aab91d99b834bb8dfaaddc45d999ea583b399a4db144ac274736c3ee280",
+ "prompt_count": 36,
+ "role_line": "verbatim",
+ "schema": "spec-review-prompts/1",
+ "template_sha256": "c7141f4c0901b8b9ab53928621163818f7e7a47175ba6ab296dc3b5239df1658"
+}

@@ -462,7 +462,7 @@ impl World {
             &self.paths(),
             EXTENSION,
             Some(src),
-            ah_extensions::manage::ExtrasScope::User,
+            ah_extensions::manage::ExtensionsScope::User,
             &ah_extensions::manage::TrustPolicy {
                 unsigned: ah_extensions::manage::UnsignedDisposition::Allow,
                 require_signature: false,
@@ -476,7 +476,7 @@ impl World {
     fn install_from_registry(&self, src: &Path) {
         self.remove_installed();
         let registry = self.tmp.path().join("registry");
-        let extension = ah_extensions::load_extra(src)
+        let extension = ah_extensions::load_extension(src)
             .unwrap_or_else(|error| self.fail(format!("loading the pack: {error:#}")));
         // A registry version is immutable: a reinstall of the same version
         // installs the artifact already published.
@@ -494,7 +494,7 @@ impl World {
             &self.paths(),
             EXTENSION,
             None,
-            ah_extensions::manage::ExtrasScope::User,
+            ah_extensions::manage::ExtensionsScope::User,
             Some(&registry),
             &ah_extensions::manage::TrustPolicy {
                 unsigned: ah_extensions::manage::UnsignedDisposition::Refuse,

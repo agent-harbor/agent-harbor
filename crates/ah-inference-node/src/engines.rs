@@ -560,6 +560,10 @@ pub fn launch_with_extras(
                 fraction_arg(cfg, "mem-fraction", "0.88")?,
                 "--kv-cache-dtype".into(),
                 str_arg(cfg, "kv-type", "auto")?,
+                // Cached prompt tokens in the OpenAI usage field
+                // (usage.prompt_tokens_details.cached_tokens), which IN-AREQ12
+                // reports to clients; SGLang leaves it out unless asked.
+                "--enable-cache-report".into(),
             ];
             if cfg.args.contains_key("host-cache-ratio") {
                 args.extend([
@@ -876,6 +880,7 @@ args = { context-per-slot = 262144, slots = 8 }"#,
             "--max-running-requests 4",
             "--mem-fraction-static 0.85",
             "--enable-hierarchical-cache --hicache-ratio 2.0",
+            "--enable-cache-report",
         ] {
             assert!(a.contains(want), "{want} missing from {a}");
         }

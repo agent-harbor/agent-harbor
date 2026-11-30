@@ -132,7 +132,7 @@ All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
 4. The same job's token must be refused everything outside its task: a write to
    `agent-harbor` from a sync job, and the creation of a `v*` tag in the mirror
    from any job but `release.yml`, fail with `Resource not accessible by
-   integration` (or the ruleset's refusal).
+integration` (or the ruleset's refusal).
 
 ## Troubleshooting
 

@@ -163,21 +163,16 @@ promotion is one durable task, found through its claim, that every later pass
 adopts. Each external write is a
 [durable operation](Graph-Workflows.md#shared-operation-api) of that task, keyed
 by its effect within one run scope fixed for the promotion, so intent and
-idempotency key are recorded before the write; the operation store executes only
-session operations today, so the forge-write effect is a new operation kind.
-Because
-it coordinates through remote branch and pull-request state, a promotion started
-by hand is adopted rather than duplicated.
+idempotency key are recorded before the write; a forge write is an operation
+kind of its own. Because it coordinates through remote branch and pull-request
+state, a promotion started by hand is adopted rather than duplicated.
 
-**Prerequisite:** a forge write client able to create a branch only if it is
-absent, list branches by prefix, create and look up pull requests by head branch
-in any state, read required check and approval status, merge with a merge commit
-and delete branches, with every write resolvable by lookup after an ambiguous
-outcome. The current Rust GitHub client reads issues and pull requests and posts
-comments only; it makes no ref, pull-request or merge writes.
-
-Forge writes live in a Rust forge write client beside that client in
-`ah-bot-manager`, behind a forge-neutral trait with a GitHub implementation and a
+Forge writes live in a Rust forge write client beside the GitHub adapter in
+`ah-bot-manager` (`ForgeWriteClient`). It creates a branch only if it is absent,
+lists branches by prefix, creates and looks up pull requests by head branch in
+any state, reads required check and approval status, merges with a merge commit
+and deletes branches, and every write is resolvable by lookup after an ambiguous
+outcome. It sits behind a forge-neutral trait with a GitHub implementation and a
 fake for tests. The promotion workflow, landing-branch publication and other
 server-side writers run in the Rust server, persist intent in the server
 database, and share the GitHub adapter's installation tokens, rate limiter and

@@ -545,9 +545,8 @@ dashboard groups, not what a linguist distinguishes.
 
 Signatures are **parsed, not verified**: the daemon runs no `gpg` or
 `ssh-keygen` (no external program, no keyring, no prompt). An unverified
-signature's key id is a claim of the same strength as an email. VAM-M3
-never verifies; whether to verify once the forge import supplies public
-keys is decided with VAM-M4 ([Q4](#q4), decided 2026-11-26). The author
+signature's key id is a claim of the same strength as an email, and no
+signature is ever verified ([Q4](#q4)). The author
 name (`%an`) is not a feature: names collide (two "Alex"es) and one person
 writes theirs several ways. Committer email and `Co-authored-by:` trailers
 are not features of the author in this version: only the author is
@@ -663,8 +662,10 @@ As implemented (amended in VAM-M3, approved 2026-11-29 by operator, relayed by f
 
 **Resolution.** A commit's features are looked up in the order `ssh_key`,
 `openpgp_key`, `forge_account`, `email`; the first that belongs to an author
-decides. A key outranks an email because an email is free text in the
-commit, while a key needs the private key to sign with. When two features of
+decides. Every feature is an unchecked claim, so the order breaks ties
+between claims of equal strength and does not rank their trust: a key id
+names the holder of one key, while one email can be shared by several
+people (a team address) and is typed by hand. When two features of
 one commit belong to different authors, the first decides and the commit is
 counted in `ah_vcs_activity_identity_conflicts`; `ah vcs-activity authors
 conflicts` lists them. A feature that two sources assign to different authors
@@ -918,10 +919,18 @@ daemon's resource carried only `service.name` and
 host's device id (`ah_device_id`, per host and OS user, so one per user's
 daemon, stable across restarts; a hash that names neither the host nor the
 user), and a daemon that cannot derive it exports without one (logged). The same series from two machines, or from
-two teammates' daemons mirroring the same repository, are equal or one is a
-lower bound of the other (one mirrors fewer remotes or is behind by a
-fetch), so `max` across instances is the deduplicated value. Then `sum` over
-any label is a total, because a change is in exactly one series per window.
+two teammates' daemons mirroring the same remotes, are equal or one is a
+lower bound of the other (one is behind by a fetch), so `max` across
+instances is the deduplicated value. Then `sum` over any label is a total,
+because a change is in exactly one series per window. A daemon that mirrors
+only some remotes of a family can choose another `repo` for the same change
+([§ Counting rules](#counting-rules): a fork-only daemon counts it under the
+fork, an upstream-only one under the upstream), and the `sum` then counts it
+once per `repo`. Both hold only among daemons that name authors alike: the same author table,
+and no daemon's `self` standing for a person another daemon names by key
+(each person configures their own identity under the shared key). Daemons
+that name one person differently export the same change under two `author`
+labels, and the `sum` counts it once per label.
 
 ```promql
 # Commits per author in the last 30 days, all repositories

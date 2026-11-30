@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Account Binding and Selection Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: gaps between the account-selection and session-binding specs and the code (ABG-M1).
+  :current_milestone: ABG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the proxy host and the device meet what the account-selection and session-binding specs state, where the two are apart.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** ABG-M1: A fork follows its parent's current account, and a switch writes the affinity record first
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The capture-session opening carries =forked_from= (the parent's AH session id) for a process fork, an in-place =--btw= fork and an ACP =session/fork=, and the proxy answers it from the parent's affinity record at step 2, after the session's own record and the conversation record ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets, § Affinity, § The capture-session request).
+    - [ ] A runtime switch writes the =session-affinity= record before it rewrites =session.json= (today =rebind= in =crates/llm-api-proxy/src/remote/injection.rs= calls =CaptureSession::rebind= and then =record_affinity=), and a capture session reloaded with a =session.json= account that differs from its affinity record is bound to the affinity record's account (§ Affinity).
+
+*** Verification
+    - test_name: a_fork_after_a_switch_starts_on_the_parents_current_account
+      description: A parent bound to A is switched to B; a SessionForker fork of it opens a capture session and is bound to B with reason session_affinity, while its device hint still names A. Control: a fork of a parent that never switched lands on A.
+      status: pending
+    - test_name: a_crash_between_the_binding_writes_reloads_the_affinity_records_account
+      description: A switch from A to B is interrupted after its first write; the restarted proxy reloads the capture session and a reopened capture session of the same AH session, and both are bound to the same account. Control: an uninterrupted switch reloads B.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/injection.rs - =rebind=, the switch path.
+    - crates/llm-api-proxy/src/remote/capture.rs - =CaptureSession::rebind=, =persist=, =record_affinity=.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; both fail on today's code, which has no =forked_from= and writes =session.json= before the affinity record.

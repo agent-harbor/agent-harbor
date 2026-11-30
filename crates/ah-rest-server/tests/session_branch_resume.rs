@@ -194,7 +194,7 @@ fn task_request(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels,
         webhooks: Vec::new(),

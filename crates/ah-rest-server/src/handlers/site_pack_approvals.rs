@@ -34,7 +34,7 @@
 //! stands in for another:
 //!
 //! - [`promote_site_packs`] adds an Extension's packs to the organization's
-//!   set (`.ah/org/extras`) only after a person holding `org.change`
+//!   set (`.ah/org/extensions`) only after a person holding `org.change`
 //!   approved each pack's exact version for that set (step kind
 //!   `site_pack_promotion`, bound to the pack hash, the Extension's version
 //!   identity and the set); the set keeps every earlier version and a
@@ -89,7 +89,7 @@ pub const DETAIL_DEFAULT_MODE: &str = "defaultMode";
 pub const DETAIL_TERMS_POSTURE: &str = "termsPosture";
 /// How the pack's login is acquired.
 pub const DETAIL_LOGIN: &str = "login";
-/// The organization's set a promotion writes (`.ah/org/extras`).
+/// The organization's set a promotion writes (`.ah/org/extensions`).
 pub const DETAIL_ORG_SET: &str = "orgSet";
 /// The outward target a publication sends to
 /// (`SitePackPublisher::target`).

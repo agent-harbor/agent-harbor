@@ -53,7 +53,9 @@ model and are specified in [`Platform-Analytics.md`](../platform/specs/Platform-
 | **Global**  | All sessions the caller may read             | Organization-wide Analytics view     |
 
 **Rollup model.** Metrics are collected at the session tier and rolled up. Counters
-(prevented halts, tokens, snapshot bytes) sum across the contained sessions. Time series
+(prevented halts, tokens, referenced snapshot bytes) sum across the contained sessions;
+exclusive snapshot bytes do not
+([Snapshots & disk footprint per session](#snapshots--disk-footprint-per-session)). Time series
 (context occupancy, CPU/IO samples, wait time) are stored per session and re-bucketed when
 aggregated to project/global, so a project heatmap is the union of its sessions' series.
 
@@ -99,6 +101,9 @@ _waiting on the user_. The model is defined once here so those metrics are consi
   [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md): the system kept the session working
   instead of letting it stall on the user. (An automatic loop-driver continuation needs no user
   action, so it was never idle to begin with.)
+  A session paused by a spend budget is idle too: it waits for a human approval from its
+  `BudgetCircuitBreakerTripped` to the `SessionResumed` that the approval emits
+  ([`Spend-Circuit-Breakers.md`](Spend-Circuit-Breakers.md)), however long that takes.
 - **Non-idle (active)**: any wall-clock time the session is not idle — the agent is working.
   This includes model/proxy waits (those are _agent wait time_, not _idle time_) **and any
   interval where the session would have awaited the user but the Manager continued it**.
@@ -164,8 +169,10 @@ feedback API.
   for model/proxy waits; feedback-request and Manager-reply lifecycle
   ([`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md)) for input waits.
 - **Cadence.** Event-driven (request start/end, feedback open/close).
-- **Unit.** Seconds, broken down by wait category.
-- **Rollup.** Summed per session; summed and averaged per project/global.
+- **Unit.** Seconds, broken down by wait category. A category's seconds are the union of its
+  wait intervals, so two model requests in flight at once count their overlap once; the plain
+  sum of request latencies is a separate measure, _request-seconds_.
+- **Rollup.** Per session as above; summed and averaged per project/global.
 
 ### Average session non-idle (active) time
 
@@ -296,8 +303,11 @@ feedback API.
   `GET /api/v1/sessions/:id/snapshots`.
 - **Cadence.** On snapshot create/delete and on demand when an indicator/modal is opened.
 - **Unit.** Count and bytes.
-- **Rollup.** Per session (the displayed indicator); summed to project and global to show
-  storage cost per project and across the caller's organization.
+- **Rollup.** Per session (the displayed indicator). Nominal bytes sum to project and global
+  as _referenced_ bytes. Exclusive bytes do not sum to a storage cost (a block shared by two
+  snapshots is exclusive to neither), so project and global show the provider's _physical_
+  snapshot allocation for the scope where the provider reports one, and "unknown" otherwise
+  ([Snapshot Disk Accounting & Reclamation](#snapshot-disk-accounting--reclamation)).
 
 ## Snapshot Disk Accounting & Reclamation
 
@@ -313,11 +323,18 @@ are backed by the following methodology:
 - **Deletability.** The session's current/active snapshot and any snapshot that is a branch
   point with live descendants are non-deletable (or guarded behind explicit confirmation),
   to avoid breaking time-travel/branch flows ([`ah-agent-record.md`](ah-agent-record.md)).
+- **What a selection frees.** Deleting several snapshots can free more than the sum of their
+  reclaimable bytes, since blocks shared only among them are freed too. The modal shows the
+  provider's estimate for deleting the selection together where the provider gives one
+  (ZFS: a dry-run destroy of the set), and otherwise the sum of the selected snapshots'
+  reclaimable bytes labelled as a lower bound ("frees at least").
 - **Reclaim operation.** Deleting a selection of snapshots recomputes the per-session
   footprint and updates the indicator live. The operation reuses the snapshots REST surface;
   a delete/reclaim verb is added there (see milestones).
-- **Aggregate view.** Project/global tiers present total snapshot storage so operators can
-  find the costliest sessions/projects to reclaim.
+- **Aggregate view.** Project/global tiers present referenced and physical snapshot storage
+  (physical where the provider reports it, "unknown" otherwise) so operators can find the
+  costliest sessions/projects to reclaim; they never present a sum of exclusive bytes as a
+  storage total.
 - **Per-provider reality (current).** The provider trait already exposes the right shape —
   `SnapshotUsage { used_bytes (exclusive/reclaimable), referenced_bytes (nominal) }` — and
   **ZFS** (`zfs list -o used,referenced`) and **btrfs** (`qgroup show -e`, needs quotas

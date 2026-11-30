@@ -637,7 +637,12 @@ Every talker segment passes a product-owned **output gate** before TTS: a local 
 per-language deny-lists covering violence, fear, adult themes, insults toward the child,
 requests for personal information (address, school, family names, photos), secrets from
 parents, going somewhere, touching or climbing anything, contacting anyone, and buying anything.
-A blocked segment is replaced by a neutral line in the app's own terms and counted. Sentences are
+A blocked segment is replaced by a neutral line in the app's own terms and counted. The gate
+**fails closed**: only a segment it allows reaches TTS. A segment it cannot judge (the classifier
+is not running, times out, returns no valid verdict, or has no model for the session's language,
+or that language has no deny-list) is withheld like a blocked one, and counted separately from
+content blocks. The neutral lines are fixed text the gate does not judge. A session whose language
+the gate does not cover does not start, as item b says of a missing backend. Sentences are
 short and the vocabulary fits the age.
 
 e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).
