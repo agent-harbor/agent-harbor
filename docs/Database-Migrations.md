@@ -187,6 +187,12 @@ modified`). Changing a statement, keyword, literal or identifier of a
    renamed or rewritten (rule 6). The allowance admits nothing else: any other
    back-dated version is still refused with `is back-dated`. Introduced by
    b963761df1e.
+   A second exception, decided by agent-upgrades on 2026-11-30:
+   `20261128000300_task_request_extensions_key` reached `agents` after
+   `20261129000100_session_responsibilities` had been applied to the
+   production fleet hub's database (pin 25.3). It is a self-contained rewrite
+   of JSON keys that depends on no other migration, so the allowance lists it
+   too. Nothing else is admitted.
    Tests: `crates/ah-local-db/tests/migration_back_dated_allowance.rs`.
 3. **No back-dating.** The version of a new migration must exceed the maximum
    existing version in its directory, and the maximum in the
