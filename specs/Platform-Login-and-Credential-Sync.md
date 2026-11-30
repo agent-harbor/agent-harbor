@@ -427,51 +427,16 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   **Emergency Recovery Key**. Passkey-PRF is a fast per-device unlock, never a
   cross-device recovery path.
 
-  > [!IMPORTANT]
-  > **Implementation status: M5 _as shipped_ did not satisfy this rule.**
-  >
-  > [M5 "Unlock Backends"](../milestones/Platform-Login-and-Credential-Sync.milestones.org)
-  > was marked `completed` while `crates/ah-vault/src/unlock.rs` derived the root
-  > unlock key as `HKDF(PRF_output, "AH/vault/passkey-prf/v1")` — **one factor**,
-  > under **no declared RP ID**, with **no** `authenticatorData` parsing anywhere
-  > in the crate. All three of the requirements above were absent, not merely
-  > weakened: there was no `local_device_secret`, the string
-  > `vault.agent-harbor.com` did not appear in the crate, and nothing read a
-  > signed extension output.
-  >
-  > That is a broken invariant rather than a missing hardening step. With a
-  > single factor, a PRF output harvested by AH-served JavaScript **is** the root
-  > unlock key, which is precisely what the paragraph above says must never be
-  > true. The spec was right; the code did not implement it; and the milestone
-  > ledger said it did.
-  >
-  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.part1-M0-M10.milestones.org)**
-  > (`crates/ah-vault/src/unlock/{rp_id,client_root,device_secret,prf,operator_private}.rs`
-  > and `platform/…/third_party/transport_b/prf_extension.rs`). The
-  > `local_device_secret` half of the combiner is _provided by_ **TPWI M23**
-  > (`local_native_operator_private`); M9 defines the seam
-  > (`LocalDeviceSecretSource` + `ClientRoot`) and refuses every replaceable
-  > root, and M23 makes the root's claim about itself true by external
-  > measurement.
-  >
-  > **If you enrolled a passkey before this fix**, your vault is still
-  > unlockable and is reported as **not operator-private** by
-  > `ah credentials unlock-method show`, which prints
-  > `Operator-private: NO` followed by one line per defect (and, with `--json`,
-  > the `operator_private` / `operator_privacy_defects` members).
-  >
-  > Repairing it means re-enrolling the passkey path from a non-replaceable
-  > client root. **There is no CLI command for that yet**:
-  > `ah credentials unlock-method rotate passkey` currently refuses with
-  > _"rotate is only wired for os-keychain in this CLI build"_, because a
-  > passkey re-enrollment needs both an interactive WebAuthn driver and a real
-  > `local_device_secret`, and the only thing a flow without the latter could
-  > enroll is the single-factor path this fix exists to remove. Both arrive with
-  > **TPWI M23**; until then the repair is the library API
-  > (`Vault::migrate_passkey_to_two_factor`), which is complete and tested.
-  >
-  > Until the vault is repaired, the `local_native_operator_private` / "AH
-  > cannot exfiltrate" consent copy **must not** be shown for it.
+  A passkey entry whose root unlock key is the PRF output alone
+  (`PrfDerivation::SingleFactorV1`) does not meet this rule. Such a vault still
+  unlocks, and `ah credentials unlock-method show` reports it **not
+  operator-private**: `Operator-private: NO` followed by one line per defect
+  (with `--json`, the `operator_private` and `operator_privacy_defects`
+  members). The `local_native_operator_private` / "AH cannot exfiltrate"
+  consent copy is never shown for it. `ah credentials unlock-method rotate
+passkey` repairs it from a non-replaceable client root: it enrolls the
+  two-factor wrap (`Vault::migrate_passkey_to_two_factor`), unlocks with it, and
+  only then removes the single-factor wrap.
 
 ### Device Enrollment and Trust
 
