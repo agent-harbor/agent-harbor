@@ -292,8 +292,8 @@ OPTIONS
   AH_MINT_BROWSER_ARGS (env) adds shell-quoted flags to the browser (for example --no-sandbox in a
   container); a diagnostic and test knob.
 
-  The browser process does not inherit AH_LOGIN_PASSWORD, AH_VAULT_PASSPHRASE or any other AH_*
-  variable whose name says password, passphrase, token or secret.
+  The browser process inherits none of Agent Harbor's own secrets (Credential-Threat-Model.md § 3,
+  control 15).
 
 STORED OBJECTS (vault objects; kinds follow the credential taxonomy)
   codex    rotating-token, executor-scoped (auth.json shape)

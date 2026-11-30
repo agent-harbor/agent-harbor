@@ -3522,6 +3522,7 @@
     "unittests",
     "unixepoch",
     "unixio",
+    "unjittered",
     "unkeyed",
     "unkillable",
     "unlabel",

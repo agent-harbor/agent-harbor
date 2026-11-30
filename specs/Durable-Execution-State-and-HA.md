@@ -1490,8 +1490,11 @@ fixes these decisions:
 - **Acknowledgement point:** a producer frame is acked only once durably
   spooled at the runner; **losing a gateway never loses an acked event**
   (the gateway is a relay, not the durability point).
-- **Cursor + dedupe:** the hot-upgrade sequence number is the cursor;
-  redelivery dedupes on it.
+- **Cursor + dedupe:** each stream's sequence number is the cursor of the
+  executor→gateway hop, and redelivery dedupes on the frame's tuple (below).
+  The runner's per-session `frame_seq`
+  ([Daemon-Hot-Upgrades.md § Frame Sequencing](Daemon-Hot-Upgrades.md)) is the
+  cursor of the runner→daemon hop only; it never acknowledges a gateway hop.
 - **Bounds:** max bytes + age **per session and per tenant**; on disk
   pressure, **stop new work before dropping recordings**; what is dropped
   first (if anything) is explicit.
@@ -1503,10 +1506,12 @@ fixes these decisions:
 
 Concretely: every frame carries `(session_id, stream_id, producer_epoch,
 sequence_number)` — `producer_epoch` bumps when a session runner is recreated,
-`sequence_number` is strictly increasing within an epoch, and the append store
-is unique on the full tuple. Gateways return **cumulative ack through N**; the
-executor deletes local segments only past that ack and **resumes from the last
-acked tuple** on reconnect (duplicate retransmission is expected and
+`sequence_number` is strictly increasing within `(session_id, stream_id,
+producer_epoch)`, and the append store is unique on the full tuple. Gateways
+return a **cumulative ack through N per `(session_id, stream_id,
+producer_epoch)`**; the executor deletes a stream's local segments only past
+that stream's ack and **resumes each stream from its last acked tuple** on
+reconnect (duplicate retransmission is expected and
 deduped). A gateway may buffer for batching but **acknowledges only after the
 append store / object-segment manifest is durable** — gateway memory is never
 the sole durable copy of an acked event. On a full spool the drop policy is by

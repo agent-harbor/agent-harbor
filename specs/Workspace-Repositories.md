@@ -531,7 +531,7 @@ A multi-tenant server's repository state fetcher, which fetches the URLs a
 membership declares for the workspace feed, never fetches with the server
 account's own credentials
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)).
-As amended in RSF-M2 (approval pending operator review), it fetches a
+As amended in RSF-M2 (_Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._), it fetches a
 repository whose membership names a credential reference with the secret of
 that reference from the same repository credential store, for that
 organization's remote alone, served by the same broker scoped to the

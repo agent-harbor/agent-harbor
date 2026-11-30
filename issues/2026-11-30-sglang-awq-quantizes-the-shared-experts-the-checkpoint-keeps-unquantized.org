@@ -35,19 +35,25 @@
     layer's =mlp.shared_expert.{gate,up,down}_proj=, =shared_expert_gate= and
     the =linear_attn= projections. They are stored as plain =.weight=
     tensors, not as =qweight=, =qzeros= and =scales=. Names use the
-    =model.language_model.layers.N= prefix.
+    =model.language_model.layers.N= prefix, which is also the prefix SGLang
+    builds its layers under, so the names compare directly.
   - *What SGLang does.* Its AWQ config decides "skip quantization" with
     =is_layer_skipped_awq= (=sglang/srt/layers/quantization/awq/awq.py:61=),
     a plain substring test: =any(module_name in prefix for module_name in
-    modules_to_not_convert)=. That fails here twice.
-    1. *Fused layers.* SGLang builds one =gate_up_proj= (and =qkv_proj=)
-       layer from the checkpoint's separate projections. Its generic
-       =is_layer_skipped= (=quantization/utils.py:70=) maps a fused name
-       back to its shards. The AWQ path does not use it, so
-       =...shared_expert.gate_up_proj= matches no listed module.
-    2. *Prefix.* The listed names carry =model.language_model.=, while
-       SGLang's layer prefixes are =model.layers.N...=. So even an unfused
-       listed name is not a substring of the layer's prefix.
+    modules_to_not_convert)=. SGLang builds one fused layer (=qkv_proj=,
+    =gate_up_proj=, =in_proj_qkvz=, =in_proj_ba=) from the checkpoint's
+    separate projections. Its generic =is_layer_skipped=
+    (=quantization/utils.py:70=) maps a fused name back to its shards; the
+    AWQ path does not, so =...shared_expert.gate_up_proj= matches no listed
+    module.
+  - *Reproduced on CPU, 2026-11-30.* With the shards listed,
+    =is_layer_skipped_awq= returns False for
+    =model.language_model.layers.7.self_attn.qkv_proj= and
+    =...mlp.shared_expert.gate_up_proj=.
+  - *Corrected, 2026-11-30.* The first version of this issue named a second
+    cause, a =language_model.= prefix mismatch. There is none: the model's
+    layer prefixes carry =language_model.= too. The log's =model.layers.N=
+    names are the weight loader's, after its own renaming.
   - *The result.* The layer is built as an AWQ layer, the checkpoint's
     =.weight= has no parameter to load into, and the loader's
     stacked-parameter renaming runs a second time
@@ -61,16 +67,18 @@
 
 * Next steps
 
-  1. Carry an SGLang patch as the llama.cpp series does
-     (=upstream-patches/=, with a bundle for SGLang). The patch:
-     - makes =AWQConfig= (and =AWQMarlinConfig=) decide skips with
-       =is_layer_skipped= and the model's packed-modules mapping;
-     - normalises the =language_model.= prefix the same way the weight
-       loader already maps names.
-     Test it on CPU: build the quant methods for the model's layer prefixes
-     against this checkpoint's =modules_to_not_convert=, and assert that
-     the shared-expert and linear-attention layers get the unquantized
-     method. Fail before the patch, pass after.
+  1. *Upstream has fixed it:* sgl-project/sglang 1840464670 (#52304,
+     merged 2026-11-28, after 0.5.23; no release has it yet). It maps a fused
+     layer to its shards through the model's =packed_modules_mapping=, with
+     tests for Qwen3.6 AWQ's names. The node carries it backported onto
+     0.5.23 (=nix/inference-node/sglang-patches/sglang-52304-awq-fused-shards.patch=,
+     two trivial conflicts) until the pin moves to a release that has it; no
+     upstream bundle is needed. Upstream's 24 unit tests pass on the
+     backport, and =check_awq_skips.py= (run by =llm-engines-check=) fails
+     on the unpatched environment and passes with it. An own patch written
+     first was dropped for it: it kept the plain substring match that
+     upstream's tests rule out for fused layers (router and layer-number
+     entries), and the node should run what upstream will release.
   2. Add a node-side check before a window: load the checkpoint's index
      against the engine's parameter names, and fail on any "not found".
   3. Then measure in a later window, with a warmed Triton cache so CUDA-graph

@@ -299,6 +299,11 @@
       file: crates/ah-local-db/tests/import.rs
       description: Importing the same source twice changes nothing the second time; key conflicts keep the target row and are counted
       status: pending
+    - test_name: import_leaves_no_row_whose_parent_did_not_land
+      file: crates/ah-local-db/tests/import.rs
+      description: A source whose =sessions= rows violate a target constraint imports no =sessions= row and none of the rows of the tables that reference =sessions=; each of those rows is counted as failed with the missing-parent reason, and the tables that do not depend on =sessions= still land
+      negative_control: The same source with valid =sessions= rows imports every dependent row
+      status: pending
     - test_name: lineage_reset_quarantines_whole_original_and_imports
       file: crates/ah-local-db/tests/lineage_reset.rs
       description: Opening a =retired= store whose newest rows are only in its =-wal= resets it: the quarantine holds main file, =-wal= and =-shm= byte-identical, the new store is current and stamped at the same path, the =-wal=-only rows are imported, the notification-routing rows are imported on that crate's first open, and a second open does not reset again

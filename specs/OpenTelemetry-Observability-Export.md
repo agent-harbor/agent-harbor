@@ -496,6 +496,13 @@ records):
   provider host (shared mapping, `ah_otel::semconv`), omitted when unknown.
 - `ah.llm.cost.usd` prices the same tokens with the built-in price table on the
   request's date; an unpriced model adds nothing (never a false `0.0`).
+- `ah.spend.budget.utilization` is observed by the server at every metric export,
+  one point per row of `GET /api/v1/spend/status`
+  ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md)): the row's `usedPercent`
+  / 100, committed spend over the row's `limit`, reservations excluded.
+  `ah.spend.scope`, `ah.spend.window` and `ah.spend.unit` are the row's `scope`,
+  `window` and `unit`; a cap of 0 has no point. A series that stops arriving means
+  the producer stopped, never that spend is low.
 - `ah.session.cpu.utilization` is the CPU time over the wall-clock time of one
   sampling window (two cumulative `ah_analytics::ResourceSample`s; `1.0` is one core
   busy throughout) and `ah.session.io.bytes` adds the window's bytes read and written,

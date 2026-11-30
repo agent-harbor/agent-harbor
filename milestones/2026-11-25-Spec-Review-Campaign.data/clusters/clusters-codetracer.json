@@ -1,0 +1,1346 @@
+[
+ {
+  "name": "ctfs-container-and-event-model",
+  "repo": "codetracer-specs",
+  "rationale": "Binary-format/storage expert: CTFS container layout, event vocabulary, internal files, compression, session manifest, plus the rejected format candidates",
+  "primer": [
+   "Glossary.md",
+   "Trace-Files/Trace-Files-Overview.md"
+  ],
+  "files": [
+   "Planned-Work/Trace-Serialization-Benchmarks.status.org",
+   "Refactoring-Plans/Streaming-Zstd.md",
+   "Trace-Files/CTFS-Binary-Format.md",
+   "Trace-Files/CTFS-Binary-Format.status.org",
+   "Trace-Files/CTFS-Migration-Guide.md",
+   "Trace-Files/Candidate-Alternative-Compression.md",
+   "Trace-Files/Candidate-Baseline-CBOR-Zstd.md",
+   "Trace-Files/Candidate-Columnar-Encoding.md",
+   "Trace-Files/Candidate-Split-Binary-CBOR.md",
+   "Trace-Files/Design-Exploration-Holistic.md",
+   "Trace-Files/MCR-Event-Log-Stream.md",
+   "Trace-Files/RR-Trace-Folders.md",
+   "Trace-Files/Recorder-CTFS-Adoption-Audit.md",
+   "Trace-Files/Session-Manifest.md",
+   "Trace-Files/Storage-Query-Protocol.md",
+   "Trace-Files/Trace-Event-Types.md",
+   "Trace-Files/Trace-Serialization-Benchmarks.md",
+   "../codetracer-trace-format-spec/README.md",
+   "../codetracer-trace-format-spec/ctfs-container.md",
+   "../codetracer-trace-format-spec/trace-events.md",
+   "../codetracer-trace-format-spec/internal-files.md",
+   "../codetracer-trace-format-spec/seekable-zstd.md",
+   "../codetracer-trace-format-spec/Trace-Filters.md"
+  ],
+  "est_tokens": 144564,
+  "primer_tokens": 15347,
+  "seams": [
+   "ctfs-seek-reader-and-format-evolution",
+   "trace-filters-and-recorder-conventions",
+   "mcr-core-architecture"
+  ],
+  "notes": "Cluster alone 144K but 159K with primer: over budget. Includes the canonical trace-format-spec repo (6 docs). The same format is described TWICE: codetracer-trace-format-spec/{ctfs-container,trace-events,internal-files,seekable-zstd}.md vs codetracer-specs/Trace-Files/{CTFS-Binary-Format,Trace-Event-Types}.md; the reviewer should be asked to find contradictions between them (README of format-spec claims source-of-truth). Candidate-*/Design-Exploration/Benchmarks docs are historical design exploration. Trace-Event-Types.md says authoritative definitions live in codetracer-trace-format/codetracer_trace_types/src/types.rs (not in bundle)."
+ },
+ {
+  "name": "ctfs-seek-reader-and-format-evolution",
+  "repo": "codetracer-specs",
+  "rationale": "Storage/algorithms expert: seek-based lazy CTFS reader, file-backed replay, format evolution milestones, trace spans",
+  "primer": [
+   "Glossary.md",
+   "Trace-Files/Trace-Files-Overview.md",
+   "Trace-Files/CTFS-Binary-Format.md"
+  ],
+  "files": [
+   "Architecture/UI-Data-Loading-Guidelines.md",
+   "Planned-Features/Async-Continuation-Algorithms.md",
+   "Planned-Features/Trace-Spans.md",
+   "Planned-Work/CTFS-Format-Evolution.milestones.org",
+   "Planned-Work/Legacy-CTFS-Format-Cleanup.md",
+   "Refactoring-Plans/File-Backed-Replaying.md",
+   "Refactoring-Plans/File-Backed-Replaying.status.org",
+   "Refactoring-Plans/Ring-Buffer-State-Introspection.md",
+   "Trace-Files/CTFS-Lazy-Seekable-Coverage.milestones.org",
+   "Trace-Files/Seek-Based-CTFS-Reader.md"
+  ],
+  "est_tokens": 138872,
+  "primer_tokens": 40214,
+  "seams": [
+   "ctfs-container-and-event-model",
+   "browser-and-server-side-replay",
+   "viewmodel-architecture"
+  ],
+  "notes": "Cluster alone 138K but 179K with primer: over budget. Primer includes CTFS-Binary-Format.md (25K tokens, also counted in cluster 1) so the reader can be judged against the container; primer adds ~25K. Two *.milestones.org files (74K tokens) are status trackers rather than specs."
+ },
+ {
+  "name": "trace-filters-and-recorder-conventions",
+  "repo": "codetracer-specs",
+  "rationale": "Recorder-author expert: cross-language recorder CLI conventions, trace filters contract, type representation, language-specific lightweight recorders (JS, shell, PHP, WASM, BEAM)",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Recording-Backends-Overview.md"
+  ],
+  "files": [
+   "Language-Support-Matrix.md",
+   "Planned-Features/CodeTracer-Shell.md",
+   "Planned-Features/Column-Aware-Navigation.status.org",
+   "Planned-Features/Column-Aware-Tracing-And-Deminification.milestones.org",
+   "Planned-Features/Nim-Compile-Time-Tracing-Milestones.md",
+   "Planned-Features/SMT-Counterexample-And-Prover-State-Visualization.md",
+   "Planned-Work/BEAM-Materialized-Trace-Recorder.milestones.org",
+   "Planned-Work/CodeTracer-shell.status.org",
+   "Recorder-CLI-Conventions.md",
+   "Recording-Backends/JavaScript-Recorder.md",
+   "Recording-Backends/JavaScript-Recorder.status.org",
+   "Recording-Backends/PHP-Recorder.milestones.org",
+   "Recording-Backends/Shell-Recorder.md",
+   "Recording-Backends/Shell-Recorder.status.org",
+   "Recording-Backends/Trace-Filters.md",
+   "Recording-Backends/Trace-Filters.milestones.md",
+   "Recording-Backends/WASM-Instrumentation-Layer.md",
+   "Type-Representation-Guidelines.md",
+   "../codetracer-trace-format-spec/Trace-Filters.md"
+  ],
+  "est_tokens": 149134,
+  "primer_tokens": 12732,
+  "seams": [
+   "ctfs-container-and-event-model",
+   "smart-contract-recorders-core",
+   "nim-toolchain-and-patches",
+   "mcr-core-architecture"
+  ],
+  "notes": "Cluster alone 149K but 161K with primer: over budget. Canonical Trace-Filters schema lives in codetracer-trace-format-spec/Trace-Filters.md (included via extra). Recording-Backends/Trace-Filters.md is the design discussion pointing at it."
+ },
+ {
+  "name": "smart-contract-recorders-core",
+  "repo": "codetracer-specs",
+  "rationale": "Blockchain-VM tooling expert: recorder architecture guide, test-quality gaps, EVM, Solana, Move, Noir",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Recording-Backends-Overview.md"
+  ],
+  "files": [
+   "Planned-Features/Smart-Contract-Languages/EVM-Solidity-Vyper.md",
+   "Planned-Features/Smart-Contract-Languages/EVM-Solidity-Vyper.status.org",
+   "Planned-Features/Smart-Contract-Languages/Move-Sui-Aptos.md",
+   "Planned-Features/Smart-Contract-Languages/Move-Sui-Aptos.status.org",
+   "Planned-Features/Smart-Contract-Languages/Noir-Aztec.status.org",
+   "Planned-Features/Smart-Contract-Languages/Overview.md",
+   "Planned-Features/Smart-Contract-Languages/Recorder-Architecture-Guide.md",
+   "Planned-Features/Smart-Contract-Languages/Solana-SBF.md",
+   "Planned-Features/Smart-Contract-Languages/Solana-SBF.status.org",
+   "Planned-Features/Smart-Contract-Languages/Test-Quality-Gaps.status.org"
+  ],
+  "est_tokens": 92868,
+  "primer_tokens": 12732,
+  "seams": [
+   "smart-contract-recorders-zk",
+   "trace-filters-and-recorder-conventions"
+  ],
+  "notes": "Most files are *.status.org progress logs (per-milestone status), not specs; real design content is Overview + Recorder-Architecture-Guide + the short per-chain .md. Consider reviewing only the 5 .md files first (~29K tokens)."
+ },
+ {
+  "name": "smart-contract-recorders-zk",
+  "repo": "codetracer-specs",
+  "rationale": "ZK-circuit/VM tooling expert: Cairo, Circom, Leo, Miden",
+  "primer": [
+   "Glossary.md",
+   "Planned-Features/Smart-Contract-Languages/Overview.md",
+   "Planned-Features/Smart-Contract-Languages/Recorder-Architecture-Guide.md"
+  ],
+  "files": [
+   "Planned-Features/Smart-Contract-Languages/Cairo-StarkNet.status.org",
+   "Planned-Features/Smart-Contract-Languages/Circom.status.org",
+   "Planned-Features/Smart-Contract-Languages/Leo-Aleo.status.org",
+   "Planned-Features/Smart-Contract-Languages/Miden-VM.md",
+   "Planned-Features/Smart-Contract-Languages/Miden-VM.status.org"
+  ],
+  "est_tokens": 82857,
+  "primer_tokens": 26255,
+  "seams": [
+   "smart-contract-recorders-core",
+   "smart-contract-recorders-chains"
+  ],
+  "notes": "Almost entirely *.status.org progress logs, not specs: low review value."
+ },
+ {
+  "name": "smart-contract-recorders-chains",
+  "repo": "codetracer-specs",
+  "rationale": "Alt-chain VM tooling expert: Cadence/Flow, Aiken/Cardano, PolkaVM, Sway/Fuel, Tolk/TON",
+  "primer": [
+   "Glossary.md",
+   "Planned-Features/Smart-Contract-Languages/Overview.md",
+   "Planned-Features/Smart-Contract-Languages/Recorder-Architecture-Guide.md"
+  ],
+  "files": [
+   "Planned-Features/Smart-Contract-Languages/Aiken-Cardano.status.org",
+   "Planned-Features/Smart-Contract-Languages/Cadence-Flow.status.org",
+   "Planned-Features/Smart-Contract-Languages/PolkaVM.status.org",
+   "Planned-Features/Smart-Contract-Languages/Sway-FuelVM.md",
+   "Planned-Features/Smart-Contract-Languages/Sway-FuelVM.status.org",
+   "Planned-Features/Smart-Contract-Languages/Tolk-TON.status.org"
+  ],
+  "est_tokens": 94610,
+  "primer_tokens": 26255,
+  "seams": [
+   "smart-contract-recorders-core",
+   "smart-contract-recorders-zk"
+  ],
+  "notes": "Almost entirely *.status.org progress logs, not specs: low review value."
+ },
+ {
+  "name": "mcr-core-architecture",
+  "repo": "codetracer-specs",
+  "rationale": "Systems/record-replay expert (rr/Castor/Pernosco background): MCR overall design, invariants, public APIs, interception levels, advanced capabilities",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Recording-Backends-Overview.md",
+   "Recording-Backends/RR.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Advanced-Capabilities.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Interception-Levels.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Library-APIs.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md",
+   "Recording-Backends/Multi-Core-Recorder/Multi-Core-Recorder.md",
+   "Recording-Backends/Multi-Core-Recorder/Spec-Gaps-Audit.md"
+  ],
+  "est_tokens": 103330,
+  "primer_tokens": 14463,
+  "seams": [
+   "mcr-memory-and-trace-streams",
+   "mcr-subsystem-status",
+   "mcr-hooking-design",
+   "mcr-determinism-and-addresses",
+   "mcr-integration-cli-and-diagnostics",
+   "mcr-emulator",
+   "ctfs-container-and-event-model"
+  ],
+  "notes": "Existing repomix-mcr recipe globs Multi-Core-Recorder/** which now pulls ~2.2M tokens including ~115 landing logs; its pattern must be narrowed to a cluster list. Multi-Core-Recorder.md declares *.status.org as non-normative for interface contracts."
+ },
+ {
+  "name": "mcr-memory-and-trace-streams",
+  "repo": "codetracer-specs",
+  "rationale": "Storage/memory-systems expert: page CAS, heap strategy outcomes, chunk dictionaries, portable trace format, CT stream protocol",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md",
+   "Trace-Files/Trace-Files-Overview.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-CT-Stream-Protocol.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Event-Stream-Chunk-Dictionaries.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Heap-Strategy-Outcomes.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Memory-Page-CAS.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Memory-Page-CAS.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Portable-Trace-Format.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Portable-Trace-Milestones.md",
+   "Trace-Files/MCR-Event-Log-Stream.md"
+  ],
+  "est_tokens": 54277,
+  "primer_tokens": 27087,
+  "seams": [
+   "mcr-core-architecture",
+   "ctfs-container-and-event-model"
+  ],
+  "notes": "MCR-Event-Log-Stream.md is also in ctfs-container-and-event-model."
+ },
+ {
+  "name": "mcr-subsystem-status",
+  "repo": "codetracer-specs",
+  "rationale": "Per-subsystem status ledgers of MCR (not specs): data model, ring buffer, snapshot, sync, tracee runtime, replay engine, controller, OS interposition, checkpoint replay, test matrices, managed runtime",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Replay-Launch-Protocol.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Advanced-Capabilities.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Checkpoint-Replay.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Core-Data-Model.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Managed-Runtime.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-OS-Interposition.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recording-Controller.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Replay-Engine.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Ring-Buffer-IPC.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Snapshot-Engine.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Sync-Engine.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Test-Matrix.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Test-Parity.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Tracee-Runtime.status.org",
+   "Recording-Backends/Multi-Core-Recorder/Multi-Core-Recorder.status.org"
+  ],
+  "est_tokens": 82407,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-core-architecture"
+  ],
+  "notes": "Pure status; useful only to check that \"completed\" milestones match the spec (methodology lens 2)."
+ },
+ {
+  "name": "mcr-hooking-design",
+  "repo": "codetracer-specs",
+  "rationale": "OS-internals/binary-instrumentation expert: early-bootstrap hook coverage, hook patterns and writing guide, DBI, atomic instrumentation",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Interception-Levels.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Atomic-Instrumentation.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-DBI-Experiments.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Early-Bootstrap-Hook-Coverage.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Hook-Coverage-Patterns.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Hook-Writing-Guide.md"
+  ],
+  "est_tokens": 50399,
+  "primer_tokens": 25549,
+  "seams": [
+   "mcr-core-architecture",
+   "mcr-hooking-ledgers",
+   "mcr-determinism-and-addresses",
+   "mcr-windows-native-design"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "mcr-hooking-ledgers",
+  "repo": "codetracer-specs",
+  "rationale": "Same persona: hook-coverage ledgers",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Early-Bootstrap-Hook-Coverage.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Hook-Coverage-Patterns.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Early-Bootstrap-Hook-Coverage.status.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Multi-Mechanism-Hooking.milestones.org"
+  ],
+  "est_tokens": 110736,
+  "primer_tokens": 28857,
+  "seams": [
+   "mcr-hooking-design"
+  ],
+  "notes": "Status ledgers (58K + 52K), not specs."
+ },
+ {
+  "name": "mcr-determinism-and-addresses",
+  "repo": "codetracer-specs",
+  "rationale": "Deterministic-replay expert: bootstrap determinism, kernel-picked addresses, address determinism, Go scheduler",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Cooperative-Replay-Address-Determinism.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Bootstrap-Determinism.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Compiler-Instrumentation.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Go-Scheduler-Design.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Kernel-Picked-Addresses.md"
+  ],
+  "est_tokens": 114664,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-core-architecture",
+   "mcr-hooking-design",
+   "mcr-stage0-design",
+   "mcr-omniscient-db-algorithms"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "mcr-omniscient-db-algorithms",
+  "repo": "codetracer-specs",
+  "rationale": "Query/DB-algorithms expert: omniscient DB, last-mile precision, algorithm updates, server-side prep",
+  "primer": [
+   "Glossary.md",
+   "Trace-Files/Trace-Files-Overview.md"
+  ],
+  "files": [
+   "Architecture/MCR-Algorithm-Updates.md",
+   "Planned-Work/RR-Lazy-Emulator-Omniscient-DB-Design.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Last-Mile-Precision.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Omniscient-DB-Algorithms.md",
+   "Recording-Backends/Omniscient-DB-Server-Side-Prep.md"
+  ],
+  "est_tokens": 41626,
+  "primer_tokens": 15347,
+  "seams": [
+   "ctfs-seek-reader-and-format-evolution",
+   "mcr-determinism-and-addresses",
+   "mcr-emulator",
+   "browser-and-server-side-replay"
+  ],
+  "notes": "Justfile recipe repomix-codetracer-algorithms lists Architecture/RR-Backend-Architecture.md, which does not exist (stale entry)."
+ },
+ {
+  "name": "mcr-stage0-design",
+  "repo": "codetracer-specs",
+  "rationale": "Stage0 (bootstrap-phase recorder) design expert: single-buffer invariant plan, determinism modes, M2 design, rationale, expansion plan",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Design-Rationale.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Determinism-Modes-MW88h.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Expansion-Plan.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-LoaderWorkerPool-Research-MW88g.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-M2-Design-SBI24.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Single-Buffer-Invariant-Plan.md"
+  ],
+  "est_tokens": 78763,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-determinism-and-addresses",
+   "mcr-stage0-investigations",
+   "mcr-stage0-platform-ports"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "mcr-stage0-investigations",
+  "repo": "codetracer-specs",
+  "rationale": "Allocator/loader-level determinism expert: stage0 allocation audits, dewrap, escaping allocations, thread enumeration, CRT classification (completed-investigation reports)",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Single-Buffer-Invariant-Plan.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-CRT-Allocation-Classification.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Cat-BC-Allocation-Audit.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Dewrap-Audit-SBI22.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Dewrap-SBI23a.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Dewrap-SBI23b.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Divergence-Writers-SBI17.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Escaping-Allocations-SBI18c.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Events-vs-Escapes-SBI18e.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Msvcrt-Strip-SBI18d.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Mw85c-Fix-SBI21.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Nim-Alloc-Audit-SBI15a.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-SBI26c-Classify-Remediate.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Threads-Enumeration-SBI18b.md"
+  ],
+  "est_tokens": 78905,
+  "primer_tokens": 49461,
+  "seams": [
+   "mcr-stage0-design",
+   "mcr-stage0-platform-ports"
+  ],
+  "notes": "Auto-filled with remaining MCR-Stage0-* design/audit docs not in other clusters or excluded landing logs (see exclusions filter). Audit-style reports of completed investigations."
+ },
+ {
+  "name": "mcr-stage0-platform-ports",
+  "repo": "codetracer-specs",
+  "rationale": "Platform-port expert: Linux and macOS stage0, inject, Go support, macOS replay symmetry",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Stage0-Linux.milestones.org",
+   "Planned-Work/MCR-Stage0-macOS.milestones.org",
+   "Planned-Work/MCR-macOS-Go-Support.milestones.org",
+   "Planned-Work/MCR-macOS-Stage0-Inject.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Post-Launch-Attach.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-Linux-Audit.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-macOS-Audit.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-macOS-Replay-Symmetry-Options.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-macOS-Stage0-Inject.md"
+  ],
+  "est_tokens": 131114,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-core-architecture",
+   "mcr-determinism-and-addresses",
+   "mcr-android-stk"
+  ],
+  "notes": "Cluster alone 131K but 152K with primer: over budget."
+ },
+ {
+  "name": "mcr-android-stk",
+  "repo": "codetracer-specs",
+  "rationale": "Mobile/Android runtime expert: Android Simulation Toolkit design and cooperative mobile recording",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Android-STK.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Cooperative-Mobile.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Cooperative-Mobile.status.org"
+  ],
+  "est_tokens": 68499,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-emulator",
+   "mcr-stage0-platform-ports"
+  ],
+  "notes": "MCR-Android-STK.md is 62K tokens, mostly one document."
+ },
+ {
+  "name": "mcr-emulator",
+  "repo": "codetracer-specs",
+  "rationale": "CPU-emulation/record-replay expert: MCR emulator architecture, emulator extension, frozen-process emulator materialization",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Emulator-Extension.milestones.org",
+   "Planned-Work/RR-Frozen-Process-Emulator-Materialization.milestones.org",
+   "Planned-Work/RR-Lazy-Emulator-Omniscient-DB-Design.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Emulator-Architecture.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-MW92-EMU-DESIGN-Landing.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Stage0-MW92-EMU-MILESTONES-Landing.md"
+  ],
+  "est_tokens": 119306,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-emulator-target-milestones",
+   "mcr-core-architecture",
+   "mcr-determinism-and-addresses"
+  ],
+  "notes": "The two MW92-EMU landing docs are exceptions to the landing-log exclusion because they carry the emulator design."
+ },
+ {
+  "name": "mcr-emulator-target-milestones",
+  "repo": "codetracer-specs",
+  "rationale": "Same persona as mcr-emulator: single giant milestones ledger for the emulator target architecture",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Emulator-Architecture.md"
+  ],
+  "files": [
+   "Planned-Work/MCR-Emulator-Target-Architecture.milestones.org"
+  ],
+  "est_tokens": 185101,
+  "primer_tokens": 83708,
+  "seams": [
+   "mcr-emulator"
+  ],
+  "notes": "EXCEEDS 150K (185K tokens) as one file; primer adds 18K+. Split by milestone sections (needs a splitter, not a file-level partition) or skip as a status ledger."
+ },
+ {
+  "name": "mcr-integration-cli-and-diagnostics",
+  "repo": "codetracer-specs",
+  "rationale": "Tooling/DX expert: MCR CLI, server RPC, debug server, CodeTracer/LLDB integration, debugging and diagnostic guides, race detector",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Features/MCR-Race-Detector.md",
+   "Planned-Work/MCR-Race-Detector.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-CLI-Integration.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-CLI-Interface.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-CSharp-Tracepoint-Evaluation.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Calltrace-Design.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Client-Side-Splitting.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-CodeTracer-Integration.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-CodeTracer-Visual-Live-Debug.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Debug-Server.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Debugging-Guide.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Diagnostic-Guide.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-E2E-Integration.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Internals-Debugging-Guide.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-LLDB-Integration.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Live-Debug.status.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Lustre-Trace-Analysis.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Parallel-Tracepoint-Collection.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Server-RPC-Interface.md",
+   "Recording-Backends/Multi-Core-Recorder/Nim-Development-Guidelines.md"
+  ],
+  "est_tokens": 113565,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-core-architecture",
+   "value-origin-tracking-spec",
+   "native-backend-and-ttd"
+  ],
+  "notes": "MCR-Diagnostic-Guide (30K) is an operational guide rather than a spec."
+ },
+ {
+  "name": "mcr-windows-native-design",
+  "repo": "codetracer-specs",
+  "rationale": "Windows internals expert: inline hooking, internal structs, RR-pattern bootstrap, cascade investigation",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Planned-Refactorings/Windows-Devenvs-Migration.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-Cascade-Investigation.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-Inline-Hooking.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-Inline-Hooking.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-Internal-Structs.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-RR-Pattern-Bootstrap-Phase4a.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-RR-Pattern-Bootstrap.md"
+  ],
+  "est_tokens": 98907,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-windows-ctmcr-port-milestones",
+   "mcr-windows-clr-integration",
+   "mcr-hooking-and-bootstrap"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "mcr-windows-clr-integration",
+  "repo": "codetracer-specs",
+  "rationale": ".NET CLR profiling/instrumentation expert",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Recorder-Architecture-Invariants.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-CLR-Integration.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-CLR-Integration.milestones.org"
+  ],
+  "est_tokens": 93891,
+  "primer_tokens": 21666,
+  "seams": [
+   "mcr-windows-native-design",
+   "mcr-windows-clr-recon"
+  ],
+  "notes": "The milestones.org (87K) is a status ledger."
+ },
+ {
+  "name": "mcr-windows-clr-recon",
+  "repo": "codetracer-specs",
+  "rationale": ".NET CLR reconnaissance notes (single file)",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-CLR-Integration.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-CLR-Integration.recon.md"
+  ],
+  "est_tokens": 72874,
+  "primer_tokens": 16944,
+  "seams": [
+   "mcr-windows-clr-integration"
+  ],
+  "notes": "Reconnaissance notes rather than a spec."
+ },
+ {
+  "name": "mcr-windows-ctmcr-port-milestones",
+  "repo": "codetracer-specs",
+  "rationale": "Windows port ledger for ct-mcr (single file)",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-Internal-Structs.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Windows-CtMcr-Port.milestones.org"
+  ],
+  "est_tokens": 267735,
+  "primer_tokens": 21235,
+  "seams": [
+   "mcr-windows-native-design"
+  ],
+  "notes": "EXCEEDS 150K (268K tokens in ONE file). Status ledger, not a spec; recommend skipping or splitting by milestone section."
+ },
+ {
+  "name": "mcr-visual-replay",
+  "repo": "codetracer-specs",
+  "rationale": "Rendering/replay-UX expert: visual (video/frame) replay engine, snapshot tooling, CTFS visual replay streams, GUI visual replay, video session capture",
+  "primer": [
+   "Glossary.md",
+   "Trace-Files/Trace-Files-Overview.md"
+  ],
+  "files": [
+   "GUI/Debugging-Features/Visual-Replay.md",
+   "GUI/Debugging-Features/Visual-Replay.milestones.org",
+   "Planned-Work/Video-Session-Capture.md",
+   "Planned-Work/Video-Session-Capture.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay-Snapshot-Tooling.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay-Snapshot-Tooling.milestones.org",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay.milestones.org",
+   "Trace-Files/CTFS-Visual-Replay-Streams.md",
+   "Trace-Files/CTFS-Visual-Replay-Streams.milestones.org"
+  ],
+  "est_tokens": 143046,
+  "primer_tokens": 15347,
+  "seams": [
+   "mcr-visual-replay-engine-validation",
+   "ctfs-container-and-event-model",
+   "gui-panes-and-layout"
+  ],
+  "notes": "Cluster alone 143K but 158K with primer: over budget."
+ },
+ {
+  "name": "mcr-visual-replay-engine-validation",
+  "repo": "codetracer-specs",
+  "rationale": "Validation/test-plan expert for the visual replay engine",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay.md"
+  ],
+  "files": [
+   "Recording-Backends/Multi-Core-Recorder/MCR-Visual-Replay-Engine-Validation.milestones.org"
+  ],
+  "est_tokens": 46679,
+  "primer_tokens": 31222,
+  "seams": [
+   "mcr-visual-replay"
+  ],
+  "notes": "Single milestones ledger (47K); test plan, not a spec. Primer adds 5K."
+ },
+ {
+  "name": "value-origin-tracking-spec",
+  "repo": "codetracer-specs",
+  "rationale": "Dataflow/provenance expert: backward value-origin chains across GUI, VS Code, MCP/CLI; cross-process origin",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "GUI/Debugging-Features/Value-Origin-Tracking.md",
+   "GUI/Test-Scenarios/Cross-Process-Origin-E2E-Test-Design.md",
+   "Planned-Features/Cross-Tracer-Origin-Test.audit.md",
+   "Planned-Features/Value-Origin-Campaign-Closeout.md",
+   "Planned-Features/Value-Origin-Closure-Plan.audit.md",
+   "Planned-Features/value-origin-ci-scripts/README.md"
+  ],
+  "est_tokens": 79256,
+  "primer_tokens": 9926,
+  "seams": [
+   "value-origin-tracking-milestones",
+   "gui-panes-and-layout",
+   "mcr-integration-cli-and-diagnostics"
+  ],
+  "notes": "Campaign is marked complete; Closeout/Closure-Plan/audit docs are retrospective."
+ },
+ {
+  "name": "value-origin-tracking-milestones",
+  "repo": "codetracer-specs",
+  "rationale": "Same persona: the single milestone ledger (M0-M33) for value-origin tracking",
+  "primer": [
+   "Glossary.md",
+   "GUI/Debugging-Features/Value-Origin-Tracking.md"
+  ],
+  "files": [
+   "Planned-Features/Value-Origin-Tracking.milestones.org"
+  ],
+  "est_tokens": 130385,
+  "primer_tokens": 59191,
+  "seams": [
+   "value-origin-tracking-spec"
+  ],
+  "notes": "130K tokens in one file; with the 49K primer spec it is ~180K total: EXCEEDS 150K when primer included. Status ledger, low spec value."
+ },
+ {
+  "name": "observability-platform",
+  "repo": "codetracer-specs",
+  "rationale": "Observability/distributed-tracing and SaaS-architecture expert",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Observability-Platform/Observability-Platform-Overview.md",
+   "Observability-Platform/Observability-Platform.milestones.org",
+   "Observability-Platform/docs/attribute-url-contract-v0.md",
+   "Observability-Platform/docs/direct-storage-data-path.md",
+   "Observability-Platform/docs/e2e-constellation-v0.md",
+   "Observability-Platform/docs/m14-m37-recording-reality-audit.md",
+   "Observability-Platform/docs/multi-tenant-incus-deployment.md",
+   "Observability-Platform/docs/repo-creation-plan.md",
+   "paas-feature-checklist.md"
+  ],
+  "est_tokens": 146432,
+  "primer_tokens": 9926,
+  "seams": [
+   "ci-platform",
+   "trace-files"
+  ],
+  "notes": "Cluster alone 146K but 156K with primer: over budget. 142K: close to the limit. milestones.org (111K) is the bulk. paas-feature-checklist.md is a competitor feature inventory (placed here as best fit, uncertain)."
+ },
+ {
+  "name": "agent-facing-interfaces",
+  "repo": "codetracer-specs",
+  "rationale": "Developer-tools/agent-integration expert: DeepReview, MCP server, CLI, agent evaluation",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Agent-Tooling/Agent-Performance-Evaluations.md",
+   "CLI.md",
+   "DeepReview/API-Endpoints-Spec.md",
+   "DeepReview/Agentic-Coding-Integration.md",
+   "DeepReview/Agentic-Coding-Integration.milestones.org",
+   "DeepReview/Browser-Extension-Spec.md",
+   "DeepReview/CLI-Reference.md",
+   "DeepReview/Data-Collection-Algorithm.md",
+   "DeepReview/DeepReview-GUI.md",
+   "DeepReview/DeepReview-GUI.milestones.org",
+   "DeepReview/DeepReview-Overview.md",
+   "DeepReview/DeepReview.status.org",
+   "DeepReview/File-Format-Spec.md",
+   "Planned-Features/CodeTracer-MCP-Server.md",
+   "Planned-Features/CodeTracer-MCP-Server.status.org",
+   "Testing/Agent-Bug-Testing-Guide.md"
+  ],
+  "est_tokens": 130405,
+  "primer_tokens": 9926,
+  "seams": [
+   "gui-panes-and-layout",
+   "value-origin-tracking-spec",
+   "ci-platform"
+  ],
+  "notes": "DeepReview/DeepReview.status.org and the *.status.org/*.milestones.org files are trackers."
+ },
+ {
+  "name": "ci-platform",
+  "repo": "codetracer-specs",
+  "rationale": "Cloud/CI platform architect: CodeTracer-CI domain model, message contracts, backends, cluster storage, Nim port, live monitoring",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Architecture/CodeTracer-CI/Backend-Abstractions-Decisions.md",
+   "Architecture/CodeTracer-CI/Backend-Abstractions-Risks.md",
+   "Architecture/CodeTracer-CI/Cluster-Storage-Decisions.md",
+   "Architecture/CodeTracer-CI/Cluster-Storage-Risks.md",
+   "Architecture/CodeTracer-CI/Domain-Model.md",
+   "Architecture/CodeTracer-CI/Message-Contracts.md",
+   "Architecture/CodeTracer-CI/Overview.md",
+   "Architecture/CodeTracer-CI/Replay-Flow.md",
+   "Architecture/CodeTracer-CI/Testing-Strategy.md",
+   "Architecture/Continuous-Server-Recording.milestones.org",
+   "Planned-Features/CI-Runs-Live-Monitoring.md",
+   "Planned-Features/CI-Runs-Live-Monitoring.status.org",
+   "Planned-Work/CI-stabilization-202606.md",
+   "Testing/Cross-Repo-CI-Integration.md",
+   "Testing/Stripe-Testing-Guide.md"
+  ],
+  "est_tokens": 82504,
+  "primer_tokens": 9926,
+  "seams": [
+   "observability-platform",
+   "isonim-platform-hosting",
+   "browser-and-server-side-replay"
+  ],
+  "notes": "Near the limit; the three *.milestones.org (87K) are ledgers. Overlaps with codetracer-ci/rewrite-docs and codetracer-ci/docs (not included; out of this repo)."
+ },
+ {
+  "name": "ci-platform-milestones",
+  "repo": "codetracer-specs",
+  "rationale": "Same persona: CI platform milestone ledgers (backend abstractions, cluster storage, Nim port)",
+  "primer": [
+   "Glossary.md",
+   "Architecture/CodeTracer-CI/Overview.md",
+   "Architecture/CodeTracer-CI/Domain-Model.md"
+  ],
+  "files": [
+   "Architecture/CodeTracer-CI/Backend-Abstractions.milestones.org",
+   "Architecture/CodeTracer-CI/Cluster-Storage-And-Deployment.milestones.org",
+   "Architecture/CodeTracer-CI/Nim-Port.milestones.org"
+  ],
+  "est_tokens": 86975,
+  "primer_tokens": 20002,
+  "seams": [
+   "ci-platform"
+  ],
+  "notes": "Status ledgers."
+ },
+ {
+  "name": "gui-panes-and-layout",
+  "repo": "codetracer-specs",
+  "rationale": "Desktop-UX/IDE expert: GUI overview, panes, debugging features, layout, omnibox, shortcuts, build output, HTTP panel, auto-hide, column-aware nav, GUI test scenarios",
+  "primer": [
+   "GUI/GUI-Overview.md",
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/Electron-GUI.md",
+   "Front-Ends/Front-Ends-Overview.md",
+   "GUI/Commands-And-Omnibox.md",
+   "GUI/Core-Panes/Call-Trace-Pane.md",
+   "GUI/Core-Panes/Editor-Pane.md",
+   "GUI/Core-Panes/Event-Log-Pane.md",
+   "GUI/Core-Panes/Scratchpad-Pane.md",
+   "GUI/Core-Panes/VCS-Panel.md",
+   "GUI/Core-Panes/Variable-State-Pane.md",
+   "GUI/Debugging-Features/Breakpoints-And-Tracepoints.md",
+   "GUI/Debugging-Features/Correlation-Markers.md",
+   "GUI/Debugging-Features/Debugger-Controls.md",
+   "GUI/Debugging-Features/Omniscience-Flow.md",
+   "GUI/Debugging-Features/Request-Panel-UX-Contract.md",
+   "GUI/GUI-Overview.md",
+   "GUI/Keyboard-Shortcuts-System.md",
+   "GUI/Layout-And-Navigation/Layout-System.md",
+   "GUI/Multi-Window-Tab-Management.md",
+   "GUI/Test-Scenarios/Cross-Process-Origin-E2E-Test-Design.md",
+   "GUI/Test-Scenarios/Live-HCR-GUI-E2E-Test-Design.md",
+   "GUI/Test-Scenarios/Test-Scenario-Index.md",
+   "GUI/Welcome-And-Sessions/Welcome-Screen.md",
+   "Methodologies/visual-design-iteration.md",
+   "Planned-Features/Auto-Hide-Panes.md",
+   "Planned-Features/Auto-Hide-Panes.status.org",
+   "Planned-Features/Build-Output-Pane.md",
+   "Planned-Features/Build-Output-Pane.status.org",
+   "Planned-Features/External-File-Changes-And-Three-Way-Merge.md",
+   "Planned-Features/HTTP-Request-Panel.md",
+   "Planned-Features/HTTP-Request-Panel.milestones.org"
+  ],
+  "est_tokens": 123610,
+  "primer_tokens": 12650,
+  "seams": [
+   "viewmodel-architecture",
+   "value-origin-tracking-spec",
+   "mcr-visual-replay",
+   "isonim-core-framework"
+  ],
+  "notes": "Core pane specs are tiny (1-3K each); the bulk is GUI/Test-Scenarios."
+ },
+ {
+  "name": "viewmodel-architecture",
+  "repo": "codetracer-specs",
+  "rationale": "Frontend-architecture expert: ViewModel layer, state mirroring, multi-replay windows, collaborative sessions, component architecture, DAP/protocols",
+  "primer": [
+   "Glossary.md",
+   "GUI/GUI-Overview.md"
+  ],
+  "files": [
+   "Architecture/CodeTracer-DAP-Extensions.md",
+   "Architecture/Communication-Protocols.md",
+   "Architecture/Component-Architecture.md",
+   "Architecture/Lustre-Elimination.md",
+   "Architecture/ViewModel-State-Mirroring.md",
+   "Planned-Features/Collaborative-ViewModel-Sessions-M9-Security.md",
+   "Planned-Features/Collaborative-ViewModel-Sessions.md",
+   "Planned-Features/Collaborative-ViewModel-Sessions.milestones.org",
+   "Planned-Work/Multi-Replay-Window-Architecture.milestones.org",
+   "Refactoring-Plans/Multi-Replay-Window-Architecture.md",
+   "Refactoring-Plans/ViewModel-Architecture.md",
+   "Testing/DAP-Based-Testing-Architecture.md",
+   "Testing/ViewModel-Testing-Architecture.md"
+  ],
+  "est_tokens": 109043,
+  "primer_tokens": 12650,
+  "seams": [
+   "gui-panes-and-layout",
+   "isonim-core-framework",
+   "native-backend-and-ttd",
+   "ctfs-seek-reader-and-format-evolution"
+  ],
+  "notes": "Multi-Replay-Window-Architecture exists twice (Refactoring-Plans md + Planned-Work milestones); check for drift."
+ },
+ {
+  "name": "native-backend-and-ttd",
+  "repo": "codetracer-specs",
+  "rationale": "Debugger-backend expert: native backend architecture, rr/TTD backends, multi-process/thread support, Intel PT research",
+  "primer": [
+   "Glossary.md",
+   "Recording-Backends/Recording-Backends-Overview.md",
+   "Recording-Backends/RR.md"
+  ],
+  "files": [
+   "Architecture/Native-Backend-Architecture.md",
+   "Architecture/Native-Backend-Issues-Audit.md",
+   "Architecture/Native-Backend-Module-Map.md",
+   "Recording-Backends/Intel-PT-Call-Trace-Research.md",
+   "Recording-Backends/TTD-Language-Prerequisites.md",
+   "Refactoring-Plans/Public-Private-Backend-Split.md",
+   "Testing/Multi-Process-Multi-Thread-DAP-Integration-Tests.md",
+   "Testing/Multi-Process-Multi-Thread-Support.status.org",
+   "Testing/Multi-Process-Multi-Thread-Test-Catalog.md"
+  ],
+  "est_tokens": 75095,
+  "primer_tokens": 14463,
+  "seams": [
+   "mcr-core-architecture",
+   "viewmodel-architecture",
+   "testing-conventions-and-catalogs"
+  ],
+  "notes": "Complemented by codetracer-native-backend/docs/ (see cluster native-backend-repo-docs)."
+ },
+ {
+  "name": "testing-conventions-and-catalogs",
+  "repo": "codetracer-specs",
+  "rationale": "QA/test-architecture expert: testing guidelines, UI/WDIO catalogs, performance targets, GUI test stabilization",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Planned-Features/CodeTracer-Test-Framework-Research-Template.md",
+   "Planned-Features/GUI-Test-Stabilization-2026-05.status.org",
+   "Planned-Features/Performance-And-E2E-Coverage.milestones.org",
+   "Planned-Work/GuiAssert-Library.md",
+   "Testing/Performance-Targets.md",
+   "Testing/Test-Co-Location-Convention.md",
+   "Testing/Test-Program-Layout.md",
+   "Testing/Testing-Guidelines.md",
+   "Testing/Testing-Overview.md",
+   "Testing/UI-Test-Catalog.md",
+   "Testing/UI-Test-Debugging-Guide.md",
+   "Testing/UI-Tests-Overview.md",
+   "Testing/WDIO-Extension-Test-Catalog.md",
+   "Testing/WDIO-Test-Debugging-Guide.md"
+  ],
+  "est_tokens": 87845,
+  "primer_tokens": 9926,
+  "seams": [
+   "test-runners-and-frameworks",
+   "viewmodel-architecture"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "test-runners-and-frameworks",
+  "repo": "codetracer-specs",
+  "rationale": "Test-framework/runner design expert: parallel Nim test framework, incremental test runner, test runner, HCR/streaming validation",
+  "primer": [
+   "Glossary.md",
+   "Testing/Testing-Guidelines.md"
+  ],
+  "files": [
+   "GUI/Test-Scenarios/Live-HCR-GUI-E2E-Test-Design.md",
+   "Planned-Features/CodeTracer-Test-Runner.milestones.org",
+   "Planned-Features/HCR-Streaming-Validation.milestones.org",
+   "Planned-Features/Hot-Code-Reloading-High-Level-Interfaces.md",
+   "Planned-Features/Incremental-Test-Runner.milestones.org",
+   "Planned-Features/Nim-Parallel-Test-Framework-Proposals.md",
+   "Planned-Features/Nim-Parallel-Test-Framework.md",
+   "Planned-Features/Reprobuild-HCR-MCR-DAP.milestones.org",
+   "Planned-Features/Reprobuild-Hot-Code-Reloading.md",
+   "Planned-Features/Streaming-Recording-And-HCR-Testing.milestones.org",
+   "Planned-Features/hcr-validation-tests/python/README.md"
+  ],
+  "est_tokens": 144045,
+  "primer_tokens": 17572,
+  "seams": [
+   "testing-conventions-and-catalogs",
+   "isonim-core-framework"
+  ],
+  "notes": "Cluster alone 144K but 161K with primer: over budget. Includes hot-code-reloading specs (small) since they are consumed by the test runner; HCR could be its own ~25K cluster."
+ },
+ {
+  "name": "launcher-packaging-and-licensing",
+  "repo": "codetracer-specs",
+  "rationale": "Distribution/packaging expert: launcher, recorder packaging runbooks, EULA, path/runtime-path strategy",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Architecture/Build-Outputs-And-Path-Resolution.md",
+   "Architecture/Path-Handling-Strategy.md",
+   "Architecture/Path-Handling-Strategy.status.org",
+   "Architecture/Runtime-Paths-Strategy.md",
+   "Planned-Features/CodeTracer-End-User-Licensing.md",
+   "Planned-Features/CodeTracer-Launcher.md",
+   "Planned-Work/CodeTracer-Launcher.status.org",
+   "runbooks/README.md",
+   "runbooks/packaging/_template.md",
+   "runbooks/packaging/codetracer-beam-recorder.md",
+   "runbooks/packaging/codetracer-cairo-recorder.md",
+   "runbooks/packaging/codetracer-cardano-recorder.md",
+   "runbooks/packaging/codetracer-circom-recorder.md",
+   "runbooks/packaging/codetracer-evm-recorder.md",
+   "runbooks/packaging/codetracer-flow-recorder.md",
+   "runbooks/packaging/codetracer-fuel-recorder.md",
+   "runbooks/packaging/codetracer-js-recorder.md",
+   "runbooks/packaging/codetracer-launcher.md",
+   "runbooks/packaging/codetracer-leo-recorder.md",
+   "runbooks/packaging/codetracer-miden-recorder.md",
+   "runbooks/packaging/codetracer-move-recorder.md",
+   "runbooks/packaging/codetracer-native-recorder.md",
+   "runbooks/packaging/codetracer-php-recorder.md",
+   "runbooks/packaging/codetracer-polkavm-recorder.md",
+   "runbooks/packaging/codetracer-python-recorder.md",
+   "runbooks/packaging/codetracer-ruby-recorder.md",
+   "runbooks/packaging/codetracer-solana-recorder.md",
+   "runbooks/packaging/codetracer-ton-recorder.md",
+   "runbooks/packaging/codetracer-wasm-recorder.md",
+   "runbooks/packaging/codetracer-wasmi-recorder.md"
+  ],
+  "est_tokens": 122490,
+  "primer_tokens": 9926,
+  "seams": [
+   "ci-platform",
+   "trace-filters-and-recorder-conventions"
+  ],
+  "notes": "runbooks/packaging/* are 21 near-identical templated runbooks (~43K tokens): low review value. Launcher.status.org (38K) is a ledger."
+ },
+ {
+  "name": "browser-and-server-side-replay",
+  "repo": "codetracer-specs",
+  "rationale": "Web/WASM replay-architecture expert: browser replay, unified architecture",
+  "primer": [
+   "Glossary.md",
+   "Trace-Files/Trace-Files-Overview.md"
+  ],
+  "files": [
+   "Planned-Work/Browser-Based-Replaying.md",
+   "Planned-Work/Browser-Replay.status.org",
+   "Planned-Work/Unified-Browser-Replay-Architecture.md",
+   "Recording-Backends/Omniscient-DB-Server-Side-Prep.md",
+   "Trace-Files/Storage-Query-Protocol.md"
+  ],
+  "est_tokens": 43594,
+  "primer_tokens": 15347,
+  "seams": [
+   "ctfs-seek-reader-and-format-evolution",
+   "observability-platform",
+   "isonim-core-framework"
+  ],
+  "notes": "Small (~40K tokens); could merge into ctfs-seek-reader-and-format-evolution."
+ },
+ {
+  "name": "repo-conventions-and-refactors",
+  "repo": "codetracer-specs",
+  "rationale": "Maintainer expert: naming, recording-identifier migration, logging, information-leak cleanup",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Architecture/Logging-Guidelines.md",
+   "Planned-Work/Cleanup-Information-Leaks.md",
+   "Planned-Work/Logging-Audit.md",
+   "Refactoring-Plans/Naming-Alignment.md",
+   "Refactoring-Plans/Naming-Alignment.status.org",
+   "Refactoring-Plans/Recording-Identifier-Migration.md",
+   "Refactoring-Plans/Recording-Identifier-Migration.status.org"
+  ],
+  "est_tokens": 56981,
+  "primer_tokens": 9926,
+  "seams": [
+   "ctfs-container-and-event-model",
+   "mcr-integration-cli-and-diagnostics"
+  ],
+  "notes": "Mostly refactor plans and status; Recording-Identifier-Migration.status.org (36K) is a ledger."
+ },
+ {
+  "name": "nim-toolchain-and-patches",
+  "repo": "codetracer-specs",
+  "rationale": "Nim-compiler expert: compiler fork patches and version policy",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Nim-Compiler-Patches.md",
+   "Nim-Versions-Used-By-CodeTracer.md",
+   "Planned-Work/Nim-Stew-SlimSystem-Upstream.md"
+  ],
+  "est_tokens": 56066,
+  "primer_tokens": 9926,
+  "seams": [
+   "trace-filters-and-recorder-conventions"
+  ],
+  "notes": "Nim-Compiler-Patches.md is 50K tokens in one file."
+ },
+ {
+  "name": "isonim-core-framework",
+  "repo": "codetracer-specs",
+  "rationale": "UI-framework expert: IsoNim isomorphic Nim UI framework, cross-platform backends, hot module reload, nim-everywhere facades",
+  "primer": [
+   "Front-Ends/Front-Ends-Overview.md",
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/Async-Demo-Story.md",
+   "Front-Ends/IsoNim/Async-Demo-Story.milestones.org",
+   "Front-Ends/IsoNim/Hot-Module-Reload-Host-Interop.md",
+   "Front-Ends/IsoNim/Hot-Module-Reload-Native.md",
+   "Front-Ends/IsoNim/Hot-Module-Reload-Native.milestones.org",
+   "Front-Ends/IsoNim/Hot-Module-Reload.md",
+   "Front-Ends/IsoNim/Hot-Module-Reload.milestones.org",
+   "Front-Ends/IsoNim/IsoNim.md",
+   "Front-Ends/IsoNim/IsoNim.status.org",
+   "Front-Ends/IsoNim/Zero-Copy-HTTP-Handlers.milestones.org",
+   "Front-Ends/IsoNim/isonim-android.status.md",
+   "Front-Ends/IsoNim/isonim-cocoa.status.md",
+   "Front-Ends/IsoNim/isonim-competitive-landscape.md",
+   "Front-Ends/IsoNim/isonim-component-layer.md",
+   "Front-Ends/IsoNim/isonim-cross-platform-architecture.md",
+   "Front-Ends/IsoNim/isonim-freya.status.md",
+   "Front-Ends/IsoNim/isonim-gpui.status.md",
+   "Front-Ends/IsoNim/isonim-routing-server-functions.status.md",
+   "Front-Ends/IsoNim/isonim-tailwind.md",
+   "Front-Ends/IsoNim/isonim-test-review.status.md",
+   "Front-Ends/IsoNim/isonim-viewmodel-testing.md",
+   "Front-Ends/IsoNim/nim-everywhere-Async-Fork.md",
+   "Front-Ends/IsoNim/nim-everywhere-Time-Facade.md",
+   "Front-Ends/IsoNim/nim-everywhere-Time-Facade.milestones.org"
+  ],
+  "est_tokens": 118070,
+  "primer_tokens": 11292,
+  "seams": [
+   "isonim-editor-spec",
+   "isonim-tui",
+   "isonim-render-stream",
+   "viewmodel-architecture"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "isonim-editor-spec",
+  "repo": "codetracer-specs",
+  "rationale": "Code-editor/web-perf expert: IsoNim editor component spec and its polish/perf/transport milestone sets",
+  "primer": [
+   "Front-Ends/IsoNim/IsoNim.md",
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/Editor-Chrome-Polish.milestones.org",
+   "Front-Ends/IsoNim/Editor-Click-Cadence.milestones.org",
+   "Front-Ends/IsoNim/Editor-Element-Tree-Streaming.milestones.org",
+   "Front-Ends/IsoNim/Editor-Followup-Hardening.milestones.org",
+   "Front-Ends/IsoNim/Editor-Lossless-Transport-2.milestones.org",
+   "Front-Ends/IsoNim/Editor-Lossless-Transport.milestones.org",
+   "Front-Ends/IsoNim/Editor-Matrix-Closer-2.milestones.org",
+   "Front-Ends/IsoNim/Editor-Matrix-Closer.milestones.org",
+   "Front-Ends/IsoNim/Editor-Preview-Performance-2.milestones.org",
+   "Front-Ends/IsoNim/Editor-Preview-Performance.milestones.org",
+   "Front-Ends/IsoNim/Editor-Topbar-Spec.milestones.org",
+   "Front-Ends/IsoNim/isonim-editor.md"
+  ],
+  "est_tokens": 144058,
+  "primer_tokens": 18898,
+  "seams": [
+   "isonim-editor-status",
+   "isonim-core-framework",
+   "isonim-render-stream"
+  ],
+  "notes": "Cluster alone 144K but 162K with primer: over budget. Editor-* milestone files (~80K) are mostly milestone ledgers; isonim-editor.md alone is 54K."
+ },
+ {
+  "name": "isonim-editor-status",
+  "repo": "codetracer-specs",
+  "rationale": "Same persona: editor progress ledger (single 90K file)",
+  "primer": [
+   "Front-Ends/IsoNim/isonim-editor.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/isonim-editor.status.org"
+  ],
+  "est_tokens": 89519,
+  "primer_tokens": 53813,
+  "seams": [
+   "isonim-editor-spec"
+  ],
+  "notes": "Status log, not a spec; primer adds 54K (~144K total)."
+ },
+ {
+  "name": "isonim-render-stream",
+  "repo": "codetracer-specs",
+  "rationale": "Streaming-rendering/protocol expert: render-stream status ledger and viewport resize streaming",
+  "primer": [
+   "Front-Ends/IsoNim/IsoNim.md",
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/Viewport-Resize-Streaming.milestones.org",
+   "Front-Ends/IsoNim/isonim-render-stream.status.org"
+  ],
+  "est_tokens": 110333,
+  "primer_tokens": 18898,
+  "seams": [
+   "isonim-editor-spec",
+   "isonim-core-framework"
+  ],
+  "notes": "There is NO standalone render-stream spec: the 103K status ledger is the only document; flag as spec gap. Status, not a spec."
+ },
+ {
+  "name": "isonim-tui",
+  "repo": "codetracer-specs",
+  "rationale": "Terminal-UI expert",
+  "primer": [
+   "Front-Ends/IsoNim/IsoNim.md",
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/isonim-tui-demo-modernization.status.org",
+   "Front-Ends/IsoNim/isonim-tui.md",
+   "Front-Ends/IsoNim/isonim-tui.milestones.org"
+  ],
+  "est_tokens": 89291,
+  "primer_tokens": 18898,
+  "seams": [
+   "isonim-core-framework"
+  ],
+  "notes": "milestones.org is 75K ledger."
+ },
+ {
+  "name": "isonim-platform-hosting",
+  "repo": "codetracer-specs",
+  "rationale": "PaaS/hosting/billing expert: IsoNim hosting platform, nginx, billing/metering, multi-tenancy, nix infra, website platform",
+  "primer": [
+   "Glossary.md",
+   "paas-feature-checklist.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/isonim-hosting-platform.status.org",
+   "Front-Ends/IsoNim/isonim-nginx-caching.status.md",
+   "Front-Ends/IsoNim/isonim-nginx.status.md",
+   "Front-Ends/IsoNim/isonim-platform-billing-e2e.status.org",
+   "Front-Ends/IsoNim/isonim-platform-billing-metering.status.org",
+   "Front-Ends/IsoNim/isonim-platform-integration-tests.status.org",
+   "Front-Ends/IsoNim/isonim-platform-multi-tenancy.status.org",
+   "Front-Ends/IsoNim/isonim-platform-nix-infrastructure.status.org",
+   "Front-Ends/IsoNim/isonim-platform-paas-parity.status.org",
+   "Front-Ends/IsoNim/isonim-website-platform.status.org",
+   "Front-Ends/IsoNim/isonim-website-rewrite.status.org",
+   "Front-Ends/IsoNim/metacraft-billing-service.status.org"
+  ],
+  "est_tokens": 80903,
+  "primer_tokens": 14638,
+  "seams": [
+   "ci-platform",
+   "observability-platform"
+  ],
+  "notes": "All *.status ledgers; potential overlap with platform/ repo specs (Metacraft billing/multi-tenancy) outside this scope."
+ },
+ {
+  "name": "isonim-design-review-database",
+  "repo": "codetracer-specs",
+  "rationale": "Meta: design-review process database (milestones file)",
+  "primer": [
+   "Glossary.md"
+  ],
+  "files": [
+   "Front-Ends/IsoNim/Design-Review-Database.milestones.org"
+  ],
+  "est_tokens": 46670,
+  "primer_tokens": 9926,
+  "seams": [
+   "isonim-core-framework"
+  ],
+  "notes": "Single 47K ledger tied to review process; not a spec subsystem. Low priority/skip."
+ },
+ {
+  "name": "native-backend-repo-docs",
+  "repo": "codetracer-native-backend",
+  "rationale": "Debugger-backend expert: value loading/rendering, TTD, natvis, rr/TTD shared domain model (spec-like docs in codetracer-native-backend/docs)",
+  "primer": [],
+  "files": [
+   "docs/rr-ttd-shared-domain-model.md",
+   "docs/natvis-integration-design.md",
+   "docs/natvis-development-milestones.md",
+   "docs/ttd-tracepoint-emulation-spec.md",
+   "docs/ttd-capability-matrix.md",
+   "docs/ttd-backend-contract-env.md",
+   "docs/ttd-integration-mapping.md",
+   "docs/windows-ttd-roadmap.md",
+   "docs/delve-integration-research.md",
+   "docs/cross-repo-testing.md",
+   "docs/value-loader-architecture.md",
+   "docs/value-rendering-frontend-guide.md",
+   "docs/value-handling-c-cpp.md",
+   "docs/value-handling-cross-language-analysis.md",
+   "docs/value-handling-implementation-guidelines.md",
+   "docs/value-handling-nim.md",
+   "docs/value-handling-pascal.md",
+   "docs/value-handling-rust.md"
+  ],
+  "est_tokens": 86807,
+  "primer_tokens": 0,
+  "seams": [
+   "native-backend-and-ttd",
+   "gui-panes-and-layout"
+  ],
+  "notes": "Separate repo codetracer-native-backend; .status.org ledgers (~120K) are excluded here."
+ }
+]
