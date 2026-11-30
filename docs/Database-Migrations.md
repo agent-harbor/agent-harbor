@@ -192,6 +192,10 @@ modified`). Changing a statement, keyword, literal or identifier of a
    existing version in its directory, and the maximum in the
    freeze set (rule 7). Use today's date; if two migrations land
    on the same day, increment the sequence.
+   The landing queue enforces this against the `agents` it actually lands on:
+   a branch that adds a migration not after the newest one there bounces as
+   `migration-order`, with the version to move past
+   (`scripts/land_queue.py`, `migration_order`).
 4. **Both backends move together.** A schema change that affects the shared
    stores gets a SQLite and a PostgreSQL migration with the same version and
    description.
