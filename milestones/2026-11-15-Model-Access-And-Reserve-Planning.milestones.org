@@ -661,6 +661,10 @@
       request beyond it handed back as deferred, never dropped.
     - [ ] The wait witness: every eta is finite and honoured; =queue-max-wait=
       (30 m first answer) and =max-total-deferral= (5 h 30 m, then override).
+    - [ ] A deferred scheduled run records when admission first deferred it, and
+      its =deferral_age_ms= and =max-total-deferral= count from that instant
+      across retries and restarts of the scheduler, the daemon and the proxy
+      (Credentials-Management.md § Five-hour admission, scheduled or automated).
     - [ ] Removed-account safety: no hold, row or reservation refers to a removed
       account (L17).
 

@@ -4069,7 +4069,11 @@ empty), by launch class:
   the re-evaluation wins when they differ. The request
   waits at most `queue-max-wait` (default 30 min), re-tested each minute and on every session end
   or reset; then, if the eta is later, it is handed back to the scheduler as `deferred` with its
-  next attempt at the eta. After `max-total-deferral` (default 5 h 30 min, one window plus the
+  next attempt at the eta. The scheduler keeps a deferred request durably on its run
+  ([Scheduled-Tasks.md](Scheduled-Tasks.md)), with the instant admission first deferred it: its
+  `deferral_age_ms` and its `max-total-deferral` count from that instant across every retry and
+  every restart of the scheduler, the daemon or the proxy, and a retry never resets them. After
+  `max-total-deferral` (default 5 h 30 min, one window plus the
   queue wait) it is launched on the lowest-load account with `five_hour_override` and an audit
   event. Requests are served in the order of their class (mandatory scheduled work, which names a model
   it cannot replace, then other scheduled work, then automated work) and, inside a class, of their
