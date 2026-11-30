@@ -82,6 +82,16 @@
   =label=, =issues.assigned=: the 2026-11-28 shared-webhook-secret record
   is about tenant routing of deliveries, not these triggers.
 
+  2026-11-30, by reading =origin/agents= =617fa42f8= (a later review,
+  batch d076, upheld by an independent checker): the same missing
+  =§ah connect= leaves FM11's =ah connect= deliverable (nine services:
+  github, gitlab, linear, slack, discord, teams, matrix, mattermost,
+  webhook) with no stated authentication, operations, or cleanup of a
+  binding left half made (a webhook registered at the provider, the
+  channel binding never persisted). FM11's only check of it is
+  =ah connect github --dry-run= against =wiremock=. That section, once
+  written, also states what a failed setup undoes.
+
 * Related
 
   - =issues/2026-11-28-a-webhook-secret-shared-by-two-tenants-delivers-one-tenants-forge-payload-to-the-other.org=
