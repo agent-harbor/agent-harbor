@@ -43,9 +43,21 @@ During incremental discovery, the system:
 1. Lists all chats from the service
 2. For each chat:
    - If **new**: Adds to download queue
-   - If **existing**: Compares message count
-     - If **different**: Queues for update
-     - If **same**: Skips (no changes)
+   - If **existing**: Compares the change evidence the service gives (the message count from
+     the list or from `getQuickMetadata()`, and the last-activity time where the list shows
+     one) with the stored values
+     - **Changed**: some evidence differs. Queues for update
+     - **Stale**: nothing differs, but `lastSyncedAt` is older than the revalidation age
+       (`--revalidate-after <days>`, default 7). Queues for update, because equal or missing
+       evidence cannot show that content did not change (an answer regenerated in place keeps
+       its count)
+     - **Unchanged**: every piece of evidence is available and equal, and the chat is within
+       the revalidation age. Skips
+     - **Unknown**: no evidence is available, and the chat is within the revalidation age.
+       Skips this run and is reported as unknown, never as unchanged
+
+A chat is never kept for longer than the revalidation age on the strength of missing or equal
+evidence alone.
 
 ### Atomic Updates
 
@@ -94,9 +106,10 @@ npx ts-node scripts/chat-sync.ts sync chatgpt --incremental
 
 This will:
 
-- Skip unchanged chats entirely
 - Queue new chats for download
-- Queue updated chats for re-download
+- Queue changed chats, and chats last synced longer ago than `--revalidate-after`, for
+  re-download
+- Skip the rest, reporting how many were unchanged and how many unknown
 
 ### Parallel Incremental Sync
 
@@ -235,9 +248,10 @@ Incremental sync is fully backward compatible:
 
 ## Troubleshooting
 
-### "Cannot determine if changed - skip"
+### Many chats reported as "unknown"
 
-**Cause**: Message count not available from service or old export format.
+**Cause**: Message count not available from service or old export format. These chats are
+re-downloaded once their last sync is older than `--revalidate-after`.
 
 **Solution**:
 
@@ -250,7 +264,7 @@ Incremental sync is fully backward compatible:
    npx ts-node scripts/chat-sync.ts download chatgpt
    ```
 
-2. Or wait for adapter to implement `getQuickMetadata()`
+2. Or implement `getQuickMetadata()` in the service's adapter
 
 ### Incremental sync slower than expected
 
