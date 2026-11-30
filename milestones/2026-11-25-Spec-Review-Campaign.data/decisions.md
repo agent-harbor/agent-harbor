@@ -236,3 +236,5 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-985, Q-985a: a rename naming the same object transfers automatically ("moved"); `moved from <old path>` and a kept `@id` trigger the resource type's efficient move operation instead of destroy-then-create, across the DSL.
 - 2026-12-01 — Q-1051: the composer shows no launch receipt line; launching opens tabs, and a multi-agent launch opens one composite tab with each session as a sub-tab.
 - 2026-12-01 — Q-1053: with a fleet server unreadable, the empty-inbox statement names the unread server.
+- 2026-12-01 — Q-1055: the P3 layout gate also judges the `panel` size.
+- 2026-12-01 — Q-975 (partial; the question stays open on bundling): a content hash per source path is recorded at capture, and a missing source is loaded from disk only on a hash match, never written into the container.
