@@ -842,8 +842,10 @@ recovery attempt ledger and in the sends the store grants.
   reason `ambiguous_instruction_delivery`, shown to the user. It records no
   attempt, launches nothing and sends nothing, the block is not retried
   automatically, and the obligation stays open until someone resolves the
-  ambiguity. The ledger keeps the ambiguity visible. The action that resolves
-  it (§14 invariant 9) is milestone M8's (candidate), not this requirement's.
+  ambiguity. The ledger keeps the ambiguity visible. An authorized session
+  control resolves it (§14 invariant 9): it records the resolution, delivered
+  or accepted as not delivered, and clears the block under the claim's
+  revision fence, after which the next generation proceeds as above.
 - **Cancelled before sending.** A winning terminal commit, or a fence of the
   attempt's replacement, cancels an instruction that was not consumed
   (SS-14).
