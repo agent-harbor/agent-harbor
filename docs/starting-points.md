@@ -48,7 +48,7 @@ Every new starting point also records a provider-neutral backing artifact. Artif
 | Artifact kind         | Backing storage example                                      |
 | --------------------- | ------------------------------------------------------------ |
 | `filesystem-snapshot` | ZFS, Btrfs, AgentHarborFS, or Git snapshot                   |
-| `oci-image`           | OCI image tag or digest                                      |
+| `oci-image`           | OCI image manifest digest                                    |
 | `local-vm-image`      | QCOW2/raw/VHDX or another local VM image reference           |
 | `cloud-vm-image`      | AMI, GCE image, Azure gallery image version, or Glance image |
 
@@ -61,6 +61,8 @@ Artifact lifecycle metadata is mutable and does not affect identity: size, build
 created timestamp, last-used timestamp, use count, and retention class may be updated as
 the cache is used or reconciled. Reusing an existing artifact ID for different content or a
 different provider-native reference is invalid; create a new artifact record instead.
+The provider-native reference is immutable: an OCI tag is resolved to its manifest
+digest when the artifact is created ([Session-Starting-Points.md](../specs/Session-Starting-Points.md#artifact-identity-and-immutability)).
 
 The auto-selection algorithm (mode `auto`) picks the best available starting point using a
 cost function that balances launch time, disk usage, and predictability. See
