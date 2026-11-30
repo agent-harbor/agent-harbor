@@ -2373,7 +2373,7 @@ third-party agent started for itself, as leaves marked `observed`:
   be prompted or stopped; `--json` gives them `"kind": "observed"`.
 
 The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
 
 #### Branching / Forking Agent-Native Sessions
 
@@ -2587,6 +2587,14 @@ DESCRIPTION
   superseded branch work, and optionally deliver an updated premise prompt so
   the session resumes from the clean state.
 
+  A rewind is one recorded operation, all or nothing across a crash. The
+  session's agent is stopped before anything is changed, and nothing is
+  delivered to the session while the operation is open. After a restart, an
+  open rewind is finished or undone before the session is resumed, so a
+  session never runs with the working tree of one turn and the transcript of
+  another. Retrying the same rewind after a failure or a restart rewinds
+  once.
+
   Used by the Manager Agent when an upstream spec/AREQ change, operator
   distillation, or sibling campaign invalidates the premise an in-flight worker
   was building on, avoiding sunk-cost continuation on an obsolete trajectory.
@@ -2661,8 +2669,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
-beside the event id `ah inbox watch --since` takes.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
 
 ---
 
