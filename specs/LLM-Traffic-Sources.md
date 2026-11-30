@@ -170,12 +170,24 @@ JSON `payload`:
   off for the session (`--no-monitoring`, capture not requested), with
   `offReason` naming which.
 - `sessionEvents.capture`: `local-mitm` (a capture wrapper runs the agent),
-  `remote-relay` (the device sees only tunnels), or `none` (no capture route,
-  for example amp). `bodies` says whether `LlmTraffic` bodies are recorded.
+  `remote-relay` (the device sees only tunnels), or `none` (no capture
+  wrapper ran). `bodies` says whether `LlmTraffic` bodies are recorded.
 - `proxyCapture`: present for a remote-relay launch. The capture session id is
   the index into the proxy's log. It is not a secret: the proxy refuses it
   from any other device or token.
 - `relayTunnels`: present for a remote-relay launch.
+
+**Which sessions run uncaptured.** Every supported agent runs with its model
+traffic captured, through the route its integration names (an environment
+proxy, the local TLS endpoint, trust injection or the interpose shim). An
+agent no route can capture is not supported. A session runs uncaptured only
+by choice: in a diagnostics mode, `--no-monitoring` (`monitoring_disabled`)
+or request capture turned off (`capture_not_requested`), or as a launch with
+an endpoint of its own, which the capture routes do not cover
+([LLM-Request-Capture.md § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+Its feed rows show what the session's events hold, and the facts the LLM
+view would hold (tool input JSON, model id, tokens) are not available
+([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-12).
 
 **Who declares.** The wrapper that runs the agent declares the sources it
 knows, and the recorder declares a launch that no wrapper runs:
