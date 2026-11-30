@@ -198,14 +198,25 @@ Memory usage is monitored using Chrome's `performance.memory` API:
 
 ```typescript
 const metrics = await page.evaluate(() => {
-  const memory = performance.memory;
+  const memory = (performance as any).memory;
+  if (!memory) return null;
   return {
-    usedJSHeapSize: memory?.usedJSHeapSize || 0,
-    totalJSHeapSize: memory?.totalJSHeapSize || 0,
-    jsHeapSizeLimit: memory?.jsHeapSizeLimit || 0,
+    usedJSHeapSize: memory.usedJSHeapSize,
+    totalJSHeapSize: memory.totalJSHeapSize,
+    jsHeapSizeLimit: memory.jsHeapSizeLimit,
   };
 });
 ```
+
+Only Chromium provides `performance.memory`. The memory tests run in Chromium and are reported
+as skipped, with that reason, in any other browser; they never pass there. In Chromium, a
+missing sample (`null`) or a value that is not a finite positive number fails the test. A
+missing measurement is never read as zero memory.
+
+`test_perf_memory_usage_sse_streaming` measures memory across a stated workload: between the
+two samples it starts a task whose mock scenario streams a known number of events, and it
+asserts that the timeline rendered all of them before the second sample. A run in which the
+events did not arrive fails, whatever the memory figures say.
 
 ### SSE Latency Measurement
 

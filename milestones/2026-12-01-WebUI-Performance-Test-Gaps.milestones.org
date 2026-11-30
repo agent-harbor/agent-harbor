@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings webui/e2e-tests/tests/performance-tests.spec.ts in line with the measurement PERFORMANCE-TESTING.md describes; take them in any order, each beginning with the fixture that today's test wrongly passes.
   :last_updated: 2026-12-01
-  :executive_summary: Planned: performance tests that pass on a measurement they did not make (WPT-M1 onward).
+  :executive_summary: Planned: performance tests that pass on a measurement they did not make (WPT-M1 bundle budget, WPT-M2 memory).
   :current_milestone: WPT-M1
   :END:
 
@@ -45,3 +45,30 @@
 
 *** Outstanding Tasks
     - [ ] Write the fixture first; today's =measureBundleSize= counts neither script, so the over-budget page passes.
+
+** WPT-M2: Memory tests read a real sample of a workload that ran
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =captureMemoryMetrics= returns =null= when =performance.memory= is absent; the memory tests are skipped with that reason outside Chromium and fail in Chromium on a missing or non-finite sample ([[file:../webui/e2e-tests/PERFORMANCE-TESTING.md][PERFORMANCE-TESTING.md]] § Memory Profiling).
+    - [ ] =test_perf_memory_usage_sse_streaming= starts a task whose mock scenario streams a known number of events between its two samples, and asserts that the timeline rendered all of them.
+
+*** Verification
+    - test_name: test_perf_memory_sample_missing_is_not_zero
+      description: In Chromium with =performance.memory= removed by an init script, the memory test fails on the missing sample. Control: the unmodified page yields two finite positive samples and passes.
+      status: pending
+      file: webui/e2e-tests/tests/performance-tests.spec.ts
+    - test_name: test_perf_memory_usage_sse_streaming
+      description: With a scenario that streams no events, the test fails on the event count. Control: the scenario that streams the stated events passes.
+      status: pending
+      file: webui/e2e-tests/tests/performance-tests.spec.ts
+
+*** Key Source Files
+    - webui/e2e-tests/tests/performance-tests.spec.ts - =captureMemoryMetrics= (=memory?.usedJSHeapSize || 0=) and =test_perf_memory_usage_sse_streaming=, which today waits ten seconds without starting a stream.
+    - webui/e2e-tests/playwright.config.ts - the =performance-tests= project, which runs in Firefox when =useFirefox= is set.
+
+*** Outstanding Tasks
+    - [ ] Write the two failing variants first; today both pass, the first because a missing sample reads as zero, the second because no events are required.
