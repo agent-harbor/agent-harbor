@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the chat-history store into line with what its specs state; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: gaps between the chat-history sync and store specs and the code (CHG-M1).
+  :executive_summary: Planned: gaps between the chat-history sync and store specs and the code (CHG-M1, CHG-M2).
   :current_milestone: CHG-M1
   :END:
 
@@ -45,3 +45,23 @@
 
 *** Outstanding Tasks
     - [ ] Write the two tests above first; both fail on today's code, which writes the read outcome unconditionally and does not re-check older or kept-captured in import mode.
+
+** CHG-M2: A conversation is gone only when every context that listed it has stopped listing it
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A complete listing of one account context marks a row gone only when every context with a =chat_sync_listings= row for it has a complete listing, started after its last sighting there, that did not list it ([[file:../specs/Chat-History-Sync-State.md][Chat-History-Sync-State.md]] § 5.4 Complete listings and deletions). Today =complete_listing_in= (=crates/ah-local-db/src/chat_history/sync.rs=) asks only whether any sighting is newer than this listing's start.
+
+*** Verification
+    - test_name: absence_from_one_context_does_not_mark_a_row_another_context_lists_gone
+      description: ChatGPT contexts A and B both listed a conversation; A then completes a listing without it while B has not run; the row keeps gone_at NULL and is still read. Control: after B also completes a listing without it, the row is gone.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-local-db/src/chat_history/sync.rs - =complete_listing_in=, =sync_fetch_queue=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.

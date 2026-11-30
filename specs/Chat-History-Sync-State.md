@@ -853,10 +853,13 @@ Only a complete listing:
 - sets `last_listing_completed_at` and `last_complete_listing_count`, and
   moves `W` if it had no violation;
 - sets `gone_at` on every row of that `(provider, account_key)` that has a
-  `chat_sync_listings` row for that account context and that neither this
-  listed (every `last_listed_at` of the row's `chat_sync_listings` rows,
-  any profile and any context, is older than this listing's start). Rows
-  of other contexts are not touched;
+  `chat_sync_listings` row for that account context, that this listing did
+  not list, and for which every account context with a `chat_sync_listings`
+  row for it has a complete listing that started after the row's
+  `last_listed_at` there and did not list it. A row that another context
+  still lists, or that a context with no such complete listing last listed,
+  keeps `gone_at` NULL: absence from one context is not absence from the
+  account. Rows of other contexts are not touched;
 - marks nothing gone, and logs that it did not, when it listed fewer than
   half of the rows the context had not gone: a truncated or misread
   listing must not mark the archive gone;
