@@ -738,21 +738,28 @@ budget gate**:
    present plus the request's `max_tokens`/output cap).
 2. **Reserve** that maximum against the authoritative usage ledger (the
    `usage_ledger` in
-   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
-   keyed by the **proxy-minted logical-call id** — the same stable id the retry
-   lineage and the reconcile step (4) use — **not** by the client-supplied
-   idempotency key, which agents may omit. Keying on the logical-call id makes a
-   keyless retry reserve **once** (a client-key-only reservation would double-reserve
-   when the agent sends no key); the client idempotency key, when present, is recorded
-   alongside for cross-checking but is not the reservation key). If the reservation
-   would exceed the session/grant budget, the request is **blocked** with a typed
-   `budget_exceeded` error before any bytes egress.
+   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing)),
+   once per **attempt**, keyed by the **proxy-minted logical-call id** and the
+   attempt number — the retry lineage the reconcile step (4) uses — **not** by the
+   client-supplied idempotency key, which agents may omit. A logical call is one
+   request the agent sent: the proxy mints its id when the request arrives and keeps
+   it for every attempt the proxy itself makes of that request (a replay after a
+   `429` or a lost connection, a move to another account). A request the agent sends
+   again is a new logical call unless it carries the client idempotency key of an
+   open one; the proxy never infers a retry from an equal body, which would merge
+   two deliberate identical calls. Each attempt reserves on its own because the
+   provider may bill every attempt that reached it: an attempt refused before any
+   byte reached the provider releases its reservation, and one whose response was
+   lost stays reserved as `outcome_unknown` until its usage is known. If a
+   reservation would exceed the session/grant budget, the attempt is **blocked**
+   with a typed `budget_exceeded` error before any bytes egress.
 3. **Stream-enforce output caps** while relaying the response, aborting the upstream
    stream if the output exceeds the reserved cap.
-4. **Reconcile on completion:** replace the reservation with the provider's
-   authoritative usage from the response, keyed by `(logical-call id, provider
-request id, idempotency key)` so a retry or duplicate reconciles the same ledger
-   row exactly once rather than double-counting.
+4. **Reconcile on completion:** replace each attempt's reservation with that
+   attempt's authoritative usage from the provider, keyed by `(logical-call id,
+   attempt, provider request id)`, so a repeated observation of one attempt
+   reconciles its ledger row exactly once, while two attempts the provider billed
+   are two charges of the same logical call.
 
 Persisting the provider request id, client idempotency key, and retry lineage on the
 `LlmRequest` (above) is what makes reconciliation exactly-once across retries and
