@@ -333,8 +333,10 @@ login is its only member, with SET but without INHERIT, so an ordinary request s
 gets "permission denied" on every badge relation, and only the badge service's own pool,
 whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
 executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service lists a user's
-sessions per organization in that organization's signed transaction on the request login
+planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+sessions in the organizations
+[Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
+Organizations" names, each in that organization's signed transaction on the request login
 (the role holds nothing on `sessions` or `tasks`).
 
 ah-migrate converges the role (`badge_service_role_sql`) and the relations
