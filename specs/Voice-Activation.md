@@ -63,15 +63,28 @@ Outside a call, always-on mode forwards audio only when the wake phrase — the 
 followed by the optional `leader_suffix` ([Desktop Global Audio Entry](#desktop-global-audio-entry))
 — is accepted. The phrase is activation metadata and is stripped before delivery.
 
-Always-on listening does not start a call: a call starts only from a call request or an urgent
-call ([Voice Channel](Voice-Channel.md)). What an accepted utterance starts depends on what the
-user is looking at:
+An accepted Manager wake does not start a call. A call starts from a call request, an urgent call
+([Voice Channel](Voice-Channel.md)), or a voice app whose mode is `call`, once its trigger is
+verified ([Voice Apps](Voice-Apps.md)). Always-on input is **ambient**
+([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)), so what an
+accepted Manager wake starts depends first on whether the user is present at the device that
+heard it ([Voice Apps → The desktop's always-on Manager wake](Voice-Apps.md#the-desktops-always-on-manager-wake)):
 
-- When the focused window shows an Agent Harbor session waiting for input, the utterance is
-  feedback to that session ([Voice Dictation Intents → Intents](Voice-Dictation-Intents.md#intents),
-  `feedback`).
-- Otherwise it is a request to the Manager Agent, whose intent is parsed
-  ([Voice Dictation Intents → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing)).
+- **The user is present at that device:** Notification Routing's presence tracker counts the user
+  at the screen there ([Notification Routing → Whereabouts](Notification-Routing.md#whereabouts)),
+  with a 60 s input window. The utterance then depends on what the user is looking at:
+  - When the focused window shows an Agent Harbor session waiting for input, the utterance is
+    feedback to that session ([Voice Dictation Intents → Intents](Voice-Dictation-Intents.md#intents),
+    `feedback`).
+  - Otherwise it is a request to the Manager Agent, whose intent is parsed
+    ([Voice Dictation Intents → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing)).
+- **Otherwise** (no input within 60 s, the OS session locked, or the user at the screen on
+  another device), it becomes a proposal card that does nothing until the user taps it
+  ([Voice Apps → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation)).
+  The spoken "OK" of the read-back never stands in for presence.
+
+_Amended for voice apps (D4, D6, D10), approved 2026-11-27 and 2026-11-29 by Zahary Karadjov
+(voice-apps questions 2, 3 and 5; relayed by voice-mgr)._
 
 Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). During a
 call, follow-up utterances need no wake phrase. Every origin uses the same ASR/TTS backends and
@@ -246,8 +259,13 @@ recordings).
    the name starts. Only an utterance the spotter accepts is transcribed; the
    resident budget is in
    [Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword).
-2. **Onset rule.** A spotter hit MUST count only when the name starts within
-   0.5 s of the VAD speech onset of its segment. On the synthetic set this
+2. **Onset rule.** For a Manager name and every other `leader` trigger, a
+   spotter hit MUST count only when the name starts within 0.5 s of the VAD
+   speech onset of its segment. A voice app's `phrase` trigger has no onset
+   rule; its verifier decides instead
+   ([Voice Apps → The verifier](Voice-Apps.md#the-verifier); amended
+   2026-11-27, approved by Zahary Karadjov, voice-apps question 2, D1;
+   relayed by voice-mgr). On the synthetic set this
    removed every mid-sentence hit ("the harbor", "Honestly, harbor seals":
    24/32 to 0/32) and kept every name-first utterance (the gap was 0.32 s at
    most).
@@ -511,9 +529,13 @@ On the developer's recordings it separated the speaker from every synthetic
 impostor (lowest score for the speaker 0.43, highest for an impostor 0.18).
 
 Enrollment is optional. Without it, always-on mode acts on any voice that says
-the name. Verifying that the speaker is the one enrolled user is not the
-"speaker identification" that [Voice Channel → Non-Goals](Voice-Channel.md#non-goals) excludes: only one user is
-ever enrolled and nobody is told apart from anyone else (MN-Q12).
+the name. Enrollment may hold several profiles: the user's own, and the members of the
+user's household whom the user enrolls
+([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)). Stage 4 for a
+Manager wake verifies the user's own profile, as before. Telling household
+members apart is used only to gate voice apps, never to authenticate (MN-Q12,
+amended 2026-11-27, approved by Zahary Karadjov, voice-apps question 2, D5;
+relayed by voice-mgr).
 
 - **Threshold.** The threshold is calibrated from the user's own takes (the
   say-it check's takes and the enrollment passages), not fixed (MN-Q6): the

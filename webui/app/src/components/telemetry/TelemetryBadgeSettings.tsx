@@ -33,7 +33,6 @@ import {
   type BadgeErrorView,
   type TelemetryBadgeDraft,
 } from '@agent-harbor/webui-shared/viewmodel/telemetry-badge-vm';
-import { telemetryBadgeClient } from '~/lib/api';
 
 /** How long the "Copied" confirmation stays on screen. */
 const COPIED_NOTICE_MS = 2_000;
@@ -42,8 +41,8 @@ const COPIED_NOTICE_MS = 2_000;
 export type BadgeClipboard = Pick<Clipboard, 'writeText'>;
 
 export interface TelemetryBadgeSettingsProps {
-  /** The REST client; defaults to the WebUI's. Tests pass their own. */
-  client?: Pick<TelemetryBadgeClient, 'getConfig' | 'putConfig'>;
+  /** The REST client: the page's service (the live client, a stand-in, a test's). */
+  client: Pick<TelemetryBadgeClient, 'getConfig' | 'putConfig'>;
   /** The clipboard; defaults to `navigator.clipboard` (absent outside a secure context). */
   clipboard?: BadgeClipboard | null;
   /** The WebUI's origin, the snippet's fallback; defaults to `window.location.origin`. */
@@ -59,7 +58,7 @@ function browserOrigin(): string {
 }
 
 export function TelemetryBadgeSettings(props: TelemetryBadgeSettingsProps) {
-  const client = () => props.client ?? telemetryBadgeClient;
+  const client = () => props.client;
 
   const [saved, setSaved] = createSignal<TelemetryBadgeConfigResponse | null>(null);
   const [draft, setDraft] = createSignal<TelemetryBadgeDraft | null>(null);

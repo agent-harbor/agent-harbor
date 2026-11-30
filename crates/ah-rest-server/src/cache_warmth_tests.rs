@@ -132,12 +132,14 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
             logs: format!("/api/v1/sessions/{id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     }
 }
@@ -973,5 +975,96 @@ async fn test_a_live_event_takes_over_a_rebuild_a_list_queued() {
         source.loads.load(SeqCst),
         listed.len(),
         "one history read per session"
+    );
+}
+
+/// AH-MEM-CAP (bare-001, 2026-11-25): while one caller reads a session's
+/// history for its estimate, another caller reads none and answers at once.
+/// Before, each caller that found the session not hydrated read the whole
+/// history itself, and for a 913 MB recording the decodes ran side by side.
+#[tokio::test]
+async fn a_second_caller_reads_no_history_while_one_is_read() {
+    let tracker = Arc::new(CacheWarmthTracker::builder().build());
+    let session = claude_session("s-big", false);
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let first = {
+        let tracker = tracker.clone();
+        let session = session.clone();
+        let loads = loads.clone();
+        tokio::spawn(async move {
+            tracker
+                .session_warmth(&session, || async move {
+                    loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = gate.await;
+                    vec![llm_request(0, false, None)]
+                })
+                .await
+        })
+    };
+    while loads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let second = tracker
+        .session_warmth(&session, || async {
+            loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .await;
+    assert_eq!(
+        second, None,
+        "a caller during the read answers without an estimate"
+    );
+    assert_eq!(
+        loads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one history read"
+    );
+    let _ = release.send(());
+    first.await.unwrap();
+    // Hydrated now: later callers read nothing either.
+    let _ = tracker
+        .session_warmth(&session, || async {
+            loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .await;
+    assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A caller that goes away while it reads the history leaves the session to
+/// the next caller, which reads it.
+#[tokio::test]
+async fn a_dropped_reader_leaves_the_session_to_the_next_caller() {
+    let tracker = Arc::new(CacheWarmthTracker::builder().build());
+    let session = claude_session("s-dropped", false);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let reader = {
+        let tracker = tracker.clone();
+        let session = session.clone();
+        let started = started.clone();
+        tokio::spawn(async move {
+            tracker
+                .session_warmth(&session, || async move {
+                    started.notify_one();
+                    std::future::pending::<Vec<SessionEvent>>().await
+                })
+                .await
+        })
+    };
+    started.notified().await;
+    reader.abort();
+    let _ = reader.await;
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = read.clone();
+    let _ = tracker
+        .session_warmth(&session, || async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .await;
+    assert!(
+        read.load(std::sync::atomic::Ordering::SeqCst),
+        "the next caller reads the history"
     );
 }

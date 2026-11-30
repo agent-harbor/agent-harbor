@@ -209,12 +209,13 @@ a machine cut off from the server, by accident or by someone blocking it, does n
 keep merging values the server may have withdrawn. A stale answer never changes
 the enrollment record (it already holds what the server last said), so the
 workspace file's trust stays what it was. The cache, kept beside the local
-database (a directory private to the user) and keyed by server and identity,
-holds only answers of servers the invoking user named; a server named only by
-the checkout is neither asked nor served from it. An answer refusing the
-caller (401, 403, other 4xx) is not an outage and falls back to nothing; an answer
-that the server has no such workspace for the caller's team drops the cached
-copy.
+database (a directory private to the user) and keyed by server, account and
+identity, holds only answers of servers the invoking user named, and serves an
+answer only to the account the server gave it to; a server named only by the
+checkout is neither asked nor served from it. An answer refusing the caller
+(401, 403, other 4xx) is not an outage and falls back to nothing. An answer
+that refuses the caller access to the workspace (403), or says the server has
+no such workspace for the caller's team, also drops that account's cached copy.
 
 ### Workspace reproduction on executors
 
@@ -461,7 +462,7 @@ workspace configuration, with an opaque `ws_<ULID>` identity that stays stable
 across moves and project selections. Add a standard project-materializer CLI
 protocol with Reprobuild and plain Git adapters; cloning and preparation become
 explicit operations. See [Workspace Repositories](Workspace-Repositories.md) for
-source selection, configuration precedence, protocol, and session views.
+source selection, configuration precedence, protocol, and session subsets.
 
 Parts of this document describe behaviour that was specified but never
 implemented, and the proposal replaces them; see

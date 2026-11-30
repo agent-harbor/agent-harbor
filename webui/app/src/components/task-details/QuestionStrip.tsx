@@ -416,9 +416,25 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', measure);
+    // `measure` resizes what the observer watches (the strip, through the
+    // form's max-height and the slot's height). Run inside the observer's
+    // callback, that change lands in the same frame's observation round and
+    // the browser reports "ResizeObserver loop completed with undelivered
+    // notifications" (the dev overlay, then, covers the page). So the
+    // callback only asks for one measure in the next frame: its writes are
+    // laid out and observed in that frame, and a measure that changes
+    // nothing (the signals keep equal values) ends the round.
+    let frame = 0;
+    const measureNextFrame = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measure();
+      });
+    };
     let observer: ResizeObserver | undefined;
     if (typeof ResizeObserver !== 'undefined' && slot?.parentElement) {
-      observer = new ResizeObserver(() => measure());
+      observer = new ResizeObserver(measureNextFrame);
       observer.observe(slot.parentElement);
       // The strip itself: the pager comes and goes, a row grows.
       if (root) observer.observe(root);
@@ -433,6 +449,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', measure);
       observer?.disconnect();
+      if (frame) cancelAnimationFrame(frame);
     });
   });
 

@@ -1,10 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah cloud list|status|log|send`
+//! `ah cloud list|status|log|send|land`
 //! (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Commands (`list`,
 //! `status`, `log`, `send`)", § "Access token" and § "Registry
-//! (CLD-AREQ1)"; milestone CLD-M2).
+//! (CLD-AREQ1)"; milestone CLD-M2; `land`: § "`ah cloud land` (CLD-AREQ9)",
+//! milestone CLD-M5, run by [`super::land`]).
 //!
 //! Each command reads the cloud-session API through `ah_claude_cloud`, maps
 //! the session to its CLD-AREQ2 state with
@@ -30,8 +31,8 @@ use ah_claude_cloud::state::{DerivedState, EventFacts};
 use ah_claude_cloud::token::account_label;
 use ah_claude_cloud::{CloudClient, CloudEnv, CloudError, derive_state};
 use ah_domain_types::cloud_session::{
-    CloudSessionFilter, CloudSessionRecord, CloudSessionState, MAX_BRANCHES, MAX_FACT_CHARS,
-    MAX_STATE_DETAIL_CHARS, MAX_TEXT_CHARS, MAX_URL_CHARS,
+    CloudSessionFilter, CloudSessionLand, CloudSessionRecord, CloudSessionState, MAX_BRANCHES,
+    MAX_FACT_CHARS, MAX_STATE_DETAIL_CHARS, MAX_TEXT_CHARS, MAX_URL_CHARS,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -77,6 +78,32 @@ pub enum CloudCommands {
     /// held it. An archived session is refused (exit 7) before anything is
     /// sent.
     Send(SendArgs),
+    /// Land a stopped session's branch, or a patch bundle it wrote, on the
+    /// landing branch of a checkout's remote
+    ///
+    /// Runs in the checkout given by `--checkout`: fetches the landing branch
+    /// and the session's branch (or reads the bundle), merges or applies it
+    /// on a work branch, and pushes with the repository's pre-push gates,
+    /// never with force and never skipping a hook. Each step is recorded in
+    /// the session registry. A refusal exits 10 and names its code.
+    Land(LandArgs),
+    /// Watch every session and publish its state changes as events
+    ///
+    /// Publishes waiting-approval (with the pending command), waiting-limit,
+    /// waiting-github, finished, failed, unknown, silent and batch-complete
+    /// events to the coordinator (`cloud.events.coordinator-command`) and
+    /// fleet-attention (`cloud.events.attention-log`), sends the follow-up
+    /// to a session whose usage limit has reset, and answers approvals an
+    /// `auto` rule of `[cloud.approval]` allows. `--json` prints each event
+    /// as one JSON line.
+    Watch(super::watch::WatchArgs),
+    /// Answer a session's pending tool approval under the repository policy
+    ///
+    /// Allowing needs a `[[cloud.approval.rules]]` entry of the user
+    /// configuration matching the repository, the tool and the command
+    /// (exit 8 otherwise); `--deny` is always permitted. Exit 9 when nothing
+    /// is pending. The answer is recorded with who gave it.
+    Approve(super::watch::ApproveArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -145,6 +172,37 @@ pub struct LogArgs {
     pub interval: u64,
 }
 
+/// `ah cloud land`.
+#[derive(Args, Clone, Debug)]
+pub struct LandArgs {
+    #[command(flatten)]
+    pub common: CloudCommonArgs,
+    /// The session id (`session_…` or `cse_…`)
+    pub id: String,
+    /// The checkout of the repository to land in (landed in place; it must
+    /// have no uncommitted change)
+    #[arg(long, value_name = "DIR")]
+    pub checkout: PathBuf,
+    /// The checkout's remote to land on
+    #[arg(long, value_name = "NAME", default_value = "origin")]
+    pub remote: String,
+    /// The landing branch (default: `agents` when the remote has it). A
+    /// pull-request-gated mainline (`dev`, `stable`, `live`) is refused
+    #[arg(long, value_name = "BRANCH")]
+    pub to: Option<String>,
+    /// The session's branch to land, or to read `--bundle-from-session`
+    /// from (default: the session's one pushed branch)
+    #[arg(long, value_name = "BRANCH")]
+    pub branch: Option<String>,
+    /// Land the patch bundle in this file instead of the session's branch
+    #[arg(long, value_name = "FILE", conflicts_with = "bundle_from_session")]
+    pub bundle: Option<PathBuf>,
+    /// Land the patch bundle at this path of the session's branch (in the
+    /// session's repository) instead of the branch itself
+    #[arg(long, value_name = "PATH")]
+    pub bundle_from_session: Option<String>,
+}
+
 /// `ah cloud send`.
 #[derive(Args, Clone, Debug)]
 pub struct SendArgs {
@@ -179,14 +237,18 @@ pub struct CloudCommandFailed {
     /// Whether the command ran under `--json` (the error is then printed as
     /// JSON on stdout).
     pub json: bool,
+    /// Whether the command already printed its answer (`land` prints its
+    /// report, refusals included), so only the exit status is left to give.
+    pub answered: bool,
 }
 
 impl CloudCommandFailed {
-    fn new(code: &str, message: impl Into<String>, json: bool) -> Self {
+    pub(super) fn new(code: &str, message: impl Into<String>, json: bool) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
             json,
+            answered: false,
         }
     }
 
@@ -197,8 +259,10 @@ impl CloudCommandFailed {
     /// The process exit status of this failure (spec § Commands, the exit
     /// code table): 2 usage (with `invalid_session_id` and
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
-    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, and 5 for
-    /// every other API, transport or registry error.
+    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
+    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
+    /// `trusted_device_required`, and 5
+    /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
             "usage" | "invalid_session_id" | "invalid_base_url" => 2,
@@ -206,6 +270,10 @@ impl CloudCommandFailed {
             "not_found" => 4,
             "device_bound_session" => 6,
             "session_archived" => 7,
+            "policy_refused" => 8,
+            "no_pending_approval" => 9,
+            "land_refused" => 10,
+            "trusted_device_required" => 11,
             _ => 5,
         }
     }
@@ -216,21 +284,21 @@ impl CloudCommandFailed {
     }
 }
 
-type CmdResult<T> = Result<T, CloudCommandFailed>;
+pub(super) type CmdResult<T> = Result<T, CloudCommandFailed>;
 
 /// What every command runs with.
-struct Ctx {
-    json: bool,
-    env: CloudEnv,
-    access: ServerAccessContext,
+pub(super) struct Ctx {
+    pub(super) json: bool,
+    pub(super) env: CloudEnv,
+    pub(super) access: ServerAccessContext,
 }
 
 impl Ctx {
-    fn fail_cloud(&self, error: &CloudError) -> CloudCommandFailed {
+    pub(super) fn fail_cloud(&self, error: &CloudError) -> CloudCommandFailed {
         CloudCommandFailed::from_cloud(error, self.json)
     }
 
-    fn fail_registry(&self, error: &RegistryError) -> CloudCommandFailed {
+    pub(super) fn fail_registry(&self, error: &RegistryError) -> CloudCommandFailed {
         CloudCommandFailed::new(
             "registry",
             format!("the cloud-session registry: {error}"),
@@ -238,17 +306,17 @@ impl Ctx {
         )
     }
 
-    fn fail_output(&self, error: &anyhow::Error) -> CloudCommandFailed {
+    pub(super) fn fail_output(&self, error: &anyhow::Error) -> CloudCommandFailed {
         CloudCommandFailed::new("output", format!("{error:#}"), self.json)
     }
 
-    fn client(&self, common: &CloudCommonArgs) -> CmdResult<CloudClient> {
+    pub(super) fn client(&self, common: &CloudCommonArgs) -> CmdResult<CloudClient> {
         CloudClient::from_env(common.claude_config_dir.as_deref(), &self.env)
             .map_err(|e| self.fail_cloud(&e))
     }
 
     /// The account label a read records ([`AccountChoice`]).
-    fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
+    pub(super) fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
         AccountChoice {
             explicit: common.account.clone().filter(|a| !a.trim().is_empty()),
             fallback: account_label(common.claude_config_dir.as_deref(), &self.env)
@@ -256,17 +324,17 @@ impl Ctx {
         }
     }
 
-    async fn registry(&self) -> CmdResult<Registry> {
+    pub(super) async fn registry(&self) -> CmdResult<Registry> {
         Registry::from_config(&self.access).await.map_err(|e| self.fail_registry(&e))
     }
 
-    fn print_json<T: Serialize>(&self, value: &T) -> CmdResult<()> {
+    pub(super) fn print_json<T: Serialize>(&self, value: &T) -> CmdResult<()> {
         let text = serde_json::to_string_pretty(value)
             .map_err(|e| self.fail_output(&anyhow::Error::new(e)))?;
         write_stdout_line(text).map_err(|e| self.fail_output(&e))
     }
 
-    fn print_line(&self, text: impl AsRef<str>) -> CmdResult<()> {
+    pub(super) fn print_line(&self, text: impl AsRef<str>) -> CmdResult<()> {
         write_stdout_line(text).map_err(|e| self.fail_output(&e))
     }
 }
@@ -278,7 +346,7 @@ impl Ctx {
 /// `.claude.json` [`ah_claude_cloud::token::account_file`] finds, else
 /// [`DEFAULT_ACCOUNT`]. Only an explicit
 /// `--account` that differs from the recorded one is a launch-fact conflict.
-struct AccountChoice {
+pub(super) struct AccountChoice {
     /// `--account`, when given and not blank.
     explicit: Option<String>,
     /// The config dir's label, else [`DEFAULT_ACCOUNT`].
@@ -287,7 +355,7 @@ struct AccountChoice {
 
 impl AccountChoice {
     /// The label to record on the session whose local copy is `local`.
-    fn for_session(&self, local: Option<&CloudSessionRecord>) -> String {
+    pub(super) fn for_session(&self, local: Option<&CloudSessionRecord>) -> String {
         self.explicit
             .clone()
             .or_else(|| local.map(|l| l.account.clone()).filter(|a| !a.is_empty()))
@@ -297,13 +365,13 @@ impl AccountChoice {
 
 /// A malformed session id is a usage error (exit 2), refused before the
 /// login is read or any request is made.
-fn validate_id(ctx: &Ctx, id: &str) -> CmdResult<()> {
+pub(super) fn validate_id(ctx: &Ctx, id: &str) -> CmdResult<()> {
     ah_claude_cloud::client::validate_session_id(id).map_err(|e| ctx.fail_cloud(&e))
 }
 
 /// Reports a registry write that did not reach the hub (spec § Registry: "a
 /// refused record stays unshared and its reason is reported").
-fn warn_unshared(sharing: &Sharing) {
+pub(super) fn warn_unshared(sharing: &Sharing) {
     if let Sharing::NotYetShared { reason } = sharing {
         use std::io::Write as _;
         let _ = writeln!(
@@ -329,6 +397,9 @@ pub async fn handle_cloud_command(
         CloudCommands::Status(args) => status(&ctx, &args).await,
         CloudCommands::Log(args) => log(&ctx, &args).await,
         CloudCommands::Send(args) => send(&ctx, &args).await,
+        CloudCommands::Land(args) => land(&ctx, &args).await,
+        CloudCommands::Watch(args) => super::watch::watch(&ctx, &args).await,
+        CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
     }
 }
 
@@ -339,7 +410,7 @@ pub async fn handle_cloud_command(
 /// it is cut to `max` characters, and text that looks like it holds a secret
 /// is dropped (spec § Registry, "Validation": the record refuses such
 /// text, and a read must still record the session).
-fn fit_text(text: &str, max: usize) -> String {
+pub(super) fn fit_text(text: &str, max: usize) -> String {
     let one_line: String =
         text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect();
     if ah_domain_types::secret_patterns::contains_secret(&one_line) {
@@ -351,7 +422,7 @@ fn fit_text(text: &str, max: usize) -> String {
 
 /// The record's `state_detail`: the pending action (`tool: command`), the
 /// cause of `unknown` (`field=value`), or an idle, blocked session's detail.
-fn state_detail(derived: &DerivedState) -> String {
+pub(super) fn state_detail(derived: &DerivedState) -> String {
     if let Some(pending) = &derived.pending_action {
         let tool = pending.tool_name.as_deref().unwrap_or("tool");
         return match &pending.command {
@@ -370,7 +441,7 @@ fn state_detail(derived: &DerivedState) -> String {
 
 /// The registry state of a derived state (the two enums share their
 /// spelling).
-fn registry_state(derived: &DerivedState) -> CloudSessionState {
+pub(super) fn registry_state(derived: &DerivedState) -> CloudSessionState {
     CloudSessionState::parse(derived.state.as_str()).unwrap_or(CloudSessionState::Unknown)
 }
 
@@ -380,7 +451,7 @@ fn registry_state(derived: &DerivedState) -> CloudSessionState {
 /// are kept from `local`, so a later read without them still wins the merge
 /// by its newer `observed_at_ms` without erasing them. The launch facts
 /// other than `account` are the launcher's and stay empty.
-fn record_of(
+pub(super) fn record_of(
     session: &Session,
     derived: &DerivedState,
     account: &str,
@@ -431,7 +502,7 @@ fn record_of(
 
 /// Writes the record of one read (local first, then the hub) and reports a
 /// record that did not reach the hub.
-async fn write_record(
+pub(super) async fn write_record(
     ctx: &Ctx,
     registry: &Registry,
     session: &Session,
@@ -451,7 +522,7 @@ async fn write_record(
 // list
 
 /// The repository a session works on: its first `config.sources` URL.
-fn repository(session: &Session) -> Option<String> {
+pub(super) fn repository(session: &Session) -> Option<String> {
     session.config.as_ref()?.pointer("/sources/0/url")?.as_str().map(str::to_owned)
 }
 
@@ -782,7 +853,7 @@ async fn log(ctx: &Ctx, args: &LogArgs) -> CmdResult<()> {
 }
 
 /// `text` on one line (newlines and other control characters as spaces).
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
@@ -976,6 +1047,159 @@ async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// land
+
+/// The states a session may be landed in: it has stopped, so its branch no
+/// longer moves (spec § "`ah cloud land` (CLD-AREQ9)").
+const LANDABLE_STATES: [CloudSessionState; 3] = [
+    CloudSessionState::Finished,
+    CloudSessionState::Idle,
+    CloudSessionState::Archived,
+];
+
+/// Records each land step as the session's `lands` entry: a record holding
+/// only the session id and that entry, merged into the registry like every
+/// other write (it carries no observed fact, so it never wins over a read).
+struct RegistryLandRecorder<'a> {
+    registry: &'a Registry,
+    session_id: String,
+    sharing: Option<Sharing>,
+}
+
+#[async_trait::async_trait]
+impl super::land::LandRecorder for RegistryLandRecorder<'_> {
+    async fn record(&mut self, land: &CloudSessionLand) -> Result<(), String> {
+        let record = CloudSessionRecord {
+            session_id: self.session_id.clone(),
+            lands: vec![land.clone()],
+            ..CloudSessionRecord::default()
+        };
+        let written = self.registry.record(&record).await.map_err(|e| e.to_string())?;
+        self.sharing = Some(written.sharing);
+        Ok(())
+    }
+}
+
+async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
+    use super::land::{LandRequest, LandSource, LandStatus};
+
+    validate_id(ctx, &args.id)?;
+    let source = match (&args.bundle, &args.bundle_from_session) {
+        (Some(file), _) => LandSource::BundleFile(file.clone()),
+        (None, Some(path)) => LandSource::BundleInSession(path.clone()),
+        (None, None) => LandSource::Branch(args.branch.clone()),
+    };
+    let mut request = LandRequest {
+        session_id: args.id.clone(),
+        checkout: args.checkout.clone(),
+        remote: args.remote.clone(),
+        to: args.to.clone(),
+        source,
+        session_repo: None,
+        session_branches: Vec::new(),
+        host: gethostname::gethostname().to_string_lossy().trim().to_owned(),
+        echo_push_output: !ctx.json,
+    };
+    super::land::validate_request(&request)
+        .map_err(|e| CloudCommandFailed::new("usage", e.to_string(), ctx.json))?;
+
+    // Read the session (and record the read, as `status` does).
+    let client = ctx.client(&args.common)?;
+    let account = ctx.account(&args.common);
+    let session = client.get_session(&args.id).await.map_err(|e| ctx.fail_cloud(&e))?;
+    let page = client
+        .events_page(&args.id, SortOrder::Desc, None, None)
+        .await
+        .map_err(|e| ctx.fail_cloud(&e))?;
+    let facts = EventFacts::from_events(&page.data);
+    let derived = derive_state(&session, &facts);
+    let newest_seq = page.data.iter().filter_map(|e| e.sequence_num).max();
+    let registry = ctx.registry().await?;
+    let sharing = write_record(ctx, &registry, &session, &derived, &account, newest_seq).await?;
+    let state = registry_state(&derived);
+    if !LANDABLE_STATES.contains(&state) {
+        let message = format!(
+            "session_not_stopped: session {} is {state}; only a finished, idle or archived \
+             session is landed",
+            args.id
+        );
+        if ctx.json {
+            ctx.print_json(&json!({
+                "session_id": args.id,
+                "status": "refused",
+                "refusal": "session_not_stopped",
+                "state": state,
+                "steps": [],
+                "registry": sharing,
+            }))?;
+        }
+        return Err(CloudCommandFailed {
+            answered: true,
+            ..CloudCommandFailed::new("land_refused", message, ctx.json)
+        });
+    }
+    request.session_repo = repository(&session);
+    request.session_branches = session.external_metadata.branches();
+    if let Some(branch) = &args.branch {
+        // `--branch` also names the branch a bundle is read from.
+        if !matches!(request.source, LandSource::Branch(_)) {
+            request.session_branches = vec![branch.clone()];
+        }
+    }
+
+    let mut recorder = RegistryLandRecorder {
+        registry: &registry,
+        session_id: args.id.clone(),
+        sharing: None,
+    };
+    let report = super::land::land(&request, &mut recorder)
+        .await
+        .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?;
+    let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);
+
+    if ctx.json {
+        let mut answer =
+            serde_json::to_value(&report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+        answer["registry"] =
+            serde_json::to_value(&sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+        ctx.print_json(&answer)?;
+    } else {
+        ctx.print_line(format!(
+            "land {} ({} {}) -> {} {}",
+            report.session_id,
+            report.source.kind,
+            report.source.name,
+            report.target.url,
+            report.target.branch
+        ))?;
+        for step in &report.steps {
+            ctx.print_line(format!(
+                "  {:<9} {:<8} {}",
+                step.step.as_str(),
+                step.status.as_str(),
+                one_line(&step.detail)
+            ))?;
+        }
+        if let Some(commit) = &report.landed_commit {
+            ctx.print_line(format!("landed {commit}"))?;
+        }
+        if let Some(branch) = &report.work_branch {
+            ctx.print_line(format!("work branch kept: {branch}"))?;
+        }
+    }
+    let last = report.steps.last().map(|s| s.detail.clone()).unwrap_or_default();
+    let failure = match report.status {
+        LandStatus::Landed => return Ok(()),
+        LandStatus::Refused => CloudCommandFailed::new("land_refused", last, ctx.json),
+        LandStatus::Failed => CloudCommandFailed::new("git_failed", last, ctx.json),
+    };
+    Err(CloudCommandFailed {
+        answered: true,
+        ..failure
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,6 +1218,10 @@ mod tests {
         assert_eq!(status("registry"), 5);
         assert_eq!(status("device_bound_session"), 6);
         assert_eq!(status("session_archived"), 7);
+        assert_eq!(status("policy_refused"), 8);
+        assert_eq!(status("no_pending_approval"), 9);
+        assert_eq!(status("land_refused"), 10);
+        assert_eq!(status("trusted_device_required"), 11);
     }
 
     #[test]

@@ -4,12 +4,6 @@
  */
 
 @import 'tailwindcss';
-@source '../../shared/src';
-/* The hosted platform pages (the private `platform/` submodule, when present)
- * render inside the WebUI with this stylesheet: without its sources their
- * utilities were generated only when WebUI markup happened to use them, so
- * spacing such as `mb-8` vanished from the auth and billing pages. */
-@source '../../../platform/src';
 
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
@@ -23,6 +17,18 @@
 @import '../../shared/src/components/activity-feed/activity-feed.css';
 @import '../../shared/src/components/activity-feed/sticky-message.css';
 @import './components/task-details/gui-style-control.css';
+
+/* Every @import must come before any other statement (CSS, and Vite's
+ * postcss-import, which otherwise drops the later imports: the activity
+ * feed, markdown and GUI-style sheets vanished from Storybook's preview).
+ * `@source` is such a statement, so the sources follow the imports.
+ * Guarded by architecture/app-css-imports.test.ts. */
+@source '../../shared/src';
+/* The hosted platform pages (the private `platform/` submodule, when present)
+ * render inside the WebUI with this stylesheet: without its sources their
+ * utilities were generated only when WebUI markup happened to use them, so
+ * spacing such as `mb-8` vanished from the auth and billing pages. */
+@source '../../../platform/src';
 
 /* Manrope, the UI face of --font-manrope: bundled in public/fonts (one
  * variable file, every weight). Without this rule nothing loaded it and the
@@ -44,7 +50,8 @@
  * raw duration. The root carries the user's
  * `ui.motion` as `data-motion="on|off"` and `ui.motionSpeed` as
  * `--motion-scale` (Slow 1.5, Normal 1, Fast 0.6; lib/motion-setting.ts):
- * - fast: hover, focus, colour and check feedback;
+ * - fast: hover, focus, colour and check feedback; a question row's
+ *   in-place grow (`.question-expand`, FB-27);
  * - base: a panel, row or popup that opens, moves or fades;
  * - slow: a bar that fills, a large area that changes;
  * - cycle: the period unit of a looping indicator (spinner 1x, pulse 2x).
@@ -2638,12 +2645,16 @@ select option {
     box-shadow: 0 0 0 1px var(--border-popup);
   }
 
-  /* The row's body grows and shrinks in height (0fr to 1fr), at the motion
-     tokens (none while motion is off). */
+  /* The row's body grows and shrinks in height (0fr to 1fr) at the fast
+     motion token (120 ms x ui.motionSpeed; none while motion is off). The
+     operator (2026-11-25): "The default speed for expanding
+     questions/feedback-requests should be higher". It answers the user's own
+     click on a row whose header does not move, so it is feedback, not a
+     panel the eye must follow (FB-27). */
   .question-expand {
     display: grid;
     grid-template-rows: 0fr;
-    transition: grid-template-rows var(--motion-duration-base) var(--motion-ease-standard);
+    transition: grid-template-rows var(--motion-duration-fast) var(--motion-ease-standard);
   }
   .question-expand[data-expanded] {
     grid-template-rows: 1fr;

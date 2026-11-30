@@ -15,7 +15,7 @@
 
 import type { FeatureEditField } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
-import type { Areq, AreqStage } from './changes-api';
+import type { Areq, AreqStage } from './changes-api.js';
 
 /** What the operator read of an AREQ card: the expected value of an AREQ action. */
 export interface AreqExpectation {

@@ -586,11 +586,28 @@ async fn a_sandboxed_peer_cannot_write_a_session_queue_through_the_daemon() {
     })
     .await
     .expect("the sandboxed peer ran");
+    // RA-M1b S4: the refusal is a typed `Failed` reply (not "write it
+    // yourself"), carrying the gate's reason; an `Err(string)` was read by a
+    // viewer as an absent daemon (`control_plane_write_gate.rs`).
     let refusal = match decode(&frame).await {
         ControlResponse::QueueWrite(r) => {
-            serde_json::from_slice::<Result<serde_json::Value, String>>(&r.result_json)
+            let value = serde_json::from_slice::<Result<serde_json::Value, String>>(&r.result_json)
                 .expect("a QueueWrite result")
-                .expect_err("a refused queue write is an error")
+                .expect("a refused queue write is a typed reply, not an error string");
+            match serde_json::from_value::<ah_notification_routing::queue_forward::QueueWriteReply>(
+                value,
+            )
+            .expect("a queue write reply")
+            {
+                ah_notification_routing::queue_forward::QueueWriteReply::Refused {
+                    kind,
+                    message,
+                } => {
+                    assert!(!kind.falls_back_to_direct_write(), "{kind:?}");
+                    message
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
         }
         other => panic!("expected a QueueWrite response, got {other:?}"),
     };

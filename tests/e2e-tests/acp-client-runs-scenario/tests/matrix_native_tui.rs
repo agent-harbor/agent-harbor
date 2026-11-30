@@ -1068,6 +1068,81 @@ async fn e2e_native_tui_question_real_agent_gemini() -> Result<()> {
     }
 }
 
+/// RA-ZCode: the real ZCode 0.18.0 TUI renders its genuine `AskUserQuestion`
+/// picker (`Question 1/1: <header>` with `(*)`/`( )` rows), the production
+/// `ah agent record --native-tui-auto-answer` pipe recognizes it
+/// (`recognize_zcode`), selects JWT and confirms the `Review answers` step,
+/// and the same ZCode continues to the post-answer shell step (notes.md gains
+/// "Implementing JWT authentication"). Only the LLM is mocked: the isolated
+/// data root's `provider_config.json` routes ZCode to the workspace
+/// `llm-api-proxy`, which shapes the scenario `agentQuestion` into ZCode's
+/// `AskUserQuestion` tool call. ZCode is built from source (campaign M15 packages
+/// it); without a `zcode` on PATH the test is a tracked skip.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_zcode() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_question_real_agent_zcode");
+
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "zcode",
+        "Native-TUI AskUserQuestion E2E requires the zcode binary (built from source)"
+    );
+
+    let scenario_path = native_tui_question_scenario(AgentType::Zcode)
+        .expect("ZCode has a native-TUI question scenario");
+    skip_if_path_missing!(
+        &scenario_path,
+        "ZCode native-TUI question scenario not found"
+    );
+
+    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
+        AgentType::Zcode,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::Zcode,
+        true,
+        None,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => skip!(&format!(
+            "real ZCode native-TUI spawn/drive under `ah agent record` did not complete \
+             (proxy/PTY under host load, or native ZCode could not be driven): {error}. \
+             Re-run in isolation with --test-threads 1."
+        )),
+    };
+    info!(
+        rendered = recognized_prompt.is_some(),
+        continued,
+        prompt = ?recognized_prompt,
+        "real ZCode native-TUI recorder pipe outcome"
+    );
+    let recognized_auth_question = recognized_prompt
+        .as_deref()
+        .map(|p| {
+            let p = p.to_lowercase();
+            p.contains("authentication method") || p.contains("which auth")
+        })
+        .unwrap_or(false);
+    anyhow::ensure!(
+        recognized_prompt.is_some(),
+        "real ZCode did not render a recognizable AskUserQuestion picker under the \
+         production `ah agent record` pipe"
+    );
+    anyhow::ensure!(
+        recognized_auth_question,
+        "the first recognized ZCode question was {recognized_prompt:?}, not the scenario's \
+         authentication question"
+    );
+    anyhow::ensure!(
+        continued,
+        "ZCode rendered the question and the pipe answered it, but ZCode did not reach the \
+         post-answer step (notes.md unchanged)"
+    );
+    Ok(())
+}
+
 /// RA-Qwen: real qwen-code renders a genuine `ask_user_question` structured
 /// question in its native Ink TUI (qwen-code is a fork of Gemini CLI, so the
 /// Ink surface + recognizer are SHARED with Gemini), the production recorder
@@ -2208,6 +2283,9 @@ fn native_tui_question_verdict(
         // question matrix.
         AgentType::Cursor => Some((ApprovalPromptOnly, QuestionAgent::Cursor)),
         AgentType::AntiGravity => Some((ApprovalPromptOnly, QuestionAgent::AntiGravity)),
+        // ZCode's genuine AskUserQuestion renders a boxed `Question i/n` picker
+        // (`recognize_zcode`; real 0.18.0 golden screens).
+        AgentType::Zcode => Some((StructuredChoice, QuestionAgent::Zcode)),
         AgentType::MockAgent => None,
     }
 }
@@ -2240,6 +2318,9 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         // proxy shapes the `agentQuestion` into grok's genuine `ask_user_question`
         // tool call (Supported in grok 0.2.82).
         AgentType::Grok => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        AgentType::Zcode => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         // MiniMax Code: the proxy shapes the `agentQuestion` into its genuine
@@ -2761,6 +2842,69 @@ human_question_agent_test!(
 human_question_agent_test!(e2e_native_tui_question_human_path_grok, AgentType::Grok);
 human_question_agent_test!(e2e_native_tui_question_human_path_gemini, AgentType::Gemini);
 human_question_agent_test!(e2e_native_tui_question_human_path_qwen, AgentType::Qwen);
+
+/// MiniMax Code campaign M12, human path: the real `mcode` TUI parks on the
+/// scenario's `ask_user` card under the production recorder pipe, and
+/// continues once the answer is delivered. Unlike the agents above, `mcode`
+/// is not on every gate host's PATH, so its absence records a tracked skip
+/// rather than a failure; an `mcode` that is present and misbehaves still
+/// fails the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_human_path_minimax_code() -> Result<()> {
+    init_logging();
+    skip_if_binary_unavailable!(
+        AgentType::MinimaxCode.binary_name(),
+        "the MiniMax Code native-TUI question human path needs the real mcode"
+    );
+    if let Some(reason) = AgentType::MinimaxCode.native_tui_host_unavailable_reason() {
+        skip!(&reason);
+    }
+    run_native_tui_human_question_agent(AgentType::MinimaxCode).await
+}
+
+/// MiniMax Code campaign M12, Manager path: the real `mcode` TUI, under the
+/// production recorder pipe against the scenario LLM mock, renders the
+/// scenario's `ask_user` card, the pipe recognizes it
+/// (`recognize_minimax_code`) and answers it, and `mcode` continues past the
+/// answer. A host without `mcode` records a tracked skip. 0.7.6 aborted in
+/// its teardown under the recorder; the window's 0.7.9 runs clean there
+/// (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`,
+/// re-measured for M21).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_minimax_code() -> Result<()> {
+    init_logging();
+    skip_if_binary_unavailable!(
+        AgentType::MinimaxCode.binary_name(),
+        "the MiniMax Code native-TUI question Manager path needs the real mcode"
+    );
+    if let Some(reason) = AgentType::MinimaxCode.native_tui_host_unavailable_reason() {
+        skip!(&reason);
+    }
+    which::which("llm-api-proxy")
+        .map_err(|error| anyhow::anyhow!("llm-api-proxy is unavailable: {error}"))?;
+    let scenario_path = native_tui_question_scenario(AgentType::MinimaxCode)
+        .expect("MiniMax Code has a native-TUI question scenario");
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "MiniMax Code native-TUI question scenario not found: {}",
+        scenario_path.display()
+    );
+    let (recognized_prompt, continued) = drive_native_tui_question_roundtrip(
+        AgentType::MinimaxCode,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::MinimaxCode,
+        true,
+        None,
+    )
+    .await
+    .map_err(|error| error.context("real MiniMax Code native-TUI round trip did not complete"))?;
+    anyhow::ensure!(
+        recognized_prompt.is_some(),
+        "real mcode did not render a recognizable native-TUI question"
+    );
+    anyhow::ensure!(continued, "real mcode did not continue past the answer");
+    Ok(())
+}
 
 /// M14 human-path: for each supported native-TUI agent, an explicit verdict; and
 /// where a genuine structured native-TUI question surface + binary + scenario

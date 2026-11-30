@@ -127,7 +127,7 @@ Combine the scripts above to focus an existing `ah-task-<id>` window (found by i
 > **Status:** operator request R6 of 2026-11-05, ☐ not yet met.
 > Milestones: [`2026-11-05-tmux-AH-View-Button.milestones.org`](../../milestones/2026-11-05-tmux-AH-View-Button.milestones.org).
 
-A tmux pane that runs an Agent Harbor session (an `ai --ah-lite <agent>` pane)
+A tmux pane that runs an Agent Harbor session (an `ah <agent>` pane)
 shows an **AH view** button in the tmux status bar, with the key binding
 `prefix A`. It splits the window and runs `ah session view <id>` for that pane's
 session beside the pane, and a second press closes the split. The button
@@ -172,8 +172,8 @@ directory or on the host, or to an id set on the window or tmux session.
   session. A view of another session is worse than none: it is acted on.
 - _Design:_ the session id of a pane is resolved from the pane's processes,
   in this order:
-  1. the `AH_SESSION_ID` in the environment of the agent that `ai` recorded on
-     the pane (`@ai_live_pid`), if that process still runs under the pane and
+  1. the `AH_SESSION_ID` in the environment of the agent that the pane's launcher
+     recorded on the pane (`@ai_live_pid`), if that process still runs under the pane and
      the id differs from the one the pane itself inherited;
   2. else the shallowest `ah` process under the pane: the session whose
      recorder socket it listens on (`run/background/<id>.sock`), else the id
@@ -184,7 +184,7 @@ directory or on the host, or to an id set on the window or tmux session.
   only while that process still runs under the pane, so a restart, a resume
   or pid reuse invalidates it. An id put on the pane by anything else stands
   only while no session runs in the pane, as in a pane that attaches a hub
-  session (`@ah_attach_session`). For an `ai --ah-lite` pane (pane-level
+  session (`@ah_attach_session`). For a pane its launcher tagged as an `ah <agent>` pane (pane-level
   `@ai_ah_lite`), ids set on the window or tmux session are ignored. The
   button refuses with "cannot tell which Agent Harbor session runs in pane
   %N" when no id is resolved. Two sessions in one directory are told apart
@@ -192,7 +192,7 @@ directory or on the host, or to an id set on the window or tmux session.
   and the pane id it was opened for, so the operator can check them.
 
 - _Observed:_ an end-to-end test on a private tmux socket (never the default
-  server) runs real `ai --ah-lite` panes with a fake agent and checks:
+  server) runs real `ah <agent>` panes, launched as the fleet launches them, with a fake agent and checks:
   - two sessions started in one directory are each stamped with their own
     id, and each pane's view runs `ah session view` with its own id;
   - after the pane's session changes (a stale id left on the pane, or the

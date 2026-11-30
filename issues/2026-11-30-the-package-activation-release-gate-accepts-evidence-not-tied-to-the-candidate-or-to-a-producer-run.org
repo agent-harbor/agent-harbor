@@ -1,0 +1,66 @@
+#+TITLE: The package activation release gate accepts evidence not tied to the candidate or to a producer run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: tests/package-release-gate/run-package-activation-release-gate.sh, tests/package-release-gate/Package-Activation-Release-Gate-Test-Design.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-3, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The release gate's checker (=validate_common=, =validate_standard_coverage=
+  in =run-package-activation-release-gate.sh=) accepts a summary whose schema,
+  family/channel, producer name, =status=, =mode=, =release_coverage=, fresh
+  =generated_at=, =environment.kind= and five coverage keys are right. Nothing
+  names the artifact being promoted or the run that produced the summary, and
+  the self-test fixtures (=base_summary()=) carry exactly the same fields as
+  real evidence. A summary from an earlier build, or a copied fixture, would
+  let a candidate nobody installed pass. Reach: the gate is reached only
+  through the Justfile recipes; no release workflow calls it yet
+  (=milestones/Installed-Version-Activation.milestones.org=: "full M6 release
+  gates remain outstanding").
+
+* Expected
+
+  =tests/package-release-gate/Package-Activation-Release-Gate-Test-Design.md=
+  § "Evidence Summary Contract" and § "Fail-Closed Rules" (commit =e259b5440=,
+  this batch): release mode takes a candidate manifest; each summary carries
+  =candidate.sha256= equal to the manifest's digest and a =producer_run= the
+  manifest names; a mismatch, an unknown run or a missing manifest fails.
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (design, medium).
+
+  #+begin_example
+  $ git grep -n -e sha256 -e digest -e producer_run -e manifest 1a3df2db9 -- tests/package-release-gate/run-package-activation-release-gate.sh
+  (no output)
+  #+end_example
+
+  (=candidate= appears in the script only as a local variable of the timestamp
+  parser.)
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =package-activation-evidence=), and a live =grep= of =issues/= for =release-gate= and =candidate digest=: no record; the one =release-gate= hit concerns the Windows activation store.
+
+* Related
+
+  - =issues/2026-11-30-the-linux-activation-gate-measures-wrapped-portable-evidence-by-the-wrapping-run-so-an-old-proof-passes-as-fresh.org=
+    (a sibling gate, a different freshness defect).
+
+* Confirmation
+
+  The search above demonstrates that no binding is checked. The test the fix
+  owes is a self-test case of =run-package-activation-release-gate.sh
+  --self-test=: the complete fixture bundle with a manifest naming another
+  digest fails with a digest mismatch per family; with a manifest that does not
+  name the fixtures' =producer_run= it fails; with no manifest in release mode
+  it fails; with a manifest naming the fixtures' digest and runs it passes
+  (control). Today the first three pass (or the manifest option is unknown).
+  No expected-failure test was committed: the self-test harness has no
+  expected-failure marker, and the case would turn its gate red.

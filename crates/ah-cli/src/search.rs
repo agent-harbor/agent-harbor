@@ -4,17 +4,29 @@
 //! `ah search` — Unified semantic search over project documentation, and
 //! with `--sessions` over the sessions a server holds
 //! ([`crate::session_search_cmd`]).
+//!
+//! Documentation search ranks with the embedding provider of the
+//! `[semantic-index]` configuration (`specs/Semantic-Index.md` §
+//! Configuration): the local model unless configured otherwise, and an
+//! endpoint only when a trusted scope names it (SI-AREQ6). Whenever it ranks
+//! by keywords alone although vectors were asked for, it says so on stderr,
+//! with the reason (SI-AREQ1).
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
+use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
+use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
 use ah_semantic_index::{
-    DocType, QueryOptions, RankedResult, SearchMode, SemanticIndex, SqliteSemanticIndex,
+    DocType, QueryOptions, QueryReport, RankedResult, SearchMode, SemanticIndex,
+    SqliteSemanticIndex,
     scanner::{ScannerConfig, scan_documents},
 };
+use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
 use crate::session_search_cmd::{SessionOutput, run_session_search};
 
@@ -58,13 +70,15 @@ pub struct SearchArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
 
-    /// Search mode
-    #[arg(long, value_enum, default_value = "keyword")]
+    /// Search mode: keyword and vector ranking fused (`hybrid`), or keywords
+    /// alone
+    #[arg(long, value_enum, default_value = "hybrid")]
     pub mode: SearchModeArg,
 
-    /// Maximum number of results
-    #[arg(long, default_value = "10")]
-    pub limit: usize,
+    /// Maximum number of results (default: `[semantic-index] max-results`,
+    /// else 10)
+    #[arg(long)]
+    pub limit: Option<usize>,
 
     /// Output format
     #[arg(long, value_enum, default_value = "text")]
@@ -73,11 +87,16 @@ pub struct SearchArgs {
 
 #[derive(Subcommand)]
 pub enum SearchCommands {
-    /// Rebuild the semantic index from scratch
+    /// Bring the semantic index up to date: re-index changed documents,
+    /// remove deleted ones, and embed chunks that have no vector of the
+    /// configured model
     Reindex {
         /// Show index statistics after reindex
         #[arg(long)]
         stats: bool,
+        /// Start from an empty index
+        #[arg(long)]
+        rebuild: bool,
     },
     /// Show cross-references for a file
     Refs {
@@ -103,13 +122,30 @@ pub enum OutputFormat {
     Json,
 }
 
-/// Resolve the index database path for the current repo.
-fn index_db_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".ah/semantic-index.db")
+/// The `[semantic-index]` settings of `config`: every layer's section, lowest
+/// precedence first with its trust tier, through the policy floor that keeps
+/// the endpoint and its key to trusted scopes.
+///
+/// # Errors
+///
+/// A layer's section is malformed, or a key outside the provider is invalid
+/// ([`SearchSettings::from_config`]).
+pub fn search_settings(config: &ConfigResult) -> anyhow::Result<SearchSettings> {
+    let layers = config
+        .effective
+        .layers()
+        .iter()
+        .filter_map(|view| {
+            SemanticIndexLayer::from_layer_document(view.scope.clone(), &view.document).transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .context("reading the [semantic-index] configuration")?;
+    let resolved = resolve_semantic_index(&layers, &config.provenance.enforced);
+    Ok(SearchSettings::from_config(&resolved, &ProcessSecrets)?)
 }
 
 /// Execute the search command.
-pub async fn run(args: &SearchArgs, repo_root: &Path, config: &Config) -> anyhow::Result<()> {
+pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> anyhow::Result<()> {
     if args.sessions {
         if args.command.is_some() || args.query.is_empty() {
             anyhow::bail!("Usage: ah search --sessions [--server <NAME>] <QUERY>");
@@ -120,16 +156,22 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &Config) -> anyhow
         };
         return run_session_search(
             &args.rest,
-            config,
+            &config.config,
             &args.query.join(" "),
-            args.limit,
+            args.limit.unwrap_or(ah_semantic_index::settings::DEFAULT_MAX_RESULTS),
             args.agent.as_deref(),
             output,
         )
         .await;
     }
+    let settings = search_settings(config)?;
+    for line in &settings.ignored {
+        eprintln!("warning: {line}");
+    }
     match &args.command {
-        Some(SearchCommands::Reindex { stats }) => run_reindex(repo_root, *stats).await,
+        Some(SearchCommands::Reindex { stats, rebuild }) => {
+            run_reindex(repo_root, &settings, *stats, *rebuild).await
+        }
         Some(SearchCommands::Refs { .. }) => {
             eprintln!("ah search refs: not yet implemented");
             Ok(())
@@ -143,33 +185,70 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &Config) -> anyhow
                 anyhow::bail!("Usage: ah search <QUERY>\n       ah search reindex");
             }
             let query = args.query.join(" ");
-            run_search(args, &query, repo_root).await
+            run_search(args, &query, repo_root, &settings).await
         }
     }
 }
 
-async fn run_reindex(repo_root: &Path, show_stats: bool) -> anyhow::Result<()> {
-    let db_path = index_db_path(repo_root);
-    eprintln!("Rebuilding semantic index...");
-
-    // Ensure parent directory exists
+/// The index of `repo_root`, opened with `settings`: its chunking, fusion
+/// weights and provider. A provider that cannot be built is returned as the
+/// reason instead, and the index works by keywords.
+async fn open_index(
+    repo_root: &Path,
+    settings: &SearchSettings,
+) -> anyhow::Result<(SqliteSemanticIndex, Option<String>)> {
+    let db_path = repo_root.join(&settings.db_path);
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut index = SqliteSemanticIndex::open(&db_path)
+        .await?
+        .with_chunking(settings.chunking)?
+        .with_fusion_weights(settings.fusion)?;
+    let mut unavailable = settings.embedding_unavailable.clone();
+    if let Some(embedding) = &settings.embedding {
+        match embedding.build() {
+            Ok(provider) => index = index.with_embeddings(provider),
+            Err(e) => unavailable = Some(format!("the embedding provider could not start: {e}")),
+        }
+    }
+    Ok((index, unavailable))
+}
 
-    // Remove existing index
-    if db_path.exists() {
+async fn run_reindex(
+    repo_root: &Path,
+    settings: &SearchSettings,
+    show_stats: bool,
+    rebuild: bool,
+) -> anyhow::Result<()> {
+    let db_path = repo_root.join(&settings.db_path);
+    if rebuild && db_path.exists() {
         std::fs::remove_file(&db_path)?;
     }
-
-    let index = SqliteSemanticIndex::open(&db_path).await?;
-    let config = ScannerConfig::new(repo_root);
-    let docs = scan_documents(&config);
-
-    eprintln!("Indexing {} documents...", docs.len());
-    for doc in &docs {
-        index.index_document(&doc.meta, &doc.content).await?;
+    let (index, unavailable) = open_index(repo_root, settings).await?;
+    if let Some(why) = &unavailable {
+        eprintln!("keyword-only: {why}");
     }
+
+    // Re-index what changed (content or chunking), and drop what is gone.
+    let docs = scan_documents(&ScannerConfig::new(repo_root));
+    let mut changed = 0;
+    for doc in &docs {
+        changed += usize::from(index.update(&doc.meta, &doc.content).await?);
+    }
+    let present: HashSet<&str> = docs.iter().map(|d| d.meta.id.as_str()).collect();
+    let mut removed = 0;
+    for id in index.document_ids()? {
+        // Docset entries are not files of the scan; they are re-ingested below.
+        if !present.contains(id.as_str()) && !id.starts_with("docset:") {
+            index.remove(&id).await?;
+            removed += 1;
+        }
+    }
+    eprintln!(
+        "Indexed {} documents ({changed} changed, {removed} removed).",
+        docs.len()
+    );
 
     // Ingest docsets from DASHT_DOCSETS_DIR
     if let Ok(docsets_dir) = std::env::var("DASHT_DOCSETS_DIR") {
@@ -183,28 +262,58 @@ async fn run_reindex(repo_root: &Path, show_stats: bool) -> anyhow::Result<()> {
         }
     }
 
+    // Chunks without a vector of the configured model: new or changed text
+    // whose embedding failed, every chunk after a change of model, and chunks
+    // the provider refused before.
+    if let Some(model) = index.embedding_model().map(str::to_string) {
+        match index.refresh_embeddings() {
+            Ok(report) => {
+                if report.embedded > 0 {
+                    eprintln!("Embedded {} chunks with {model}.", report.embedded);
+                }
+                if report.rejected > 0 {
+                    eprintln!(
+                        "warning: {model} refused {} chunks, which are found by keywords only: {}",
+                        report.rejected,
+                        report.rejection.as_deref().unwrap_or("no reason given")
+                    );
+                }
+            }
+            Err(e) => eprintln!("keyword-only: the embedding provider failed: {e}"),
+        }
+    }
+
     if show_stats {
         let count = index.document_count().await?;
         let vocab = index.vocabulary().await?;
         eprintln!("Index statistics:");
         eprintln!("  Documents: {count}");
         eprintln!("  Vocabulary terms: {}", vocab.len());
+        if let Some(coverage) = index.vector_coverage()? {
+            eprintln!(
+                "  Vectors: {} of {} chunks ({})",
+                coverage.embedded, coverage.chunks, coverage.model
+            );
+        }
     }
 
     eprintln!("Done.");
     Ok(())
 }
 
-async fn run_search(args: &SearchArgs, query: &str, repo_root: &Path) -> anyhow::Result<()> {
-    let db_path = index_db_path(repo_root);
-
+async fn run_search(
+    args: &SearchArgs,
+    query: &str,
+    repo_root: &Path,
+    settings: &SearchSettings,
+) -> anyhow::Result<()> {
     // Auto-index if database doesn't exist
-    if !db_path.exists() {
+    if !repo_root.join(&settings.db_path).exists() {
         eprintln!("Index not found. Building index...");
-        run_reindex(repo_root, false).await?;
+        run_reindex(repo_root, settings, false, false).await?;
     }
 
-    let index = SqliteSemanticIndex::open(&db_path).await?;
+    let (index, unavailable) = open_index(repo_root, settings).await?;
 
     // Build query options
     let mut doc_types = Vec::new();
@@ -221,28 +330,69 @@ async fn run_search(args: &SearchArgs, query: &str, repo_root: &Path) -> anyhow:
         doc_types.push(DocType::Memory);
     }
 
+    let mode = match args.mode {
+        SearchModeArg::Hybrid => SearchMode::Hybrid,
+        SearchModeArg::Keyword => SearchMode::Keyword,
+    };
     let options = QueryOptions {
         doc_types: if doc_types.is_empty() {
             None
         } else {
             Some(doc_types)
         },
-        limit: Some(args.limit),
-        mode: match args.mode {
-            SearchModeArg::Hybrid => SearchMode::Hybrid,
-            SearchModeArg::Keyword => SearchMode::Keyword,
-        },
+        limit: Some(args.limit.unwrap_or(settings.max_results)),
+        mode,
         ..Default::default()
     };
 
-    let results = index.query(query, &options).await?;
+    let report = index.query_with_report(query, &options).await?;
+    if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
+        eprintln!("{notice}");
+    }
 
     match args.format {
-        OutputFormat::Text | OutputFormat::Table => print_text_results(&results, query),
-        OutputFormat::Json => print_json_results(&results)?,
+        OutputFormat::Text | OutputFormat::Table => print_text_results(&report.results, query),
+        OutputFormat::Json => print_json_results(&report.results)?,
     }
 
     Ok(())
+}
+
+/// What `ah search` prints on stderr about how the results were ranked: why
+/// they are keyword-only (a configuration problem or a provider that could not
+/// start, before what the query itself reports), or that only part of the
+/// index has vectors of the model. `None` when vectors ranked everything, or
+/// when keywords were asked for.
+pub fn keyword_only_notice(
+    report: &QueryReport,
+    unavailable: Option<&str>,
+    mode: SearchMode,
+) -> Option<String> {
+    if mode == SearchMode::Keyword {
+        return None;
+    }
+    if let Some(why) = unavailable {
+        return Some(format!("keyword-only: {why}"));
+    }
+    if let Some(reason) = &report.keyword_only {
+        return Some(reason.to_string());
+    }
+    let vectors = report.vectors.as_ref().filter(|v| v.is_partial())?;
+    let mut note = format!(
+        "note: {} of {} chunks have vectors of {}; the others are found by keywords only",
+        vectors.embedded, vectors.chunks, vectors.model
+    );
+    if vectors.rejected > 0 {
+        note.push_str(&format!(
+            " ({} were refused by the provider: {})",
+            vectors.rejected,
+            vectors.rejection.as_deref().unwrap_or("no reason given")
+        ));
+    }
+    if vectors.embedded + vectors.rejected < vectors.chunks {
+        note.push_str("; run `ah search reindex` to embed the rest");
+    }
+    Some(note)
 }
 
 fn print_text_results(results: &[RankedResult], query: &str) {
@@ -252,10 +402,11 @@ fn print_text_results(results: &[RankedResult], query: &str) {
     }
 
     for (i, result) in results.iter().enumerate() {
+        // `path#anchor` for a section (SI-AREQ3), so the line opens it.
         println!(
             "{}. {} ({:.0}%) [{}]",
             i + 1,
-            result.document.source_path,
+            result.location(),
             result.score * 100.0,
             format!("{:?}", result.document.doc_type).to_lowercase(),
         );

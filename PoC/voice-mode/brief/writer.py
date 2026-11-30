@@ -15,8 +15,9 @@ recommendation, what is not known), it writes:
    comes from the situation record, not from the model; Expected questions
    (VUC-C9) are the questions the writer itself expects the user to ask,
    each with a short answer from the Facts or "Not known.";
-2. the talker summary: plain spoken text written from the brief alone, which
-   must fit the talker's context (SUMMARY_TOKEN_LIMIT, counted with the
+2. the talker summary: plain spoken text written from the brief alone, with
+   the brief's Expected questions and their answers appended verbatim
+   (template.talker_summary, C9-4), which must fit the talker's context (SUMMARY_TOKEN_LIMIT, counted with the
    talker's tokenizer as the talker prefills it). A summary over the limit
    is written again, shorter, up to SHORTER_ATTEMPTS times; one still over
    the limit is returned with `within_limit` false, never cut.
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import plain as pl  # noqa: E402
 import template as tpl  # noqa: E402
 from llm import Client, LlmError  # noqa: E402
 
@@ -180,18 +183,94 @@ def write_brief(client: Client, situation: dict) -> tuple[tpl.Brief, str, float]
     raise LlmError(f"{seen.get('id')}: the model did not write a valid brief: {'; '.join(problems)}")
 
 
-def write_summary(client: Client, markdown: str, kind: str, count) -> tuple[str, int, bool, int, float]:
+PLAIN_MAX_TOKENS = 1500
+
+
+def plain_schema() -> dict:
+    """The JSON schema of the plain layer (plain.Plain)."""
+    return {"type": "object", "properties": {
+        "situation": {"type": "string"},
+        "why_it_matters": {"type": "string"},
+        "options": {"type": "array", "minItems": 1, "items": {
+            "type": "object", "properties": {"label": {"type": "string"}, "meaning": {"type": "string"}},
+            "required": ["label", "meaning"]}},
+        "recommendation": {"type": "string"},
+    }, "required": ["situation", "why_it_matters", "options", "recommendation"]}
+
+
+def _plain_label(raw: str, labels: list[str]) -> str:
+    """The brief's label an option's plain words were written for: "A", "A.", "Option A" and
+    "Option A: its title" (gpu-server-001's model, window 3a) are all option A."""
+    head = raw.strip().removeprefix("Option").strip()
+    for label in labels:
+        if head == label or re.match(rf"{re.escape(label)}\b[\s.:)-]", head + " "):
+            return label
+    return raw.strip().rstrip(".").strip()
+
+
+def write_plain(client: Client, markdown: str, brief: tpl.Brief, terms=()) -> pl.Plain:
+    """The brief's plain-language layer (plain.py): what it is about, why it
+    matters, what each option of the first question means for the user, and
+    the recommendation, with no identifiers. Plain words that still name
+    identifiers, or miss an option, are asked for once more; then LlmError.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py), which the
+    plain words keep as they are (the operator after window 4b, 2026-11-28)."""
+    labels = [o.label for o in brief.questions[0].options] if brief.questions else []
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_plain.txt"), labels=", ".join(labels),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
+    problems: list[str] = []
+    for attempt in range(2):
+        reply = client.chat(messages, PLAIN_MAX_TOKENS, json_schema=plain_schema())
+        try:
+            data = json.loads(reply.text)
+            plain = pl.Plain(situation=str(data.get("situation", "")),
+                             why_it_matters=str(data.get("why_it_matters", "")),
+                             options=[pl.PlainOption(_plain_label(str(o.get("label", "")), labels),
+                                                     str(o.get("meaning", ""))) for o in data.get("options", [])],
+                             recommendation=str(data.get("recommendation", "")))
+        except (json.JSONDecodeError, AttributeError, TypeError) as error:
+            problems = [f"reply is not the plain layer's JSON ({error})"]
+        else:
+            # Labelled by title rather than letter (2026-11-27), one per option: take them in order.
+            if (len(plain.options) == len(labels) and not any(o.label in labels for o in plain.options)):
+                for option, label in zip(plain.options, labels, strict=True):
+                    option.label = label
+            problems = pl.validate(plain, brief)
+            if not problems:
+                return plain
+        if attempt == 0:
+            messages += [{"role": "assistant", "content": reply.text},
+                         {"role": "user", "content": "Write it again, fixing: " + "; ".join(problems)
+                          + ". Say what each identifier stands for in everyday words instead of naming it."}]
+    raise LlmError(f"the model did not write valid plain words: {'; '.join(problems)}")
+
+
+def write_summary(client: Client, markdown: str, kind: str, count, terms=()) -> tuple[str, int, bool, int, float]:
     """The talker summary of a brief: (text, item tokens, within the limit,
-    attempts, model seconds). `count(summary)` gives the talker item's tokens."""
+    attempts, model seconds). `count(summary)` gives the talker item's tokens.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py). The
+    vocabulary rule is the writer's, so the talker's own prompt stays short and
+    speaks the summary's words (question 17, B, the operator, 2026-11-28)."""
     hint = ", in one sentence: why it cannot wait (this is an urgent call)" if kind == "urgent" else ""
-    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), brief=markdown, why_now_hint=hint,
-                                                 max_words=str(SUMMARY_MAX_WORDS))}]
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), why_now_hint=hint,
+                                                 max_words=str(SUMMARY_MAX_WORDS),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
     secs = 0.0
     max_words = SUMMARY_MAX_WORDS
     for attempt in range(1, SHORTER_ATTEMPTS + 2):
         reply = client.chat(messages, SUMMARY_MAX_TOKENS)
         secs += reply.secs
-        summary = reply.text.strip()
+        # C9-4: the brief's Expected questions ride along verbatim, and the
+        # limit applies to the whole item, appendix included. A brief with
+        # plain words (plain.py) leads with them, verbatim too; without them
+        # this is template.talker_summary's item, as the C9 runs had it.
+        summary = pl.talker_summary(reply.text, markdown)
         tokens = count(summary)
         if tokens <= SUMMARY_TOKEN_LIMIT or attempt > SHORTER_ATTEMPTS:
             return summary, tokens, tokens <= SUMMARY_TOKEN_LIMIT, attempt, secs

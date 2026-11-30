@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 pub use ah_domain_types::extra_capability::{
-    CapabilityName, CapabilityRequest, CapabilityScope, PartType,
+    CapabilityName, CapabilityRequest, CapabilityScope, IntentSessionReach, PartType,
 };
 
 /// Stable grant identity, including both publisher account and signing key.
@@ -159,6 +159,14 @@ impl CapabilityAccess {
                     child == parent
                         || child.strip_prefix(parent).is_some_and(|tail| tail.starts_with('/'))
                 }
+                // `any` session reaches every session `viewed` does
+                // (`specs/Intents.md` § The first intent forms).
+                (
+                    CapabilityScope::IntentSessions {
+                        sessions: IntentSessionReach::Any,
+                    },
+                    CapabilityScope::IntentSessions { .. },
+                ) => true,
                 _ => self.scope == other.scope,
             }
     }
@@ -645,11 +653,41 @@ fn normalize_scope(
                 concurrency,
             })
         }
+        // The intent forms (`specs/Intents.md` § Capabilities). A multi-valued
+        // manifest scope (`targets`, `commands`) becomes one atom per value, so
+        // a widened request is a new atom and the set lattice compares it.
+        (N::IntentOpenPage, S::Named { id }) => {
+            if !INTENT_PAGE_TARGETS.contains(&id.as_str()) {
+                return Err(CapabilityError::InvalidScope(format!(
+                    "intent.open-page target {id:?} is not one of {INTENT_PAGE_TARGETS:?}"
+                )));
+            }
+            Ok(S::Named { id })
+        }
+        (N::IntentInputCommandPrepare, S::Named { id }) => {
+            let valid = !id.is_empty()
+                && id.len() <= 64
+                && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            if !valid {
+                return Err(CapabilityError::InvalidScope(
+                    "an input command id is lowercase letters, digits and '-'".into(),
+                ));
+            }
+            Ok(S::Named { id })
+        }
+        (N::IntentSessionOpenPopup | N::IntentAccountSwitch, S::IntentSessions { sessions }) => {
+            Ok(S::IntentSessions { sessions })
+        }
         _ => Err(CapabilityError::InvalidScope(
             "scope kind is not registered for this capability".into(),
         )),
     }
 }
+
+/// The targets `intent.open-page` may be scoped to (`specs/Intents.md` §
+/// Open a page).
+pub const INTENT_PAGE_TARGETS: [&str; 4] = ["task", "account-limits", "shared", "portal"];
 
 // ---------------------------------------------------------------------------
 // Connector Tool Gateway: the three-tier tool policy (Department SaaS
@@ -686,6 +724,12 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+// The names of the connector and tool capabilities a manifest's top-level
+// capability derives (`specs/Department-SaaS-Connectors.md` § "Capability
+// sets"), which the spec names under this module.
+pub use crate::capability_set::{
+    connector_segment, connector_set_capability, operation_capability, tool_segment,
+};
 use crate::connector_capability::{ConnectorCapability, ConnectorTier};
 use crate::schema::{
     CapabilityEscalation, ConnectorPolicy, FORBID_ALL_TOOLS, ReadOnlyToolEntry, WriteGatedToolRule,

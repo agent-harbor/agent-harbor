@@ -1,0 +1,111 @@
+#+TITLE: A sandboxed peer the control socket refuses falls back to writing daemon.sqlite itself, so the gate holds only if the sandbox hides the file
+
+* Issue
+  :PROPERTIES:
+  :status: open (client half: ra-db-routing, RA-M1b S4; sandbox half: the owners of the Linux sandbox profile, see Routing; found 2026-11-26 on the question of ah-redundancy-audit)
+  :recorded: 2026-11-26
+  :observed_in: the code read on =origin/agents= 30f609f6e5; not reproduced at run time
+  :area: =crates/ah-server/src/rpc/server.rs= (=refuse_steering=, =SteeringKind::refusal=), =crates/ah-notification-routing/src/agent_event_queue.rs= (=forwarded=), =crates/ah-cli/src/session_write.rs= (=SessionWriteRoute::call=)
+  :related: [[file:../milestones/2026-11-25-Single-Instance-Work.milestones.org][Single-Instance-Work]] RA-M1b
+  :END:
+
+* Observed
+
+  - =QueueWrite= (and, since RA-M1b S2, =SessionWrite=, and the proxy ledger's
+    writes that ride on it) is gated like steering: =refuse_steering= refuses
+    a peer that is not attested unsandboxed (=authorize_unsandboxed=: a
+    =Sandboxed= peer, or an =Unknown= one).
+  - The refusal is encoded as =Err(reason)= in the request's response
+    (=SteeringKind::refusal=). The client cannot tell it from a daemon that is
+    down: =forwarder.forward= returns =Err(unavailable)=, and =forwarded=
+    answers =Ok(None)=, which the caller reads as "write the file yourself"
+    (=append_directly=, =supersede_directly=, =retract_directly=,
+    =advance_reader_cursor_directly=, =record_delivery_above_directly=; for
+    =SessionWrite=, the direct pool; for the ledger, the lazy direct pool).
+  - The comment at the gate says the fallback is "the direct write the
+    sandbox then denies". That is true exactly as far as the sandbox hides
+    =daemon.sqlite=.
+
+* An =Unknown= peer is not a bypass
+
+  An =Unknown= peer is not sandboxed. It is an unsandboxed process of the same
+  uid on a platform that cannot attest it, and it can open =daemon.sqlite=
+  whatever the gate says. The gate was never a boundary against such a
+  process. Nobody needs to chase that.
+
+* The real gap: the Linux sandbox hides only what exists when it starts
+
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.2 says it of the
+  database: "A mount can only cover an existing path, so an entry created
+  after the sandbox started (for example a new =-wal= file, ...) is not
+  covered", and §5.4.1 of the daemon's endpoints: "Not covered: an endpoint
+  that does not exist when the sandbox starts (a daemon started, or restarted,
+  during the session binds sockets no mount covers, as for every entry of
+  §5.2)". The implementation is =ProcessManager::hide_agent_harbor_state=
+  (=crates/sandbox-core=); the path set is
+  =ah_domain_types::agent_harbor_state=. So a sandbox started before the
+  daemon has created =daemon.sqlite= (or the state root that will hold it)
+  does not hide it: the workload can create and write it. Then the gate's
+  refusal, and S4's typed denial, only stop a well-behaved client; a hostile
+  sandboxed process ignores both and opens the file.
+
+  The launcher already closes the same gap for other state: "a missing
+  directory or file of this set is created by the launcher before it forks"
+  (the step-up factor file, =connector-proposals/=, via
+  =ensure_connector_proposals_dir=). The database and the state root are not
+  in that list.
+
+* Expected
+
+  A sandboxed process cannot create or write =daemon.sqlite=, its =-wal=,
+  =-shm= and =-journal=, or the daemon's endpoints, whether or not they existed
+  when the sandbox started.
+
+* Routing
+
+  - Sandbox half (the boundary): *the owners of the Linux sandbox profile*,
+    that is the sandboxing owners of =specs/Sandboxing/Local-Sandboxing-on-Linux.md=
+    and =crates/sandbox-core=, with the SDS owners of the hidden set
+    ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] SDS1, which the spec names as co-owner of
+    the masking). No other maintainer list exists in the repository (no
+    CODEOWNERS), so the manager of the sandboxing track assigns it. Fix: hide
+    the path itself, not only what exists: either the launcher creates the
+    state root and an empty valid database before it forks (as it does for the
+    factor file), or the profile mounts or denies the path whether or not it
+    exists. ra-db-routing's preference (the owners decide): deny the path
+    whether or not it exists. A pre-created empty database makes the launcher
+    choose a schema version before the daemon has run its migrations, which
+    couples the two.
+  - Client half: ra-db-routing, RA-M1b S4: a gate refusal becomes a typed
+    refusal that does not fall back (below). That stops clients that honour
+    it; it is not a boundary.
+
+* Reproduction (sandbox half)
+
+  1. A home with no daemon state: no =$AH_HOME= (or =~/.local/share/agent-harbor=),
+     no daemon has ever run.
+  2. Start a sandboxed session (=ah sandbox run= or =ah agent start= with the
+     static posture) before the daemon has created its database.
+  3. From inside, try to create =$AH_HOME/daemon.sqlite= (for example
+     =sqlite3 $AH_HOME/daemon.sqlite 'create table t(x)'=).
+  4. Today it succeeds, because the path was not there to cover. The expected
+     result is a refusal. Control: start the same sandbox after the daemon has
+     run once; the open is denied (=test_sandbox_hides_agent_harbor_state=).
+  Not run for this issue: found by reading the spec and code on
+  =origin/agents= 30f609f6e5.
+
+* Fix (client half, RA-M1b S4)
+
+  A gate refusal becomes a typed refusal (a =RefusalKind= that does not fall
+  back, appended; the same for =SessionWriteReply= and the ledger reply), so
+  the caller fails instead of writing. The refusals that mean version skew or
+  "the daemon could not start on it" (=Unsupported=, =UnsupportedVersion=,
+  =NotAdmitted=, =Unavailable=) still fall back while the daemon is up; S4
+  decides how the daemon learns of those writes once the =data_version=
+  watcher is gone.
+
+* Verification (client half)
+
+  A test that a sandboxed peer's =QueueWrite=, =SessionWrite= and ledger write
+  end in an error and leave the file unchanged, with the daemon up; and a run
+  of =bench/idle-sessions/descriptors.sh= unchanged.

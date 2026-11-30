@@ -8,7 +8,7 @@
   :area: =crates/ah-cli/src/agent/start.rs= (the macOS sandbox arm's =unix_socket_allow=); =crates/ah-cli/src/sandbox.rs= (=AH_ENDPOINT_ENV_VARS=, Linux only; =configure_macos_launcher='s =unix_connect_paths=)
   :spec: =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.2; =specs/Agent-Safety-Prompts.md= § "The headless surface cannot be a server inside the sandbox"
   :owner: session-migration (MACSB)
-  :related: [[file:2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed.org][2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed]]
+  :related: =2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed= (resolved by AD-AREQ10 and removed)
   :END:
 
 * Observed

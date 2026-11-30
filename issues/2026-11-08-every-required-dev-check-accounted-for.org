@@ -176,3 +176,241 @@
    are gone; what is left is the contended-host class this ledger describes at
    length, and it is a different set of tests each run, which is the signature
    of that class rather than of a defect.
+
+* Updated, 2026-11-24: four required checks died on two hosts' resource guards, and none of them judged the tree
+
+  First required-gate reading recorded since 2026-11-09 — this file, the
+  five-red file and the four-Rust-failures file were all last touched on
+  2026-11-08 or 2026-11-09, while PR #663 stayed open for another fifteen
+  days. Head =f4d59a0d8db=; =Deploy sites= run 45300517862 complete, =Nix CI=
+  45300517864 and =CI= 45300517689 still running when this was read.
+
+  | required context                      | 2026-11-08 | now                               |
+  |---------------------------------------+------------+-----------------------------------|
+  | lint                                  | failure    | *success*                         |
+  | webui                                 | success    | success                           |
+  | Build package \vert x86_64-linux      | in flight  | *success*                         |
+  | Build package \vert aarch64-darwin    | success    | success                           |
+  | Build devshell \vert aarch64-darwin   | success    | success                           |
+  | Build devshell \vert x86_64-linux     | success    | *failure* — host disk guard       |
+  | Deploy Docs site                      | failure    | failure — *different cause*: 12 GiB memory cap |
+  | Deploy WebUI                          | success    | *failure* — host disk guard       |
+  | Deploy Website                        | success    | *failure* — host disk guard       |
+  | Rust tests                            | in flight  | no verdict yet; darwin shard red  |
+
+  So =lint= and =Build package | x86_64-linux= closed, and three checks that
+  were *green* two weeks ago went red without the code changing. All four reds
+  failed in the same step, =Setup Nix=, and none of them is a verdict on the
+  change: each carries a host annotation saying so in its own words.
+
+** Two guards, not one, and the floor is per job
+
+   | required context                  | runner              | host                | guard                                                        | exit | Setup Nix |
+   |-----------------------------------+---------------------+---------------------+--------------------------------------------------------------+------+-----------|
+   | Deploy Docs site                  | =garm-c57t64qp1dyc= | =nixos-ci-bare-001= | 12 GiB memory cap, kernel OOM-killed 1 process               |  137 |   6.7 min |
+   | Deploy WebUI                      | =garm-erajmmq1zbsx= | =nixos-ci-bare-002= | pool at *6.5 GiB* free, guard floor 9 GiB                    |  143 |  21.4 min |
+   | Build devshell \vert x86_64-linux | =garm-clrqcgfssut1= | =nixos-ci-bare-002= | pool at *9.0 GiB* free, guard floor 9 GiB                    |  143 |  28.0 min |
+   | Deploy Website                    | =garm-yqj9cdmf7zut= | =nixos-ci-bare-002= | pool at *10.4 GiB* free, guard floor *21 GiB*                |  143 |  30.1 min |
+
+   The memory one, verbatim:
+
+   #+begin_quote
+   nixos-ci-bare-001: this job reached 12 GiB memory cap and the kernel
+   OOM-killed 1 process(es) in it. A `Killed` or exit 137 above is that, not a
+   crash: the job needs less memory (fewer parallel builds, e.g. nix
+   --max-jobs/--cores, cargo -j) or a larger runner.
+   #+end_quote
+
+   And the disk one:
+
+   #+begin_quote
+   nixos-ci-bare-002: the runner pool zfs_root/root/var/lib/incus-storage has
+   6.5 GiB free (guard floor 9 GiB), so the host stopped this job, the largest
+   writer on the pool, before the disk filled. This is an infrastructure
+   failure, not a verdict on the change: re-run the job.
+   #+end_quote
+
+   Three things worth reading off that table rather than inferring.
+
+   - *The guard floor differs between jobs on the same host* — 9 GiB for two of
+     them and 21 GiB for =Deploy Website= — so the floor is declared per job,
+     not per host. =Deploy Website= was stopped at 10.4 GiB free, which would
+     have passed the other two jobs' floor.
+   - *The disk guard is doing its job.* It stopped the largest writer instead
+     of letting the pool fill, which is what turned previous occurrences of
+     this into ENOSPC mid-compile with no attribution. The failure is
+     legible precisely because the guard fired.
+   - *Only the memory one has an in-repo lever.* Its own message names it:
+     fewer parallel builds in the step (=nix --max-jobs= / =--cores=) for the
+     deploy workflows' =Setup Nix=. The three disk stops are operator state on
+     =nixos-ci-bare-002= — this repository cannot free that pool, and the
+     annotation's own remedy is "re-run the job".
+
+** =Rust tests= has no verdict, and the darwin shard is red on its own tests
+
+   The aggregate had not reported when this was read. Of its shards:
+
+   | shard                                 | verdict | where                                            |
+   |---------------------------------------+---------+--------------------------------------------------|
+   | =Rust tests \vert aarch64-darwin (1/1)= | failure | =Run library-unit tests (shard 1/1)=, exit 100, 57 min on =m3-agent-harbor-002= |
+   | =Rust tests \vert x86_64-linux (1/1)=   | pending | --                                               |
+   | =Rust tests \vert windows-x64 (1/1)=    | pending | --                                               |
+
+   Exit 100 in the test step is =nextest= reporting failures, so this one is
+   the tree or the contended-host class, not a guard. *Which cases failed
+   cannot be read yet*: run 45300517689 has not completed, so
+   =gh run view --job … --log= answers "logs will be available when it is
+   complete". That is the next thing to read, against the four already named in
+   [[file:2026-11-09-four-rust-test-failures-block-the-promotion-gate.org]].
+
+** What this changes about the campaign's posture
+
+   The gate cannot currently be read as a statement about the promotion. Six of
+   the ten are settled green, one is genuinely red on tests, and three died on
+   one host's disk. Re-running the three is free of code work and is what their
+   annotations ask for, but it is worth doing only once =nixos-ci-bare-002='s
+   pool is above the highest floor any of these jobs declares — 21 GiB — or the
+   re-run spends two scarce runners to produce the same annotation.
+
+* 2026-11-29: seven of ten green, and neither red that moved is a verdict
+
+  Read on PR #663 head =908c5722490b87d7f24a45531df0b967b810c7c0=, whose
+  checks ran 2026-11-28 20:08Z-23:17Z. =mergeable=MERGEABLE=,
+  =mergeStateStatus=BLOCKED=. The promotion PR is now 31 days old and =dev=
+  has not moved since =d99fdcbdc64= (2026-10-27); =agents= is 8315 commits
+  ahead of it.
+
+  The required contexts are read from =branches/dev/protection= rather than
+  transcribed, because the protected names carry their runner suffix
+  (=Build package \vert x86_64-linux (NixOS, self-hosted)=) while the earlier
+  sections of this file name them without it.
+
+  | required context                                      | verdict | where it died                                         |
+  |-------------------------------------------------------+---------+-------------------------------------------------------|
+  | =Build devshell \vert x86_64-linux (NixOS, self-hosted)=  | success | --                                                    |
+  | =lint=                                                  | success | --                                                    |
+  | =webui=                                                 | success | --                                                    |
+  | =Build package \vert x86_64-linux (NixOS, self-hosted)=   | failure | =Build, push to Attic, and collect metadata=, 58 min  |
+  | =Build devshell \vert aarch64-darwin (macOS, self-hosted)= | success | --                                                    |
+  | =Build package \vert aarch64-darwin (macOS, self-hosted)=  | success | --                                                    |
+  | =Deploy Docs site / deploy-site=                        | failure | =Setup Nix=, exit 143, runner-pool disk floor         |
+  | =Deploy WebUI / deploy-site=                            | success | --                                                    |
+  | =Deploy Website / deploy-site=                          | success | --                                                    |
+  | =Rust tests=                                            | failure | aggregate, 6 s: one shard's tests, one shard's timeout |
+
+  Against the 2026-11-24 reading on head =f4d59a0d8db=: =Deploy Website= and
+  =Deploy WebUI= have recovered, which is what their annotations asked for
+  (=nixos-ci-bare-002='s pool cleared). =Build package \vert x86_64-linux= has
+  gone red again, and =Deploy Docs site= is red on the same guard as before
+  but on a different host. Of the 66 checks on this head, 24 are green, 23
+  red, 15 skipped and 4 cancelled.
+
+** =Build package \vert x86_64-linux= failed in the push, not the build -- and not memory
+
+   This answers the question
+   [[file:2026-11-02-setup-nix-is-degrading-run-over-run-and-eating-whole-job-budgets.org]]
+   records as unanswerable: that step's name covers both halves and the
+   2026-11-24 run produced no log line at all, so build and push could not be
+   told apart. On this run they can. The build finished and the *push* failed
+   three times, on =gpu-server-002-agent-harbor-002=:
+
+   : [INFO] Pushing to Attic (metacraft-private-infrastructure)...
+   : Error: error sending request for url (https://cache.metacraft-labs.com/_api/v1/upload-path)
+   :     3: Unknown C++ exception: error: path '//nix/store/n2bmysz4p1hprshp72si9i21i62n6isp-agent-harbor-fs' does not exist.
+   : [WARN] Attic push failed (attempt 1/3 with exit code 1), retrying in 5s...
+   : Error: Unknown C++ exception: error: path '/nix/store/v9h51z08xxyv9mawzcfa2xcmbn32z34b-agent-harbor' is not valid.
+   : [WARN] Attic push failed (attempt 2/3 with exit code 1), retrying in 10s...
+   : Error: Unknown C++ exception: error: path '/nix/store/v9h51z08xxyv9mawzcfa2xcmbn32z34b-agent-harbor' is not valid.
+   : [ERROR] Attic push failed after 3 attempts
+
+   The step also runs a diagnostic of its own, =Why the build was killed
+   (memory)=, and that diagnostic *excludes* the cause its name presumes:
+
+   : MemTotal: 128574 MiB      MemAvailable: 79637 MiB      SwapFree: 87841 MiB
+   : memory.max      max
+   : memory.peak     33496977408
+   : oom 0   oom_kill 0   oom_group_kill 0
+
+   No cap, a 31.2 GiB peak against 125 GiB of RAM, and no kill. So this red is
+   neither the memory class of 2026-11-24's =Deploy Docs site= nor a compile
+   failure in the tree.
+
+   *Not specified. Proposed:* a path that was valid when the build finished and
+   =is not valid= minutes later was removed between the two. The same host's
+   runner-pool guard stopped =Deploy Docs site= 27 minutes earlier for being
+   the largest writer on a pool 0.5 GiB below its floor, so the host was under
+   disk pressure across exactly this window, and Nix's automatic collection is
+   what that pressure triggers. *This is a reading, not an established cause:*
+   no collector log was read, and the measurement that would settle it is the
+   host's =nix-gc= journal for 20:51-21:49Z against those two store paths.
+   Worth noting separately that the first of the three errors names
+   =//nix/store/...= with a doubled separator while the later two name
+   =/nix/store/...=; whether that is cosmetic in the error path or a real
+   difference in what was requested is also unread.
+
+** =Deploy Docs site= is the 11-24 disk guard again, on this host, and it has since cleared
+
+   Exit 143 in =Setup Nix=, 21:13:47Z-21:22:12Z, with the fleet's own
+   annotation naming itself as infrastructure:
+
+   #+begin_quote
+   Runner out of disk (infrastructure) -- gpu-server-002: the runner pool
+   zfs_root/root/var/lib/incus-storage has 17.5 GiB free (guard floor 18 GiB),
+   so the host stopped this job, the largest writer on the pool, before the
+   disk filled. This is an infrastructure failure, not a verdict on the change:
+   re-run the job.
+   #+end_quote
+
+   Two things follow. The guard is not confined to =nixos-ci-bare-002=: the
+   same mechanism has now fired on =gpu-server-002=, so the 11-24 reading's
+   "operator state on one host" was too narrow. And the condition has since
+   passed -- that dataset now reports 162 GiB available against the same 18 GiB
+   floor, and the pool 314 GiB free -- so this is the one red on this head that
+   a re-run should clear with no code work, which is what its annotation asks
+   for.
+
+** =Rust tests= is one wall-clock test and one Windows timeout
+
+   The aggregate ran 6 seconds (23:17:21Z-23:17:27Z) and reports only =One or
+   more test shards failed (result: failure)=, so it carries no information of
+   its own. Its shards:
+
+   | shard                                   | verdict | what happened                                              |
+   |-----------------------------------------+---------+------------------------------------------------------------|
+   | =Rust tests \vert x86_64-linux (1/1)=     | failure | exit 100 -- 22144 tests run, 22143 passed, 1 failed, 89 skipped |
+   | =Rust tests \vert windows-x64 (1/1)=      | failure | =The action has timed out= in the dev-env step; tests skipped |
+   | =Rust tests \vert aarch64-darwin (1/1)=   | success | --                                                         |
+
+   The darwin shard, which was the red one on 2026-11-24, is green here. The
+   linux shard's single failure is:
+
+   : FAIL [   1.340s] (17397/22144) ah-safety-harness bounded::tests::the_wall_clock_kills_the_tree
+   : thread 'bounded::tests::the_wall_clock_kills_the_tree' panicked at tests/safety-harness/src/bounded.rs:984:25:
+   : adopt: "pid 3065306 is not one of this process's living descendants ([]), so the subreaper tier cannot reap it with the case"
+   : Summary [1206.138s] 22144 tests run: 22143 passed (6 slow), 1 failed, 89 skipped
+
+   *Not specified. Proposed:* this is the contended-host class rather than the
+   tree. The descendant list is *empty*, so the child was already gone when
+   =adopt= ran rather than being misidentified; the shard also logged three
+   tests over 30 s and a Postgres checkpoint with =write=78.819 s= immediately
+   before the failure, on =agent-harbor-001=. *A reading, not established:* one
+   failure in 22144 under that load is consistent with the child exiting before
+   adoption, but the test was not re-run in isolation, which is the measurement
+   that would settle it.
+
+** What this changes about the campaign's posture
+
+   Three readings in, the gate has never once been a statement about the
+   promotion. On this head *no required check is red on the tree*: one is a
+   cache upload, one is a disk floor that has since cleared, and the third is
+   one timing-sensitive test plus a Windows job that still cannot start its
+   tests. The 11-24 posture note said re-running was worth a scarce runner only
+   once the pool cleared its highest floor; that condition now holds on both
+   hosts, so a re-run of this head is the cheapest next step and needs no code
+   change.
+
+   What a re-run will not fix is =Rust tests=, because the Windows shard's
+   failure is structural and is recorded in
+   [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]].
+   Until that shard either runs or is removed from the aggregate, =Rust tests=
+   cannot go green, and it is one of the ten.

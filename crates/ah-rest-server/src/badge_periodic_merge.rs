@@ -1311,34 +1311,17 @@ impl MergeGit for MirrorGit {
     }
 
     /// Each commit's patch as `git diff-tree -p -r -M --root` prints it, read
-    /// with `git log --no-walk=unsorted -p` (the reader pipes no input). The
-    /// porcelain `log` reads the user's diff settings that the plumbing
-    /// `diff-tree` ignores (`diff.noprefix`, `diff.relative`,
-    /// `diff.algorithm`, `diff.context`, `diff.interHunkContext`;
-    /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-diffalgorithm>),
-    /// so each is named at its default here and no user setting changes the
-    /// patch and its id.
+    /// with `git log --no-walk=unsorted -p` (the reader pipes no input), with
+    /// every diff setting named
+    /// ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`], shared with the
+    /// VCS activity metrics so both compute the same id).
     fn patch_ids(&self, commits: &[&str]) -> Result<HashMap<String, String>, GitError> {
         Self::checked_ids(commits)?;
         let reader = self.reader.clone().fetching_missing_objects(true);
         let mut ids = HashMap::new();
         for batch in commits.chunks(PATCH_ID_BATCH) {
-            let mut args = vec![
-                "log",
-                "--no-walk=unsorted",
-                "--format=%H",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--no-relative",
-                "--diff-algorithm=myers",
-                "--unified=3",
-                "--inter-hunk-context=0",
-                "--ignore-submodules=all",
-                "-r",
-                "-M",
-                "--root",
-                "-p",
-            ];
+            let mut args = vec!["log"];
+            args.extend_from_slice(&ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS);
             args.extend_from_slice(batch);
             args.push("--");
             let pairs = reader.patch_ids(&args).map_err(|error| Self::failed("log", error))?;
@@ -1388,8 +1371,9 @@ impl MergeGit for MirrorGit {
 /// reading the sessions of `state`'s store and writing its badge ledger;
 /// delivering through the configuration's
 /// [`crate::config::ServerConfig::badge_observation_delivery`] when the
-/// daemon installed one. `None` on a multi-tenant server (no fetcher runs
-/// there, RSF-M2) and on the real-hosted plane, whose ledger is reached
+/// daemon installed one. `None` on a multi-tenant server (its fetcher runs
+/// in the `NetworkOnly` mode, RSF-M2, and the detector is a single-tenant
+/// consumer) and on the real-hosted plane, whose ledger is reached
 /// through the badge service pool and whose sessions are inspected nowhere
 /// on the server.
 pub fn start_periodic_merge_detector(

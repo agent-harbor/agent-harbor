@@ -1,0 +1,48 @@
+#+TITLE: A REST task's `sandbox.ro-paths` is refused at admission as a schema violation
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 29b9d93a1a (origin/agents)
+  :area: `crates/ah-execution-profiles/src/normalize.rs` (`normalize_create_task_request`, `launch_request`)
+  :END:
+
+* Observed
+
+  A `POST /api/v1/tasks` whose sandbox names a read-only carve-out, with
+  `mode: static`, `blacklist-paths` and `ro-paths`, is answered 400:
+
+  #+begin_example
+  Invalid request: sandbox: matches none of the permitted shapes (schema-violation) [from inline CreateTaskRequest.sandbox]
+  #+end_example
+
+  `normalize_create_task_request` puts the inline sandbox into the task's
+  anonymous execution profile, and `validate.rs` checks every contribution
+  against the profile JSON schema. `SandboxConfig::ro_paths` is deliberately
+  left out of that schema (`#[schemars(skip)]`; it is a per-launch setting, not
+  a configuration key, `crates/config-core/tests/sandbox_ro_paths_is_not_a_configuration_key.rs`),
+  so the sandbox table fails it. The tests of the change that added the field
+  cover `validate_sandbox_posture` and the launcher arguments, not admission,
+  so no test sent such a task through `admit_task_request`.
+
+* Expected
+
+  The field's own documentation: "REST bodies, decoded by serde, carry it"
+  (`ah_config_types::sandbox::SandboxConfig::ro_paths`), and
+  `specs/Sandboxing/Local-Sandboxing-on-Linux.md`, "Path classes nested in a
+  hidden path": `--blacklist ROOT --mount-ro ROOT/<own>` is how a session is
+  shown its own directory of a root that holds other sessions' data.
+
+* Resolution
+
+  Resolved 2026-11-25 by `5239dc9612`.
+
+  `ro-paths` is launch input, like `allowedTools`: the normalizer takes it out
+  of the inline sandbox into `TaskLaunchInput::sandbox_ro_paths`, so it is never
+  a profile field (a profile or configuration layer still cannot add one), and
+  `launch_request` puts it back on the rebuilt request's sandbox.
+  Test: `test_sandbox_ro_paths_are_admitted_and_survive_the_admission_rebuild`
+  in `crates/ah-execution-profiles/tests/wa4_resolution.rs` (admitted, the
+  carve-out and the hidden path kept on the rebuilt request; control: none
+  added where none was asked).

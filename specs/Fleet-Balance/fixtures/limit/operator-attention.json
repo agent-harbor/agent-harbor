@@ -871,86 +871,7 @@
     },
     {
       "at": "2026-11-18T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-18T08:00:00Z",
@@ -2152,86 +2073,7 @@
     },
     {
       "at": "2026-11-19T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-19T08:00:00Z",
@@ -3433,86 +3275,7 @@
     },
     {
       "at": "2026-11-20T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-20T08:00:00Z",
@@ -4714,86 +4477,7 @@
     },
     {
       "at": "2026-11-21T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-21T08:00:00Z",
@@ -5995,86 +5679,7 @@
     },
     {
       "at": "2026-11-22T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-22T08:00:00Z",
@@ -7276,86 +6881,7 @@
     },
     {
       "at": "2026-11-23T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-23T08:00:00Z",
@@ -8557,86 +8083,7 @@
     },
     {
       "at": "2026-11-24T07:00:00Z",
-      "surfaces": [
-        {
-          "surface": "inbox",
-          "front_end": "webui",
-          "active_seconds": 1120,
-          "input_characters": {
-            "typed": 700,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 5,
-            "approve": 0,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "session",
-          "front_end": "webui",
-          "active_seconds": 720,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 0,
-            "reject": 0,
-            "message": 1,
-            "review_comment": 0,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 450,
-            "gaze": null
-          }
-        },
-        {
-          "surface": "review",
-          "front_end": "webui",
-          "active_seconds": 960,
-          "input_characters": {
-            "typed": 100,
-            "dictated": 0,
-            "pasted": 0
-          },
-          "words_spoken": 0,
-          "input_events": {
-            "answer": 0,
-            "approve": 1,
-            "reject": 0,
-            "message": 0,
-            "review_comment": 1,
-            "interrupt": 0,
-            "dismiss": 0,
-            "remedy_accept": 0,
-            "other": 0
-          },
-          "read_words_estimated": {
-            "viewport": 1100,
-            "gaze": null
-          }
-        }
-      ]
+      "surfaces": []
     },
     {
       "at": "2026-11-24T08:00:00Z",
@@ -8729,13 +8176,13 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 5180,
+            "typed": 5320,
             "dictated": 0,
             "pasted": 0
           },
           "words_spoken": 0,
           "input_events": {
-            "answer": 37,
+            "answer": 38,
             "approve": 0,
             "reject": 0,
             "message": 0,
@@ -8746,7 +8193,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 3330,
+            "viewport": 3420,
             "gaze": null
           }
         },
@@ -8755,7 +8202,7 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 740,
+            "typed": 760,
             "dictated": 0,
             "pasted": 0
           },
@@ -8772,7 +8219,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 3330,
+            "viewport": 3420,
             "gaze": null
           }
         },
@@ -8781,7 +8228,7 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 740,
+            "typed": 760,
             "dictated": 0,
             "pasted": 0
           },
@@ -8798,7 +8245,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 8140,
+            "viewport": 8360,
             "gaze": null
           }
         }
@@ -8812,13 +8259,13 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 8820,
+            "typed": 7980,
             "dictated": 0,
             "pasted": 0
           },
           "words_spoken": 0,
           "input_events": {
-            "answer": 63,
+            "answer": 57,
             "approve": 0,
             "reject": 0,
             "message": 0,
@@ -8829,7 +8276,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 5670,
+            "viewport": 5130,
             "gaze": null
           }
         },
@@ -8838,7 +8285,7 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 1260,
+            "typed": 1140,
             "dictated": 0,
             "pasted": 0
           },
@@ -8847,7 +8294,7 @@
             "answer": 0,
             "approve": 0,
             "reject": 0,
-            "message": 21,
+            "message": 19,
             "review_comment": 0,
             "interrupt": 0,
             "dismiss": 0,
@@ -8855,7 +8302,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 5670,
+            "viewport": 5130,
             "gaze": null
           }
         },
@@ -8864,24 +8311,24 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 1260,
+            "typed": 1140,
             "dictated": 0,
             "pasted": 0
           },
           "words_spoken": 0,
           "input_events": {
             "answer": 0,
-            "approve": 15,
+            "approve": 14,
             "reject": 0,
             "message": 0,
-            "review_comment": 12,
+            "review_comment": 11,
             "interrupt": 0,
             "dismiss": 0,
             "remedy_accept": 0,
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 13860,
+            "viewport": 12540,
             "gaze": null
           }
         }
@@ -8895,13 +8342,13 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 3920,
+            "typed": 3640,
             "dictated": 0,
             "pasted": 0
           },
           "words_spoken": 0,
           "input_events": {
-            "answer": 28,
+            "answer": 26,
             "approve": 0,
             "reject": 0,
             "message": 0,
@@ -8912,7 +8359,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 2520,
+            "viewport": 2340,
             "gaze": null
           }
         },
@@ -8921,7 +8368,7 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 560,
+            "typed": 520,
             "dictated": 0,
             "pasted": 0
           },
@@ -8930,7 +8377,7 @@
             "answer": 0,
             "approve": 0,
             "reject": 0,
-            "message": 9,
+            "message": 8,
             "review_comment": 0,
             "interrupt": 0,
             "dismiss": 0,
@@ -8938,7 +8385,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 2520,
+            "viewport": 2340,
             "gaze": null
           }
         },
@@ -8947,14 +8394,14 @@
           "front_end": "webui",
           "active_seconds": 3600,
           "input_characters": {
-            "typed": 560,
+            "typed": 520,
             "dictated": 0,
             "pasted": 0
           },
           "words_spoken": 0,
           "input_events": {
             "answer": 0,
-            "approve": 7,
+            "approve": 6,
             "reject": 0,
             "message": 0,
             "review_comment": 5,
@@ -8964,7 +8411,7 @@
             "other": 0
           },
           "read_words_estimated": {
-            "viewport": 6160,
+            "viewport": 5720,
             "gaze": null
           }
         }

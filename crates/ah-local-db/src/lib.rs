@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
 pub mod commands;
@@ -48,7 +49,9 @@ pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
+pub mod extension_owner_grants;
 pub mod fork_sessions;
+pub mod group_commit;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
@@ -87,6 +90,7 @@ pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
+pub mod session_responsibilities;
 pub mod session_suggestions;
 pub mod session_wait_state;
 pub mod session_workspace_cleanups;
@@ -108,6 +112,7 @@ pub mod tenant;
 #[path = "../tests/support/test_log.rs"]
 mod test_log;
 pub mod vault_storage;
+pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
@@ -332,6 +337,9 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session watcher's rows, event log and sink checkpoints
+/// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
+pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
 /// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1).
 pub use cloud_sessions::{CloudSessionStore, StoredCloudSession};
 pub use credential_pool_claims::{
@@ -345,10 +353,11 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
-    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+    AbsoluteTopUpFault, BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, BudgetCeilingGap,
+    BudgetRaisedCeiling, BudgetTopUpAmount, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 /// The recorded state of each workspace's spend circuit breaker, one row per
 /// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
@@ -363,10 +372,10 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
-    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
-    session_launchers_sql,
+    ACCOUNT_LIMITS_READ_SCOPE, ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal,
+    LLM_USAGE_WRITE_SCOPE, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
+    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK,
+    session_launchers_on, session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -479,6 +488,9 @@ pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
     ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
 };
+/// Each organization's owner grants record: its approvals of installed
+/// Extensions' capabilities and their install records.
+pub use extension_owner_grants::{ExtensionOwnerGrantsStore, OwnerGrantsRecord};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
@@ -490,7 +502,7 @@ pub use imported_sessions::{
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
-    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord, RecordingUsageFold,
 };
 pub use repository_fetcher::{
     BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
@@ -509,7 +521,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
+    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
+    WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -532,6 +545,10 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+pub use vcs_activity::{
+    VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -645,8 +662,9 @@ pub use org_cell_directory::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
-    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    BusyBackoff, ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND,
+    SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
+    shard_id_for,
 };
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
@@ -916,6 +934,7 @@ pub use models::{
     RuntimeStore,
     SessionHandleFilter,
     SessionListFilter,
+    SessionListKey,
     SessionListPage,
     SessionRecord,
     SessionStore,
@@ -1004,7 +1023,7 @@ pub use chat_history::{
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
     KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
-    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource, read_master_key_file,
 };
 
 #[cfg(test)]
@@ -1181,6 +1200,7 @@ mod integration_tests {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

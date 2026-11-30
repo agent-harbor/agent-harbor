@@ -310,6 +310,17 @@ completed items may continue to stream when the provider protocol permits it.
 Parallel tool calls have independent buffers keyed by provider item ID and
 `call_id`.
 
+Releasing a corrected item commits its correction for the rest of the
+response. The proxy keeps the item's rewrite until the response terminates and
+applies it to every later representation of the item (an output-item or
+response-completed copy). A later copy whose arguments are not the original
+ones the correction was made from, or that the profile cannot parse, is a
+typed protocol violation: the encoder does not pass it through, the configured
+failure policy decides the rest of the stream, and the session's profile is
+demoted to observe-only as for a convergence failure. Silent correction is
+qualified only on a wire profile whose [experiment matrix](#mandatory-experiment-matrix) shows that later
+copies repeat the arguments of the item-done event.
+
 Limits are mandatory:
 
 - maximum logical-item bytes;
@@ -1243,7 +1254,7 @@ warm call carries what a forwarded request would.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
   `ah agent monitor` notification where the baseline runs Claude Code's
-  `Monitor` stream tool (2.1.140–2.1.312), started by the first-response
+  `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
   Either way the turn the agent sends is answered by the rule above; the
@@ -1258,6 +1269,60 @@ warm call carries what a forwarded request would.
   directory) with `origin: agent_harbor_synthesized`, the baseline's
   conversation id, the turn's block count and the warm-up taken or skipped,
   never a credential or a body.
+- **The seed script (the seeded start).** ◐ The design is approved by the
+  operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
+  "The seeded start"): the proxy answers the baseline with scripted turns
+  whose tool calls the agent executes, then hands off, and only forks are
+  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  A baseline's spec may carry a seed script
+  (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
+  defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
+  Only role `baseline` carries one; a spec with one on another role, one that
+  does not validate, or one over 64 KiB serialized (it travels as a
+  command-line argument) fails the launch. Its feed turns, chosen by the rule
+  above, are then answered as follows, the step read from the request and
+  never from a counter, so a retried request gets the answer it got before
+  (`llm_api_proxy::manager_seed`):
+  - a turn whose last message answers step _k_'s calls gets step _k+1_, and
+    after the last step the **hand-off** turn; the first main-loop turn (one
+    that offers tools) gets step 1, and a request offering no tools (a quota
+    probe, a title request) gets the fixed reply. A step is one assistant
+    turn: its text, then its calls as `tool_use` blocks with positional ids
+    (`toolu_ahseed_<step>_<call>`), `stop_reason: tool_use`, zero usage and
+    a `msg_agentharbor_seed_` id, marked
+    `x-agent-harbor-synthesized: manager-seed`. The agent executes the calls for real, so the session holds
+    the files' bytes as they were at that moment. One script always gives the
+    same turns, byte for byte;
+  - the hand-off is a text turn ending `end_turn`, which closes the agent's
+    tool loop (under thinking, a forwarded request whose tail answers a turn
+    without a thinking block is refused by the provider). From then on the
+    baseline is an ordinary one: its turns get the fixed reply, and its forks
+    are forwarded. The baseline itself is never forwarded. At the hand-off
+    the stage sets the baseline's fed blocks in its cache record to the seeded
+    history, the cap of the first fork's cache observation;
+  - a step **fails** when any of its calls' results is an error
+    (`is_error`), a result is missing, or the request does not offer one of
+    the next step's tools; seed calls in the history that the request neither
+    answers nor follows with the hand-off (an interrupted turn) fail too. The
+    stage answers once with a text turn naming the step, the call and an
+    excerpt of the error, and refuses every later turn of the baseline with
+    `400` (which Claude Code does not retry), so a session that believes something false is never fed or forked.
+    Whether the seed was handed off or failed is kept per baseline in the
+    spec's `state_dir`, so a restarted proxy answers as before; a kept state
+    it cannot read counts as failed;
+  - each answered step, the hand-off and a failure are one ledger record:
+    `manager_seed_turn` (the step, its tools and ids), `manager_seed_handoff`,
+    `manager_seed_failed` (the step, call, tool, reason and at most 512 bytes
+    of the error). The launcher hands S's forks out only after
+    `manager_seed_handoff`, and reports `manager_seed_failed`. Seed turns are
+    never warmed: they stand mid tool loop.
+    The script's `watches` are not played yet: a script with any fails the
+    launch; a fork's watches come from the first-response monitor bootstrap.
+    Shown with the real Claude Code through `ah claude --manager-feed`
+    (`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`,
+    `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
+    holds bytes written just before the launch, the fork's first upstream Edit
+    of that file applies, and a seed whose Read fails is refused afterwards.
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user
@@ -1456,8 +1521,10 @@ normalization), in `llm_api_proxy::prefix_normalization`:
      [Manager Agent → Results (2026-11-15)](Manager-Agent.md#results-2026-11-15-cache-parity-for-claude-code-acp-agy-on-claude-and-agys-in-process-fork-codex-and-opencode-blocked-on-the-hub)).
      Continuing forward never sends it. The stage drops every `user` turn of
      the request's Gemini `contents` whose parts are all text and whose text
-     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`; a turn
-     quoting a notice, a model turn or a turn with a file is kept.
+     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`, which
+     includes a turn that quotes a whole notice in a `<SYSTEM_MESSAGE>` (see
+     Risks); a turn quoting part of a notice, a model turn or a turn with a
+     file is kept.
 
   Both rules are needed for agy's measured parity: without the first a fork
   shares nothing past the start of its system instruction (§ Results

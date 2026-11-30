@@ -142,7 +142,7 @@ fn assemble_for(
         .insert("system-prompt-mode".to_string(), json!(mode));
     let runtime = PromptProgramRuntime::of_current_process();
     assemble(&AssemblyRequest {
-        role,
+        role: Some(role),
         agent: AgentSoftware::Claude,
         config: &config,
         extensions,

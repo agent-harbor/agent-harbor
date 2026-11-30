@@ -1,0 +1,39 @@
+#+TITLE: The center view tablist holds a menu button, which axe reports as invalid ARIA
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 00b2573be3 (agents, merged into m12c-account-stories)
+  :area: webui/app/src/components/task-details/GuiStyleControl.tsx, webui/app/src/pages/task-details/TaskDetailsPageView.tsx
+  :END:
+
+* Observed
+
+  The GUI style control (=GuiStyleControl=, commit c8ca0e82d2, FST-B-25) is a
+  =button[aria-haspopup="menu"]= rendered inside the centre view's
+  =div[role="tablist"][aria-label="Center panel view"]= (=center-view-tabs=).
+  axe-core's =aria-required-children= rule (critical) reports it on every
+  Task Details story, for example =pages-taskdetails--default= and
+  =pages-taskdetails--runway-chip=: "Element has children which are not
+  allowed: button[aria-haspopup]". The same rule also reports the activity
+  feed's =div[data-activity-feed]= for its =div[aria-live]=, =button[aria-label]=
+  and =div[tabindex]= children.
+
+  The account stories' a11y addon prints "Found 1 a11y violations" for the
+  same node; in the account run the story tests still passed.
+
+* Expected
+
+  A tablist owns only =tab= children (WAI-ARIA 1.2, tablist). The GUI style
+  control is a separate control and belongs beside the tablist, not in it,
+  so the =tablist= role is valid and the a11y report is clean.
+
+* Evidence
+
+  - axe-core run in the Storybook iframe (=pages-taskdetails--default=,
+    =pages-taskdetails--runway-chip=), 2026-11-25, on the merged tree.
+  - Agents commit c8ca0e82d2 is in the branch before and after the 2026-11-25
+    merge of origin/agents; the violation is not from that merge.
+  - Not decided here: the fix belongs to the owner of FST-B-25. It is not made
+    on m12c-account-stories.

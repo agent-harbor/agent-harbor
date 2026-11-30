@@ -96,7 +96,10 @@ pub mod set_password;
 pub mod show_launcher;
 
 pub mod backup_database;
+pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod first_start;
+pub mod healthcheck;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -262,6 +265,11 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Write an online, consistent copy of a hub's `history.sqlite` with
+    /// `VACUUM INTO`, encrypted under the same history key, derived from the
+    /// master key file given with `--key-file` (read only; never printed).
+    #[command(name = "backup-history-database")]
+    BackupHistoryDatabase(backup_history_database::BackupHistoryDatabaseArgs),
     /// Create or renew the hub's internal TLS root CA and server certificate
     /// (`tls_mode = "internal-ca"`) and print the root's SHA-256 SPKI
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
@@ -275,6 +283,11 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "hub-select", hide = true)]
     HubSelect(hub_select::HubSelectArgs),
+    /// The probe of the hub's container image: `GET /api/v1/healthz` on the
+    /// local listener, verified against the hub's internal root; exit 0 only
+    /// when healthy. NOT user-facing.
+    #[command(name = "healthcheck", hide = true)]
+    Healthcheck(healthcheck::HealthcheckArgs),
 }
 
 impl ServerArgs {
@@ -350,9 +363,11 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
+            Some(ServerCommands::Healthcheck(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

@@ -164,6 +164,18 @@ Monitor progress with:
   ah agent follow-cloud-task ses_abc123
 ```
 
+#### When the outcome is unknown
+
+Submitting creates a remote task, so it is not repeated blindly. Once the request may have
+reached the provider (the provider's CLI was started, or the web form was sent), a failure to
+read back a session ID does not mean the task was rejected. The adapter then reports
+`SUBMISSION_UNKNOWN`, with the repository, the prompt's first line and the time of the
+attempt, and does not retry the submission. Check [List Tasks](#list-tasks) for the task
+before submitting it again. Only errors raised before the request left (not authenticated,
+invalid repository, provider CLI not installed) may be retried automatically. An adapter
+never invents a session ID: a submit that cannot name the remote session is
+`SUBMISSION_UNKNOWN`, not a success.
+
 ### Check Task Status
 
 Query the current status of a cloud task.

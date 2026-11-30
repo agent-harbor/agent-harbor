@@ -1,14 +1,14 @@
 ---
 title: Manager Agent Invocations & Prompts
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-11-26
 ---
 
 # Manager Agent Invocations & Prompts
 
 ## Summary
 
-The Manager Agent is **relatively stateless** ([`Manager-Agent.md`](Manager-Agent.md)): it is
+The Manager Agent keeps its state in files ([`Manager-Agent.md` → Memory Layers](Manager-Agent.md#memory-layers)): it is
 woken in a specific situation, the system assembles the relevant context, and a **prompt
 template** tells it what to accomplish. This spec is the **specification** of that mechanism —
 it does not contain the prompts themselves. It enumerates every situation the Manager is
@@ -109,8 +109,8 @@ system fills with the situation's context. Conventions:
 ### New-task triage
 
 - **Injected context.** User prompt; workspace + project summary; user preferences;
-  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs/memory (Semantic
-  Index + Agent Memory); available strategies and CLI commands.
+  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs and journal entries (the seed's
+  Workspace Index and Manager Journal, with Semantic Index search on demand); available strategies and CLI commands.
 - **Desired outcome.** Choose ONE-OFF / PLANNING / RESEARCH / SPEC_WRITING / CUSTOM and launch
   it (the existing mode prompts encode the strategy menu).
 - **Context sufficiency.** Strategy choice needs the task text + project context + the
@@ -227,9 +227,12 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   agent role) this "can't be the same handler" — the Manager may have to **disambiguate which
   workspace** and then dispatch a sub-prompt into it.
 - **Injected context.** Everything above, **minus** the single pinned workspace, **plus**
-  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces + recent activity) and
-  `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and the
-  list-workspaces + dispatch-sub-prompt tools.
+  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces, each with its spec root and recent
+  activity) and `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and
+  the list-workspaces + dispatch-sub-prompt tools. `{{SPEC_ROOT}}` is the pinned workspace's
+  spec root, empty when none is pinned; the Manager reads the authoritative requirements of the
+  workspace it acts in. The reachable set is loaded on every inbound, and a pin counts only
+  while its workspace is in it.
 - **Desired outcome.** Resolve/ask which workspace, pin it for the DM session, then act or
   dispatch into it.
 - **Context sufficiency.** Disambiguation needs the reachable-workspaces list + the (possibly
@@ -339,14 +342,29 @@ executive-summary publish` after `ah agent executive-summary check`
   concluded halts across campaigns; every campaign manager's alias with its plan and
   `ah session status`; the operator's open requests to the fleet manager; live
   operator-bandwidth telemetry (`{{OPERATOR_RESPONSE_LATENCY}}`,
-  `{{CONCURRENT_USER_SESSIONS}}`).
+  `{{CONCURRENT_USER_SESSIONS}}`); ☐ (proposed 2026-11-25) the
+  [`fleet.away_spare`](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)
+  event that woke it, if any, with the workspace's away-hours policy
+  (`.ah/manager/away-hours.md`) already in the behavior files; ☐ (proposed
+  2026-11-26) the
+  [`fleet.backlog_low`](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+  event that woke it, if any, with the hunting triggers it set up
+  (`.ah/manager/issue-hunting.md`).
 - **Desired outcome.** Run in a fork of `@fleet-manager` (`FM-AREQ25`). Read any relevant
   specs and referenced files from the Workspace Index and Manager Journal (`FM-AREQ26`), then
   for each change that calls for an action, take the action: a cited intervention between
   campaigns, a `ah session rewind` where a sibling change invalidated a premise (`FM-AREQ31`),
   a fix task for a fleet-wide problem and the notes to the campaigns it affects, more work
   started where there is room and ready work, a reassignment of campaigns between managers, an
-  ad-hoc oracle started or retired, or a question to the operator. Write 1–2 short,
+  ad-hoc oracle started or retired, or a question to the operator. On
+  `fleet.away_spare` `started`, the away-hours policy's work; on `cleared` with
+  `operator_returned`, draining it and the morning report
+  ([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)).
+  On `fleet.backlog_low` `started`, one Manager conversation with the
+  operator (`originEvent.kind: "backlog-low"`) that proposes hunting
+  triggers, or changes to the existing ones, and activates none before the
+  operator agrees
+  ([`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md)). Write 1–2 short,
   pointer-rich Manager Journal entries summarizing the actions taken, and acknowledge the events.
   No action is a valid outcome and costs one short turn.
 - **Context sufficiency.** Every input is a substrate record, present in the cached prefix,
@@ -437,8 +455,11 @@ executive-summary publish` after `ah agent executive-summary check`
 including agents-to-dev promotion. Inject scope, observed revisions, checkpoint,
 and completion predicate; resume the existing campaign instead of creating one
 per notification. A campaign manager may be seeded from a domain oracle with
-`--seed-from <alias>`
-([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)). See
+`--seed-from <SESSION_ID>`, an id or a handle such as `@<name>`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)):
+the alias became the session's handle ([Session-Handles.md](Session-Handles.md) D1),
+and `ah session new` accepts a handle wherever a `SESSION_ID` is (approved
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 15). See
 [Server-Initiated Workflows](Server-Initiated-Workflows.md).
 
 ## Planned Changes: In-Prefix Workspace Index Superseding Separate `@spec-index` Hop

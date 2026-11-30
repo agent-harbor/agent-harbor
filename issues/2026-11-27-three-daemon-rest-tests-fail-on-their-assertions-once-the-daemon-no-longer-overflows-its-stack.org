@@ -1,0 +1,45 @@
+#+TITLE: Three =daemon_rest= tests fail on their assertions once the in-process daemon no longer overflows its stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =origin/agents= =12309fb9cc= (base) and the M6b branch (=status-bar-m6b=) on it, debug build, Linux x86_64 (nixos-ci-bare-003)
+  :area: =crates/ah-cli/tests/daemon_rest.rs=; the per-user daemon's session reconciliation and idle timer (=crates/ah-cli/src/daemon/=)
+  :spec: specs/Auto-Daemonization.md, "Activity and idle shutdown"
+  :END:
+
+* Observed
+
+  On =12309fb9cc= these tests abort before their assertions: a Tokio worker
+  of the in-process daemon overflows its stack ("thread 'tokio-rt-worker'
+  has overflowed its stack", SIGABRT), the router-layering overflow of
+  issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org.
+  With M6b's shared =Arc<AppState>= in the router's middleware stack the
+  daemon runs, and the tests fail on what they assert, in two runs of two:
+  - =session_list_reconciles_disconnected_recorder_status= and
+    =session_list_reconciles_running_recordings_after_daemon_restart=: the
+    session whose recorder went away is listed as =interrupted=, and the
+    tests wait for =stopped= until they time out.
+  - =rest_traffic_keeps_daemon_up_past_idle_window_then_it_idles_out=: the
+    daemon, started with a one-second idle window, is still running 30 s
+    after the test's REST polling stops ("the daemon must idle out once REST
+    traffic stops: Elapsed").
+
+  The overflow had hidden both for as long as it lasted, so it is not known
+  which change brought them; the tests were not changed with them.
+
+* Expected
+
+  Either the daemon reports what the tests require (a session whose
+  recorder disconnected is =stopped=; a daemon whose only traffic was REST
+  idles out after its window, as Auto-Daemonization.md "Activity and idle
+  shutdown" says), or the tests are brought to the behaviour the specs now
+  require. Which one needs a reading of the session-state and idle specs
+  that was not done here.
+
+* Not done
+
+  Not investigated further; M6b's review found it and recorded it. A run on
+  =origin/agents= after 6d60b944aa (which also removes the overflow) would
+  show whether they fail there the same way.

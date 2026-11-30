@@ -52,7 +52,7 @@ use ah_local_db::{
 use ah_rest_api_contract::{
     AgentHarborSessionHit, SESSION_SEARCH_DEFAULT_LIMIT, SESSION_SEARCH_LOCAL_NODE,
     SESSION_SEARCH_MAX_LIMIT, SessionExcerptResponse, SessionSearchDone, SessionSearchHit,
-    SessionSearchProgress, SessionSearchResponse,
+    SessionSearchProgress, SessionSearchResponse, SessionSearchUnserved,
 };
 use axum::{
     Extension, Json,
@@ -224,22 +224,21 @@ pub async fn search_sessions(
     session_index::catch_up(&state, &org_id, CATCH_UP_BUDGET).await?;
 
     // Ask for more than `limit`: hits the caller may not address are dropped
-    // after ranking.
+    // after ranking. The ranking reads the index alone; only the hits
+    // returned are read for their snippets and metadata
+    // (Encrypted-Chat-History-Database.md, "Search ranks from the index").
+    let index_query = SessionIndexQuery {
+        query: query.clone(),
+        agent: params.agent.clone().filter(|a| !a.trim().is_empty()),
+        limit: limit.saturating_mul(4).max(limit + 16),
+    };
     let mut tx = state.db.begin_tenant_tx(&org_id).await?;
     let found = store
-        .search_session_index(
-            tx.as_mut(),
-            &org_id,
-            &SessionIndexQuery {
-                query: query.clone(),
-                agent: params.agent.clone().filter(|a| !a.trim().is_empty()),
-                limit: limit.saturating_mul(4).max(limit + 16),
-            },
-        )
+        .rank_session_index(tx.as_mut(), &org_id, &index_query)
         .await
         .map_err(crate::handlers::chat_history::map_chat_history_err)?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
-
+    let coverage = SearchCoverage::of(&found);
     let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
     let ranked: Vec<SessionIndexHit> = found
         .hits
@@ -247,6 +246,12 @@ pub async fn search_sessions(
         .filter(|hit| addressable.contains(&hit.session_id))
         .take(limit)
         .collect();
+    let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+    let ranked = store
+        .session_index_hit_details(tx.as_mut(), &org_id, &index_query, ranked)
+        .await
+        .map_err(crate::handlers::chat_history::map_chat_history_err)?;
+    tx.commit().await.map_err(ah_local_db::Error::from)?;
     let ranked_ids: Vec<String> = ranked.iter().map(|hit| hit.session_id.clone()).collect();
     let with_snapshots = ah_local_db::SessionStore::for_database(&state.db, &tenant)
         .ids_with_filesystem_snapshots(&ranked_ids)
@@ -281,6 +286,7 @@ pub async fn search_sessions(
             &hits,
             found.truncated,
             elapsed_ms,
+            coverage,
         ));
     }
     Ok(Json(SessionSearchResponse {
@@ -289,6 +295,9 @@ pub async fn search_sessions(
         hits,
         truncated: found.truncated,
         elapsed_ms,
+        index_features: coverage.index_features,
+        unserved: coverage.unserved,
+        suggestions: coverage.suggestions,
     })
     .into_response())
 }
@@ -386,6 +395,34 @@ fn tier_name(tier: MatchTier) -> String {
         .unwrap_or_default()
 }
 
+/// What a search's store could serve (`specs/Encrypted-Chat-History-Database.md`,
+/// "Index features are configurable"): its index features, the parts of
+/// the query it could not serve fully, and did-you-mean suggestions. The
+/// suggestions are vocabulary words of the caller's own tenant.
+struct SearchCoverage {
+    index_features: Vec<String>,
+    unserved: Vec<SessionSearchUnserved>,
+    suggestions: Vec<String>,
+}
+
+impl SearchCoverage {
+    fn of(found: &ah_local_db::SessionIndexSearch) -> Self {
+        Self {
+            index_features: found.features.iter().map(|f| f.as_str().to_string()).collect(),
+            unserved: found
+                .unserved
+                .iter()
+                .map(|part| SessionSearchUnserved {
+                    part: part.part.clone(),
+                    needs: part.needs.as_str().to_string(),
+                    reason: part.reason.clone(),
+                })
+                .collect(),
+            suggestions: found.suggestions.clone(),
+        }
+    }
+}
+
 /// A streamed search (`specs/Federated-Session-Search.md` §3.1): every hit,
 /// the server's own progress, and the end.
 fn stream_response(
@@ -393,6 +430,7 @@ fn stream_response(
     hits: &[SessionSearchHit],
     truncated: bool,
     elapsed_ms: u64,
+    coverage: SearchCoverage,
 ) -> Response {
     let sse = headers
         .get(header::ACCEPT)
@@ -409,6 +447,9 @@ fn stream_response(
         timed_out_nodes: 0,
         elapsed_ms,
         truncated,
+        index_features: coverage.index_features,
+        unserved: coverage.unserved,
+        suggestions: coverage.suggestions,
     };
     let mut body = String::new();
     let mut emit = |event: &str, data: String| {

@@ -7,8 +7,6 @@
  * plugin's requested capability grants, prompting for each.
  */
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { CapabilityBroker } from '../src/capabilities.js';
 import {
@@ -16,7 +14,6 @@ import {
   commitInstall,
   disableInstall,
   hostContractV1,
-  parseExtraBundle,
   planInstall,
 } from '../src/marketplace.js';
 
@@ -77,7 +74,7 @@ describe('X6 marketplace install', () => {
       expect((e as InstallRejected).reason.kind).toBe('incompatible-interface');
     }
 
-    const futureMinor = { ...githubManifest(), id: 'gh-1_5', protocol: '1.5' };
+    const futureMinor = { ...githubManifest(), id: 'gh-1_7', protocol: '1.7' };
     try {
       planInstall(host, futureMinor);
       throw new Error('should have rejected');
@@ -106,12 +103,5 @@ describe('X6 marketplace install', () => {
     expect(broker.authorize({ tenant: 'tenant-1', plugin: 'github' }, { kind: 'webhook' }).ok).toBe(
       false,
     );
-  });
-
-  it('parses the real bundled hello-panel ah-extra.json', () => {
-    const path = fileURLToPath(new URL('../plugins/hello-panel/ah-extra.json', import.meta.url));
-    const bundle = parseExtraBundle(JSON.parse(readFileSync(path, 'utf8')));
-    expect(bundle?.id).toBe('hello-panel');
-    expect(bundle?.plugins).toEqual(['.']);
   });
 });

@@ -1,0 +1,52 @@
+#+TITLE: Budget approvals resolve the approver by account only, not by the identity chain
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor saas-m7b (base agents 37d587c00b), by reading the code
+  :area: crates/ah-rest-server/src/budget_approval.rs (=authorize=)
+  :related: [[file:../specs/Organizational-Context.md][Organizational-Context.md]] § Identity-resolution chain; [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]] § Authority Check and Audit Trail (item 1, "Principal"); [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]] § Approval Proposals, "Which person a signed-in principal is"; [[file:../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org][Department-SaaS-Connectors.milestones.org]] M7b
+  :END:
+
+* Observed
+
+  =authorize= in =budget_approval.rs= maps the authenticated caller to an org person with
+  =org.person_for_account(account)= alone. A signed-in principal that no
+  =[[people]].ah_user_ids= lists, but whose active chat binding matches a person's
+  =[[people]].chat=, is refused =403 spend_approval_forbidden= ("the caller is not signed in
+  as a person of the organization ([[org.people]] ah-user-ids) ...").
+
+  The same principal resolves to that person everywhere else the server maps principals:
+  =DefaultGranteeResolver= (session-sharing authority) and, since M7b, the connector
+  proposal decision path both call
+  =ah_rest_server::grantee_resolver::person_for_principal= (account match, then the
+  principal's active chat bindings in the caller's tenant). Unlike the proposal path, the
+  budget path is reachable with a signed-in principal today (a hosted server with =[org]=),
+  so the two can disagree in production: a person who may approve a connector proposal
+  through her chat binding cannot approve a budget top-up.
+
+* Expected
+
+  The specs disagree, so a human has to decide which governs:
+
+  - Organizational-Context.md § Identity-resolution chain: "The server maps an
+    authenticated principal to a person in this order": =person_for_account(sub)=, then
+    the chat-binding fallback (=ChatBindingStore::list_for_user= → =person_for_bindings=).
+  - Spend-Circuit-Breakers.md § Authority Check and Audit Trail, item 1: "With =[org]=,
+    the account must be a person of the organization (=ah-user-ids=) who holds
+    =spend.approve= ...". The code follows this text.
+
+  Operator decision J (2026-11-27, relayed by fm-mgr) chose one shared function for the
+  proposal path "so the two resolvers cannot drift"; the budget path is a third resolver
+  that the decision did not cover.
+
+* Suggested direction
+
+  Either (a) amend Spend-Circuit-Breakers.md item 1 to name the identity chain and call
+  =person_for_principal= from =authorize= (with a test of a chat-binding-only approver and
+  of the account match winning), or (b) record in Spend-Circuit-Breakers.md that spending
+  authority deliberately requires the account match (chat bindings being weaker evidence
+  of identity for money), and cite that exception in Organizational-Context.md
+  § Identity-resolution chain. (a) keeps one notion of "who a principal is"; (b) keeps a
+  stricter bar for spend at the cost of a second, documented rule.

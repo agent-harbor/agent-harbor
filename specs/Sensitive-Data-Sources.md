@@ -40,14 +40,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Component                                                         | Status | Notes                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Chat/session history store and REST endpoints                     | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                                                                                            |
-| Data-source configuration and grants                              | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
+| Data-source configuration and grants                              | ⚠      | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
 | Composition with repository provider/account routing              | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                            |
-| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9                                                                                                                                |
+| Sandbox hiding of data-source stores                              | ⚠      | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
 | Daemon authentication, session capability tokens                  | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                                                                                             |
-| Step-up, read budgets, masking, audit                             | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
-| Authenticated endpoints (database and RPC brokers)                | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
-| History conversation model, `ah history`, `ah mcp history`        | ⚠     | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
-| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠     | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
+| Step-up, read budgets, masking, audit                             | ⚠      | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
+| Authenticated endpoints (database and RPC brokers)                | ⚠      | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
+| History conversation model, `ah history`, `ah mcp history`        | ⚠      | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
+| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠      | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
 
 ## Authoritative Requirements
 
@@ -224,7 +224,10 @@ What exists today, stated plainly so the planned work is measured against it:
   and CLI databases, key files, `recordings/` and the credential `vault/`
   (since 2026-11-13 also the credential registry's `credentials/keys/` and
   `credentials/temp/`, and the remote-server API keys `keys/*.apikey` beside
-  the user configuration)
+  the user configuration; since 2026-11-25 on Linux and macOS also the
+  daemon's `daemon.sock`, `acp.sock` and `server.pid` in each state root,
+  and since 2026-11-27 the Background Process's `ah-background.sock` and
+  `ah-background.lock` beside them)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too
@@ -484,12 +487,72 @@ A session `S` can read source `D` only when all three hold:
   A stored key authenticates as the user to a model provider or to an Agent
   Harbor server, outside the governed path; the daemon and the launcher read
   them outside the sandbox, and a session gets an account only by projection.
-  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
+  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry, and
+  since 2026-11-27 each state root whole),
   macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
   every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
   entries inside Agent Harbor's directories, not the directories, so the
-  daemon socket under `$AH_HOME` stays reachable, and a session's own
+  daemon socket under `$AH_HOME` stays reachable (until 2026-11-25, see the
+  note below), and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  _Note (2026-11-25):_ on Linux and macOS the set also names the daemon's
+  endpoints in every state root, `$AH_HOME` included: its control socket
+  (`daemon.sock`), its ACP socket (`acp.sock`) and its PID file
+  (`server.pid`). The reason above for leaving the root's socket reachable no
+  longer holds. A sandboxed workload is handed only the task-manager socket,
+  and an `AH_HOME` daemon binds that socket in its own
+  `$AH_HOME/run/task-manager/` leaf, which the launch carries
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10); the root still
+  holds the transition path `task-manager.sock` for older clients, which is
+  left visible on macOS. A workload that could connect to a visible
+  `daemon.sock` (an `AH_HOME` such as `~/.agent-harbor`, which no hidden
+  directory covers) could ask the daemon to repoint the MCP configuration of
+  every session it prepares next. On Linux the entries were covered like the
+  others above, so only while they existed when the sandbox started: a daemon
+  that started, or restarted, after that bound sockets the sandbox did not
+  cover. Since 2026-11-27 the Linux sandbox hides each state root itself
+  behind an empty tmpfs (the daemon's socket fallback directory
+  `~/.local/share/agentharbor` counts as one, and so does the launch's
+  daemon directory when it lies in a root; the launcher creates a missing
+  root first, unless another user owns its location or the location is not
+  writable) and carries across only what the launch hands the workload in it
+  (the `run/task-manager/` leaf, or the transition socket alone when that is
+  the socket the launch hands over; the agent's managed home;
+  `$AH_HOME/config.toml`), so it covers an endpoint whenever the daemon binds
+  it. Roots and carried paths are compared with symbolic links resolved. The
+  set also names the Background Process's `ah-background.sock` and
+  `ah-background.lock` beside `server.pid` since that date. `/`, a root the
+  launch grants itself, a root that is the user's `HOME` or contains it, an
+  `AH_HOME` that is the workload's `HOME`, a root the launcher skipped, and a
+  daemon directory outside every root keep the entry-by-entry hiding, so an
+  endpoint created in one of them after launch is visible. Also not covered:
+  an endpoint an override moves out of the state roots (`AH_SOCKET_DIR`,
+  `AH_DAEMON_CONTROL_SOCK`, `--control-sock`, `AH_DAEMON_PID_FILE`,
+  `AH_BACKGROUND_LAUNCHER_SOCK`, `AH_BACKGROUND_INSTANCE_LOCK`), the
+  `/tmp/io.agentharbor` socket fallback when the private `/tmp` is disabled
+  (`tmpfs_size = "0"`), a daemon directory inside a carried path (logged), a
+  root the host renames or removes during the session, and late scoped
+  directories in a carried `run/task-manager/`
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.2, §5.4.1). On macOS the
+  Seatbelt deny rules also refuse a Unix-socket connect to each hidden path,
+  with the network allowed too. Windows, whose control socket cannot attest
+  its peer, is unchanged. The control socket refuses the same requests to a
+  sandboxed peer on its own ([Halt-Discovery.md § "Investigation of silent
+  sessions"](Halt-Discovery.md#investigation-of-silent-sessions)), so either
+  half closes the path. Tests:
+  `test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root`,
+  `test_sandbox_hides_daemon_endpoints_bound_after_it_starts`,
+  `test_sandbox_hides_a_root_whose_transition_socket_it_carries`,
+  `test_sandbox_hides_state_roots_absent_at_launch`,
+  `test_sandbox_hides_a_symlinked_state_root_whole_and_carries_resolved_grants`
+  and `test_sandbox_keeps_a_daemon_directory_outside_the_state_roots_visible`
+  (sandbox-core, Linux),
+  `the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home`
+  (`crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs`, macOS) and
+  `test_a_sandboxed_launch_cannot_reach_the_endpoints_of_a_visible_ah_home_daemon`
+  (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`,
+  Linux, a real `AH_HOME` daemon).
   With the daemon database hidden, a session's notification readers (its
   hook, Active Proxy note, own monitor and TUI injection) reach its queue
   only through the drain endpoints the launcher binds outside the sandbox:
@@ -501,17 +564,18 @@ A session `S` can read source `D` only when all three hold:
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
   stores a history account names are hidden like a directory source the session
   is not granted ([as implemented](#history-adapters-as-implemented-sds9)).
-- On Linux, the person's web browser profile directories (Firefox's and its
-  forks' profiles, Chromium's, Chrome's, Brave's, Edge's, Vivaldi's and
-  Opera's user data directories, GNOME Web's and qutebrowser's, with their
-  Flatpak and Snap homes), each hidden whole: their cookie stores hold the
+- The person's web browser profile directories, on every platform (on Linux
+  Firefox's and its forks' profiles, Chromium's, Chrome's, Brave's, Edge's,
+  Vivaldi's and Opera's user data directories, GNOME Web's and qutebrowser's,
+  with their Flatpak and Snap homes; on macOS and Windows the same browsers'
+  profile and user data directories, and Safari's data on macOS), each hidden
+  whole: their cookie stores hold the
   signed-in WebUI's `ah_ui_session` cookie, which reads every session's
   history here, and the person's sessions with every other site. Browser
   caches and the browsers automation tools download (Playwright's
   `~/.cache/ms-playwright`) stay visible, so an agent can run a browser, just
   not on the person's own profile. _(Operator decision of 2026-11-19, relayed
-  by fm-mgr, recorded in Department SaaS Connectors M6; on Linux only, in the
-  same set, `crates/ah-domain-types/src/browser_stores.rs`, joined in
+  by fm-mgr, recorded in Department SaaS Connectors M6; in the same set, `crates/ah-domain-types/src/browser_stores.rs`, joined in
   `agent_harbor_sensitive_paths_on_host`; the list is in
   [Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md).
   Wording agent-proposed, needs the SDS owner's acknowledgement.)_
@@ -587,12 +651,12 @@ a read-only tree, the read methods in the same classifier
 accepts only these credentials, and answers `401` with problem type
 `data-auth-required` when none is present:
 
-| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                                                                                                                                                                                                                      |
-| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals)                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`. Under the same two headers it also decides connector proposals on a single-user server (operator decision Q); the Linux sandbox hides the browser profiles that keep a copy of it (above) |
-| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                                                                                                                                                                                                                |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals)                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`. Under the same two headers it also decides connector proposals on a single-user server (operator decision Q); the sandbox hides the browser profiles that keep a copy of it (above) |
+| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 An `AhSdkToken` is not a data credential: it names a task, not granted
 sources, and the SDK route allowlist already refuses data endpoints. A
@@ -680,8 +744,23 @@ and validates it against the requirement `anchor apple generic and certificate
 leaf[subject.OU] = "<team>"`, where `<team>` is the daemon's own team
 identifier. An unsigned or ad-hoc-signed daemon (a developer build, or the
 Nix-built app) has no team; it then accepts a peer whose signature is valid
-and whose main executable is either the daemon's own executable file or the
-**same-build CLI** recorded beside it (below). Only credential-minting
+and that either runs **the daemon's own code** or is the **same-build CLI**
+recorded beside it (below). Own code means equal code-directory hashes
+(cdhash, `kSecCodeInfoUnique`), each read after `SecCodeCheckValidity`
+accepted that side: the peer's running code and the daemon's own. It does
+not compare paths. One build often lives at several paths (a Cargo target
+directory holds `debug/ah` and a byte-identical `debug/deps/ah-<hash>`,
+which are two files once a copied target directory breaks their hard link;
+a copied or symlinked build), and a path rule refused the daemon's own
+build started from another of them
+(`issues/2026-11-25-an-unsigned-daemon-refuses-its-own-build-run-from-another-path.org`).
+The cdhash is the identity the kernel validates running code against, so
+the rule is at least as strict as the path rule: a different build is
+refused, a file rebuilt in place at the daemon's path is refused, and a
+daemon whose own executable was replaced on disk after it started fails its
+own validity check and admits nothing. A byte-identical copy elsewhere is
+admitted; it is the same code, which the daemon's user could start from the
+original anyway. Only credential-minting
 requests require the check: the other control-socket requests are also made by
 agents inside sandboxes, which run the same signed binary and are told apart
 by the sandbox attestation instead. Since SDS8 the CLI reads history over REST
@@ -692,7 +771,7 @@ runs two Agent Harbor executables of one revision: the app's bundled
 `Contents/Resources/cli/ah`, which is usually the daemon, and the standalone
 `ah` package on `PATH` (`<store>/bin/ah`, a wrapper that `exec`s
 `<store>/bin/.ah-wrapped`). They are different files with no team identity,
-so the own-executable rule alone refuses every daemon-backed command the
+so the own-code rule alone refuses every daemon-backed command the
 standalone CLI runs (`ah credentials status`). Neither signing key nor
 team can be made available to a sandboxed Nix build, so the trust comes from
 the build instead:
@@ -709,7 +788,7 @@ the build instead:
   neither group nor others, in the strict
   `format=1` / `executable=` / `cdhash=` form; otherwise the record is
   reported as unusable and nothing extra is trusted. No record (every
-  non-Nix build) leaves the own-executable rule as it was.
+  non-Nix build) leaves the own-code rule as it was.
 - A peer is admitted when its resolved executable path equals the recorded
   path as a whole (no prefix match, symlinks resolved on both sides) **and**
   the cdhash of its running code (`kSecCodeInfoUnique`, read after
@@ -723,7 +802,7 @@ daemon executable beside it, so the record gives no one a new way in.
 Neither binary of an ad-hoc-signed pair has the hardened runtime, so a
 process of the daemon's own user can still start either one with
 `DYLD_INSERT_LIBRARIES` and run its code under an accepted identity. The
-own-executable rule always had that limit, and the record extends it to a
+own-code rule always had that limit, and the record extends it to a
 second file rather than widening it; only a Developer ID build with the
 hardened runtime (and the team requirement) closes it. A team-signed
 daemon ignores the record; it keeps requiring
@@ -732,7 +811,12 @@ daemon cannot know the cdhash of an app built after it, so it still accepts
 only itself, and the app's bundled CLI is refused credentials by it. The rule
 is implemented once, in `crates/ah-ipc/src/codesign/same_build_cli.rs`
 (`attest_unsigned_peer`); `crates/ah-ipc/src/codesign.rs` supplies the
-paths and the cdhash from the Security framework. The alternative of making
+paths and both code-directory hashes from the Security framework. The own-code half is
+tested against the kernel by
+`crates/ah-server/tests/ui_credential_same_build_peer.rs`: the same test
+binary, started through a symlink, a hard link, the
+`/System/Volumes/Data` spelling of its path and a byte-identical copy, gets a UI
+credential, and `/usr/bin/nc` is refused. The alternative of making
 the standalone CLI hand every daemon-backed command to the app's bundled CLI
 was rejected: it would make the CLI a user pinned depend on whatever app
 happens to be in `/Applications`, which can be another revision.
@@ -774,9 +858,8 @@ SDS5 closes is content access by any caller that can only make HTTP requests:
 other local users, browser pages and DNS rebinding, and sandboxed agents. The
 one gap left among them is a signed-in WebUI's cookie reaching another
 loopback server the user's browser visits (above). A sandboxed agent cannot
-copy the cookie from the browser's own store on Linux, where the sandbox hides
-the browser profiles (the `sensitive-data` set above); the macOS and Windows
-sandboxes do not hide them yet.
+copy the cookie from the browser's own store, because the sandbox hides the
+browser profiles (the `sensitive-data` set above).
 
 ### Step-up
 

@@ -233,17 +233,33 @@ pub async fn require_direct_upload_origin(
     session_id: &str,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    let Some(row) = direct_session(state, tenant, session_id)
+    let row = direct_session(state, tenant, session_id)
         .await
-        .map_err(IntoResponse::into_response)?
-    else {
+        .map_err(IntoResponse::into_response)?;
+    require_named_origin(
+        row.as_ref().map(|row| row.origin_device_id.as_str()),
+        session_id,
+        headers,
+    )
+    .map_err(|refusal| *refusal)
+}
+
+/// [`require_direct_upload_origin`] for a caller that knows the session's
+/// origin (`None`: not a direct session): HHP-M5's append reads it from the
+/// session's ingest slot ([`crate::ingest_facts`]).
+pub(crate) fn require_named_origin(
+    origin: Option<&str>,
+    session_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
+    let Some(origin) = origin else {
         return Ok(());
     };
     let named = headers
         .get(DIRECT_SESSION_ORIGIN_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
-    if named == Some(row.origin_device_id.as_str()) {
+    if named == Some(origin) {
         return Ok(());
     }
     warn!(
@@ -252,10 +268,13 @@ pub async fn require_direct_upload_origin(
         session_id = %loggable_id(session_id),
         "a recording upload of a direct session did not come from the session's origin"
     );
-    Err(ServerError::Forbidden(
-        "this session's recording is uploaded only by the machine that registered it".to_string(),
-    )
-    .into_response())
+    Err(Box::new(
+        ServerError::Forbidden(
+            "this session's recording is uploaded only by the machine that registered it"
+                .to_string(),
+        )
+        .into_response(),
+    ))
 }
 
 /// A direct session is never queued here: nothing on this server would run
@@ -460,6 +479,9 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        // Recorded once, from the first registration (FES-AREQ10): the
+        // re-registrations `update_registered` applies never write it.
+        origin_front_end: registration.origin_front_end.clone().unwrap_or_default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -623,6 +645,7 @@ pub async fn register_direct_session(
                 })?;
             }
             tx.commit().await.map_err(|e| internal(e.into()))?;
+            crate::ingest_facts::invalidate(&state, &session_id);
             info!(
                 target: "ah_audit",
                 event = "direct_session_registered",
@@ -687,12 +710,12 @@ async fn publish_lifecycle(
     {
         // The team scope is left to the feed, which asks the store.
         Ok(Some(internal)) => match &previous {
-            None => journal.session_created(&internal.session, None),
+            None => journal.internal_session_created(&internal, None),
             // Not even handed to the journal: one it records as published
             // would make it drop the creation of a registration racing this
             // one that has not published yet.
             Some(Some(previous)) if *previous == internal.session.status => {}
-            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+            Some(previous) => journal.internal_session_updated(&internal, previous.as_ref(), None),
         },
         Ok(None) => {}
         Err(error) => warn!(
@@ -748,6 +771,7 @@ async fn update_registered(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    crate::ingest_facts::invalidate(state, session_id);
     // The status and end time only, on the row: never through the session
     // store's lifecycle write, which records a status event of the server's
     // own in the session's recording. A direct session's recording is its
@@ -1084,6 +1108,20 @@ mod tests {
     /// and the description, reports the model as not reported (empty), and
     /// presents none of the placeholders the read-back used to fill the
     /// withheld workspace and prompt with.
+    /// HHP-M4: a registered direct session's row withholds fields, which is
+    /// how the store knows to number its topic by the uploading daemon
+    /// (`models::topic_numbering`).
+    #[test]
+    fn a_direct_sessions_topic_is_numbered_by_its_producer() {
+        let record = session_record("s-direct", &registration());
+        let session =
+            crate::models::DatabaseSessionStore::record_to_internal_session(record, None).session;
+        assert_eq!(
+            crate::models::topic_numbering(&session),
+            crate::active_session::Numbering::Producer
+        );
+    }
+
     #[test]
     fn a_direct_sessions_view_identifies_it_without_placeholders() {
         let log = write_test_log(

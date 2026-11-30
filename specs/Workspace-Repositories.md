@@ -343,7 +343,7 @@ path-prefix selections of a monorepo:
 - The plan's `path_selection` also reports the prefixes' **build inputs**
   (`inputs`, added by NSP6; absent when there are none): the other directories
   of the repository the selected paths need to build, sorted and unique, none
-  equal to or below a prefix. A sparse session view of the subset holds the
+  equal to or below a prefix. A sparse session subset of the subset holds the
   prefixes and these, and Git's cone rule adds the files directly in the
   repository's root and in each directory leading to one (manifests, lock
   files), which therefore need no declaration. The plain Git adapter reads
@@ -501,10 +501,17 @@ fetch can reach any host (the sandbox has no per-host allowlist); the broker
 serves HTTP(S) credentials only; and the interactive `ah workspace materialize`
 runs fetches unconfined with its user's own rights, which it reports.
 
-A multi-tenant server's workspace feed sweep, which fetches the URLs a
-membership declares, uses no credential at all: it never fetches with the server
-account's own
+A multi-tenant server's repository state fetcher, which fetches the URLs a
+membership declares for the workspace feed, never fetches with the server
+account's own credentials
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)).
+As amended in RSF-M2 (approval pending operator review), it fetches a
+repository whose membership names a credential reference with the secret of
+that reference from the same repository credential store, for that
+organization's remote alone, served by the same broker scoped to the
+repository's URLs
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"); a repository naming none is fetched anonymously.
 Build hooks require the same explicit authorization as other executable
 workspace assets.
 
@@ -607,13 +614,8 @@ start) is logged and is part of the sweep's report
 `CommitProducer::sweep_declarations`) with the reason, and is never planned through
 another materializer: planning a Reprobuild workspace with the plain Git adapter
 would read the wrong membership file and silently follow nothing. ✓ Implemented by
-WA2b. Not covered: the server's contract preparation (WA3,
-`ah_rest_server::contract_preparation`) still prepares with the built-in plain Git
-materializer, so a session of a workspace that names another materializer is
-refused at preparation (a closure planned by another materializer is refused).
-Preparing such a session through the workspace's own materializer is a named
-follow-up deliverable of WA3's materializer, not part of WA2b, and is not
-implemented.
+WA2b. The server's contract preparation selects the workspace's materializer the
+same way (☐ WA3; see "Server-side preparation under the admitted contract").
 
 **Reprobuild adapter.** ✓ Implemented by WA2b (all twelve conformance checks pass on
 Linux, `plan-is-pure` included; on macOS, which has no session sandbox, eleven pass and
@@ -705,7 +707,7 @@ with the same key after a preparer restart is idempotent, a killed
 `materialize` publishes nothing, and path-prefix selections behave as
 "Path-prefix selections" above states (`path-prefix-plan`).
 
-### Full workspace starting points and session views
+### Full workspace starting points and session subsets
 
 Extend starting-point descriptors from one repository/commit to a workspace source
 revision, resolved repository commit map, dependency closure, materializer/version,
@@ -729,8 +731,12 @@ integration is still partial (M7, M8, M15, M23 and M52 in
 [the Session Starting Points plan](../milestones/Session-Starting-Points.plan.org)).
 WA3 depends on that integration rather than redefining it.
 
-**Preparing a session view.** The goal is speed: a session must not pay for copying
-or scanning the repositories it does not use.
+**Preparing a session subset.** A session subset is the workspace a session
+works in when it may see only part of a full workspace baseline: a branch of the
+baseline in which the repositories outside the selection are parked and hidden.
+It is not the session viewer, the UI that shows and steers a running session
+([`ah session view`](CLI/session.md#ah-session-view)). The goal is speed: a
+session must not pay for copying or scanning the repositories it does not use.
 
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
@@ -752,10 +758,10 @@ or scanning the repositories it does not use.
    branch**, through [`ah branch exec`](CLI/snapshot.md#ah-branch-exec):
    parking (step 3), verification (step 5) and the cache delivery a named
    starting point adds. Each step therefore sees the branch where every
-   command launched in it does. Session views have no provider selection,
+   command launched in it does. Session subsets have no provider selection,
    provider code or launcher of their own. The provider is one of:
 
-   | Platform | Copy-on-write providers for session views                                                                              |
+   | Platform | Copy-on-write providers for session subsets                                                                            |
    | -------- | ---------------------------------------------------------------------------------------------------------------------- |
    | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                                  |
    | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
@@ -770,7 +776,7 @@ or scanning the repositories it does not use.
    `ah branch exec` binds the processes it starts, and their descendants
    inherit the binding
    ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
-   An interpose branch therefore serves a session view as any other branch
+   An interpose branch therefore serves a session subset as any other branch
    does. On Windows an interpose branch needs the long-lived interpose daemon
    other platforms have. Until Windows has one, naming interpose there is a
    reason to fall back (see the fallback paragraph below), not a WinFsp
@@ -819,7 +825,7 @@ or scanning the repositories it does not use.
    with an empty mount on Linux and denies it on macOS and Windows. On Linux the
    parked directory's hiding is met through the session sandbox the executor
    launches the session in (`e2e_wa3_hosted_selection_hides_every_copy` and the
-   other session-sandbox tests in `crates/ah-session-view/tests/`). The
+   other session-sandbox tests in `crates/ah-session-subset/tests/`). The
    standalone `ah sandbox` path-class cell for Linux is a measured gap (measured
    2026-11-16): `ah sandbox` without `--static` does not enforce the path classes
    there, so `test_parked_directory_is_hidden_on_every_platform` in
@@ -836,7 +842,7 @@ or scanning the repositories it does not use.
    writable workspace. Parking renames only children of the session root, so the
    root's device/inode pin does not detect a late rename.
 
-**Path subsets of a repository (NSP6).** A session view may hold only a path
+**Path subsets of a repository (NSP6).** A session subset may hold only a path
 subset of one selected repository: the request names the repository and its
 **sparse directories** (the prefixes and the build inputs `plan` reports for
 them; [Named Starting Points](Named-Starting-Points.md#monorepo-path-subsets-nsp6)).
@@ -855,7 +861,7 @@ sparse directory is present and that no directory outside the cone remains. The
 instance record keeps the focus. A path subset is focus-only (Named Starting
 Points, NSP-AREQ11): the repository's object store holds every path, so a
 request whose placement needs `enforced` isolation is refused before an instance
-is recorded (`SessionViewError::EnforcedPathIsolation`), and the session records
+is recorded (`SessionSubsetError::EnforcedPathIsolation`), and the session records
 `selection_isolation = "focus"`.
 
 No move journal is kept. The instance is private and disposable: a crash before
@@ -863,9 +869,17 @@ publication deletes the instance's branch (`ah branch delete`) and branches the
 baseline again, which is cheap by construction. Cleanup respects active references. Never move files in a
 developer's live checkout or mutate a shared baseline.
 
-Publication is a record, not a path (`crates/ah-session-view`). Each instance is
-recorded as `preparing`, with the id of the branch it will be, whose cleanup
-obligation is committed before the branch is created; it is rewritten as `published` (atomically) only after parking and
+Publication is a record, not a path (`crates/ah-session-subset`). Each instance is
+recorded as `preparing`, with the name of the branch it will be (a `--name`
+unique among live branches, which `ah branch exec`, `ah branch show` and
+`ah branch delete` accept in place of the id), before the branch is created;
+`ah branch create` commits the branch's cleanup obligation before it
+allocates, and the record gains the branch's id once `ah branch create`
+reports it. A crashed preparation's branch is therefore deleted by its id,
+or by its name when the crash came before the id was reported. (An
+`ah branch create --branch-id` names a branch a session's own obligation
+reserved, and a session has one, its workspace; a subset instance is a
+branch of its own.) It is rewritten as `published` (atomically) only after parking and
 verification, and as `ended` at teardown. A preparation holds an exclusive lock on
 its instance while it runs, so cleanup discards exactly the ended instances and the
 `preparing` ones whose lock is free (a crashed preparation). A baseline is released
@@ -874,7 +888,7 @@ preparation at three abort points (after the clone, after parking, after
 verification); a build without debug assertions contains no abort point and ignores
 the control variable.
 
-Publishing a baseline has two halves (`SessionViewStore::build_baseline`, which
+Publishing a baseline has two halves (`SessionSubsetStore::build_baseline`, which
 checks every repository's layout and commit and runs the recipe, and
 `publish_built_baseline`, which captures the built root and writes the baseline
 record last); only the first half's result reaches the second, so a baseline is
@@ -926,9 +940,12 @@ session the executor could claim before that association would find no task and 
 contract, and would launch unprepared and without the grant re-check.
 
 - The closure is materialized through the confined preparer of the trust model
-  above: `materialize` runs in the session sandbox, never unconfined. Only the
-  built-in plain Git materializer runs, the one admission plans closures with; a
-  closure planned by another materializer is refused.
+  above: `materialize` runs in the session sandbox, never unconfined. It runs the
+  materializer the workspace names, selected from the server's own registry as
+  admission selected it (`ah_rest_server::workspace_materializers::select_named`;
+  ☐ WA3), so the closure the contract admitted and the preparer's materializer
+  agree; a closure planned by a materializer other than the workspace's is
+  refused.
 - The server does not resolve the workspace again. It materializes the snapshot
   the contract recorded (`ContractClosure::snapshot_id`, read from the preparer's
   snapshot record and verified against its content address; a missing or
@@ -1030,7 +1047,7 @@ hidden, so the parking directory is not the only place excluded code exists:
   replaces with a private mount, so this is defense in depth that keeps the
   guarantee independent of where a provider mounts its clones. An executor whose
   preparation keeps other state beside the baselines registers it with the
-  store (`SessionViewStore::with_private_paths`), and hosted sessions hide it
+  store (`SessionSubsetStore::with_private_paths`), and hosted sessions hide it
   too: the named starting-point preparer registers its whole state directory
   and its materializer's cache and state ([Named Starting
   Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
@@ -1052,13 +1069,13 @@ symlink that leaves `.repo/projects/`, and on a hosted executor an alternates en
 outside the tenant's clones cache — are refused rather than repaired, before the
 recipe runs or anything is written.
 
-Use logical workspace identity plus an explicit session view/commit map in task,
+Use logical workspace identity plus an explicit session subset/commit map in task,
 search, notification, and Coordinator routing. Local discovery and indexing use
 only the visible view. An agent cannot restore a parked repository; expanding the
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
-**Per-repository LLM provider and account restrictions over the reduced session view ✓**
+**Per-repository LLM provider and account restrictions over the reduced session subset ✓**
 (`RAR3`: `ah_execution_profiles::session_policy` reads `.ah-parked/`, parks members with
 `park_repositories` and refuses in-place restoration)
 (_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).

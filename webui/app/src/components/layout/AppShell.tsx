@@ -31,6 +31,7 @@ import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-pref
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 import { AppFrame } from './AppFrame';
+import { InstallAppBanner } from './InstallAppBanner';
 import { Navbar, type NavbarProps } from './Navbar';
 import { ShellSidePanelContext, type ShellSidePanelRegistration } from './ShellSidePanel';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
@@ -257,6 +258,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
       >
         {props.children}
       </AppShellView>
+      {/* On a phone's browser: offer to install the app (specs/Phone-PWA.md § Installing). */}
+      <InstallAppBanner />
     </InboxProvider>
   );
 }

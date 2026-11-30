@@ -238,7 +238,7 @@ default) and `postgresql`; any other value is refused before an instance exists.
 | Hetzner `launch-hcloud.sh`                                                   | `--database-backend` | `--database-backend postgresql`              |
 
 **Sizing: PostgreSQL needs an instance with at least 8 GiB of RAM (the default
-settings); on a smaller instance PostgreSQL and the hub fail to start.** The
+settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console).** The
 default machine types of the launchers are sized for SQLite, so choose a larger
 type (for example `m7i.large` on AWS) together with `postgresql`.
 
@@ -249,10 +249,12 @@ launch.
 ## Data safety
 
 The hub's state lives on the separate data volume, which the Terraform modules
-protect with `prevent_destroy` (and AWS with a `Retain` deletion policy). On
-Google Cloud the disk refuses `terraform destroy` until you remove it from state
-on purpose. Each provider's retention rules are
-in the specification.
+protect with `prevent_destroy` (and AWS with a `Retain` deletion policy).
+`prevent_destroy` refuses only while the volume's resource is in the
+configuration you apply: before applying a changed module, a moved module
+source or a configuration without the volume, run `terraform plan` and confirm
+the volume is not destroyed. Each provider's retention rules are in the
+[specification](../../specs/One-Click-Cloud-Launchers.md).
 
 ## What is built from where
 

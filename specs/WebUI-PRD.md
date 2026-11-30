@@ -22,39 +22,106 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
-- Showing money for sessions, other than the cost features of [WPAR-AREQ1](#wpar-areq1): the task details page's cost chips and popup, and the compact cost chip of a task card or list row (WUI-AREQ1).
+- Showing API list prices as what a session costs. Money is shown in subscription-equivalent dollars, with API-rate equivalents only as labelled detail ([WUI-AREQ1](#wui-areq1)).
 
-### WUI-AREQ1: No dollar costs in the UI
+<a id="wui-areq1"></a>
+<a id="wui-areq1-no-dollar-costs-in-the-ui"></a>
 
-Operator's decision of 2026-10-13, given while specifying
-[Inbox-Prioritization.md](Inbox-Prioritization.md). No WebUI or TUI surface
-shows a dollar value derived from API prices for a session, a task or an inbox
-item: no per-session cost, no "$ saved", no cache stake in money. The server's
-cost figures are API-price computations, which are not what a subscriber pays
-and are hard to get right; a separate future plan will estimate the value each
-subscription delivers. Until then the UI shows time-based signals instead
-("cache warm, 3:12 left"), and cost-like quantities stay internal, expressed in
-price-free units such as base-input-token equivalents and used only for ranking
-and thresholds. Budget administration specs that quote dollars on user-facing
-cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
-reconciled with this requirement before they are implemented.
+### WUI-AREQ1: Money in subscription-equivalent dollars
 
-**Exception, approved by the operator on 2026-11-12 (the status-row cost
-features) and on 2026-11-14 (the compact cost chip).** The session viewer
-status row's cost features, which the WebUI offers as the TUI does
-([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
-the session cost chip, the spending-rate chip and the cost popup (with its
-API-equivalent and real figures) in the task details page's Instructions Card
-(its info row until 2026-11-18, TDP-AREQ24); the
-API-equivalent cost if cold that the account switch confirmation states
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and, on each task card
-and session list row, the compact cost chip alone: one cost figure, with no
-rate chip, no popup and nothing else that shows money. Every other surface
-shows no dollar value: an inbox item and every other surface.
-_Rationale:_ the operator's decision above.
-_Observed by:_ the inbox line format in
-[Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
-which carries no currency, price or cost.
+**Amended (operator, 2026-11-25).** The requirement was "No dollar costs in
+the UI" until 2026-11-25. The operator corrected it as a misunderstanding of
+their words.
+
+_Original decision_ (operator, 2026-10-13, given while specifying
+[Inbox-Prioritization.md](Inbox-Prioritization.md)). The operator's own words
+were not kept. The spec recorded them as this non-goal (commit `adfe8e81c5`,
+2026-10-14):
+
+> Showing money. Provider prices are API prices, and what a subscriber pays is
+> not their sum; a separate plan will estimate the value a subscription
+> delivers. Until then the UI shows time left, never a cost, and the stake
+> below is an internal ranking weight only.
+
+On 2026-11-06 it was recorded product-wide as "No dollar costs in the UI": no
+WebUI or TUI surface showed a dollar value derived from API prices for a
+session, a task or an inbox item, with time-based signals instead.
+
+_The amendment_ (operator, 2026-11-25, verbatim, about the fleet dialog's
+Token burn details):
+
+<!-- cspell:disable -->
+
+> The WUI-AREQ1 seems to be a misunderstanding of my words. I've requested
+> money figures to be converted to subscription-equivalent dollars in various
+> places (this is relevant for example where you want to know how much a
+> particular sessions costs - but even these indicators in the session viewer
+> UIs have popups where API rate equivalents are displayed). In the particular
+> popup here, I think the user alreayd knows how much they are paying for
+> subscriptions. We can show this if there is room (the user may actually not
+> know it if they have set up agent harbor to acquire new subscriptions
+> automatically), but many users do care just exactly how much their
+> subscription is saving them.
+
+<!-- cspell:enable -->
+
+The requirement:
+
+1. **Where a cost matters, money is subscription-equivalent dollars.** A
+   request served by a subscription costs its share of the plan's price for
+   the quota it used: its API-equivalent cost divided by the dollar capacity
+   of the plan's window, times the plan's price per window
+   ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+   A request served by an API key costs what it was charged at API rates. A
+   session's cost is the sum over its requests
+   ([LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)).
+   This is the **real cost** that the session cost chips show by default
+   ([SVSB-AREQ6](Session-Viewer-Status-Bar.md#svsb-areq6)). It is an
+   estimate, marked `~` and shown with its basis wherever it is broken down.
+   An account with no estimate (no prior and no measurement, or no plan
+   price) has no subscription-equivalent cost, and the surface says so
+   instead of guessing.
+2. **API-rate equivalents appear in detail popups, labelled.** What the same
+   tokens would cost at the provider's API list prices may be shown in a
+   detail popup or area, always labelled as an API-rate equivalent and never
+   as spend. The session viewer's
+   [cost popup](Session-Viewer-Status-Bar.md#cost-popup) already does this:
+   it shows the real and the API-equivalent figure side by side.
+3. **Savings are a legitimate figure.** "Your subscriptions saved $X vs API
+   rates" over a span is the API-rate equivalent of the tokens the
+   subscriptions served, minus the subscriptions' price for that span (each
+   plan's `plan_price_usd_month` prorated to the span). A negative result
+   says the subscriptions cost more than API rates would have, in those
+   words.
+4. **The subscription price may be shown where there is room.** The user
+   usually knows it. They may not when Agent Harbor buys subscriptions
+   automatically ([Remedies.md → Spend authority](Fleet-Balance/Remedies.md#spend-authority)).
+
+Price-free quantities used only for ranking and thresholds stay internal,
+such as the inbox's cache stake in base-input-token equivalents
+([Inbox-Prioritization.md § Stake](Inbox-Prioritization.md#stake)). A surface
+whose signal is time, such as the inbox's "cache warm, 3:12 left", keeps it.
+_Rationale:_ the operator wants to know what a session and the fleet's
+subscriptions cost them, and how much the subscriptions save, in the dollars
+they actually pay. API list prices are not what a subscriber pays, so a bare
+API-price figure would mislead.
+_Observed by:_ the task details page's cost chips and popup, and each task
+card's and session list row's compact cost chip
+([WPAR-AREQ1](#wpar-areq1)); the API-equivalent cost-if-cold that the account
+switch confirmation states, labelled as such
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and the fleet
+summary's Token burn details: the API-rate equivalent per model and in total,
+the savings, and the subscription spend where there is room
+([Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details));
+and the budget approval card's details: the paused window's spend as the real
+cost (subscription-equivalent; the budget does not carry it yet, and the card
+says so) and the labelled API-equivalent cost, with a refused top-up's dollar
+detail labelled as API-equivalent dollars
+([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), operator decision
+2026-11-25).
+The operator approved the status-row cost features in the WebUI on 2026-11-12
+and the compact cost chip on 2026-11-14, as exceptions to the earlier wording;
+under the amended requirement they are its applications.
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
 - **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
@@ -803,7 +870,7 @@ session has no data for (a milestone, a summary) is not shown rather than invent
 
 ### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
 
-Operator request R1 (2026-11-05): every `ai --ah-lite` session the hub knows is
+Operator request R1 (2026-11-05): every `ah <agent>` session the hub knows is
 listed on the dashboard and opens its task-details page, from
 `GET /api/v1/sessions`, beside the tasks of `GET /api/v1/tasks`. Delivered by
 `fix(webui): list every session the hub knows on its dashboard`; check
@@ -812,7 +879,7 @@ listed on the dashboard and opens its task-details page, from
 Operator decision (2026-11-05): every session the server knows can be listed
 on the dashboard and opens its task-details page, including the sessions that
 have no task on it. On a fleet hub those are most of them: sessions launched
-directly on fleet hosts (`ai --ah-lite`) and registered with the hub by each
+directly on fleet hosts (`ah <agent>` in a tmux pane) and registered with the hub by each
 host's daemon, and sessions started from the CLI.
 
 - **What is listed.** The dashboard lists the server's tasks and, below them,
@@ -1508,7 +1575,7 @@ in this section differs from them, they win.
         - **Expand button** (▼): Toggle expanded/collapsed view
         - **Timestamp**: HH:MM format, dimmed
         - **Elapsed time** (hero card only): MM:SS format, shown alongside timestamp on hover
-      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card
+      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card (built as the inline fork composer, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar): Fork here moves the card into the feed at the point; scrolled away, it sticks to the feed's top or bottom edge with a "Fork Instructions · from HH:MM ↑/↓" label)
         - **Fork tooltip**: "Click here to fork" appears on hover between cards
         - **Dimmed events**: Events after fork point are rendered dimmed
         - **Branch creation**: Submitting instructions from a fork point creates a new session branch
@@ -1790,7 +1857,8 @@ wants the same view of cost in the browser as in the terminal, and to see which
 sessions are costly without opening them. _Observed_: toggling the checkbox
 changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
-This is the exception to [WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui).
+The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
+figure, and the popup labels the API-equivalent one.
 
 <a id="wpar-areq2"></a>
 
@@ -1914,11 +1982,15 @@ chip of item 3.
    figure the Show real cost choice selects from the session's `cost`
    (`realMicroUsd` when `show_real_cost` is `true`, else
    `apiEquivalentMicroUsd`), with the `~` mark when the real figure is shown and
-   `realApproximate` is true, and no chip when the item has no `cost` (no usage
+   `realApproximate` is true. The API-equivalent figure is labelled wherever it
+   is shown ([WUI-AREQ1](#wui-areq1)): `$0.61 API`, with the API-rate tooltip
+   and "(API-rate equivalent)" in its accessible name, on the card's chip and
+   the task page's cost and rate chips alike; and no chip when the item has no `cost` (no usage
    source, or the caller may not read the usage records). A task card shows the
-   chip of the session whose status it shows. No other surface shows a dollar
-   value ([WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui)): not an inbox item,
-   not a card's other lines.
+   chip of the session whose status it shows. The card's other lines and an
+   inbox item show no money: the chip is the card's one cost figure (operator,
+   2026-11-14), in the subscription-equivalent dollars of
+   [WUI-AREQ1](#wui-areq1).
 
    The card chip's data source and freshness: the figure is
    the `cost` field of each item of
@@ -3154,6 +3226,223 @@ On the dashboard, as before:
 - **Visibility**: Only shown when total output tokens > 0
 - **Color**: Uses muted color to avoid distraction
 
+### Incoming Calls
+
+A call reaches the user in the WebUI as a ring on every open page, opens a call
+that continues while the user moves around the app, and ends with a verdict the
+user confirms. The calls themselves (the prepared call, the urgent call, the
+brief, the read-back, the verdict and the inbox voice mode) are specified in
+[Voice-Channel.md](Voice-Channel.md); this section specifies the WebUI's
+surfaces for them. The Agent Harbor app shows the same surfaces and adds the
+desktop's own
+([Agent-Harbor-GUI.md → Incoming Calls](Agent-Harbor-GUI.md#incoming-calls)).
+The REST routes are in
+[REST-Service/API.md → Voice Input, TTS, and Calls](REST-Service/API.md#voice-input-tts-and-calls).
+
+The surfaces were prototyped on the labs page `/labs/call-demo` (VUC-D1), where
+the operator took real calls; the product components replace that page's
+components. _Approved 2026-11-27 by Zahary Karadjov (call-demo question 10,
+decision 1; the text: call-surfaces question 1; relayed by voice-mgr)._
+
+### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
+
+While a call request or an urgent call rings, every page of every open WebUI
+tab of the user shows it as a **ring toast**, top-right below the top bar
+([POP-27](Design-System/WebUI/modals-and-popups.md#26-toasts)), above the other
+toasts in the stack and never over the top bar, with a 16 px status icon. It
+does not auto-dismiss; it ends only when the call is answered, declined,
+deferred or turned into text, anywhere, or when its ring times out.
+
+- **An urgent call** shows "Urgent call", its reason in plain words and its
+  **Why now** sentence first, then the situation. Its buttons are **Answer**,
+  **Decline**, **Later** (a menu: in 15 minutes, in 1 hour, tomorrow morning)
+  and **Text me instead**.
+- **A call request** shows "Call request", who asks, and the situation in plain
+  words with its first question. Its buttons are **Accept**, **Later** (the
+  same menu) and **Decline**.
+- Both say "Nothing is captured until you answer." Nothing is captured while
+  the toast rings.
+- **Sound.** One tab per browser plays a ring tone (WCALL-AREQ2). Settings →
+  Calls → **Ring sound** turns it off. Browsers expose no do-not-disturb state;
+  quiet hours are applied before the ring
+  ([Voice-Channel.md → How the call reaches the user](Voice-Channel.md#how-the-call-reaches-the-user)).
+  Where the browser blocks sound until the page has been used
+  ([MDN, Autoplay guide](https://developer.mozilla.org/docs/Web/Media/Guides/Autoplay)),
+  the toast says "Sound is off in this tab" and rings silently.
+- **The tab title** alternates with "Call: <title>" each second while it rings,
+  and is restored when the ring ends. With motion off, or with reduced motion
+  under System, the title is not alternated: it reads "Call: <title>" for the
+  whole ring.
+- **Motion.** The toast's entrance and the call panel's opening follow
+  `ui.motion` and `ui.motionSpeed`
+  ([Design-System.md → Motion](Design-System/Design-System.md#motion)). Where the platform has an app badge (an
+  installed web app, the Agent Harbor app), the ringing call is counted in it
+  ([MDN, Badging API](https://developer.mozilla.org/docs/Web/API/Badging_API)).
+- **Keyboard.** `⌥⇧A` answers or accepts and `⌥⇧D` declines (Alt on Linux and
+  Windows); both work from a focused text field, and the toast shows them.
+  They act only while a ring is shown; otherwise the keys reach the page. They
+  are matched by the key's `code` (`KeyA`, `KeyD`), so the characters Option+Shift
+  types on macOS reach a text field whenever no ring is shown. Both are listed,
+  "while a call rings", in Settings → Keyboard Shortcuts
+  ([SET-53](Design-System/WebUI/settings.md)) and in the `⌘?` list. When
+  no text field has the focus, the focus moves to Answer (Accept); when one
+  has, the focus stays there, so the ring never takes keystrokes.
+- **Screen readers.** The toast is an `alertdialog`, labelled by its title and
+  described by its reason or situation, and is announced once through an
+  assertive live region
+  ([WAI-ARIA, alertdialog](https://www.w3.org/TR/wai-aria-1.2/#alertdialog)).
+- **Timeout.** After `ring_timeout_s` the toast reads "Missed call. It is in
+  your inbox" for 5 s and closes; what follows is Voice-Channel.md's (the
+  failover chain, then the end of the chain).
+- **While in a call**, a call request does not ring: it waits in the inbox. An
+  urgent call rings without sound, offering **Hang up and answer**, **Later**,
+  **Decline** and **Text me instead**.
+
+### WCALL-AREQ2: One ring per user: the first answer stops it everywhere `[status:proposed]`
+
+The hub holds the ring. Every tab, of every browser and the Agent Harbor app,
+on every device of the user, subscribes to the hub's ring stream and shows the
+rings it lists. The first answer, decline, "Later" or "Text me instead" on any
+of them ends the ring on all the others within 1 s
+([Notification-Routing.md → Retraction semantics](Notification-Routing.md#retraction-semantics)).
+A second answer loses the race and reads "Answered on <surface>", where the
+surface is the name of the device and browser that answered (Settings → Calls
+→ **This device's name**; by default the browser and the OS, "Firefox on
+Linux"). It opens no microphone. A tab that reconnects to the stream gets the
+rings that are still ringing, and never shows a ring that has ended.
+
+Within one browser, the tabs agree over a `BroadcastChannel`
+([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
+exactly one of them, the one focused last, plays the ring tone and shows the
+system notification (WCALL-AREQ3). The product never shows how many tabs are
+open: the labs page's "open in N tabs" notice is not carried over.
+
+### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
+
+- **The microphone** is asked for (`getUserMedia`) on the first Answer or
+  Accept, from that click or key, and never when a page loads.
+  - If it is refused or there is none, the call is not answered. The toast
+    reads "The microphone is blocked", keeps **Later** and **Text me
+    instead**, and links to how to allow it in this browser.
+  - On a page that is not a secure context (plain HTTP to a host other than
+    localhost), the browser offers no microphone
+    ([MDN, Secure contexts](https://developer.mozilla.org/docs/Web/Security/Secure_Contexts)).
+    Answer is disabled there and reads "Calls need HTTPS on this address".
+- **System notifications** are asked for only from Settings → Calls → **Notify
+  me of calls when this tab is in the background**, by that button, as the
+  browsers require. Once granted, a ring while every tab of the browser is
+  hidden also raises one system notification. Clicking it focuses the tab with
+  the ring.
+- **Answer from a notification** (the app's, or an installed web app's push)
+  opens `/calls/{id}?answer=1` (WCALL-AREQ7). That page counts as the Answer:
+  - the notification click is the user's action, so it asks for the microphone
+    at once;
+  - it answers the ring only once the microphone is granted, so a denied
+    microphone or a ring already answered elsewhere leaves the ring as it was,
+    and the page says which.
+
+  Decline, Later and Text me instead act from the notification itself, with no
+  window.
+
+### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
+
+Answering opens the **call panel**. It takes the right sidebar's place on
+pages that have one (the sidebar's contents return when the panel closes or
+collapses into the call bar), and is an overlay of the same width on pages that
+don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
+(WCALL-AREQ7). It shows:
+
+- the call state, in Voice-Channel.md's states (connecting, listening, you're
+  speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
+  **Hang up**;
+- the microphone state, always visible, and the activation mode
+  ([Voice-Activation.md → Activation modes](Voice-Activation.md#activation-modes):
+  push-to-talk, hold-to-talk, open microphone), chosen by the user and
+  remembered;
+- the brief, plain words first, with its identifiers under **Facts**;
+- the spoken transcript, kept apart from the assistant's activity: each thing it
+  was asked, then its finding, "nothing found" or "failed", with times. The page
+  may show the assistant; the call's speech never names it;
+- the read-back of each decision and the decisions confirmed so far
+  ([Voice-Read-Back.md](Voice-Read-Back.md));
+- while the call is prepared, "Preparing the call…", then "Ready";
+- per-turn latency, only with Settings → Calls → **Show call timings**.
+
+The call belongs to the app shell, not to the page. Moving to another page of
+the app keeps it: the panel collapses into the **call bar**, a row of the app
+shell's bottom band (above the status bar; above the session's running-items
+line where a page shows one,
+[TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+with the call's title, its state, the microphone state, the time
+since the answer, **Hang up** and a control that reopens the panel. The status
+bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
+row. A reload or a closed tab ends the call (`client_closed`); its
+record and its verdict are still written.
+
+### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
+
+When a call ends, the panel shows "Writing the verdict…", then the verdict
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call), "How
+it ends"): the question in plain words, the decision, the reasons, the
+conditions and follow-ups with who acts, what is still open, and the
+assistant's confidence with the turns it cites. A low confidence is shown first.
+
+- **Confirm** hands the decision to the Manager, which relays it to the
+  conversation or session that raised the call.
+- **Edit** opens the verdict's text; **Confirm** then relays the edited text.
+- **Discard** keeps the record and relays nothing.
+- A decision the user has delegated shows as "Recorded as decided", without
+  Confirm.
+
+A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
+confirm", and is listed under its call in the call history (WCALL-AREQ7).
+Confirming it twice relays it once.
+
+### WCALL-AREQ6: "Inbox by voice" turns the inbox voice mode on and off `[status:proposed]`
+
+**Inbox by voice** is a toggle in the header of the bell's dropdown and in the
+status bar beside the bell
+([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+It is disabled when nothing waits. Turning it on is the answer: the microphone
+is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
+item's title
+([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
+The toggle, an end phrase or **Hang up** in the call bar ends the mode at once,
+mid-item included. Afterwards, the panel lists each item's verdict to confirm,
+all at once or one by one (WCALL-AREQ5).
+
+### WCALL-AREQ7: The call history, and a page per call `[status:proposed]`
+
+`/calls`, reached from the hamburger menu, lists the user's calls, newest
+first: urgent calls apart from call requests, each with its time, its reason or
+situation, its outcome (answered, declined, later, text, unanswered), its
+duration, its decisions and its verdict's state. An urgent call shows its "was
+this urgent?" mark, and asks for it once after the call
+([Voice-Channel.md → Records](Voice-Channel.md#records)). A call opens to its
+page.
+
+**`/calls/{id}`** is one call's page, where `{id}` is its ring's id (the call
+request's or the urgent call's). It follows the call:
+
+- **while it rings:** `IncomingCall`, full size;
+- **once answered:** `CallPanel`, full size, which is the call panel's layout on
+  a narrow screen;
+- **afterwards:** its transcript, its brief and its verdict review.
+
+A push notification, a channel's "Open the call" link and the app's
+notification all open this page. Opened on another device than the one in the
+call, it shows the call's state and offers no audio.
+
+### WCALL-AREQ8: Calls settings `[status:proposed]`
+
+Settings → **Calls**, a tab of its own
+([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
+the background (WCALL-AREQ3); This device's name (WCALL-AREQ2); the activation
+mode; the TTS engine and voice
+([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
+Show call timings; and the call settings of `[voice.call]` the user may change
+(`accept_call_requests`, `urgent_calls`).
+
 ### Real-Time Behavior
 
 #### SSE Event Stream
@@ -3328,6 +3617,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 - **Save Timing**: Save requests are sent only after 500ms of continuous inactivity
 - **Concurrent Typing Protection**: Ongoing typing invalidates previous save requests, preventing text truncation
 - **Server Response Handling**: Save confirmations for invalidated requests are ignored if newer changes exist
+- **Server Refresh Ordering**: A draft published by a refresh (`GET /api/v1/drafts`, `GET /api/v1/drafts/{id}`) replaces the local prompt only while there are no unsaved or in-flight edits, and only when its `updatedAt` is not older than that of the newest server draft the client has already accepted, from a save response (`PUT` returns the updated draft) or an earlier refresh. A refresh answered before a save completed therefore never overwrites the saved prompt, however late it arrives
 - **Integrated Positioning**: Indicators overlay the textarea corner without affecting layout
 
 ### Performance Targets
@@ -3350,6 +3640,13 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
+| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                       |
+| `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
+| `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
+| `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |
+| `/api/v1/voice/calls/{id}/verdicts/{n}`     | POST   | ☐ Confirm or discard a verdict (WCALL-AREQ5)                                                            |
+| `/api/v1/voice/inbox-mode`                  | POST   | ☐ Start the inbox voice mode; `DELETE` ends it (WCALL-AREQ6)                                            |
+| `/api/v1/voice/call-records`                | GET    | ☐ The call history and each call's page, `/calls/{id}` (WCALL-AREQ7)                                    |
 
 #### SSE Events
 

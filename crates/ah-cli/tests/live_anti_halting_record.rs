@@ -76,9 +76,10 @@ use ah_test_process_tree::{MarkedProcess, ProcessTree, marked_processes};
 #[path = "common/takeover_session.rs"]
 mod takeover_session;
 use takeover_session::{
-    Fixture, HarnessShape, ORG, TestLog, ToolCall, make_executable, poll_for,
-    prepare_session_database, process_gone, queue_events, require_fresh_helper_binaries,
-    strip_ansi, tool_from_path, write_harness, write_takeover_config,
+    Fixture, HarnessShape, ORG, TestLog, ToolCall, assert_harness_names_runnable_programs,
+    make_executable, poll_for, prepare_session_database, process_gone, queue_events,
+    require_fresh_helper_binaries, strip_ansi, tool_from_path, write_harness,
+    write_takeover_config,
 };
 
 /// The command every stand-in agent stalls in.
@@ -385,7 +386,7 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              \x20   cwd: MCP_PROJECT, stdio: ['pipe', 'pipe', 'ignore'],\n\
              \x20   env: {{ ...process.env, npm_config_cache: MCP_PROJECT + '/.npm', npm_config_update_notifier: 'false', npm_config_offline: 'true' }},\n\
              \x20 }}));\n\
-             \x20 const direct = spawn('/bin/bash', ['-c', 'exec \"$0\" \"$1\"', {node_js}, MCP_SERVER], {{ stdio: ['pipe', 'pipe', 'ignore'] }});\n\
+             \x20 const direct = spawn({bash_js}, ['-c', 'exec \"$0\" \"$1\"', {node_js}, MCP_SERVER], {{ stdio: ['pipe', 'pipe', 'ignore'] }});\n\
              \x20 direct.stdin.write(JSON.stringify({{ jsonrpc: '2.0', id: 0, method: 'initialize', params: {{}} }}) + '\\n');\n\
              \x20 helpers.push(direct);\n\
              \x20 // Shells the agent runs for itself, idling past every deadline:\n\
@@ -418,6 +419,10 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              }});\n",
         node_js = js(&node),
         npx = js(&npx),
+        // Only an `exec` trampoline for the MCP server, so it is resolved
+        // per host; `shell` below is the program under test and stays as the
+        // caller named it.
+        bash_js = js(&tool_from_path("bash")),
         sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
         unblock = js(unblock),
         shell = serde_json::to_string(shell).expect("JSON"),
@@ -2368,7 +2373,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
         "the taken-over command keeps running after the call returned: {}",
         diagnostics(&log)
     );
-    let session = Command::new("/bin/ps")
+    let session = Command::new(ah_test_process_tree::ps_program())
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
         .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -2467,6 +2472,9 @@ async fn test_an_opencode_shell_call_is_released_by_the_takeover() {
 ///   case the relay refuses to interpose on.
 fn write_probe_harness(dir: &Path) -> PathBuf {
     let node = tool_from_path("node");
+    // Resolved per host, never `/bin/bash`: see
+    // `assert_harness_names_runnable_programs`.
+    let bash = tool_from_path("bash");
     let path = dir.join("probe-harness.js");
     std::fs::write(
         &path,
@@ -2494,7 +2502,7 @@ function next(index) {{
   if (call.shape === 'bash_tool' || call.shape === 'timeout_kill') {{
     const outputFile = spec.dir + '/out-' + call.id;
     const out = fs.openSync(outputFile, 'w');
-    const child = spawn('/bin/bash', ['-c', '-l', "eval '" + call.command + "' < /dev/null"], {{
+    const child = spawn('{bash}', ['-c', '-l', "eval '" + call.command + "' < /dev/null"], {{
       detached: true, stdio: ['pipe', out, out], env: TOOL_ENV,
     }});
     let killed = false;
@@ -2517,7 +2525,7 @@ function next(index) {{
   }} else if (call.shape === 'goose_shell') {{
     // No `detached`: the command stays in the agent's session and process
     // group, so it inherits the agent's controlling terminal.
-    const child = spawn('/bin/bash', ['-c', call.command], {{
+    const child = spawn('{bash}', ['-c', call.command], {{
       stdio: ['ignore', 'pipe', 'pipe'],
     }});
     let text = '';
@@ -2529,7 +2537,7 @@ function next(index) {{
     }});
   }} else if (call.shape === 'monitor_tool') {{
     // The Monitor tool watches a command's output as it is written: pipes.
-    const child = spawn('/bin/bash', ['-c', '-l', call.command], {{
+    const child = spawn('{bash}', ['-c', '-l', call.command], {{
       detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: TOOL_ENV,
     }});
     let text = '';
@@ -2545,12 +2553,30 @@ function next(index) {{
 
 next(0);
 "#,
-            node = node.display()
+            node = node.display(),
+            bash = bash.display()
         ),
     )
     .expect("write the probe harness");
     make_executable(&path);
     path
+}
+
+/// The regression test for the probe harness's hardcoded `/bin/bash` spawns,
+/// the counterpart of `the_stand_in_harness_names_programs_that_exist` in the
+/// harness crate.
+///
+/// This harness is generated here rather than in that crate, so its three
+/// spawns were a second copy of the same mistake and needed their own guard.
+/// Before the fix, `test_a_relayed_sessions_ordinary_commands_are_unchanged`
+/// died at "every probe call completes" on any NixOS host, naming neither the
+/// shell nor the path that was missing.
+#[test]
+fn the_probe_harness_names_programs_that_exist() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let harness = write_probe_harness(dir.path());
+    let script = std::fs::read_to_string(&harness).expect("read the probe harness back");
+    assert_harness_names_runnable_programs(&script, "the probe harness");
 }
 
 /// A session whose commands run under the takeover relay is otherwise exactly

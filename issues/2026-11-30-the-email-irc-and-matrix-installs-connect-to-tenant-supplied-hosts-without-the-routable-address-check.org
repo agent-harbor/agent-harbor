@@ -1,0 +1,69 @@
+#+TITLE: The Email, IRC and Matrix installs connect to tenant-supplied hosts without the routable-address check
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/handlers/email_oauth.rs, crates/ah-rest-server/src/handlers/irc_oauth.rs, crates/ah-rest-server/src/handlers/matrix_oauth.rs, crates/ah-outbound-address
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  To validate an install, the Email handler logs in to the tenant's
+  =imap_host= and sends =NOOP= to its =smtp_host=, the IRC handler opens TCP to
+  =(server_host, server_port)= and runs SASL, and the Matrix handler POSTs to
+  =<homeserver_url>/_matrix/client/v3/login=; their workers then keep
+  connecting there. Each checks only that the host is non-empty. None calls the
+  =outbound_address= classifier the GitLab install's =platform_base_url= guard
+  uses, so an authenticated tenant can point these connections at loopback,
+  the server's private network or =169.254.169.254=.
+
+* Expected
+
+  =specs/Hosted-Tenant-Isolation.md= § "The server's network position": "a
+  multi-tenant server connects to a destination a tenant supplies (a URL it
+  fetches, or a host and port it opens a connection to) only at **globally
+  routable** addresses, unless its operator allow-lists the host or network";
+  the classifier serves "the chat channels' install validation and workers,
+  which connect to a tenant's IMAP and SMTP hosts (Email), IRC server and
+  Matrix homeserver" (wording amended in this batch, commit =107a4925c=, from a
+  rule that already covered "a fetch of a URL a tenant supplies").
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it in part: the boundary is specified and implemented for GitLab, and
+  not applied here (divergence; the checker rated it high on the hosted plane;
+  medium here because whether these three channels serve the real-hosted plane
+  was not established).
+
+  #+begin_example
+  $ git grep -l 'outbound_address' 0ea27574f -- crates/ah-rest-server/src
+  0ea27574f:crates/ah-rest-server/src/config.rs
+  0ea27574f:crates/ah-rest-server/src/handlers/gitlab_oauth.rs
+  0ea27574f:crates/ah-rest-server/src/lib.rs
+  $ git grep -n 'outbound_address' 0ea27574f -- crates/ah-rest-server/src/handlers/email_oauth.rs crates/ah-rest-server/src/handlers/irc_oauth.rs crates/ah-rest-server/src/handlers/matrix_oauth.rs; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  The install endpoints require a credential of the tenant named in the body,
+  which limits the caller to an authenticated tenant. Searched =issues/= and its
+  history for =SSRF=, =globally routable=, =outbound_address=: no record.
+
+* Related
+
+  - =issues/2026-10-15-the-multi-tenant-feed-sweep-fetches-tenant-urls-with-the-servers-own-git-credentials.org=
+    (resolved; the fetcher case of the same rule).
+
+* Confirmation
+
+  The search demonstrates that the check is not applied. This is a security
+  weakness, so its test is not committed publicly: in =crates/ah-rest-server/tests/=,
+  a multi-tenant server, an install request naming =127.0.0.1= (and a hostname
+  resolving to a private address) for each channel answers =400= naming the
+  address class, and the server opens no connection (a listener on that port
+  sees none). Control: a GitLab install with the same host is refused today.
+  Today each of the three connects.

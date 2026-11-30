@@ -62,9 +62,15 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
+
+try:  # POSIX only; on Windows (the clippy gate loads this module there) the store is not locked
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows only
+    fcntl = None  # type: ignore[assignment]
 
 #: The branch the queue lands on, and the only push destination the
 #: whole-workspace gate still runs for on a session's host (§1).
@@ -253,7 +259,9 @@ def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
         timing = f"Gate: {gate.last:.0f} s for the landing push, {gate.total:.0f} s in all after {gate.lost} lost {races}."
     else:
         timing = f"Gate: {gate.last:.0f} s for the landing push."
-    return "\n".join((
+    # One line: a multi-line text pasted into a Claude Code composer was
+    # left there unsubmitted three times (2026-11-27/29/30, see _send).
+    return " ".join((
         f"landing queue: {m.candidate.branch} @ {m.candidate.sha[:12]} landed on {TARGET} in {tip[:12]}.",
         where,
         timing,
@@ -279,6 +287,17 @@ class Bounce:
         return dump_toml({"schema": "agent-harbor.landing.bounce.v1", **dataclasses.asdict(self)})
 
     def message(self) -> str:
+        """The whole notice: what happened, the diagnostics, what to do, and the gate log."""
+
+        head, advice = self._head_and_advice()
+        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+
+    def summary(self) -> str:
+        """The notice's one line (§5.1): what happened and what to do; :meth:`message` is in the file it names."""
+
+        return " ".join(part for part in self._head_and_advice() if part)
+
+    def _head_and_advice(self) -> tuple[str, str]:
         head = (
             f"landing queue: {self.branch} @ {self.snapshot[:12]} did not land on {TARGET} "
             f"(tried against {self.tried_against[:12]}): {self.reason}."
@@ -292,7 +311,7 @@ class Bounce:
             GATE_TIMEOUT: "The gate did not finish twice; check the log, then push again.",
             UNPUBLISHED_PIN: "Push the submodule commit your branch pins, then push your branch again.",
         }.get(self.reason, "")
-        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+        return head, advice
 
 
 def _branch_file(branch: str) -> str:
@@ -324,8 +343,108 @@ class Store:
     def branch(self) -> str:
         return git_out(self.path, "symbolic-ref", "--short", "HEAD")
 
+    #: How long a writer waits for another one in the same checkout.
+    LOCK_TIMEOUT_SECONDS = 300.0
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Serialises this module's fetch-rebase-commit-push cycles in one store checkout.
+
+        Several processes share a checkout (a workspace's sessions registering
+        branches, ``land-status``, the queue): two overlapping ``git pull`` runs
+        left two entries in FETCH_HEAD and failed with "Cannot rebase onto
+        multiple branches" (BPP drivers, 2026-11-25, 35 times in 15 rounds),
+        and two writers would rebase or reset one work tree under each other.
+        The lock is an ``flock`` on a file in the checkout's git directory, so
+        it is released when its holder dies. Reprobuild's own writes to the
+        store do not take it; ``_sync`` does not read FETCH_HEAD, so they cannot
+        break it that way.
+        """
+
+        if fcntl is None:
+            yield
+            return
+        path = Path(git_out(self.path, "rev-parse", "--path-format=absolute", "--git-path", "land-queue-store.lock"))
+        with open(path, "a", encoding="utf-8") as handle:
+            deadline = time.monotonic() + self.LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LandQueueError(
+                            f"another writer has held the record store at {self.path} for over "
+                            f"{self.LOCK_TIMEOUT_SECONDS:.0f} s ({path})"
+                        ) from None
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _sync(self, branch: str) -> None:
+        """Brings the checkout to the remote's ``branch``, replaying local commits on top.
+
+        Fetches into the remote-tracking ref by an explicit refspec and rebases
+        onto that ref, never onto FETCH_HEAD (which ``git pull`` reads, and a
+        concurrent fetch in the same checkout appends to).
+        """
+
+        tracking = f"refs/remotes/{self.remote}/{branch}"
+        git(self.path, "fetch", "-q", self.remote, f"+refs/heads/{branch}:{tracking}")
+        self._clear_drafts_in_the_way(tracking)
+        git(self.path, "rebase", "-q", "--autostash", tracking)
+
+    #: Where ``_clear_drafts_in_the_way`` keeps a draft that differs from the
+    #: record that replaces it, under the checkout's git directory.
+    DISPLACED_DRAFTS = "land-queue-displaced-drafts"
+
+    def _clear_drafts_in_the_way(self, tracking: str) -> list[str]:
+        """Removes untracked files that ``tracking`` is about to add, so the rebase can.
+
+        Reprobuild's post-commit hook writes a draft lock record,
+        ``locks/<project>/<repo>/<sha>.toml``, into the store untracked. When
+        the commit is pushed from another host (a sibling workspace there),
+        that host publishes the same record, and every later rebase here
+        stops with "untracked working tree files would be overwritten"
+        (ra-cli-start on nixos-ci-bare-003, 2026-11-26). A draft byte-identical
+        to the published record is already present, so it is deleted and the
+        rebase writes the same bytes back. One that differs is moved into the
+        git directory, never deleted, and named on stderr. Returns the paths
+        that differed.
+        """
+
+        added = git(self.path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", tracking).stdout
+        if not added.strip("\0"):
+            return []
+        displaced = []
+        for name in filter(None, added.split("\0")):
+            draft = self.path / name
+            if not draft.is_file() or draft.is_symlink():
+                continue  # absent, or not a file git would write over; the rebase says so
+            if git(self.path, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", name,
+                   check=False).returncode == 0:
+                continue  # staged, not a draft
+            ours = git_out(self.path, "hash-object", "--", name)
+            theirs = git_out(self.path, "rev-parse", f"{tracking}:{name}")
+            if ours == theirs:
+                draft.unlink()
+                continue
+            aside = Path(git_out(self.path, "rev-parse", "--path-format=absolute", "--git-path", self.DISPLACED_DRAFTS))
+            target = aside / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target = target.with_name(f"{target.name}.{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}")
+            draft.rename(target)
+            displaced.append(name)
+            print(f"land-queue: moved the untracked {name}, which differs from the published record, to {target}",
+                  file=sys.stderr)
+        return displaced
+
     def refresh(self) -> None:
-        git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, self.branch())
+        with self.locked():
+            self._sync(self.branch())
 
     def registrations(self) -> list[Registration]:
         base = self.root / "branches"
@@ -355,6 +474,36 @@ class Store:
             return "direct"
         return mode if mode in ("queue", "direct") else "direct"
 
+    def public_history(self) -> bool:
+        """Whether the target's history is public: ``public_history = true`` in ``config.toml``.
+
+        A public repository's merge messages name no session, because a
+        session's handle names internal hosts and managers; notices and bounce
+        records stay private and keep it. A missing ``config.toml``, or one
+        without the key, is ``false``: the private history agent-harbor has
+        always had. Unlike ``mode``, this setting fails closed: a key that is
+        present with any value but a TOML boolean (``"true"``, ``1``), or a
+        ``config.toml`` that cannot be read or parsed (``public_history =
+        True`` is not TOML), raises ``LandQueueError`` naming the key and the
+        file, so a typo on a public repository stops landing instead of
+        publishing session handles.
+        """
+
+        path = self.root / "config.toml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        try:
+            value = tomllib.loads(text).get("public_history", False)
+        except tomllib.TOMLDecodeError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        if not isinstance(value, bool):
+            raise LandQueueError(f"public_history in {path} must be a TOML boolean (true or false), not {value!r}")
+        return value
+
     def github_app(self) -> dict | None:
         """This repository's ``[github_app]`` setting (§6): ``app_id`` and ``installation_id``, or None.
 
@@ -376,21 +525,24 @@ class Store:
         """Runs ``apply`` (which writes files and returns their paths) and publishes them by CAS."""
 
         branch = self.branch()
-        for attempt in range(self.attempts):
-            git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, branch)
-            paths = [str(p.relative_to(self.path)) for p in apply()]
-            if not paths:
-                return
-            git(self.path, "add", "--", *paths)
-            if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
-                return
-            git(self.path, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
-            pushed = git(self.path, "push", "-q", "--no-verify", self.remote, f"HEAD:refs/heads/{branch}", check=False)
-            if pushed.returncode == 0:
-                return
-            # Someone else published first: drop ours and re-apply on theirs.
-            git(self.path, "reset", "-q", "--hard", "HEAD~1")
-            time.sleep(min(0.2 * 2**attempt, 5))
+        with self.locked():
+            for attempt in range(self.attempts):
+                self._sync(branch)
+                paths = [str(p.relative_to(self.path)) for p in apply()]
+                if not paths:
+                    return
+                git(self.path, "add", "--", *paths)
+                if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                    return
+                git(self.path, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
+                pushed = git(self.path, "push", "-q", "--no-verify", self.remote, f"HEAD:refs/heads/{branch}", check=False)
+                if pushed.returncode == 0:
+                    return
+                # Someone else published first: drop ours and re-apply on theirs.
+                # Safe under the lock: no other writer of this module has a
+                # commit on top of ours in this checkout.
+                git(self.path, "reset", "-q", "--hard", "HEAD~1")
+                time.sleep(min(0.2 * 2**attempt, 5))
         raise LandQueueError(f"could not publish to the record store after {self.attempts} attempts: {message}")
 
     def put_registration(self, reg: Registration, message: str) -> None:
@@ -610,6 +762,37 @@ def _certainly_undelivered(said: str) -> bool:
     return "(HTTP 404)" in said or "Connection refused" in said
 
 
+def composer_holds(screen: str, sent: str) -> bool:
+    """Whether the Claude Code composer on ``screen`` (a pane's tail) still holds ``sent`` (§5.1).
+
+    The composer is the last prompt line (``❯``, or ``>`` in older
+    versions) and the lines under it up to its lower rule or the status
+    line. It holds the notice when its text contains the notice's first 40
+    characters (whitespace ignored, since the composer wraps), or a paste
+    placeholder (``[Pasted text #1 +3 lines]``), which is how Claude Code
+    shows a multi-line paste. An earlier copy higher up, in the transcript,
+    does not count; neither does a screen with no composer drawn, as while
+    a turn runs.
+    """
+
+    lines = screen.splitlines()
+    prompt = next((i for i in range(len(lines) - 1, -1, -1)
+                   if lines[i].lstrip(" │").startswith(("❯", "> ")) or lines[i].lstrip(" │") == ">"), None)
+    if prompt is None:
+        return False
+    box: list[str] = []
+    for text in lines[prompt:]:
+        bare = text.strip().strip("│").strip()
+        if box and (not bare.strip("─╭╮╰╯") or bare.startswith("⏵")):
+            break
+        box.append(bare)
+    held = "".join("".join(box).split())
+    if "[Pastedtext" in held:
+        return True
+    needle = "".join(sent.split())[:40]
+    return bool(needle) and needle in held
+
+
 def _same_host(qualifier: str, host: str) -> bool:
     """Whether a handle's qualifier names ``host``: case and any domain are ignored."""
 
@@ -696,6 +879,49 @@ def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
     )
 
 
+#: The first lines of reprobuild's managed hook dispatcher (``repro hooks ensure --vcs``).
+_MANAGED_HOOK_MARKER = "# reprobuild hook dispatcher"
+#: A sibling checkout ``repro.nim`` imports by relative path and ``repro.lock`` does not pin.
+SIBLING_REPOS = ("reprobuild-llm-agent-packages",)
+
+
+def push_setup_problems(checkout: Path) -> list[str]:
+    """What a checkout lacks for its pushes to run the gate, one warning each; empty if nothing.
+
+    A fresh ``git clone`` has only git's sample hooks, so a push from it runs
+    no pre-push check at all, and says nothing (roster's b44489f034, 2026-11-26;
+    only the queue's gate of the merged tree caught its clippy error). And
+    ``repro.nim`` imports ``../reprobuild-llm-agent-packages``, which
+    ``repro.lock`` does not pin, so without that sibling no dev shell starts.
+    Not a git checkout: nothing to say.
+    """
+
+    top = git(checkout, "rev-parse", "--show-toplevel", check=False, timeout=10)
+    if top.returncode != 0 or not top.stdout.strip():
+        return []
+    root = Path(top.stdout.strip())
+    problems = []
+    hook = git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", check=False, timeout=10)
+    path = Path(hook.stdout.strip()) if hook.returncode == 0 and hook.stdout.strip() else None
+    try:
+        managed = path is not None and os.access(path, os.X_OK) and _MANAGED_HOOK_MARKER in path.read_text(
+            encoding="utf-8", errors="replace")[:500]
+    except OSError:
+        managed = False
+    if not managed:
+        problems.append(
+            f"{root} has no managed pre-push hook ({path or 'hooks/pre-push'}), so a push from it runs no "
+            f"check at all. Run: repro hooks ensure --vcs {root}"
+        )
+    for name in SIBLING_REPOS:
+        if not (root.parent / name / ".git").exists():
+            problems.append(
+                f"{root.parent / name} is missing: repro.nim imports it and repro.lock does not pin it, so no "
+                f"dev shell starts. Create it beside {root.name} (a clone or a worktree of {name})."
+            )
+    return problems
+
+
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
     """Why this push must be refused (§1), or None. Fails open when the store is absent.
 
@@ -710,7 +936,7 @@ def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | No
     pushed, previous = env.get("PRE_COMMIT_TO_REF", ""), env.get("PRE_COMMIT_FROM_REF", "")
     if not destination.startswith("refs/heads/") or not pushed or _ZERO_OID.match(pushed):
         return None
-    store_path = find_store(cwd)
+    store_path = find_store(cwd, env)
     if store_path is None:
         return None
     store = Store(store_path, repo)
@@ -909,6 +1135,18 @@ class Config:
     #: the handle's ``<host>:<window>`` over SSH, without the hub. None only
     #: counts the hub's failure.
     remote_notify: list[str] | None = None
+    #: argv template ({host} {window}) printing the tail of a session's pane
+    #: (``fleet-campaign status``), read after a notice went through ``ah``:
+    #: the hub and the daemon type a prompt into the session's composer and
+    #: do not confirm it was submitted (2026-11-27/29/30). For a session on
+    #: another host it runs only when ``remote_notify`` is set, since it
+    #: needs the same SSH. None reads nothing.
+    notify_check: list[str] | None = None
+    #: How long after an ``ah`` delivery the composer is read: both type asynchronously.
+    notify_check_delay: float = 10
+    #: Where a notice longer than one line is kept, named by its delivery id;
+    #: the line sent names the file. Default: ``<state_dir>/notices``.
+    notice_dir: Path | None = None
     #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
     notify_timeout: float = 60
     #: The handle of the session told when the queue cannot land for a reason
@@ -923,9 +1161,14 @@ class Config:
     suspect_after: int = 2
     #: How long a suspected gate pauses landing before the next attempt.
     suspect_pause_seconds: float = 10 * 60
-    #: How many times a push the remote rejected after every hook passed is
-    #: pushed again at once before it counts as the queue's own error (§3.5).
-    push_rejection_retries: int = 1
+    #: How long to wait before each new push of a tip whose push failed for a
+    #: reason the remote may get over (``transient_push_failure``): a ref the
+    #: remote rejected after every hook passed, or a GitHub 5xx anywhere in the
+    #: push, the hook's own record-store publication included (§3.5). One
+    #: retry per entry; after the last the failure is the queue's own error.
+    #: On 2026-11-25 GitHub answered 500 to two pushes 27 s apart, so a single
+    #: immediate retry fell inside the same outage.
+    push_retry_delays: tuple[float, ...] = (30, 60, 120, 240)
     clock: Callable[[], float] = _now
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
@@ -950,6 +1193,7 @@ class Config:
     def __post_init__(self) -> None:
         self.state_dir = self.state_dir or self.checkout.parent / ".land-queue"
         self.log_dir = self.log_dir or self.state_dir / "logs"
+        self.notice_dir = self.notice_dir or self.state_dir / "notices"
 
 
 @dataclass
@@ -998,7 +1242,12 @@ class Queue:
             "landing_notify_manager_copies_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            # Notices fleet-campaign delivered to another host's window. The
+            # name dates from when that route was the hub's fallback; it
+            # now comes first (_send).
             "landing_notify_remote_fallbacks_total": 0,
+            # Notices found typed and not submitted in the session's composer.
+            "landing_notify_stuck_total": 0,
             "landing_deferred_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
@@ -1335,6 +1584,7 @@ class Queue:
         """Merges ``candidates`` onto ``base`` in order; returns what merged and what bounced."""
 
         self._clean_checkout(base)
+        public = self.store.public_history()
         merged: list[Merged] = []
         bounces: list[Bounce] = []
         for cand in candidates:
@@ -1344,9 +1594,11 @@ class Queue:
                 # would make no commit, and the batch would "land" the base).
                 self.state["handled"][cand.branch] = cand.sha
                 continue
+            # A public history gets no session handle (``Store.public_history``).
+            landed_by = "Landed by the landing queue." if public else f"Landed by the landing queue for session {cand.session}."
             message = (
                 f"Merge {cand.branch} ({cand.sha[:12]}) into {self.c.target}\n\n"
-                f"Landed by the landing queue for session {cand.session}.\n\n"
+                f"{landed_by}\n\n"
                 f"Landing-Branch: {cand.branch}\nLanding-Snapshot: {cand.sha}\n"
             )
             result = self._git("merge", "-q", "--no-ff", "--no-verify", "-m", message, cand.sha, check=False)
@@ -1401,12 +1653,19 @@ class Queue:
         env = self.push_env()
         # The hook lets the holder's own push through its hold (§3.9).
         env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
-        # A push the remote itself rejected after every hook passed, while the
-        # target stayed put, is pushed once more at once: GitHub answers a
-        # transient failure with "[remote rejected] (failed)" (§3.5). The same
-        # tip is pushed, so nothing is merged again; its hooks run again, and
-        # the clippy gate reuses its pass for the same tree.
-        for attempt in range(1 + self.c.push_rejection_retries):
+        # A push that failed for a reason the remote may get over (a rejection
+        # after every hook passed, a GitHub 5xx), while the target stayed put,
+        # is pushed again after a growing pause (``push_retry_delays``, §3.5).
+        # The same tip is pushed, so nothing is merged again; its hooks run
+        # again, and the clippy gate reuses its pass for the same tree.
+        delays = list(self.c.push_retry_delays)
+        for attempt in range(1 + len(delays)):
+            if attempt:
+                self._pause(delays[attempt - 1], started)
+                moved = self._remote_target()
+                if moved is not None and moved != base:
+                    self.metrics["landing_lost_races_total"] += 1
+                    return GateResult("lost", output, log)
             self.metrics["landing_gate_runs_total"] += 1
             suffix = f"-retry{attempt}" if attempt else ""
             log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
@@ -1430,11 +1689,35 @@ class Queue:
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
-            if refusal[0] != [REMOTE_REJECTED]:
+            if not transient_push_failure(refusal[0], output):
                 return GateResult("error", output, log)
             self.metrics["landing_push_rejections_total"] += 1
-            self.log(f"the remote rejected the push of {tip[:12]} after every hook passed: {refusal[1].splitlines()[0]}")
+            first = (refusal[1].splitlines() or [", ".join(refusal[0])])[0]
+            if attempt < len(delays):
+                self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); "
+                         f"pushing it again in {delays[attempt]:.0f} s")
+            else:
+                self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); no retries left")
         return GateResult("error", output, log)
+
+    def _pause(self, seconds: float, started: float) -> None:
+        """Waits between two pushes of one tip, keeping the lease and the watchdog alive.
+
+        The hold is already released, so others may push meanwhile; the caller
+        checks the target afterwards. The pause counts toward the gate timeout.
+        """
+
+        end = time.monotonic() + max(0.0, min(seconds, self.c.gate_timeout - (time.monotonic() - started)))
+        next_renew = time.monotonic() + self.c.lease_renew_seconds
+        while time.monotonic() < end:
+            if time.monotonic() >= next_renew:
+                next_renew = time.monotonic() + self.c.lease_renew_seconds
+                try:
+                    self.acquire_lease()
+                except LandQueueError as error:
+                    self.log(f"lease renewal failed: {error}")
+            _watchdog_ping()
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
 
     def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
         """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
@@ -1746,117 +2029,162 @@ class Queue:
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
             self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot,
-                       manager=b.manager)
+                       manager=b.manager, summary=b.summary())
         for b in bounces:
             if b not in fresh:
                 self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "") -> bool:
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "",
+              summary: str | None = None) -> bool:
         """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
         The registration's ``session`` starts with the session's handle,
-        ``<host>:<window>@<manager>``. A session on another host is reached
-        through the fleet hub (``ah session prompt --server <hub>``), one on
-        this host through the host's running daemon, falling back to its tmux
-        window only when no daemon can take it. When the hub does not deliver
-        a notice to another host, it goes to the handle's window through
-        ``remote_notify`` (``fleet-campaign send``, over SSH). The
-        delivery id is :func:`notice_operation_id`, so the same notice sent
-        twice is one delivery at the hub. A failure of any kind is counted
-        and logged and never raised: the outcome the notice reports stands.
+        ``<host>:<window>@<manager>``. The notice goes first to that window
+        through ``fleet-campaign send`` (``notify`` on this host,
+        ``remote_notify`` over SSH on another), which types only into an
+        idle composer, refuses while a dialog is open, submits, and confirms
+        the text left the composer. Only when it typed nothing does the
+        notice go through ``ah``: this host's running daemon, or the fleet
+        hub (``ah session prompt --server <hub>``) for another host. ``ah``
+        types it into the composer without confirming it was submitted, so
+        the composer is read afterwards (``notify_check``).
+
+        Every notice is sent as one line. Three multi-line landing notices
+        were typed into a driver's composer and never submitted
+        (nixos-ci-bare-004:notif-routing@voice-mgr on 2026-11-27 and
+        2026-11-29, nixos-ci-bare-003:mobile-pwa@voice-mgr on 2026-11-30); the
+        driver sat idle for hours, and no other note could reach it, because
+        fleet-campaign refuses to type onto a draft. A longer notice is
+        kept in a file under ``notice_dir``, and its line (``summary``, else
+        its first line) names the file.
+
+        The delivery id is :func:`notice_operation_id` of the whole notice,
+        so the same notice sent twice is one delivery at the hub. A failure
+        of any kind is counted and logged and never raised: the outcome the
+        notice reports stands.
 
         When the session certainly did not get it (no route reached it, the
-        hub or daemon does not know it) and the registration names a
-        ``manager``, the manager is sent a copy that says whose it is. A
-        failure that may hide a delivery (a conflict, a timeout) is not
-        copied, so no one is told twice.
+        hub or daemon does not know it), or it sits unsubmitted in the
+        session's composer, and the registration names a ``manager``, the
+        manager is sent a copy that says whose it is. A failure that may
+        hide a delivery (a conflict, a timeout) is not copied, so no one is
+        told twice.
         """
 
         if not session or (self.c.ah is None and self.c.notify is None and self.c.remote_notify is None):
             return False
         address = session.split()[0]
         operation_id = notice_operation_id(kind, snapshot, message)
-        outcome = self._attempt(address, message, operation_id, what)
-        if outcome == "unreachable" and manager and manager.split()[0] != address:
-            copy = (f"Landing-queue notice for {address}, which could not be reached; you are its manager.\n\n"
-                    + message)
+        line = self._one_line(message, summary, operation_id)
+        outcome = self._attempt(address, line, operation_id, what)
+        if outcome in ("unreachable", "stuck") and manager and manager.split()[0] != address:
+            why = ("could not be reached" if outcome == "unreachable"
+                   else "has it typed into its composer and not submitted (it blocks other notes until cleared)")
+            copy = f"Landing-queue notice for {address}, which {why}; you are its manager. {line}"
             if self._attempt(manager.split()[0], copy, notice_operation_id(kind + ".manager", snapshot, copy),
                              f"{what} (copy to the manager)") == "ok":
                 self.metrics["landing_notify_manager_copies_total"] += 1
         return outcome == "ok"
 
-    def _attempt(self, address: str, message: str, operation_id: str, what: str) -> str:
-        """One notice to one handle, counted and logged on failure: "ok", "unreachable" or "failed"."""
+    def _one_line(self, message: str, summary: str | None, operation_id: str) -> str:
+        """The one line a notice is sent as; a longer notice is kept in a file the line names."""
+
+        text = message.strip()
+        if "\n" not in text:
+            return text
+        head = " ".join((summary or text.splitlines()[0]).split())
+        directory = self.c.notice_dir or self.c.state_dir / "notices"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"{operation_id}.txt"
+            path.write_text(text + "\n", encoding="utf-8")
+        except OSError as error:
+            return f"{head} (The full notice could not be kept: {error}.)"
+        return f"{head} Full notice: {self.c.host}:{path.resolve()}"
+
+    def _attempt(self, address: str, line: str, operation_id: str, what: str) -> str:
+        """One notice to one handle, counted and logged on failure: "ok", "unreachable", "stuck" or "failed"."""
 
         failures: list[str] = []
         try:
-            outcome = self._deliver(address, message, operation_id, failures)
+            outcome = self._deliver(address, line, operation_id, failures)
         except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
             failures.append(f"{type(error).__name__}: {error}")
             outcome = "failed"
+        if outcome == "stuck":
+            self.metrics["landing_notify_stuck_total"] += 1
         if outcome != "ok":
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
         return outcome
 
-    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> str:
-        """Delivers one notice: "ok", "unreachable" (certainly not delivered) or "failed" (may hide one)."""
+    def _deliver(self, address: str, line: str, operation_id: str, failures: list[str]) -> str:
+        """Delivers one line: "ok", "unreachable" (certainly not delivered), "stuck" (typed, not submitted) or "failed" (may hide one)."""
 
         host, _, window = address.partition(":")
         local = _same_host(host, self.c.host)
-        if not local:
-            if self.c.ah is None:
-                failures.append("no ah is configured to reach the hub")
-                outcome = "failed"
-            elif self.c.hub:
-                outcome = self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
-            else:
-                failures.append("no --hub is configured for a session on another host")
-                outcome = "failed"
-            return outcome if outcome == "ok" else self._remote_fallback(host, window, address, message,
-                                                                        operation_id, outcome, failures)
-        outcome = "unreachable"
-        if self.c.ah is not None:
-            base = self._daemon_base_url(failures)
-            if base:
-                outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
-        if outcome == "ok":
+        through_window = self._through_window(host, window, address, line, local, failures)
+        if through_window != "nothing typed":
+            return through_window
+        if local:
+            outcome = "unreachable"
+            if self.c.ah is not None:
+                base = self._daemon_base_url(failures)
+                if base:
+                    outcome = self._prompt(["--api-base-url", base], [], address, line, operation_id, failures)
+        elif self.c.ah is None:
+            failures.append("no ah is configured to reach the hub")
+            outcome = "failed"
+        elif self.c.hub:
+            outcome = self._prompt([], ["--server", self.c.hub], address, line, operation_id, failures)
+        else:
+            failures.append("no --hub is configured for a session on another host")
+            outcome = "failed"
+        if outcome == "ok" and self._left_in_composer(host, window, line, local, failures):
+            return "stuck"
+        return outcome
+
+    def _through_window(self, host: str, window: str, address: str, line: str, local: bool,
+                        failures: list[str]) -> str:
+        """Sends ``line`` with ``fleet-campaign send``: "ok", "stuck", "failed" or "nothing typed"."""
+
+        template = self.c.notify if local else self.c.remote_notify
+        if not template or not window:
+            return "nothing typed"
+        argv = [part.format(host=host, window=window, session=address, message=line) for part in template]
+        ok, said = self._run_notifier(argv, failures)
+        if ok:
+            if not local:
+                self.metrics["landing_notify_remote_fallbacks_total"] += 1
             return "ok"
-        # tmux only when the daemon certainly did not take it: no daemon, one
-        # that does not answer or does not know the session, or one with no
-        # transport to it. A conflict, an uncertain delivery or a timeout may
-        # hide a delivery, and typing it again would send it twice (§5.1).
-        if outcome != "unreachable" or not self.c.notify or not window:
-            return outcome
-        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
-        return "ok" if self._run_notifier(argv, failures)[0] else "failed"
+        if "still in the composer" in said:
+            return "stuck"
+        # fleet-campaign says "Check the pane before sending it again" when
+        # the text may have left the composer unconfirmed; a timeout may hide
+        # a typed note too. Sending it again would type it twice.
+        if "Check the pane" in said or "may still be in the composer" in said or (
+                failures and "did not answer" in failures[-1]):
+            return "failed"
+        return "nothing typed"
 
-    def _remote_fallback(self, host: str, window: str, address: str, message: str, operation_id: str,
-                         outcome: str, failures: list[str]) -> str:
-        """Sends a notice the hub did not deliver straight to the session's window, without the hub (§5.1).
+    def _left_in_composer(self, host: str, window: str, line: str, local: bool, failures: list[str]) -> bool:
+        """Whether ``line``, which ``ah`` reported delivered, still sits in the session's composer."""
 
-        Any failure of the hub's counts, a conflict or a timeout too: the
-        hub's 503 ``origin_no_answer`` and its 409 for a delivery "waiting
-        behind an earlier ordered input" leave the session uninformed for
-        hours, and a notice seen twice costs less than one never seen. The
-        text says so, with the delivery id, so a copy the hub delivers later
-        is known for the same notice. When this route fails too, the hub's
-        ``outcome`` stands: it is what decides whether the manager gets a
-        copy (:meth:`_send`).
-        """
-
-        if not self.c.remote_notify or not window:
-            return outcome
-        said = failures[-1] if failures else "no route"
-        text = (f"{message}\n\n(Sent by fleet-campaign because the hub did not deliver it: {said[:300]}. "
-                f"Delivery id {operation_id}; if the hub delivers it later, it is this notice again.)")
-        argv = [part.format(host=host, window=window, session=address, message=text) for part in self.c.remote_notify]
-        if not self._run_notifier(argv, failures)[0]:
-            return outcome
-        self.metrics["landing_notify_remote_fallbacks_total"] += 1
-        self.log(f"the hub did not deliver a notice to {address} ({said[:300]}); sent it to {host}:{window} instead")
-        return "ok"
+        if not self.c.notify_check or not window or not (local or self.c.remote_notify):
+            return False
+        if self.c.notify_check_delay > 0:
+            time.sleep(self.c.notify_check_delay)
+        argv = [part.format(host=host, window=window) for part in self.c.notify_check]
+        read: list[str] = []
+        ok, screen = self._run_notifier(argv, read)
+        if not ok:
+            self.log(f"could not read the composer of {host}:{window} after its notice: " + "; ".join(read))
+            return False
+        if composer_holds(screen, line):
+            failures.append(f"the notice is still in the composer of {host}:{window}: typed, not submitted")
+            return True
+        return False
 
     def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
                 failures: list[str]) -> str:
@@ -1933,6 +2261,13 @@ class Queue:
             if self.c.clock() < self.suspect_until:
                 # The gate host is suspected or the queue hit its own error:
                 # a split batch's remaining candidates wait too.
+                return
+            try:
+                # Read before merging: a malformed setting must stop landing,
+                # never land with session handles in a public history (P4).
+                self.store.public_history()
+            except LandQueueError as error:
+                self.on_queue_error(["public_history_malformed"], str(error), None)
                 return
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
@@ -2333,6 +2668,30 @@ _REMOTE_REJECTED_LINE = re.compile(r"^\s*!\s.*\[remote rejected\].*$", re.MULTIL
 _REMOTE_SAID = re.compile(r"^remote: (?!.*\bvulnerabilit)(\S.*)$", re.MULTILINE)
 
 
+#: A server-side failure of a push to GitHub, worth another try: what git
+#: relays (``remote: Internal Server Error``, ``[remote rejected] (Internal
+#: Server Error)``, ``The requested URL returned error: 502``), also inside the
+#: repro hook's record-store publication (``git said: remote: Internal Server
+#: Error``). See https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
+_SERVER_ERROR = re.compile(
+    r"Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out"
+    r"|returned error: 5\d\d|\bHTTP 5\d\d\b",
+    re.IGNORECASE,
+)
+
+
+def transient_push_failure(codes: Sequence[str], output: str) -> bool:
+    """Whether a refusal of the queue's own push may pass if the same push is made again.
+
+    A ref the remote rejected after every hook passed (GitHub answers a
+    transient failure with ``[remote rejected] (failed)``), or any own refusal
+    that a GitHub 5xx caused, such as the repro hook's ``lock-publish-failure``
+    when the record store answered 500 (2026-11-25, c86099edda01).
+    """
+
+    return list(codes) == [REMOTE_REJECTED] or bool(_SERVER_ERROR.search(output))
+
+
 def own_refusal(output: str) -> tuple[list[str], str] | None:
     """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
 
@@ -2535,7 +2894,9 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     return lines
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line ``main`` parses; separate so a unit file's ``ExecStart`` can be checked without running."""
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("register", "close", "status"):
@@ -2582,12 +2943,18 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--host", default=socket.gethostname(),
                      help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
-                     help="argv template of the tmux fallback for a session on this host ('' disables)")
+                     help="argv template that sends a notice to a session's window on this host, tried before "
+                          "its daemon ('' disables)")
     # Off unless the unit asks for it: the operator's decision 7 (2026-11-17)
     # gives the queue no SSH key, and this route needs one to every host.
     run.add_argument("--remote-notify", default="",
-                     help="argv template for a session on another host whose notice the hub did not deliver, "
-                          "e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
+                     help="argv template that sends a notice to a session's window on another host, tried before "
+                          "the hub, e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
+    run.add_argument("--notify-check", default="fleet-campaign status {host} {window}",
+                     help="argv template printing a session's pane, read after ah delivered a notice to find it "
+                          "left unsubmitted in the composer (another host's only with --remote-notify; '' disables)")
+    run.add_argument("--notify-check-delay", type=float, default=10,
+                     help="seconds to wait after ah delivered a notice before reading the composer")
     run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
@@ -2597,7 +2964,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         if args.command == "pre-push-check":
@@ -2617,6 +2988,10 @@ def main(argv: list[str] | None = None) -> int:
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
             reg = register(store, args.branch, args.session, by, manager=args.manager)
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
+            # A warning, not a refusal: a manager may register from its own
+            # checkout, not the one the session pushes from.
+            for problem in push_setup_problems(Path.cwd()):
+                print(f"land-queue: warning: {problem}", file=sys.stderr)
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")
@@ -2652,6 +3027,8 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 notify=args.notify.split() if args.notify else None,
                 remote_notify=args.remote_notify.split() if args.remote_notify else None,
+                notify_check=args.notify_check.split() if args.notify_check else None,
+                notify_check_delay=args.notify_check_delay,
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,

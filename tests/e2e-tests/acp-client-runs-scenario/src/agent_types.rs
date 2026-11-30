@@ -218,6 +218,12 @@ pub enum AgentType {
 
     /// AntiGravity agent
     AntiGravity,
+
+    /// Z.ai ZCode (`zcode`), driven only through its native TUI: ZCode has no
+    /// ACP (the `acp` command was removed upstream). Its provider is routed to
+    /// the scenario proxy through the launch home's `provider_config.json`
+    /// (Anthropic Messages).
+    Zcode,
 }
 
 impl From<AgentSoftware> for AgentType {
@@ -238,6 +244,7 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Copilot => AgentType::Copilot,
             AgentSoftware::Amp => AgentType::Amp,
             AgentSoftware::AntiGravity => AgentType::AntiGravity,
+            AgentSoftware::Zcode => AgentType::Zcode,
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::Copilot,
@@ -246,11 +253,10 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CursorCli | AgentSoftware::Cursor => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
             // (Muse joins the matrix with its own test type in its campaign's
-            // M14, ZCode in its campaign's M13/M14.)
-            AgentSoftware::Acp
-            | AgentSoftware::Antigravity
-            | AgentSoftware::Muse
-            | AgentSoftware::Zcode => AgentType::OpenCode,
+            // M14.)
+            AgentSoftware::Acp | AgentSoftware::Antigravity | AgentSoftware::Muse => {
+                AgentType::OpenCode
+            }
             AgentSoftware::MinimaxCode => AgentType::MinimaxCode,
         }
     }
@@ -277,6 +283,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::Amp => Ok(AgentSoftware::Amp),
             AgentType::Cursor => Ok(AgentSoftware::CursorCli),
             AgentType::AntiGravity => Ok(AgentSoftware::AntiGravity),
+            AgentType::Zcode => Ok(AgentSoftware::Zcode),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -335,6 +342,7 @@ impl AgentType {
             // builds stall the render / drop the answer keystroke).
             AgentType::Cursor => Some((QuestionAgent::Cursor, "2026.06.19")),
             AgentType::AntiGravity => Some((QuestionAgent::AntiGravity, "1.0.0")),
+            AgentType::Zcode => Some((QuestionAgent::Zcode, "0.18.0")),
             AgentType::MockAgent => None,
         }
     }
@@ -408,6 +416,7 @@ impl AgentType {
             AgentType::Cursor => &["cursor-agent"],
             AgentType::MockAgent => &["mock-agent"],
             AgentType::AntiGravity => &["agy"],
+            AgentType::Zcode => &["zcode"],
         }
     }
 
@@ -434,6 +443,7 @@ impl AgentType {
             AgentType::Amp => Some("amp"),
             AgentType::Cursor => Some("cursor-agent"),
             AgentType::AntiGravity => Some("agy"),
+            AgentType::Zcode => Some("zcode"),
             AgentType::MockAgent => None,
         }
     }
@@ -475,6 +485,8 @@ impl AgentType {
             // AntiGravity is driven only through its NATIVE TUI / headless
             // --print path; `agy` exposes no ACP subcommand at all.
             AgentType::AntiGravity => vec![],
+            // ZCode has no ACP; it is driven only through its native TUI.
+            AgentType::Zcode => vec![],
         }
     }
 
@@ -611,6 +623,10 @@ impl AgentType {
             // native CLI's canonical key so the proxy selects its command-tool
             // profile rather than treating the session as a GUI interaction.
             AgentType::AntiGravity => "agy",
+            // Canonical `zcode` key: QuestionAgent::Zcode's software_key, and
+            // the proxy's ZCode tool profile (Claude's mappings over the tools
+            // ZCode declares).
+            AgentType::Zcode => "zcode",
         }
     }
 
@@ -640,6 +656,7 @@ impl AgentType {
             AgentType::Cursor => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
             AgentType::AntiGravity => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::Zcode => crate::config_gen::ApiStyle::Anthropic,
         }
     }
 
@@ -709,19 +726,52 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
-            // The harness can launch `mcode`'s TUI (`build_agent_command`), but
-            // 0.7.6 aborts under the recorder before its first request
-            // (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org),
-            // so no native-TUI matrix drives it yet.
-            AgentType::MinimaxCode => false,
+            // Version-dependent on the host: see
+            // `native_tui_host_unavailable_reason`.
+            AgentType::MinimaxCode => true,
             AgentType::Gemini => true,
             AgentType::Qwen => true,
             AgentType::Copilot => true,
             AgentType::Amp => true,
             AgentType::Cursor => true,
             AgentType::AntiGravity => true,
+            AgentType::Zcode => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
+    }
+
+    /// Why this host cannot drive the agent's native TUI under the recorder
+    /// although the harness supports it, or `None` when it can.
+    ///
+    /// Only MiniMax Code has such a case: 0.7.6 aborts in its `better-sqlite3`
+    /// teardown under the recorder before its first model request, every run,
+    /// while the window's 0.7.9 runs clean
+    /// (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org,
+    /// re-measured for MiniMax Code campaign M21). Native-TUI matrix entry
+    /// points record a tracked skip on it instead of failing on a known
+    /// upstream crash. The probe reads the `mcode` on PATH; an `mcode` whose
+    /// version cannot be read is not skipped, so the run reports what is
+    /// wrong with it. A launch pinned to an explicit build bypasses PATH and
+    /// is not covered by this check.
+    pub fn native_tui_host_unavailable_reason(&self) -> Option<String> {
+        if !self.supports_native_tui() {
+            return Some(format!("{self:?} does not support NativeTuiHarness"));
+        }
+        const MINIMAX_CODE_RECORDER_ABORT_VERSIONS: &[&str] = &["0.7.6"];
+        if *self != AgentType::MinimaxCode {
+            return None;
+        }
+        let program = which::which(self.binary_name()).ok()?;
+        let launch = crate::version_matrix::ResolvedAgentLaunch::native(program);
+        let version = crate::version_matrix::probe_launch_version(&launch)?;
+        MINIMAX_CODE_RECORDER_ABORT_VERSIONS.contains(&version.as_str()).then(|| {
+            format!(
+                "mcode {version} aborts in its better-sqlite3 teardown under the recorder before \
+                 its first model request (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-\
+                 teardown-in-a-third-of-runs.org); put a later window build (nix/agent-versions.nix \
+                 `minimax-code`) first on PATH"
+            )
+        })
     }
 
     /// Whether native execution must use the production recorder wrapper.
@@ -768,6 +818,7 @@ impl AgentType {
             AgentType::Cursor => ah_core::observed_events::AgentType::Unknown("Cursor".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
             AgentType::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
+            AgentType::Zcode => ah_core::observed_events::AgentType::Zcode,
         }
     }
 
@@ -875,6 +926,12 @@ impl AgentType {
                 supports_thinking: false,
                 requires_auth: false,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
+            AgentType::Zcode => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::Anthropic,
                 supports_multimodal: false,
             },
         }
@@ -1239,6 +1296,9 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         AgentType::Cursor => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
         AgentType::AntiGravity => Box::new(AntiGravityBehavior),
+        // ZCode is exercised only through its native TUI; the generic
+        // behavior is sufficient for that path.
+        AgentType::Zcode => Box::new(OpenCodeBehavior),
     }
 }
 

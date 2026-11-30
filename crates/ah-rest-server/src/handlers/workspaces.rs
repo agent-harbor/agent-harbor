@@ -173,7 +173,7 @@ impl CatalogCaller {
     }
 
     /// Whether `workspace` belongs to the caller's scope.
-    fn owns(&self, workspace: &CatalogWorkspace) -> bool {
+    pub(crate) fn owns(&self, workspace: &CatalogWorkspace) -> bool {
         workspace.team_id == self.team
     }
 }
@@ -226,10 +226,15 @@ fn validate_name(name: &str) -> ServerResult<()> {
             "a workspace name must not contain control characters".into(),
         ));
     }
+    // Session-Handles.md SH-AREQ9: a workspace's name is the slug a
+    // `workspace` handle scope is qualified by, and `responsibility` is never
+    // a qualifier.
+    ah_domain_types::session_handle::check_scope_slug(name)
+        .map_err(|reserved| ServerError::BadRequest(reserved.to_string()))?;
     Ok(())
 }
 
-fn validate_uid(raw: &str) -> ServerResult<()> {
+pub(crate) fn validate_uid(raw: &str) -> ServerResult<()> {
     WorkspaceUid::parse(raw).map(|_| ()).map_err(ServerError::BadRequest)
 }
 

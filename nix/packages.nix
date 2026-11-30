@@ -107,8 +107,8 @@
           hash = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
         };
         "vt100-0.16.2" = {
-          rev = "9a86ff9e45be3cf68e7b20f18f6c59362525d688";
-          hash = "sha256-rwoD/KE5Ez4uw+w7AlWzU9PxMgpsvnUFQJZJnJzGR90=";
+          rev = "7f8e9d61d4eb64f7e676505f66f99fd95751977d";
+          hash = "sha256-o4DcrnAk8XYQgdqB+Z5r8YvQax+EnFtwV36tzqwQ5sY=";
         };
         "agent-client-protocol-0.4.7" = {
           rev = "ec9818e93ec9421709c178bbb8cd0526c96d7d3c";
@@ -525,6 +525,10 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-fs-snapshots-daemon's installer embeds the LaunchDaemon plist the
+        # bundles ship and installs only a bundle copy equal to it
+        # (crates/ah-fs-snapshots-daemon/src/install.rs, DAEMON_PLIST).
+        ../electron-app/build-resources/daemons/com.agentharbor.daemon.plist
         # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
         # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
         ../packaging/cloud-launchers/common
@@ -1037,6 +1041,64 @@
           description = "Agent Harbor CLI (unwrapped)";
           license = licenses.mit;
           mainProgram = "ah";
+        };
+      };
+
+      # The mock REST server (`crates/ah-rest-server/src/bin/mock_server.rs`)
+      # as a package of its own (FES-M1 of
+      # milestones/2026-11-03-Front-End-Surfaces.milestones.org), so a
+      # front-end repository's tests run it, fleet scenarios included
+      # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
+      # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      # The inference node and its cpu image (specs/Inference-Node.md, IN3).
+      inferenceNode = import ./inference-node.nix {
+        inherit (inputs) pyproject-nix uv2nix pyproject-build-systems;
+        inherit
+          pkgs
+          lib
+          workspaceRustPlatform
+          rustWorkspaceSource
+          workspaceCargoLock
+          agentHarborVersion
+          ;
+      };
+
+      ah-mock-server = workspaceRustPlatform.buildRustPackage {
+        pname = "agent-harbor-mock-server";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        # As `ah-binary-unwrapped`: the server's dependency graph is the CLI's.
+        nativeBuildInputs = [
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        }
+        // devChannelEnv
+        // onnxruntimeDarwinRpathEnv;
+        cargoBuildFlags = [
+          "--package"
+          "ah-rest-server"
+          "--bin"
+          "mock_server"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor mock REST server, which plays scenario and fleet-scenario files";
+          license = licenses.agpl3Only;
+          mainProgram = "mock_server";
         };
       };
 
@@ -3466,6 +3528,10 @@
         # (aarch64-darwin) below.
         ah = ah-binary;
         inherit ah-release;
+        # FES-M1: the mock REST server, for front-end repositories' tests.
+        inherit ah-mock-server;
+        # The inference node (specs/Inference-Node.md); its images are Linux-only, below.
+        inherit (inferenceNode) ah-inference-node;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -3506,6 +3572,30 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # The inference node's cpu image (IN3; specs/Inference-Node.md).
+        inherit (inferenceNode)
+          inference-node-image-cpu
+          inference-node-image-llm
+          inference-node-image-llm-closure-check
+          ;
+        inherit (inferenceNode)
+          speaches-env
+          ah-speaches
+          kokoro-env
+          ah-kokoro-fastapi
+          talker-env
+          ah-voice-talker
+          inference-node-image-voice
+          voice-engines-check
+          voice-closure-check
+          vllm-env
+          ah-vllm
+          sglang-env
+          ah-sglang
+          driver-nvml-check
+          llm-engines-check
+          sglang-jit-check
+          ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;

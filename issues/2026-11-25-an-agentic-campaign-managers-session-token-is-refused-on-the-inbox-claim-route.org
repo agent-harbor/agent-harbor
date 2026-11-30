@@ -1,0 +1,84 @@
+#+TITLE: An agentic campaign manager's session token is refused on the inbox claim route
+
+* Issue
+  :PROPERTIES:
+  :status: open (not in FM25's scope; found by the FM25 S1b review, milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org § FM25)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =mgr-substrate= at =28e1efc3e5= (=origin/agents= with FM25 S1b), by reading the code; not measured against a running server
+  :area: crates/ah-rest-server/src/data_auth.rs (=authorize_data_access=, =is_session_manager_route=), crates/ah-rest-server/src/handlers/inbox.rs (=claim_inbox_item=, =release_inbox_item_claim=)
+  :END:
+
+* Observed
+
+  An agentic campaign manager is an agent session. The only credential an
+  agent session holds for the daemon is its session capability token
+  (=Authorization: AhSessionToken …=), or an SDK token.
+
+  - In =data_auth.rs=, the data-access middleware passes a request that
+    carries a session capability token on a route that is not a data
+    endpoint only when the route is a session tool route
+    (=is_session_tool_route=) or a Manager route
+    (=is_session_manager_route=). It answers every other such request
+    =403= with "a session capability token is accepted only on data
+    endpoints".
+  - =is_session_manager_route= admits only =GET /api/v1/areqs[/…]=,
+    =GET /api/v1/active-branches=, =GET /api/v1/initiatives= and the
+    =/api/v1/manager/conversations…= routes. It does not list
+    =POST= or =DELETE /api/v1/inbox/items/{itemId}/claim=.
+
+  So, as the code reads, a campaign manager that calls the claim route with
+  its own session token is refused =403=, and cannot take or release a
+  claim under its own session id.
+
+* Expected
+
+  - =specs/Manager-Agent.md= § The evaluation scheduler, "No double
+    decisions", "A claim per evaluation": "The loop driver's decision point
+    (=smart=) and an agentic campaign manager claim through the same
+    endpoint", naming the claiming session.
+  - =specs/REST-Service/API.md= § Claim an inbox item: "The evaluation
+    scheduler, a =smart= loop's decision point and an agentic campaign
+    manager all claim here", with the body
+    ={ "claimant": "<session id of the deciding Manager>" }=.
+  - The FM25 S1b passage "Who may claim" (same section, approval pending)
+    refuses agent credentials only for a claim under an
+    =evaluation-scheduler:= claimant and for a Manager decision, and says:
+    "This passage does not change how a =smart= loop's decision point or an
+    agentic campaign manager claims under its own session id."
+
+  The specs do not say which credential the campaign manager presents, nor
+  that the claimant must then be the token's own session. Not specified.
+  Proposed: admit a session capability token on the claim route when the
+  claimant it names is the token's own session (the handler derives the
+  claimant from the token, as the Manager conversation routes derive the
+  author), and keep refusing it for any other claimant, the
+  =evaluation-scheduler:= ones included.
+
+* Evidence
+
+  Inferred from the code at =28e1efc3e5=, not measured:
+  - =crates/ah-rest-server/src/data_auth.rs=, the branch of the data-access
+    middleware that handles a route with no data sources
+    (=data_endpoint_sources= is =None=) and a =Presented::SessionToken=.
+  - =crates/ah-rest-server/src/data_auth.rs=, =is_session_manager_route=.
+  - =crates/ah-rest-server/src/server.rs=, the =/inbox/items/:item_id/claim=
+    route.
+
+  A measurement would be one REST test that mints a session capability token
+  (=sdk_tokens.mint_session_capability_token=) for a campaign manager's
+  session and posts the claim with it, expecting =200=.
+
+* Suggested direction
+
+  Add the claim route to the token routes with the claimant bound to the
+  token's session, as above. The alternative, leaving the route closed and
+  having the campaign manager claim through the daemon on its behalf (as
+  =InboxClaims::hold_session= already does for a kept Manager session),
+  needs the spec to say so instead of "claim through the same endpoint".
+
+* Related
+
+  - FM25 S1b, =specs/REST-Service/API.md= § Claim an inbox item, "Who may
+    claim" (approval pending).
+  - =specs/Manager-Agent.md= § The evaluation scheduler, "No double
+    decisions".

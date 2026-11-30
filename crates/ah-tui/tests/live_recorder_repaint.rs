@@ -991,3 +991,100 @@ fn the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop() {
         "after the stalled bounce",
     );
 }
+
+/// Feed `bytes` into an ephemeral real `tmux` pane of `cols`x`rows` (with
+/// `stty -opost` so raw `\n` is not translated) and return its visible rows
+/// trimmed of trailing spaces, or `None` if `tmux` is not installed.
+/// The live viewer must agree with a real terminal (and exact ECMA-48
+/// expectations) when an agent like `agy` emits `HPA` (`CSI Ps \``), `REP`
+/// (`CSI Ps b`), and `CBT` (`CSI Ps Z`) during startup and differential
+/// repaints. Comparing against an external `tmux` pane catches any
+/// terminal-emulator blind spot where both the recorder and an in-process
+/// `vt100` oracle would otherwise share the same missing sequence.
+#[test]
+fn the_pane_matches_a_real_terminal_on_cbt_hpa_and_rep_repaints() {
+    let mut rig = Rig::new(
+        "the_pane_matches_a_real_terminal_on_cbt_hpa_and_rep_repaints",
+        COLS,
+        ROWS,
+        100_000,
+    );
+
+    let frame1 = concat!(
+        "\x1b[6`\u{2584}\u{2580}\u{2580}\u{2584} \x1b[7bAntigravity CLI\r\n",
+        "\x1b[5`\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580} \x1b[6buser@example.com\r\n",
+        "| Col A | \x1b[9b| Col B |\r\n",
+        "0123456789012345678901234567890123456789012345678901234567890123456789",
+    );
+    let frame2 = concat!(
+        "\x1b[9Z",
+        "\x1b[2KRewritten cleanly after CBT without right-margin wrap\r\n",
+        "prefix: ..............................................................",
+        "\x1b[8Z",
+        "REPLACED",
+    );
+
+    rig.agent_writes(frame1.as_bytes());
+    rig.frame();
+    rig.agent_writes(frame2.as_bytes());
+    rig.frame();
+
+    let pane = rig.outer_rows();
+    rig.log.line(format!("== outer pane rows ==\n{pane:#?}"));
+
+    assert_eq!(
+        pane[0],
+        "     \u{2584}\u{2580}\u{2580}\u{2584}        Antigravity CLI"
+    );
+    assert_eq!(
+        pane[1],
+        "    \u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}       user@example.com"
+    );
+    assert_eq!(pane[2], "| Col A |          | Col B |");
+    assert_eq!(
+        pane[3],
+        "Rewritten cleanly after CBT without right-margin wrap"
+    );
+    assert_eq!(
+        pane[4],
+        "prefix: REPLACED......................................................"
+    );
+
+    #[cfg(unix)]
+    if tui_testing::tmux_oracle::tmux_available() {
+        let mut full = Vec::new();
+        full.extend_from_slice(frame1.as_bytes());
+        full.extend_from_slice(frame2.as_bytes());
+        let tmux_snap = tui_testing::tmux_oracle::replay_bytes_in_tmux(COLS, ROWS - 1, &full)
+            .expect("replay HPA/REP/CBT stream in real tmux");
+        rig.log.line(format!("== real tmux rows ==\n{:#?}", tmux_snap.rows));
+        tui_testing::tmux_oracle::assert_screen_rows_match(
+            "live_viewer",
+            &pane,
+            "tmux",
+            &tmux_snap.rows,
+        )
+        .expect("live viewer outer pane must match real tmux screen on HPA/REP/CBT stream");
+    }
+}
+
+/// A narrow cell holding a base glyph plus VARIATION SELECTOR-15 (`U+FE0E`,
+/// text presentation — emitted by Qwen CLI headings like `◆\u{fe0e}`) or a
+/// combining diacritical mark must keep its selector in the live viewer rather
+/// than stripping it to the bare base codepoint.
+#[test]
+fn the_viewer_preserves_vs15_text_presentation_selector_in_narrow_cells() {
+    let mut rig = Rig::new(
+        "the_viewer_preserves_vs15_text_presentation_selector_in_narrow_cells",
+        COLS,
+        ROWS,
+        100_000,
+    );
+    let stream = "\x1b[H  \u{25c6}\u{fe0e} Terminal Parity Check\r\n  cafe\u{0301}";
+    rig.agent_writes(stream.as_bytes());
+    rig.frame();
+
+    let pane = rig.outer_rows();
+    assert_eq!(pane[0], "  \u{25c6}\u{fe0e} Terminal Parity Check");
+    assert_eq!(pane[1], "  cafe\u{0301}");
+}

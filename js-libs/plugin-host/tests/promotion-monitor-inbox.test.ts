@@ -6,8 +6,9 @@
  * promotion monitor raises an inbox item for each repository that needs
  * someone and resolves it when its condition clears.
  *
- * The real `activate` runs with the real GitHub reader over a replay of the
- * 2026-11-04 capture (`fixture-reader.mjs`), edited by the synthetic deltas of
+ * The real `activate` runs with the real forge reader (`forge-reader.mjs`)
+ * over the host's recorded `core:github` (`src/core-services.ts`, protocol
+ * 1.6), which answers from the 2026-11-04 capture, edited by the synthetic deltas of
  * `fixtures/promotion-monitor/derived/inbox-deltas.json` (README.md says how
  * each was built), at the capture's clock. Its `upsertInbox` / `retractInbox`
  * calls are recorded and applied to the host's own `InboxModel` (`src/inbox.ts`),
@@ -37,8 +38,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseOptionDecls, resolvePluginOptions } from '../src/plugin-options.js';
 import { InboxModel } from '../src/inbox.js';
 import { activate } from '../plugins/promotion-monitor/index.mjs';
-import { createGithubReader } from '../plugins/promotion-monitor/github-graphql.mjs';
-import { loadRecording, replayFetch } from '../plugins/promotion-monitor/fixture-reader.mjs';
+import { createForgeReader } from '../plugins/promotion-monitor/forge-reader.mjs';
+import { recordedClockMs } from '../plugins/promotion-monitor/fixture-reader.mjs';
+import { type CapturedRepo, loadCapture, recordedCoreGithub } from '../src/core-services.js';
 import { classify } from '../plugins/promotion-monitor/phases.mjs';
 import { panelState, withSessions } from '../plugins/promotion-monitor/panel-state.mjs';
 import {
@@ -47,7 +49,7 @@ import {
   inboxItems,
 } from '../plugins/promotion-monitor/inbox-items.mjs';
 import { joinSessions, sessionsByDescription } from '../plugins/promotion-monitor/sessions.mjs';
-import { referencePluginsDir } from './helpers.js';
+import { brokeredForge, referencePluginsDir } from './helpers.js';
 
 // ---- per-test log file ------------------------------------------------------
 
@@ -77,8 +79,8 @@ afterEach(() => {
 // ---- fixtures ---------------------------------------------------------------
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/promotion-monitor', import.meta.url));
-const RECORDING = loadRecording(join(FIXTURES, 'live', 'promotion-monitor.json'));
-const CLOCK = RECORDING.clockMs;
+const RECORDING = { repos: loadCapture(join(FIXTURES, 'captured-2026-11-04', 'index.json')) };
+const CLOCK = recordedClockMs({ AH_PLUGIN_HTTP_FIXTURES: join(FIXTURES, 'live') })!;
 
 type Edit = { op: 'set' | 'remove'; path: (string | number)[]; value?: unknown };
 const DELTAS = (
@@ -160,14 +162,13 @@ async function startMonitor(
   extraOptions: Record<string, unknown> = {},
   seams: { sessions?: (query: unknown) => Promise<unknown[]> } = {},
 ) {
-  const repos = new Map<string, { node: unknown; errors: unknown[] }>();
+  const repos = new Map<string, CapturedRepo>();
   const setNode = (repo: string, deltas: string[]) =>
     repos.set(`metacraft-labs/${repo}`, { node: nodeOf(repo, ...deltas), errors: [] });
   for (const [repo, deltas] of Object.entries(campaign)) setNode(repo, deltas);
-  const real = createGithubReader({
-    token: 'recorded',
-    fetch: replayFetch({ clockMs: CLOCK, repos } as never),
-  });
+  // The monitor's reader over the broker, the provider the host's recorded
+  // `core:github` over the edited nodes.
+  const real = createForgeReader(brokeredForge(recordedCoreGithub(repos)));
   let reads = 0;
   let failNext = false;
   const reader = {
@@ -208,7 +209,6 @@ async function startMonitor(
     pushWebFrame: (_id: string, html: string) => web.push(html),
     pushTuiFrame: () => {},
     onEvent: () => {},
-    secret: () => 'unused',
     onOptionsChanged: (h: (o: Record<string, unknown>) => void) => {
       optionsHandler = h;
     },

@@ -1,0 +1,70 @@
+#+TITLE: An OCI starting-point reference may be a tag and is launched unverified, so one artifact identity can restore different images
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-domain-types/src/starting_point.rs, crates/ah-rest-server/src/devcontainer_image_launcher.rs, specs/Session-Starting-Points.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-part-2, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =ProviderNativeArtifactRef.reference= is documented as "Provider-native
+  artifact reference, such as a snapshot ID, image tag, local image path, AMI
+  ID, or cloud image self-link", and that reference is an input of the v1
+  artifact identity. The devcontainer launcher's =validate_launch_request=
+  returns =request.provider_ref.reference.trim()= as the image to launch after
+  checking only that it is non-empty; nothing resolves a tag to a digest or
+  compares the launched image with a recorded digest. When a tag such as
+  =build-cache:stable= is republished, the same identity launches different
+  bytes.
+
+* Expected
+
+  =specs/Session-Starting-Points.md= § Artifact Identity and Immutability, as
+  amended in this batch (commit =9cfce5ce5=): "an =oci-image= reference is a
+  manifest digest (=<repository>@sha256:<digest>=), and a tag given at creation
+  is resolved to its digest then and kept only as mutable metadata ... A
+  restore resolves the artifact by that reference alone and refuses a provider
+  answer whose content does not match it". The same spec already said "image
+  tags ... are mutable metadata, not cache-identity inputs".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it (contradiction between the guide and the spec, medium). The local
+  =oci-layout= builder and the v2 Layer-3 identity are content-addressed and not
+  affected.
+
+  #+begin_example
+  $ git grep -n 'such as a snapshot ID, image tag' 0ea27574f -- crates/ah-domain-types/src/starting_point.rs
+  0ea27574f:crates/ah-domain-types/src/starting_point.rs:263:    /// Provider-native artifact reference, such as a snapshot ID, image tag,
+  $ git show 0ea27574f:crates/ah-rest-server/src/devcontainer_image_launcher.rs | sed -n 338,343p
+      let image_reference = request.provider_ref.reference.trim();
+      if image_reference.is_empty() {
+          bail!("devcontainer OCI image launcher requires a non-empty OCI image reference");
+      ...
+      Ok(image_reference.to_string())
+  $ git grep -n 'sha256:\|@sha256' 0ea27574f -- crates/ah-rest-server/src/devcontainer_image_launcher.rs; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  Searched =issues/= and its history for =manifest digest= and the launcher's
+  name: no record.
+
+* Related
+
+  - =docs/starting-points.md= § Backing Artifacts (the guide's table now says
+    "OCI image manifest digest", same commit).
+
+* Confirmation
+
+  The search demonstrates that a tag is accepted and not verified. The test the
+  fix owes, beside the launcher's unit tests in
+  =crates/ah-rest-server/src/devcontainer_image_launcher.rs=: creating an
+  =oci-image= artifact from =repo:tag= records =repo@sha256:...= in the identity
+  and the tag in metadata, and a launch whose resolved image digest differs from
+  the recorded one is refused. Control: a digest reference launches.

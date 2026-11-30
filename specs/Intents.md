@@ -208,7 +208,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   its form, the decision and, for an Extension, its identity. No query value
   is logged beyond the validated ids.
 - **Revocation.** Revoking a grant narrows the Extension's envelope at once:
-  its next intent of that form is refused.
+  its next intent of that form is refused. Each grant is revocable on its
+  own in the Extension's `extensions.<name>.grants` record, and the core
+  re-reads that record for every intent, so no decision outlives the grant
+  it was made from (decided by the operator on 2026-11-25).
 
 ## Capabilities
 
@@ -243,11 +246,17 @@ required versus optional, grants recorded with their approver.
   }
   ```
 
-  The Extension's install adapter derives one `CapabilityRequest` per entry
-  (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`) for
-  the `(ui_plugin, <part-id>)` part, where `ah-extensions` already validates
-  each `ui_plugin`'s `ah-plugin.json`. An unknown form, or a scope the form
-  does not define, fails the install closed.
+  The Extension's install adapter derives the `CapabilityRequest`s of each
+  entry (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`)
+  for the `(ui_plugin, <part-id>)` part, where `ah-extensions` already
+  validates each `ui_plugin`'s `ah-plugin.json`. A multi-valued scope becomes
+  one request per value: `targets` and `commands` are each a `named` scope
+  of one target or command id, and `sessions` is the `intent-sessions` scope
+  (`viewed` or `any`, `any` covering `viewed`), so a widened request is a new
+  or wider atom of the registry's lattice. `required` defaults to `false` and
+  `reason` to empty. An unknown form, a scope the form does not define, an
+  unknown key, a wrong type, or `sessions: "any"` without
+  `capabilities.sessions` containing `"read"` fails the install closed.
 
 - **Approving.** Install confirmation lists the intent forms with the plugin's
   other requests. The user approves, narrows or denies the optional ones; a
@@ -260,13 +269,29 @@ required versus optional, grants recorded with their approver.
   administrator's ceiling. A widened required form must be approved for the
   update to install; a widened optional one may be denied, and the update then
   installs without it.
+- **Whose grant.** Decided by the operator on 2026-11-25: the grant the core
+  checks for a plugin's intent is the effective grant of the installed
+  Extension the plugin belongs to, from that Extension's
+  `extensions.<name>.grants` record: approved at install, approved again
+  when an update widens it under the update policies (EX18), and revocable
+  per grant. Each plugin the server's plugin host runs is therefore linked to
+  its installed Extension and that record; the server's two install paths
+  (an Extension installed through `ah-extensions`, and a marketplace extra
+  staged into the plugin host's plugin directory) are joined so that every
+  hosted plugin has such a link. Until a plugin has the link, every intent it
+  sends is refused with `not-granted`. The manifest's `capabilities.intents`
+  is the request the install approves, never a grant: there is no fallback
+  to it.
 - **Using.** The plugin API gains `ctx.intents.run(url)`, which resolves to
   `{ ok: true }` or rejects with a code: `not-granted`, `invalid` (not a known
   form, or malformed), `unavailable` (the target surface or session is not
   there) or `refused` (the target refused it, for example a pinned session's
   account switch). On the wire it is a host-to-core request answered by the
-  core ([D5](#decisions)); the shared tier is refused, as for
-  `sessions.read`, because the forms name tenant data.
+  core ([D5](#decisions)); the shared tier is refused (`not-granted`), as
+  for `sessions.read`, because the forms name tenant data. The host also
+  refuses a URL that is not `agent-harbor://` or is longer than 2048 bytes,
+  and a `viewer` that is not a viewer id (`invalid`), before it asks the core
+  (Plugin-Framework.md § Plugin Protocol, protocol `1.5`).
 
 ## Input commands
 
@@ -346,7 +371,30 @@ must ask first.
   ([Session-Viewer-Status-Bar.md § Popups](Session-Viewer-Status-Bar.md#popups))
   in the session viewer that shows the session; with none, opens the session's
   task page in the app with the matching panel of the WebUI parity design
-  (WPAR-AREQ1 to WPAR-AREQ4).
+  (WPAR-AREQ1 to WPAR-AREQ4). The task page's `?panel=` parameter names
+  `cost`, `context` or `account`. The WebUI has no `version` popup, so a
+  `version` link with no live viewer opens the task page with no popup: that
+  is this link's defined fallback, and no popup is added for it.
+- **Delivery.** A decided popup reaches the session's live viewers through the
+  daemon's viewer registry (`ah session popup <id> <popup>`, or `ah session
+switch-account <id> [--to <account>]` for Switch Account): the viewer most
+  recently focused takes it, and the answer is `delivered` or `no-viewer`.
+  `no-viewer` opens the task page with the matching `?panel=`. The live
+  viewers are `ah session view` (which registers, and shows the popup or the
+  Switch Account confirmation with the account preselected). The replay
+  viewer is to register under the recording's session id; until it does, a
+  popup for a replayed session falls back to the task page. `ah session attach`
+  does not register: it is a terminal passthrough with no popup, so an intent
+  for it always falls back to the task page. A `version` intent goes to a
+  viewer like the other popups: the TUI viewers have the version popup
+  (SVSB-AREQ12). Only the WebUI has none, so a `version` link with no live
+  viewer opens the task page with no popup, as above.
+- **Native confirmation.** In the desktop app, the confirmation from `os` is a
+  native dialog whose Cancel is the default. The dialog cannot disable its
+  confirm button, so a Confirm answer within the first 500 ms is refused and
+  runs nothing; an answer after 60 s, or a dialog the platform closes at 60 s,
+  is a timeout and runs nothing. A second intent from `os` while one is open is
+  refused.
 - **Capability.** `intent.session.open-popup`, scope `sessions`: `viewed`
   (only the session the widget's viewer shows, the session the plugin was
   told in `contribution/open`) or `any` (any session of the tenant the
@@ -426,7 +474,14 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [first intent forms](#the-first-intent-forms) and is at most 2048 bytes;
   otherwise the widget has no action, as for a link of another scheme.
 - A click sends the intent to the layer with the widget's Extension as the
-  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides.
+  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides. The
+  viewer posts `{ contributionId, viewer, url }` to
+  `POST /api/v1/plugin/intent`, authorized and tenant-stamped as its
+  `contribution/open` is; the core decides it as it decides the plugin's own
+  `intent/run`, with the plugin of `contributionId` as the origin and the
+  viewer named, and answers with the `intent/result` params. A `not-granted`
+  answer shows the notice of INT-AREQ7 in the relay notice's place for 10
+  seconds; any other refusal is logged.
 - On the wire it is `slot/upsert`'s `action` with a new `kind` and `url`, an
   additive minor of the Plugin Protocol when it is implemented.
 
@@ -439,10 +494,27 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   against the same cases, as its protocol handler mirrors the URL forms today.
 - **Extension intents.** The plugin host forwards `ctx.intents.run` and widget
   clicks to the core, tagged with the worker's tenant. The core resolves the
-  Extension's identity from its installed record and checks the grant, as it
-  checks `sessions.read` against the tenant's `hello`.
+  Extension's identity from its installed record and checks the effective
+  grant in that Extension's `extensions.<name>.grants` record (see
+  [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
+  grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
-  target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
+  target. A session popup or an account switch from an Extension goes by the
+  scope its grant was decided for (authoritative, operator decision of
+  2026-11-29):
+  - `viewed`, an intent from a viewer's own widget about the session that
+    viewer shows: the server sends the decided intent back to that viewer over
+    the per-viewer plugin-frame stream it already reads (the viewer routing of
+    M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
+    connection is opened.
+  - `any`, an intent about another session of the tenant: the server pushes it
+    to the user's daemon, which delivers it to that session's registered viewer
+    through the registry of
+    [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed),
+    or, with no live viewer, the session's task page at the matching panel.
+    Neither path is built yet. Milestone M9h builds both and the end-to-end
+    popup test of M9d; until it lands, the core answers a granted popup
+    `unavailable` with the reason that no surface it can reach shows the session.
 
 ## Testing strategy
 

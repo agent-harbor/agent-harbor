@@ -7,7 +7,7 @@
 > (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
-> on 2026-10-13; keeping a cache warm through a fork is under investigation
+> on 2026-10-13 (the money rule amended on 2026-11-25, WUI-AREQ1); keeping a cache warm through a fork is under investigation
 > ([Keeping the cache warm](#keeping-the-cache-warm-experimental)).
 
 ## Overview
@@ -65,12 +65,16 @@ manager's **draft answer** is shown on the item once it exists
   set; this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
-- Showing money (operator's decision of 2026-10-13, recorded product-wide as
-  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
-  Provider prices are API prices, and what a subscriber pays is not their sum; a
-  separate plan will estimate the value a subscription delivers. Until then the
-  UI shows time left, never a cost, and the stake below is an internal ranking
-  weight only.
+- Showing money on inbox items (operator's decision of 2026-10-13). Provider
+  prices are API prices, and what a subscriber pays is not their sum, so the
+  inbox shows time left, never a cost, and the stake below is an internal
+  ranking weight only. The product-wide rule this became,
+  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), was amended by the
+  operator on 2026-11-25: where a cost matters, money is shown in
+  subscription-equivalent dollars, the estimate of what a subscriber pays that
+  the separate plan delivered
+  ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+  The inbox's signal stays time.
 
 ## Inbox Items
 
@@ -641,6 +645,48 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable.
 
+☐ Proposed, approval pending (FM25, 2026-11-24;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"Sessions on other servers"). The merged inbox is also what the daemon's
+evaluation scheduler reads, so that a Manager anywhere sees every fleet
+session's waits:
+
+- **What an item carries for the Manager.** Every item, local or merged,
+  carries what a scheduler on another server needs to evaluate it:
+  - `server`, the item's owning server (above);
+  - `requestId`, the request the agent parked under, when it has one;
+  - `manager`, the session's `manager` block (`autoAnswer`,
+    `autoAnswerTiming`), when the session has one. ☐ Proposed, approval
+    pending (FM25, 2026-11-26): `manager` is optional and may be absent
+    although the session has a block, since a polled read does not read the
+    sessions for it (Hub Hot-Path Performance HHP-M3). The scheduler reads the
+    session's block from its owning server (`GET /api/v1/sessions/{id}`
+    there, which carries it) when it evaluates the item;
+  - `managerRole`, the `ah.manager.role` label of a Manager's own session.
+- **A server's own sessions are not repeated from the hub.** A direct
+  session the daemon registered with the hub is listed by the hub too, under
+  the same item id (the id is the session and the start of its wait). The
+  daemon lists it once, as its own item, and leaves out the hub's copy.
+  ☐ Proposed, approval pending (FM25, 2026-11-24): the start in the id (`<session id>@<ms>`) is the one the session's
+  origin recorded, the timestamp of the event that began the wait. The hub,
+  which receives the event by upload, takes the start from the event and
+  never derives it again (not from when the upload arrived), so its copy and
+  the origin's carry one id, and a claim or a decision names one item on
+  both.
+- **The scheduler reads this inbox.** It evaluates the merged list, and not
+  only the daemon's own items.
+- **A degraded server's items keep their claims.** Items left out because
+  their server could not be read have not left the inbox. The scheduler keeps
+  their claims and evaluation records until the server is read again.
+  ☐ Proposed, approval pending (FM25, 2026-11-24): the scheduler keeps its own timer and record of each such item, does
+  not release its claim on the server, and evaluates and delivers nothing
+  for it. The claim on the server is still a lease with an `expiresAt`, and
+  it lapses there on its own when the scheduler cannot renew it. When the
+  server is read again, the scheduler claims the item afresh before it
+  evaluates it
+  ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+  "The claim is a lease").
+
 ## Navigation: Prev and Next beside the Bell
 
 ☐ The Input Required Modal is retired. A modal shrinks the screen the operator
@@ -741,9 +787,9 @@ They all read the selector's order and move a shared **cursor**:
 - A **cursor** is server state per user: the item it is on and the items it visited.
   Next in inbox beside the WebUI bell (and Alt+[ back), in the session TUI's status line
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
-  and `ah inbox next` use the user's default cursor per client device, so the
-  terminal and the browser on one machine walk the inbox together; a tool that keeps
-  its own place names its own cursor.
+  and `ah inbox next` use the user's `default` cursor, one walk shared by all of the
+  user's devices and front-ends ([REST-Service/API.md → Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13));
+  a tool that keeps its own place names its own cursor.
 - A manager follows the items of its own campaign with
   `ah inbox watch --launched-by @<self>`, and is woken by
   `session.awaiting_input` on its notification channel

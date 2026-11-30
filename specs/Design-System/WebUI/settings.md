@@ -248,10 +248,12 @@ implement [Voice-Channel.md → WebUI and desktop voice surfaces](../../Voice-Ch
 [Public-Telemetry-Badges → WebUI badge settings](../../Public-Telemetry-Badges.md#webui-badge-settings)
 and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors).
 
-- **SET-50 Tab bar.** Eight tabs: General, Voice, Keyboard Shortcuts, Agent
+- **SET-50 Tab bar.** Nine tabs: General, Voice, Calls
+  ([WebUI-PRD.md → WCALL-AREQ8](../../WebUI-PRD.md#wcall-areq8-calls-settings-statusproposed);
+  ☐ proposed, call-surfaces question 1), Keyboard Shortcuts, Agent
   Settings, Active Agents, Extras, Telemetry, Public Badge, per SET-34. At
-  900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
-  padding: use 12 px padding or a scroller). The selected tab is also in the
+  900 px all nine fit or scroll without wrapping (eight needed ~900 px at 16 px
+  padding, so nine need 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
 - **SET-51 General.** Rows: Theme, Motion, Motion speed, Default IDE (VS
   Code / Cursor / Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
@@ -261,7 +263,8 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     Theme submenu ([top-bar.md TOP-64](top-bar.md), the one `ThemeList`
     component in its `page` layout), laid out as a grid of preview cards (190
     px columns, 12 px gaps; three per row in the tab's `max-w-2xl` column):
-    "System (dark/light)" first, then every theme of
+    "System (dark/light)" first (its meta text the theme it shows now,
+    "→ Graphite"), then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
     one, and the live `ThemePreview` of the UI in that theme. The card is
@@ -655,24 +658,25 @@ plus the representative stories named in the other three briefs.
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
 
-- `pages-settings--keyboard-shortcuts`, `pages-settings--active-agents`,
-  `pages-settings--extras` (with installed and clamped badges),
-  `pages-settings--extras-error`;
-- `pages-settings--telemetry` with variants `--telemetry-loading`,
-  `--telemetry-forbidden`, `--telemetry-dropped-items`,
-  `--telemetry-test-running`, `--telemetry-test-failed` (a stand-in
-  `client` prop already exists on `TelemetryHealthSettings`);
-- `pages-settings--public-badge` with `--public-badge-disabled`,
-  `--public-badge-dirty`, `--public-badge-saved`,
-  `--public-badge-save-error`, `--public-badge-copy-failed` (stand-in
-  `client`/`clipboard` props exist);
-- every `Pages/Settings` story rendered inside the real `Navbar` shell
-  instead of the inline stand-in (SET-1);
-- `components-portal-channelsettings--add-menu-open` ("needs a popup-open
-  story": play clicks "Add channel") and `--test-failed`;
-- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
-  and `--all-unavailable-open` (the stories exist: their play clicks the
-  trigger);
+- (Done 2026-11-26, over the stand-in settings services'
+  options, `stand-ins/settings.ts`: `pages-settings--keyboard-shortcuts`,
+  `--active-agents`, `--extras` (installed, and one clamped out of the
+  default set), `--extras-error` (the list's read refused: the reason and
+  Retry in place of the list, SET-8; until 2026-11-26 the tab threw); `--telemetry` (every process reporting),
+  `--telemetry-loading`, `--telemetry-forbidden`, `--telemetry-dropped-items`,
+  `--telemetry-test-running`, `--telemetry-test-failed`; `--public-badge`,
+  `--public-badge-disabled`, `--public-badge-dirty`, `--public-badge-saved`,
+  `--public-badge-save-error`, `--public-badge-copy-failed`. The Telemetry
+  and Public Badge tabs' clients and the snippet's clipboard are page
+  services (`SettingsServices.telemetryHealth`, `telemetryBadge`,
+  `clipboard`), so the stories need no prop of their own. Every
+  `Pages/Settings` story renders in the shell's frame, `AppPageFrame`. The
+  `popups` group lists `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open`.)
+- `components-portal-channelsettings--add-menu-open` and `--test-failed`:
+  deferred. `ChannelSettings` is rendered by no route today; its stories
+  are hand-written props (on the WTA-AREQ10 rule-6 allowlist), and a state
+  is added once a page renders it over stand-in services;
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

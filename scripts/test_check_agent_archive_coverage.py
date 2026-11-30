@@ -17,7 +17,8 @@ module docstring):
      agent, or a documented ALLOWLIST entry.
 
 The gate reads EVERY gated agent's window from ``nix/agent-versions.nix``
-(claude-code, codex, opencode, goose, gemini, qwen, copilot, amp, grok)
+(claude-code, codex, opencode, goose, gemini, qwen, copilot, amp, grok,
+minimax-code)
 and errors if any gated agent has no window, so the fixture Nix file must
 supply a window for all of them. Each scenario builds its own hermetic
 fixture tree in a temp dir and drives the script as a subprocess, so
@@ -51,6 +52,7 @@ ENV_KEYS = {
     "copilot": "DIY_COPILOT_VERSIONS",
     "amp": "DIY_AMP_VERSIONS",
     "grok": "DIY_GROK_VERSIONS",
+    "minimax-code": "DIY_MINIMAX_CODE_VERSIONS",
 }
 
 # A realistic in-window version list for EVERY gated agent, in chronological
@@ -67,6 +69,7 @@ DEFAULT_WINDOWS: dict[str, list[str]] = {
     "copilot": ["0.20.0", "0.21.0"],
     "amp": ["0.0.1783715322-g80d9f1", "0.0.1784232995-gb305b4"],
     "grok": ["0.1.0", "0.2.0"],
+    "minimax-code": ["0.7.6", "0.7.7"],
 }
 
 

@@ -4,7 +4,7 @@
  *
  * Sparkline -- a word-sized time series (specs/Fleet-Balance/Fleet-Summary.md
  * § Charts): one 1.5 px line (or a step line for counts) in the current text
- * colour, an optional faint area under it, an optional thin solid reference line, further series on the same scale
+ * colour, an optional faint area under it, an optional thin reference line (solid for an ideal, dashed for a target), further series on the same scale
  * (a target), and a 3 px dot on the latest sample. Gaps (`null` samples) break
  * the line. It stretches to its box (`preserveAspectRatio="none"` with
  * non-scaling strokes), so the caller sizes it with classes.
@@ -38,6 +38,22 @@ export interface SparklineProps {
    * two thirds of the height and a rate above or below it reads at a glance.
    */
   reference?: number | null;
+  /**
+   * Draw the reference dashed: a target (the burn's), as against an ideal
+   * (the CPU's 75 %), which stays solid, so the two rules never look alike.
+   */
+  referenceDashed?: boolean;
+  /**
+   * Draw the reference at half its strength: small multiples, about 16 px
+   * of plot, where a series a few percent off the rule would otherwise merge
+   * with it into one grey line. The rule stays under the series.
+   */
+  referenceFaint?: boolean;
+  /**
+   * The scale's top at least this: small multiples pass one top so every
+   * row is drawn on the same scale (a load of 172 % next to one of 64 %).
+   */
+  top?: number;
   /**
    * Further series drawn on the same scale (the waiting sessions beside the
    * working ones), each in its own colour class; dashed when `dashed`.
@@ -80,7 +96,10 @@ export function Sparkline(props: SparklineProps): JSX.Element {
   ]);
   const rawDomain = () => {
     const ref = props.reference ?? 0;
-    const base = valueDomain(allPoints(), ref > 0 ? (ref * 1.5) / 1.1 : 0);
+    const base = valueDomain(
+      allPoints(),
+      Math.max(ref > 0 ? (ref * 1.5) / 1.1 : 0, (props.top ?? 0) / 1.1),
+    );
     if (!props.fit) return base;
     const values = allPoints().flatMap(p => (p.v === null ? [] : [p.v]));
     if (values.length === 0) return base;
@@ -167,8 +186,9 @@ export function Sparkline(props: SparklineProps): JSX.Element {
           y1={refY()!}
           y2={refY()!}
           stroke="var(--text-secondary)"
-          stroke-opacity="0.75"
+          stroke-opacity={props.referenceFaint ? '0.35' : '0.75'}
           stroke-width="1"
+          stroke-dasharray={props.referenceDashed ? '3 2' : undefined}
           vector-effect="non-scaling-stroke"
           data-testid={props.testId ? `${props.testId}-reference` : undefined}
         />

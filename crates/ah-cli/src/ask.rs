@@ -279,11 +279,54 @@ pub struct AskArgs {
     /// include set) and prepended to the question before dispatch.
     #[arg(long, value_delimiter = ',', value_name = "NAMES")]
     pub attach_bundle: Vec<String>,
+
+    /// The global `--repo` flag, which `main` copies in (as it does
+    /// `--non-interactive`): the repository `--attach-bundle` packs from.
+    /// `None` discovers it from the working directory.
+    #[arg(skip)]
+    pub repo: Option<String>,
 }
 
 impl AskArgs {
     /// Default timeout for deep research mode (10 minutes).
     const DEEP_RESEARCH_TIMEOUT: u64 = 600;
+
+    /// Prepend the `--attach-bundle` bundles to `question`.
+    fn with_attached_bundles(&self, config: &Config, question: String) -> Result<String> {
+        if self.attach_bundle.is_empty() {
+            return Ok(question);
+        }
+        // Packed exactly as `ah bundle <name> --stdout` packs it (the spec calls
+        // the two equivalent): patterns resolved against the same repository,
+        // and every attached bundle refused before any is packed when one of
+        // its patterns matches no file.
+        let repo_root = crate::bundle::bundle_repo_root(self.repo.as_deref())?;
+        let bundles_config = config.bundles().cloned().unwrap_or_default();
+        let mut attached = Vec::new();
+        for name in &self.attach_bundle {
+            let selected = crate::bundle::select_bundles_by_glob(name, &bundles_config)
+                .with_context(|| format!("resolving bundle {name:?}"))?;
+            if selected.is_empty() {
+                anyhow::bail!(
+                    "no bundle matched {name:?}; use `ah bundle --list` to see configured bundles"
+                );
+            }
+            attached.extend(selected);
+        }
+        crate::bundle::refuse_unmatched_patterns(
+            attached.iter().map(|(name, cfg)| (name.as_str(), *cfg)),
+            &repo_root,
+        )?;
+        let mut bundle_sections: Vec<String> = Vec::new();
+        for (bundle_name, bundle_cfg) in &attached {
+            let content =
+                crate::bundle::pack_bundle(bundle_name, bundle_cfg, &repo_root, None, None)
+                    .with_context(|| format!("packing bundle {bundle_name:?}"))?;
+            bundle_sections.push(content);
+        }
+        bundle_sections.push(question);
+        Ok(bundle_sections.join("\n\n---\n\n"))
+    }
 
     /// Execute the `ah ask` command.
     #[allow(clippy::disallowed_methods)]
@@ -295,31 +338,7 @@ impl AskArgs {
         let base_question = self.resolve_question()?;
 
         // Resolve and prepend named bundle context (--attach-bundle).
-        let question = if self.attach_bundle.is_empty() {
-            base_question
-        } else {
-            let repo_root =
-                std::env::current_dir().context("cannot determine current directory")?;
-            let bundles_config = config.bundles().cloned().unwrap_or_default();
-            let mut bundle_sections: Vec<String> = Vec::new();
-            for name in &self.attach_bundle {
-                let selected = crate::bundle::select_bundles_by_glob(name, &bundles_config)
-                    .with_context(|| format!("resolving bundle {name:?}"))?;
-                if selected.is_empty() {
-                    anyhow::bail!(
-                        "no bundle matched {name:?}; use `ah bundle --list` to see configured bundles"
-                    );
-                }
-                for (bundle_name, bundle_cfg) in &selected {
-                    let content =
-                        crate::bundle::pack_bundle(bundle_name, bundle_cfg, &repo_root, None, None)
-                            .with_context(|| format!("packing bundle {bundle_name:?}"))?;
-                    bundle_sections.push(content);
-                }
-            }
-            bundle_sections.push(base_question);
-            bundle_sections.join("\n\n---\n\n")
-        };
+        let question = self.with_attached_bundles(config, base_question)?;
 
         // Resolve thinking level (deep-research defaults to deep-think). This
         // selects the browser adapter's reasoning mode (e.g. deep-think →
@@ -1110,5 +1129,74 @@ mod tests {
 
         // Outside a recorded session nothing is sent and nothing fails.
         assert_eq!(record_deep_research_briefs(&results, None, 1).await, 0);
+    }
+
+    /// A `Config` holding only `[bundles.*]`, as the loader deserializes it.
+    fn config_with_bundles(bundles: serde_json::Value) -> Config {
+        serde_json::from_value(serde_json::json!({ "bundles": bundles }))
+            .expect("a config holding only bundles deserializes")
+    }
+
+    // ── --attach-bundle packs from the --repo repository ────────────────
+    // specs/CLI/ai-workflow.md: `ah ask --attach-bundle <name>` is "equivalent
+    // to piping ah bundle --stdout", and `ah bundle` packs its patterns from
+    // the repository of specs/Configuration.md § "Repository discovery":
+    // `--repo` when given. The test's working directory (the crate) holds
+    // none of the fixture's files, so only resolution against `--repo` finds
+    // them; packing from the working directory sent the question with the
+    // bundle's documents silently absent.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn attach_bundle_packs_from_the_repository_named_by_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("ask-attached-doc.md"),
+            "ATTACHED-FROM-REPO\n",
+        )
+        .unwrap();
+        assert!(!std::env::current_dir().unwrap().join("ask-attached-doc.md").exists());
+        let config = config_with_bundles(serde_json::json!({
+            "probe": { "include": ["ask-attached-doc.md"] }
+        }));
+        let mut args = parse(&["--attach-bundle", "probe", "Q?"]);
+        args.repo = Some(repo.path().to_string_lossy().into_owned());
+
+        let question = args
+            .with_attached_bundles(&config, "Q?".to_string())
+            .expect("a bundle whose file exists under --repo attaches");
+        assert!(
+            question.contains("ATTACHED-FROM-REPO") && question.ends_with("Q?"),
+            "the bundle from --repo precedes the question; got:\n{question}"
+        );
+    }
+
+    // ── --attach-bundle refuses a pattern that matches no file ──────────
+    // specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern
+    // matches no file is refused rather than packed without that document".
+    // The question must not be sent with the document missing: every
+    // unmatched pattern of every attached bundle is named, before anything is
+    // packed.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn attach_bundle_with_an_unmatched_pattern_is_refused() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("present.md"), "PRESENT\n").unwrap();
+        let config = config_with_bundles(serde_json::json!({
+            "good": { "include": ["present.md"] },
+            "bad": { "include": ["present.md", "renamed-away.md"], "primer": ["gone-*.md"] },
+        }));
+        let mut args = parse(&["--attach-bundle", "good,bad", "Q?"]);
+        args.repo = Some(repo.path().to_string_lossy().into_owned());
+
+        let err = args
+            .with_attached_bundles(&config, "Q?".to_string())
+            .expect_err("an attached bundle with an unmatched pattern is refused");
+        let message = format!("{err:#}");
+        for pattern in ["renamed-away.md", "gone-*.md"] {
+            assert!(
+                message.contains(pattern),
+                "the refusal names {pattern:?}; got: {message}"
+            );
+        }
     }
 }

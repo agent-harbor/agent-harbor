@@ -15,7 +15,7 @@
 | Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                                                                                                       |
 | Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                                                                                                    |
 | History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                                                                                                                  |
-| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                             |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints require a data credential ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                                                    |
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` store, migration and keyed `daemon.sqlite` open built and tested on Linux (SDS3), not yet wired into the daemon ([Page-level encryption](#-page-level-encryption-of-the-history-database-sds2-sds3)); the lockable key is planned |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                                                                                                             |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                                                                                                       |
@@ -136,7 +136,10 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   "mirror" at `<state dir>/chat-history.master.key` or
   `$AH_CHAT_HISTORY_KEY_FILE`) is imported into an empty store, read back to
   confirm it was stored, and then deleted. When the store already holds a key
-  the file is deleted (the store's key is authoritative). `key-storage =
+  the store's key is used, and the file is deleted only when it holds that
+  same key. A file that holds a different key is kept and the load warns
+  that two keys exist: the file may be the only key of a restored state
+  directory, so only the operator removes it. `key-storage =
 "file"` is ignored there with a warning.
 - **Linux** uses the `0600` key file only when `key-storage = "file"` is
   configured or when no Secret Service exists (connecting to it fails), and
@@ -147,7 +150,8 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   remedy. With the default `"os-store"` a key file left by an earlier version
   is migrated as on macOS and Windows (imported into an empty Secret Service,
   confirmed, deleted). It is still read while the Secret Service fails, and it
-  is deleted the next time the Secret Service confirms it holds the key.
+  is deleted the next time the Secret Service confirms it holds the file's
+  key; a file holding another key is kept, as on macOS and Windows.
 - **Key files are created atomically and owner-only**
   (`crates/ah-local-db/src/secret_file.rs`): created under a temporary name
   with `O_CREAT | O_EXCL` and mode `0600` passed to `open(2)`, the mode set
@@ -1429,7 +1433,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix chiv phraseto -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -1581,7 +1585,9 @@ encryption that hides its structure. That means encrypting the database pages.
     a crash between the two commits leaves the record without its new
     account or sync row, which the next write of the session restores
     (`update_sync_after_write` links or inserts it).
-  - **Search keeps the blind index's candidate rule.** The chat-history
+  - **Search keeps the blind index's candidate rule** (its token rows are
+    replaced by the segment tables, operator decision 2026-11-25; the rule
+    itself is kept, see "The chat-history candidate rule" below). The chat-history
     search ranks its candidates over the candidate set (document counts and
     lengths), so a different candidate set changes the scores. `history.sqlite`
     therefore keeps the tokens the blind index keys, in the clear inside the
@@ -1638,10 +1644,15 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     (`transcript_of`), whose partition, participants and own-message authors
     name the label; a merged-away session's conversation and tokens are
     removed, and the winner's conversation re-derived.
-  - **Every write to both files** takes the `daemon.sqlite` write lock first
-    and commits `history.sqlite` first. A crash between the two commits
-    therefore leaves records ahead of the sync state, never a sync row
-    naming a record that is not there. **The open-time repair** restores
+  - **Every write to both files** takes the `daemon.sqlite` write lock first.
+    A write that adds or changes records commits `history.sqlite` first; a
+    write that removes one commits `daemon.sqlite` first: the duplicate
+    merge (§6.3 of `Chat-History-Sync-State.md`) re-points the loser's sync
+    row and records its alias, and only then deletes the loser. A crash
+    between the two commits therefore leaves records ahead of the sync
+    state, or a loser beside its winner that the next open merges again,
+    never a sync row or an alias naming a record that is not there.
+    **The open-time repair** restores
     what such a crash leaves: a keyed session whose account has no row gets
     one with the session's label (as the lost commit would have created
     it); the seeding links a session with no sync row; and the sessions of
@@ -1771,8 +1782,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       lacks is answered honestly: the answer says which part of the query
       the store cannot serve, instead of returning a silently incomplete
       result. Changing the setting rebuilds the affected index tables. The
-      default is a measured recommendation, recorded with the numbers of
-      FSA13's re-run, not a final choice.
+      default is option (b), chosen by the operator on the numbers of
+      FSA13's re-run (2026-11-29, below).
     - **Identifier parts (operator direction, 2026-11-25).** camelCase,
       PascalCase, snake_case and kebab-case terms (and dotted or path
       segments where that is cheap) are indexed both whole and as their
@@ -1786,6 +1797,581 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     - **FSA13's re-run adds option (d)**: words plus identifier parts, with
       its size, latency, and which of the substring queries that option (a)
       misses it recovers.
+    - **The default is option (b) (operator requirement, 2026-11-29,
+      Zahary Karadjov, relayed by fsa-mgr).** A new store builds `words` and
+      `full-trigrams`: stemmed words plus a trigram table over all the
+      text. Measured, that is about 3.5 MB per session, about 119 GB for
+      the fleet's 34,000 sessions, and it answers every query class; its
+      p95 on SQLite at fleet size is at most about 372 ms. The features
+      stay configurable per store (`[history] index-features`). The
+      PostgreSQL latency issue for (b) stays open as recorded. The one
+      SQLite class over the 300 ms target, (b)'s `prefixes` (372 ms), is a
+      known gap rather than a target met: what keeps it over is mapping
+      the smallest word's segments to their records (a table page each)
+      and FTS5 reading the substring's trigram posting lists whole ("The
+      bounded candidate lookup" below), and the switch rule was already
+      chosen by measurement, so bringing it under needs a change to the
+      lookup itself, not a cheap one.
+    - **As implemented (2026-11-25; amendments to the bullets above, to be
+      confirmed by the operator).**
+      - **The setting** is `[history] index-features` (a list of `words`,
+        `identifier-parts`, `vocabulary-trigrams`, `full-trigrams`;
+        `ah_domain_types::history_index_features`), carried to the server as
+        `ServerConfig::history_index_features`. Absent, a store keeps the
+        features it was built with; a new store builds `words` and
+        `full-trigrams`, option (b), the operator's default (2026-11-29). A search reports its store's features, the query
+        words it cannot serve fully (`unserved`: the word, the feature that
+        would serve it, a reason) and, with `vocabulary-trigrams`,
+        did-you-mean suggestions; `GET /api/v1/search/sessions` carries them
+        as optional `index_features`, `unserved` and `suggestions` fields
+        (absent when empty, so existing clients are unaffected), and
+        `ah search --sessions` prints them. Without `full-trigrams` every
+        query word of three or more characters is reported unserved (it is
+        matched as a whole stemmed word, and as an identifier part with that
+        feature), except that with `vocabulary-trigrams` only a word spanning
+        several words (`heron_log`) is: a substring inside one word is then
+        served through the vocabulary.
+      - **One lookup rule on both backends** (`history::segments`): each
+        query word finds an entry as a substring of its title or text with
+        `full-trigrams` (three or more characters), otherwise as a stemmed
+        word or phrase of the word index, or of the identifier parts, or as
+        any vocabulary word that holds it; its identifier phrase (the word's
+        parts, `SessionArchive` as `session archive`) finds it too. The
+        ranker's verification accepts the identifier phrase in the text's
+        parts (`identifiers::parts_normalized`) when the store indexes
+        identifier parts, so `SessionArchive` matches `session_archive`. The
+        candidate set is therefore smaller than the blind index's (every
+        3-gram of every word), and `tests/sds3_session_index_seam.rs`
+        compares the SDS8 store's hits, ranking and features, not its
+        candidate counts; `tests/sds3_session_index_features.rs` compares
+        the SQLite and PostgreSQL stores on every read, candidate counts
+        included, for each feature set.
+      - **SQLite layout** (`history::fts_segments`): `history_segments` (one
+        row per segment: record, tenant, source, turn range) whose rowid
+        keys the contentless `history_words` (`title`, `body`, `parts`;
+        `porter unicode61 remove_diacritics 2`) and `history_subs` (`title`,
+        `body`; `trigram`); with `vocabulary-trigrams`, `history_vocab` (the
+        distinct words of a tenant's segments, lowercased, as typed) and
+        `history_vocab_subs` (an external-content `trigram` table over it).
+        The vocabulary is our own word list, not `fts5vocab`: `fts5vocab`
+        lists the porter stems, and a substring of a stem is not a substring
+        of the word (porter cuts the final letter of `walrus`); and it is
+        kept per tenant, so a suggestion never names another tenant's word.
+        `spellfix1` is not in the bundled SQLCipher. The header
+        segment holds the title and the first three turns (the metadata,
+        linked pull requests and URL list); an append rewrites those, so it
+        re-indexes the header segment as well as inserting segments for its
+        new turns. Event segments hold consecutive turns, about 64 KiB each.
+        The indexed text has secrets blanked, as the token rows had (the
+        conversations' text too, which the old FTS5 tables indexed whole). A
+        rebuild in batches removes the old payload's segments a batch at a
+        time before it writes the new payload, then inserts the new segments
+        a batch at a time while the row still holds that payload (a
+        contentless `delete` needs the values the insert had), and keeps the
+        pending mark of FSA13's protocol throughout.
+      - **One index for coding sessions, chat history and adapter
+        conversations** (the operator's decision covers chat history too:
+        "one kind of index for both coding sessions and chat history"; it
+        supersedes "Search keeps the blind index's candidate rule" above).
+        Every `chat_sessions` record (coding: source `session-history`; chat:
+        `llm-chat-history`) and every adapter conversation (one segment of
+        its title and searchable body, keyed `conversation:<id>`) is in the
+        segment tables; `chat_session_tokens`, `conversations_words` and
+        `conversations_subs` are dropped. Opening a store whose segment
+        format is older (format 2, 2026-11-25) rebuilds the segment tables
+        from every record's payload and every conversation's stored title and
+        body, in bounded, resumable transactions, and drops the replaced
+        tables.
+      - **The chat-history candidate rule.** A chat-history search
+        (`search_unified`, the structured search, and the narrowing of Agent
+        Harbor's own sources in the conversation model) finds its candidates
+        through the segment tables, by the blind index's rule (every 3-gram
+        of every query word in the full-trigram table, or with no 3-gram
+        every word in the word table), and checks each against the tokens its
+        payload yields (`chat_history::for_each_session_token`: stop words,
+        secrets and the caps excluded). The candidate set, and so the ranking
+        over it, is the SDS8 store's; without `full-trigrams` the candidates
+        come from the word table only, so a substring-only match is not
+        found. The adapter conversations are narrowed by the word table
+        (stemmed) and, with `full-trigrams`, the trigram table, and ranked in
+        memory as before, so their hits are unchanged.
+      - **Changing the setting.** On SQLite the server rebuilds the segment
+        tables when it opens a store built with other features
+        (`open_history_backend_with`), before serving it, in bounded
+        transactions that resume after an interruption. On PostgreSQL an
+        entry records the features it was indexed with
+        (`conversations.index_features`; one from before counts as the
+        default) and the backlog treats one with other features as stale, so
+        the ordinary catch-up rebuilds it.
+      - **PostgreSQL** (migration `20261125006000_history_index_features`):
+        the `ah_history_stem` configuration (the Snowball English stemmer,
+        no stop words); `ah_history_words_text` (the unaccented text with the
+        separators of identifiers, paths, host names and e-mail addresses
+        made spaces, so the parser splits where `unicode61` does); the stored
+        `words_vector` with its GIN index, which serves word queries; an
+        application-written `parts_vector`; and `history_index_words` (the
+        vocabulary, the tenant's rows, with a `pg_trgm` GIN index; the tenant
+        floor and owner policy of `conversations`, request privileges SELECT,
+        INSERT and DELETE). `search_vector` stays (an earlier release reads
+        it; rule 8). FTS5's `porter` and PostgreSQL's Snowball English
+        stemmer differ on some words, so the two stores agree on the words
+        both stem alike, not on every word.
+      - **The measurement** is the `index_features_measure` example of
+        `ah-local-db` (`history::measure`): it reads the coding entries of a
+        server's `history.sqlite` read-only under its master key and builds
+        options (a) to (d) on SQLite and, with `--postgres` under
+        `scripts/with-ephemeral-postgres.sh`, on PostgreSQL, printing bytes
+        per table and index, per session and a fleet estimate, plain
+        `unicode61` against `porter` for the word table, and latency per
+        query class with how many queries find fewer sessions than option
+        (b). It prints numbers and class names only.
+        **Amended 2026-11-26** (operator direction relayed by fsa-mgr): it
+        also reports the identifier-substring queries in two classes,
+        `id-substring:whole-part` (one or more whole consecutive parts of
+        the identifier the query was cut from, `archive` of
+        `session_archive`) and `id-substring:mid-word` (a fragment that
+        starts or ends inside a part, `chiv`, `ion_arc`), classified by
+        `history::measure::classify_identifier_substring` rather than by
+        how the query was cut. It times a search as the REST route makes
+        one: ranking the hits the route asks the store for (`--page`,
+        default 80, four times the route's default limit of 20) and
+        reading the details of those it returns (`--shown`, default 20).
+        It reads which sessions an option finds with a second, untimed
+        ranking of every hit. `--options` measures a subset (option (b) is
+        always built, as the others are compared with it),
+        `--synthetic SESSIONS,TURNS,RESULT_BYTES[,SEED]` measures an
+        invented corpus instead of a server's entries (for stores larger
+        than any measured host holds), and each backend's numbers are
+        printed as soon as it is measured.
+    - **Search ranks from the index (Proposed, for operator approval;
+      operator direction 2026-11-26, relayed by fsa-mgr).** Measured on
+      FSA13's re-run store, a search spent nearly all its time
+      decompressing and verifying every candidate's transcript (numbers
+      in "The latency target" below), which grows with the candidates. A
+      search now reads only the index to choose and order its hits, and
+      decompresses the payloads of the hits it shows only, for their
+      snippets and metadata. What a search finds (the candidates, by the
+      lookup rule above) is unchanged; how it ranks changes, because the
+      transcript the old ranking read is no longer read.
+      - **Two steps** (`SessionIndexStore::rank_session_index` and
+        `session_index_hit_details`; `search_session_index` is both). The
+        ranking returns each hit's id, score, tier and phrase flag, read
+        from the index. The details (snippet, matched turn and kind,
+        metadata) need the entry's payload, so they are read only for the
+        hits shown: `GET /api/v1/search/sessions` ranks only the sessions
+        its caller may address (the team admission filters the candidates
+        before the ranking, so hits the caller may not see neither take a
+        place nor set `truncated`), and reads the details of the `limit` it
+        returns, decoding those entries on up to 8 threads.
+      - **Text classes.** The ranking's tiers become classes of indexed
+        text: _created_ (pull-request calls and the linked pull requests),
+        _authored_ (the title, the metadata turn, messages, thinking, tool
+        calls), _observed_ (tool output, logs) and the _URL list_. On
+        SQLite the word table holds one row per class of a segment (rowid
+        `seg * 4 + class`, `segments::render_segment_words`; segment
+        format 3, so a store of format 2 rebuilds its segment tables when
+        it opens); the full-trigram table keeps one row per segment. On
+        PostgreSQL the same rows are `history_index_segments` (below), and
+        an entry row carries `index_updated_at` and `index_agent`, which
+        the ranking orders and filters by.
+      - **The rank** (`chat_history::session_index::index_rank`, shared).
+        The tier is _created_ when every query word is a word of created
+        text, _authored_ when every word is a word of created or authored
+        text, _observed_ when every word is a word of any class but the
+        URL list, and _observed_ from the URL list when it needs that. A
+        word is "a word of" a class when the word index finds it there by
+        the lookup rule's word alternatives (the stemmed word, its
+        vocabulary terms, its identifier phrase). A candidate whose words
+        no class holds as words (found only as substrings, through the
+        trigram table) ranks _scattered_. The phrase flag is whether the
+        whole query is a phrase of the word index in the tier's classes,
+        within one row (a segment's text of one class, and on PostgreSQL a
+        piece of at most 64 KiB of it). The score is
+        `(2 × tier + phrase + ½ × event) / 8`, where `event` is 1 unless
+        the tier needed the URL list; ties go to the most recently updated
+        session, then the id. Creator-first ranking is kept.
+      - **What changes against the transcript-verified ranking**, and
+        why. First, "one turn holds every word" becomes "the tier's
+        classes hold every word": the index records classes, not turns,
+        and a turn-level index would multiply its rows by the turns of a
+        session. Second, the occurrence count no longer ranks: neither
+        backend can count occurrences from its index without reading the
+        text, so recency orders sessions within a tier, phrase and event.
+        Third, a word's tier follows the stemmed word index, so a
+        substring-only match ranks after every word match. Fourth, nothing
+        is verified against the transcript, so without `full-trigrams` a
+        stemmed match is a hit (`migrations` finds `migration`), where the
+        substring verification dropped it. Fifth, the cap stays and bounds
+        the ranking (coordinator direction 2026-11-26): only the
+        candidates of the query's agent, the most recently updated first,
+        at most `SESSION_SEARCH_MAX_CANDIDATES` (2,000; `truncated` says
+        when there were more), are ranked, and the classes are read for
+        those only (on SQLite from the rows the candidate lookup already
+        read, `fts_lookup`; on PostgreSQL `class_masks` over their ids), so
+        the ranking's work grows with the cap, not with the store; how the
+        candidate lookup itself stops at the cap is in "The latency target".
+        Sixth, a hit's turn and snippet are
+        the first turn of the tier's classes that holds the query (as a
+        phrase first when the rank is a phrase), else the first turn
+        holding its first word, else the title.
+      - **Unchanged.** A query without a word to look up (stop words or
+        one-letter words only) still verifies the 500 most recent entries;
+        excerpts read the entry as before; masking happens where it did,
+        after ranking, on the hits returned, and the indexed text the rank
+        reads has secrets blanked. The SDS8 store keeps the transcript
+        ranking, so `tests/sds3_session_index_seam.rs` compares the SDS8
+        and SDS3 stores' hit sets and each hit's metadata, not their order
+        or scores; `tests/sds3_session_index_features.rs` still compares
+        the SQLite and PostgreSQL stores on every read, ranking included.
+    - **PostgreSQL indexes segments too (coordinator direction 2026-11-26;
+      amends the "PostgreSQL" bullet above, which put an entry's whole
+      text in the vectors of `conversations`).** PostgreSQL refuses a
+      `tsvector` over 1 MiB
+      (<https://www.postgresql.org/docs/current/textsearch-limitations.html>),
+      and the generated vectors of `conversations` covered a row's whole
+      title and body: FSA13's re-run could not write a coding session of
+      this host on PostgreSQL ("string is too long for tsvector", a 1.3 MB
+      vector), and an adapter conversation as large would fail the same
+      way. Migration `20261126001000_history_index_segments`:
+      - `history_index_segments` holds an entry's index as rows of bounded
+        text: per segment and text class (the SQLite word rows), cut at
+        whitespace into pieces of at most 64 KiB
+        (`segments::bounded_pieces`, `segments::PG_ROW_MAX_BYTES`; a
+        vector is at most about four times its text, so no row nears the
+        limit), each with its identifier parts, a stored stemmed vector
+        over both (GIN) and a `pg_trgm` GIN index over the folded text.
+        Every word of the entry is in exactly one row of its class; a
+        phrase that crosses a piece boundary inside one class's text of a
+        segment is not found as a phrase (its words still are). The rows
+        are the tenant's (owner `''`), replaced whole when the entry is
+        written and deleted with it (a foreign key with
+        `ON DELETE CASCADE`); hosted posture as `history_index_words`
+        (forced tenant floor, request privileges SELECT, INSERT and
+        DELETE, the owner policy of `conversations`). The session index's
+        lookup rule and ranking read only these rows: a substring is
+        `LIKE` over a row's folded text, a word or phrase
+        `phraseto_tsquery` under `ah_history_stem`, and the classes
+        holding a word `bit_or` over the matching rows' classes, so
+        PostgreSQL answers as the SQLite segments do. Its substrings are
+        now matched against the indexed text (secrets blanked) rather than
+        the row's body, as on SQLite.
+      - `conversations.search_vector` and `words_vector` are generated
+        again over the first 64 Ki characters of the title and of the
+        body, so no write fails. The conversation model's search ORs
+        `search_vector` with `pg_trgm` `LIKE` over the whole folded title
+        and body, so it still finds every word; the session index no
+        longer reads either vector. Both stay because an earlier release
+        reads them (docs/Database-Migrations.md rule 8), as does
+        `parts_vector`, now written over at most the first 64 KiB of the
+        parts. An entry written before the migration has no
+        `index_updated_at`: the backlog treats it as stale and the
+        catch-up rewrites it with its rows.
+      - **NUL characters.** PostgreSQL's `text` cannot hold U+0000, and a
+        transcript of this host carries one (the re-run's next failure:
+        "invalid byte sequence for encoding UTF8: 0x00"). The searchable
+        text columns (`conversations.title`, `body` and `url`, the segment
+        rows' `body` and `parts`) are written with each NUL made a space
+        (`pg_store::pg_text`); the conversation and the record keep the
+        exact text in their `bytea` columns, and no word is lost (a NUL is
+        not part of a word to either tokenizer).
+      - **Costs, measured on FSA13's store (219 entries, 2026-11-26).** The
+        segment rows' text duplicates `conversations.body` (the SQLite
+        store keeps the text once, in the payload): with their vectors and
+        indexes they are 2.06 MB a session with `full-trigrams` (the
+        `pg_trgm` index on the rows is built whatever the features). A
+        substring query is narrowed by `pg_trgm` and each candidate row
+        re-checked by folding its whole text again, so a common substring
+        costs seconds (median 1.4 to 4.8 s per query class with
+        `full-trigrams`, against 0.005 to 0.38 s with `identifier-parts`
+        only). Storing the folded text instead of the text, and not
+        keeping it in `conversations.body` too, are open items; the fleet
+        hub runs SQLite.
+      - **The bounded lookup on PostgreSQL (2026-11-26; see "The latency
+        target").** A search's candidates
+        (`pg_session_index::recent_candidates`) are read in two steps.
+        First each query word's segment rows are read up to 8,192
+        (`PG_RARE_WORD_ROWS`; its index narrows them and the read stops
+        there). When a word has fewer, its entries are all of them, and the
+        candidates are looked for among the rarest such word's entries
+        only, read by id, each other word an `EXISTS` over the entry's
+        segment rows. When every word has more, one statement reads the
+        tenant's entries in recency order (`idx_conversations_index_recency`,
+        migration `20261126001200_history_index_recency`, a non-unique index
+        on `conversations`, which rule 8 admits) with an `EXISTS` per word
+        and a `LIMIT` of the cap and one, which common words reach soon. A
+        single statement left to the planner was tried first and walked the
+        entries in recency order even for a rare word, checking every
+        entry's vectors (p95 up to 9.8 s at 10,000 invented sessions). No
+        candidate past the cap and one is returned, and the classes are
+        read for the capped ones only (`class_masks` over their ids), as
+        before. A substring's candidate rows are still re-checked by folding
+        their whole text (`ah_history_fold(body)`), but only the rows the
+        plan visits. Removing the re-fold needs the folded text stored (a
+        stored generated column with its own `pg_trgm` index); the existing
+        expression index can only be dropped by a flatten
+        (docs/Database-Migrations.md rule 8), so until one both trigram
+        indexes would be kept and written. That is left open, with the
+        duplicated text. **Not met on PostgreSQL at 10,000 sessions**
+        (measured 2026-11-26, invented sessions of about 4 KB, load average
+        20 to 55): p95 per query class 0.2 ms to 4.6 s with option (a) and
+        0.3 ms to 8.2 s with option (b), medians 0.04 to 10 ms and 0.2 ms to
+        3.7 s; at 1,000 sessions every class is under 0.2 s. Recorded, with
+        the table and the options, in
+        `issues/2026-11-26-the-postgresql-session-index-misses-the-latency-target-at-10000-sessions.org`.
+      - A PostgreSQL append still rewrites the whole entry, its rows
+        included (as it rewrote the row and its generated vectors before);
+        only the SQLite store appends segments incrementally.
+      - `tests/sds3_session_index_features.rs`
+        (`an_entry_past_the_tsvector_limit_is_indexed_and_found_whole`)
+        writes an entry of 200,000 distinct words (about 3 MB) and a full
+        URL list on both stores and finds its first, middle and last word
+        and a URL alike.
+    - **The latency target (Proposed, 2026-11-26).** p95 under 300 ms for
+      one search as the REST route makes it at its default limit (80 hits
+      ranked, the details of 20 read) on the fleet hub (SQLite) at fleet
+      size, 34,000 sessions. It covers the search after its catch-up
+      (`catch_up` before a search is not counted): the candidate lookup
+      (the lookup rule's reads of the index), the ranking of at most 2,000
+      candidates, and reading the 20 shown entries. **Met at fleet size on
+      SQLite in every query class but two: option (b)'s `prefixes` (p95
+      372 ms, the default's one known gap, operator 2026-11-29) and option
+      (a)'s `id-substring:whole-part` (303 ms), at 34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
+      bounded lookup on PostgreSQL" above).** Measured 2026-11-26; the host
+      was loaded throughout, so every number is pessimistic:
+      - Before, on FSA13's store (173 entries), option (b): median 0.7 to
+        3.1 s and p95 2.9 to 6.9 s per query class, worst 7.8 s. A profile
+        of the old search (`perf`, option (b) built and queried):
+        normalizing and matching the candidates' transcripts
+        (`collapse_whitespace`, lowercasing, substring tests) about 30 % of
+        all cycles, SQLCipher page decryption of the candidates' payloads
+        (HMAC-SHA512, AES) about 13 %, JSON parsing about 7 %, zstd about
+        4 %; the index's own lookups a few per cent.
+      - After, on the same store (219 entries by then), option (b), a
+        search as the route makes it: median 0.09 to 0.17 s and p95 0.14
+        to 0.28 s per query class; a query with no candidates 4 ms. What is
+        left is mostly reading the shown entries: SQLCipher page decryption
+        about a fifth of the cycles, zstd and JSON parsing about a quarter.
+      - Growth before the bounded lookup (invented corpora, `--synthetic`,
+        sessions of about 380 KB, option (b)): from 100 to 300 sessions the
+        median grew 1.3 to 2.3 times by query class, about 0.2 to 0.6 ms
+        per session, mostly the candidate lookup and the class lookups (each
+        matching segment row joined to `history_segments` for its record).
+      - **The bounded candidate lookup (2026-11-26; closes the open item
+        this bullet recorded).** On SQLite (`history::fts_lookup`), first,
+        each query word's FTS5 rows are read once, as row ids only (one
+        `group_concat` per table: the word table's rows of its word
+        alternatives, and with `full-trigrams` the full-trigram table's
+        segments and its identifier phrase's word rows); the phrase's word
+        rows likewise. Nothing is joined per row: the word rows' row ids
+        also tell their classes (`rowid % 4`), so the ranking's evidence is
+        read from them in memory, and the class lookups' second pass over
+        the index is gone. Second, unless the smallest word is rare (no
+        more segments than a page of 1,024), the tenant's indexed coding
+        entries are read in recency order, a page at a time, from
+        `idx_chat_sessions_coding_recency` (a partial index on
+        `chat_sessions` holding every column that read needs, created when
+        the store opens), with their segment ids (one read per page, keyed
+        by record id). A record is a candidate when every word's rows hold
+        one of its segments, and the read stops at 2,001 candidates (the
+        cap and one, which says the result was truncated). When the
+        candidates are sparse (at the density seen so far the walk would
+        read more records than the smallest word has segments,
+        `WALK_COST_RATIO`), or the smallest word is rare, the smallest
+        word's records are found from its segments instead (by id when they
+        are no more than a page, otherwise by going on with the walk over
+        the index alone, keeping only them). A search's `candidates` count
+        is at most 2,001; `truncated`, the hits and their ranks are
+        unchanged.
+      - No segment format change: the FTS5 row ids stay `seg * 4 + class`,
+        so no store rebuilds its segment tables (the upgrade window of
+        `issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`
+        is not opened). The record is not put in the FTS5 rowid: the
+        per-row join that would remove is gone anyway, and the change would
+        rebuild every store. What still grows with the store: each word's
+        FTS5 rows are read whole (a word held by every session reads a few
+        rows per session, decoded by FTS5 in C), a substring's trigram
+        posting lists are read whole by FTS5's phrase match, and when the
+        walk switches, each of the smallest word's segments is mapped to
+        its record. Three reads of listed ids were served by an index on
+        the tenant instead of by the key, scanning the tenant's rows once
+        per list (0.5 to 2.5 s a list at 34,000 sessions on a plain SQLite
+        copy of the schema, about 130 µs a record in the walk): the shown
+        hits' details (`entry_rows`), the candidate rows, and the walk's
+        segment read. They now look each id up by its key (`+org_id`, or no
+        tenant term where the record id determines it).
+      - **At fleet size**, measured with
+        `index_features_measure --synthetic SESSIONS,8,1500` (sessions of
+        about 4 KB, eight turns, so a store of 34,000 fits this host's
+        disk; options (a) and (b); a search as the route makes it, three
+        repeats; p95 and, in brackets, median per query class, in ms):
+
+        ```text
+        | query class | before 1k (b) | before 10k (b) | 1k (a) | 1k (b) | 10k (a) | 10k (b) | 34k (a) | 34k (b) |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | `words` | 116 (33) | 7575 (47) | 12 (0.69) | 13 (1.2) | 30 (0.63) | 54 (4.3) | 71 (1.1) | 111 (44) |
+        | `phrases` | 79 (16) | 1407 (105) | 3.3 (0.90) | 3.8 (1.5) | 11 (3.3) | 74 (21) | 87 (28) | 162 (73) |
+        | `prefixes` | 105 (54) | 7940 (2815) | 1.9 (0.88) | 10 (4.6) | 54 (5.8) | 250 (71) | 95 (29) | 372 (110) |
+        | `identifier-parts` | 111 (52) | 8530 (732) | 7.8 (2.2) | 7.1 (2.2) | 222 (23) | 155 (43) | 185 (36) | 224 (45) |
+        | `id-substring:whole-part` | 68 (43) | 10161 (958) | 6.1 (1.2) | 5.5 (1.7) | 101 (11) | 291 (42) | 303 (24) | 296 (48) |
+        | `id-substring:mid-word` | 5.6 (3.6) | 6776 (600) | 0.11 (0.04) | 1.5 (0.94) | 0.10 (0.04) | 464 (28) | 0.21 (0.13) | 270 (27) |
+        | `path-substrings` | 205 (129) | 14082 (9264) | 0.64 (0.44) | 52 (25) | 3.8 (2.1) | 150 (117) | 16 (13) | 127 (121) |
+        | `typos` | 3.6 (2.0) | 46 (17) | 0.13 (0.09) | 0.48 (0.29) | 0.10 (0.07) | 0.77 (0.48) | 0.18 (0.10) | 0.78 (0.53) |
+        ```
+
+        Release build; load average 16 to 22 from other work on the host,
+        with this work's own test suites running beside the runs. "Before"
+        is the lookup this replaces; its 34,000 run was not made (at 10,000
+        a run already took over half an hour). From 10,000 to 34,000
+        sessions (3.4 times the store) option (b)'s p95 grew at most 2.2
+        times (`phrases`), most classes 1.0 to 1.5 times, against 13 to
+        1,200 times from 1,000 to 10,000 before; option (a)'s grew up to 8
+        times in `phrases` (11 to 87 ms) and 3 times in
+        `id-substring:whole-part`, from low values, and its medians stay
+        under 40 ms. Option (b)'s `id-substring:mid-word` measured 464 ms at
+        10,000 and 270 ms at 34,000, so one run's p95 varies about that much
+        under this load. What is left over 300 ms is a substring held by a
+        few per cent of the sessions: the walk does not reach the cap in a
+        few pages, mapping the smallest word's segments to their records
+        reads a table page per segment (the switch rule,
+        `fts_lookup::WALK_COST_RATIO`, was chosen among ratios 1, 2 and 8 by
+        this measurement: worst p95 372, 888 and 662 ms), and FTS5 reads the
+        substring's trigram posting lists whole (about 20 to 100 ms at
+        34,000 sessions). The store is 641 MB with option (b), 130 MB with
+        (a). The runs read and wrote invented sessions only and were
+        deleted after.
+
+    - **Opening the store at start (measured 2026-11-26, release build,
+      gpu-server-002).** A server opens the session index in the
+      background and a search waits for an open already running for at
+      most `OPEN_GRACE`, then answers "still opening" (`503`). A restart
+      over a host-size store (2.4 GB, 2,451 sessions) opens the chat store
+      and `history.sqlite` in 21 to 34 ms. The first open of a fresh store,
+      which creates the segment and FTS5 tables, takes 0.2 to 0.45 s, more
+      in a debug build or on a loaded host, so the grace is a bounded 2 s
+      (it was 300 ms). The first open of a store written in an earlier
+      segment format rebuilds every record's segments before it serves:
+      325 s for this host's store, so searches answered "still opening"
+      for that long after an upgrade, about an hour at the hub's size
+      (`issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`).
+      Since 2026-11-27 an upgrade from the previous format serves at once
+      (next item); a store of an older format, or one whose index features
+      change, is still rebuilt before it serves.
+    - **A segment-format upgrade keeps search available (operator
+      decision, 2026-11-26, Zahary Karadjov, relayed by fsa-mgr; options 1
+      and 2 of that issue combined).** Each record carries the segment
+      format version it was indexed with. When a store opens over records
+      of the previous format, it serves at once: the previous format's
+      segment tables and their query path stay in place, and the records
+      are rebuilt into the current format one at a time in the background,
+      in bounded, resumable transactions. While the rebuild runs, a search
+      queries the current tables for the records already rebuilt and the
+      previous tables for the rest, merges the two candidate sets and ranks
+      the union once. Results stay complete, and an upgrade never makes a
+      search answer "still opening". The previous tables are dropped only
+      once every record is rebuilt.
+      - **Ranking across the two formats.** Each format's lookup yields
+        candidates with that format's evidence (tier, text classes, recency).
+        The previous format's evidence is mapped onto the current ranking's
+        inputs where they exist, and missing inputs take the neutral value;
+        the union is then ranked by the current ranker. A record found in
+        both sets during its own rebuild counts once, with its current-format
+        evidence. Scores may differ slightly from the current format's
+        during the window, which is accepted; the set of records found does
+        not.
+      - **Disk cost.** Both indexes are present at once during the rebuild:
+        at most the previous format's tables plus the current format's, so
+        up to about twice the index size until the old tables are dropped
+        (for this host's store, its 2.3 GB index temporarily up to about
+        4.6 GB).
+      - **Lifetime of the previous format's path.** The previous format's
+        query path is kept for one format change only. It is removed in the
+        first release that no longer reads the previous format, so at most
+        two formats are ever served.
+      - **Test.** A store written in the previous format is searched before,
+        during (rebuild paused part-way) and after a forced rebuild, and each
+        search finds the same records.
+      - **As built (2026-11-27, SQLite; `history::fts_segment_upgrade`).**
+        Format 2 and format 3 differ in the word table only: format 2 kept
+        one `history_words` row per segment (rowid `seg`, the segment's whole
+        text), format 3 one row per text class (rowid `seg * 4 + class`).
+        `history_segments`, the full-trigram table and the vocabulary are the
+        same in both, so the upgrade keeps them and rebuilds the word rows
+        alone.
+        - _Per-record version._ `history_segments` carries a `format` column,
+          written by every index write; a store from before it gains the
+          column with the store's recorded format as its default (no row is
+          rewritten). A record's segments are all in one format. The
+          store-level marker is the `history_meta` key
+          `segment-index-upgrade` (`from=2`), present while the previous
+          tables are.
+        - _Open._ A store recording format 2 with the features wanted is not
+          rebuilt before it serves: one transaction renames the format-2 word
+          table `history_words_v2`, creates an empty format-3 one, adds the
+          column (2 for every existing row) and a partial index of the
+          format-2 segments, and records format 3 and the marker. A store of
+          an older format, or with other features wanted, is still rebuilt
+          whole as before (the feature-change rebuild is unchanged).
+        - _Background rebuild._ The server starts it after its background
+          open (`ah-rest-server` `start_segment_upgrade`); the store's
+          `finish_segment_upgrade` rebuilds at most 64 records, or about
+          4 MiB of payload, per transaction, with SQLite's writer left free
+          between them: each record's format-3 word rows are written from its
+          payload and its segments marked format 3. The work left is the set
+          of format-2 segments itself, so a stopped rebuild resumes with the
+          next batch in any process. When none is left, `history_words_v2`,
+          the partial index and the marker are dropped in one transaction.
+          The CLI does not run the rebuild; its searches read both formats
+          until a server finishes it.
+        - _Writes during the window._ A write that removes some of a format-2
+          record's segments (a live append rewrites the header) or adds to
+          it rebuilds the record first, so no record is split; one that
+          removes every segment (a replace, a delete) removes the full-trigram
+          rows only. The format-2 rows of a rebuilt or removed record stay in
+          `history_words_v2` until it is dropped, and every read ignores
+          them: format-2 evidence counts only for a segment whose `format` is 2.
+        - _Search and the evidence mapping._ The session index, the
+          chat-history search over records and the adapter conversations'
+          narrowing each read, in one read transaction (one snapshot, so a
+          batch that commits between two reads cannot hide a record from
+          both), the current word table for format-3 segments and
+          `history_words_v2`, through the same lookup code with format 2's
+          row-to-segment mapping, for format-2 segments. The full-trigram
+          rows serve both. The format-2 query path that ranked from the
+          transcripts was removed when format 3 replaced it, so "kept" here
+          means the same statements over the renamed table, not that path.
+          Format-2 rows carry no text class: a word they hold maps to the
+          observed class (the middle of the ranking's inputs: below authored
+          and created text, above the URL list), and so does the whole
+          query's phrase; tier and recency are read as for any record. The
+          union is ranked by the current ranker. A record is in one format at
+          a time, so it is counted once, with its current evidence once it is
+          rebuilt. Excerpts and hit details decode the payload and read
+          either format.
+        - _Disk cost._ Only the word table is doubled during the window (the
+          full-trigram table and the vocabulary are shared), so the peak is
+          the previous word table plus the current one beside the shared
+          tables, below the decision's bound of twice the index. Measured on
+          the test's synthetic store (24 short sessions and 3 conversations,
+          its page statistics): the word tables went from 24 KiB to 40 KiB at the peak,
+          the whole index 1.19 to 1.36 times its size in the current format
+          across the four feature sets, and back after the drop; a store that
+          small is page-granular, so the ratio is the measurement's, not a
+          prediction. Scaled by the sizes measured at 34,000 sessions (the
+          word table 130 MB of a 641 MB index with option (b)), the window
+          adds about a fifth of the index with `full-trigrams`, and up to the
+          whole index with words alone.
+        - _PostgreSQL._ PostgreSQL has no segment format: its index layout
+          changes by schema migration, an entry records the features it was
+          indexed with, and an entry indexed before a layout change is in the
+          backlog and rebuilt by the ordinary catch-up (as migration
+          `20261126001000_history_index_segments` did). Until the catch-up
+          reaches it, such an entry is not found by the session index. No
+          two-layout serving is built there; a PostgreSQL layout change that
+          must keep search complete needs its own decision.
+        - _Test._ `ah-local-db` `sds3_segment_format_upgrade` (four feature
+          sets) and `ah-rest-server`'s
+          `a_segment_format_upgrade_never_makes_the_index_still_opening`.
+
   - **Own sources are derived from the records in `history.sqlite` too.**
     Keeping a conversation row in `conversations` for every coding entry
     would re-index the whole entry (up to 16 MiB, through both FTS5
@@ -1796,6 +2382,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     sources, and the migration copies only those there (own sources arrive
     as records). This replaces the earlier note that each write keeps the
     conversation in step.
+
 - **The cutover (SDS3 step 3, 2026-11-18).** `history::open_history_backend`
   is the one place a server, the daemon or the CLI picks the store: over a
   SQLite file the `history.sqlite` beside it, under the key derived from the
@@ -2361,8 +2948,8 @@ Constraints this places on SDS3 and later work:
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
-`session_events`, `task_launch_params` and `channel_messages` hold transcripts,
-prompts and messages in plaintext. `daemon.sqlite` is encrypted the same way
+`daemon.sqlite` holds transcripts, prompts and messages in plaintext (the
+tables are listed in [Known Defects](#known-defects), item 5). It is encrypted the same way
 with a separate **daemon key**. The daemon key is always available to the
 daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
@@ -2700,13 +3287,61 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS and Windows launchers do not set it yet
-(Outstanding Tasks of SDS3).
+storage is out of reach. The macOS launcher does not set it yet (Outstanding
+Tasks of SDS3); Windows is below.
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
 could read it whenever the key is kept in a file. It is now in
 `SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Built on Windows (2026-11-27, SDS3 Windows driver, eli-pc).** The Windows
+launcher never set the marker: `ah-sandbox-windows`'s two production launch
+paths (`ah_sandbox_windows::run_in_job_object_with_dlls`, used by `ah agent
+start`'s sandboxed launch, and `run_in_job_object_with_dlls_and_winfsp_overlay`
+/ `_and_safety_net`, used by `ah sandbox`) build the child's environment from
+a plain `Vec<(String, String)>` the caller assembles, with no allowlisting
+step comparable to Linux's setup helper. Both call sites now push
+`AH_AGENT_SANDBOX=1` last, after every other variable the surrounding code
+sets, so neither an inherited value nor an earlier push in the same function
+can remove it (`crates/ah-cli/src/agent/start.rs`, `crates/ah-cli/src/sandbox.rs`).
+`ah-sandbox-windows`'s own `SandboxSession::env_vars()` (a separate,
+currently-unused-by-production helper exercised only by
+`ah-sandbox-windows-e2e-tests`) does not set it; a caller of that path must
+push it itself the same way, since nothing below it does.
+
+**The Windows Credential Manager's reach was measured (found by the
+measurement, not fixed; recorded as an issue).** Unlike the Linux sandbox,
+which denies a sandboxed process's filesystem reads of files outside the
+pre-approved set, the Windows sandbox is a Job Object plus (optionally) DLL
+interpose hooking: the sandboxed child runs under the SAME Windows user
+token as the launcher (no AppContainer SID, no integrity-level drop, no
+restricted token). `ah-sandbox-windows` does implement an AppContainer
+profile path (`appcontainer.rs`, `launch_process_appcontainer`), which would
+carry a distinct, lower-privilege token, but nothing in `ah-cli` or
+`ah-server` calls it: both production launch paths above go through the
+plain Job Object path. The DLL interpose shim hooks only the filesystem,
+network and process-creation APIs it needs for policy enforcement
+(`crates/ah-sandbox-interpose-shim/src/hooks_fs.rs`, `hooks_net.rs`,
+`hooks_proc.rs`); it hooks nothing in `advapi32.dll`'s credential API
+(`CredReadW`, `CredWriteW`, `CredEnumerateW`). A process with the launcher's
+own token can therefore call `CredReadW` directly, with no interception
+possible through either boundary, and read back any credential the user's
+logon session holds — including a daemon key kept in the Windows Credential
+Manager by `[history] key-storage`, regardless of `AH_AGENT_SANDBOX`, which
+only this crate's own code consults. Unlike `daemon-db.key` on Linux, a
+Credential Manager entry is not a path the Windows sandbox's drive
+substitution or WinFsp overlay can hide, because it is reached through an rpc
+to a system service, not through the file system at all: the fix Linux used
+(`SENSITIVE_STATE_FILE_NAMES`) has no Windows equivalent today. This was
+measured by static review of the launch paths and the shim's hook set, not by
+writing or reading a real Credential Manager entry (this host's standing
+rule against touching the real Credential Manager). No code change follows
+from this measurement alone, since it is a platform capability gap, not a
+local bug: recorded as
+`issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`
+for the operator's decision on switching keying on in release builds for
+Windows (the plan step 9 openers list, read-side).
 
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
@@ -2797,6 +3432,27 @@ made these choices; each is part of the rule:
   removes a copy that differs. The hub's snapshot unit runs it with the hub's
   `AH_HOME`, `HOME` and `AH_DAEMON_DB_PATH`, which select the same key storage
   as the hub's.
+- **The history backup command** (operator decision 2026-11-26).
+  `ah server backup-history-database`, with `--db-path` (the
+  `history.sqlite`), `--key-file` (its `chat-history.master.key`) and
+  `--output` (a new file), copies a hub's `history.sqlite` online, for
+  staging a release on a copy of production's
+  history. It reads the master key from the named file as it is (no OS store,
+  no provisioning, no change to the file) and derives the history key from it
+  as every opener does (HKDF of the master key alone, no input from
+  `daemon.sqlite`). It opens the file read-only on one connection keyed before
+  anything else runs on it, with statement logging off, proves the key opens
+  it, and runs `VACUUM INTO` there: one read transaction's snapshot, which in
+  WAL mode neither blocks the hub's writers nor is blocked by them. SQLCipher
+  writes the copy under the main database's key. The command refuses a
+  plaintext source and an existing output, and keeps the copy only if its
+  header is encrypted and it opens under the history key with the source's
+  schema; otherwise it removes it. The copy is made owner-only. Neither key is
+  printed or logged. It uses `VACUUM INTO` rather than the SQLite online
+  backup API between two keyed connections, as `backup-database` does: the
+  backup API copies pages as they are and needs the two files' cipher
+  settings and key material to match, while `VACUUM INTO` writes the copy
+  through the source connection's own codec and needs no second connection.
 - **Item 11: the access point keys first.** `ah server start` with an access
   point (`--fleet-listen`, or the ACP loop) runs the daemon's start-time keying
   before anything in it opens the file, and the unified server's own keying
@@ -2819,6 +3475,46 @@ same hook outside a sandbox drains it). `tests/sds3_daemon_db_keying.rs`:
 the real sandbox, makes these processes sandboxed: the daemon's route needs a
 network uplink the suites' static sandbox lacks, and the real sandbox's marking
 is measured in `sandbox_repository_boundary.rs`.
+
+**Built on Linux (2026-11-26, plan step 5).** One run with keying on, against
+one `daemon.sqlite`, found no opener refused; no opener had to change. `ah-cli`
+`tests/sds3_keying_end_to_end.rs`
+`the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file`,
+with the debug test hook on and keys injected:
+
+1. `ah server start` encrypts a plaintext file a previous build left and
+   serves on it.
+2. A direct `ah claude --non-interactive` launch (the stand-in agent through
+   `AH_CLAUDE_BINARY`), in the real Linux sandbox, loads the key itself,
+   registers its session in the file, serves its agent's monitor endpoint
+   from it and settles the session there.
+3. In that sandbox the agent is marked (`AH_AGENT_SANDBOX=1`), reads neither
+   key file nor the database, and has no key in its environment. Its
+   `ah agent monitor` streams a queued event through the launch's monitor
+   endpoint. Its `ah agent notification-hook`, which has neither an endpoint
+   nor a daemon route there, does nothing.
+4. Then the same two commands run through the daemon's session-queue route,
+   with a session token the daemon minted. They run as marked processes with
+   an empty injected keys directory. The hook drains its session's queue and
+   the monitor streams it.
+5. With the daemon stopped, `ah credentials status --json` (offline) loads the
+   key itself and reads a window from the file.
+
+The processes outside the sandbox each log their own key load. No sandboxed or
+marked process loads the key. The file keeps no plaintext header and no
+plaintext row. The run made two choices that are part of the rule:
+
+- **The daemon route serves only a recorded session.** The session-queue
+  route admits a live direct session's token (AQ6), but answers only for a
+  session recorded in `sessions`. A direct launch's session is recorded by the
+  launch, so its own direct session qualifies.
+- **A sandboxed direct launch has no daemon route today.** Its agent gets
+  a session token only through AQ6's browser session, which is refused for
+  every direct launch because the launch registers its session first
+  (`issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org`).
+  Its hooks use the launch's endpoints. The run plays the launcher's part of
+  AQ6 itself for the daemon-route half. `ah agent fs snapshot` is not run (no
+  ZFS dataset); its daemon route is the step 3 cell.
 
 The open items under this decision:
 
@@ -2864,7 +3560,8 @@ true in release builds only after these steps, each with its tests:
    (item 11). Built on Linux, 2026-11-25 (above).
 5. An end-to-end run with keying on: daemon, a direct `ah <agent>` launch,
    an offline CLI command and a sandboxed agent's hooks, against one keyed
-   file, with no opener refused.
+   file, with no opener refused. Built on Linux, 2026-11-26 (above): no
+   opener refused.
 6. The switch: `keying_enabled` returns true in release builds on Linux.
    macOS and Windows follow when SDS3's suites pass there (Outstanding
    Tasks), each a separate change. The test hook stays for debug builds.

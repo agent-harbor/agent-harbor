@@ -6962,7 +6962,7 @@ impl FsCore {
     }
 
     /// [`Self::snapshot_delete`], returning the bytes of content reclaimed.
-    fn snapshot_delete_reclaiming(&self, snapshot_id: SnapshotId) -> FsResult<u64> {
+    pub fn snapshot_delete_reclaiming(&self, snapshot_id: SnapshotId) -> FsResult<u64> {
         let mut store = self.persistence.as_ref().map(|p| p.lock_store_committed()).transpose()?;
         let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();

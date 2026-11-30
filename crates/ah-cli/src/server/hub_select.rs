@@ -18,9 +18,9 @@ use clap::Args;
 use ah_rest_server::bootstrap_token::{DEFAULT_STATE_DIR, STATE_DIR_ENV};
 
 use super::hub_selection::{
-    LAUNCHER_ENV_DEFAULT, MOUNTINFO_DEFAULT, Outcome, RUNTIME_DIR_DEFAULT, Refusal, ResetOptions,
-    ResetOutcome, SelectOptions, TLS_ENV_DEFAULT, reset_selection, run_selection,
-    write_refusal_marker,
+    LAUNCHER_ENV_DEFAULT, MEMINFO_DEFAULT, MOUNTINFO_DEFAULT, Outcome,
+    POSTGRES_MIN_MEMORY_MIB_DEFAULT, RUNTIME_DIR_DEFAULT, Refusal, ResetOptions, ResetOutcome,
+    SelectOptions, TLS_ENV_DEFAULT, reset_selection, run_selection, write_refusal_marker,
 };
 
 /// Arguments of `ah server hub-select`. Every path is injectable so the
@@ -54,6 +54,21 @@ pub struct HubSelectArgs {
     /// selection unit's own sandbox mounts make any directory look mounted.
     #[arg(long, value_name = "PATH", default_value = MOUNTINFO_DEFAULT)]
     pub mountinfo: PathBuf,
+
+    /// The kernel's memory report, read for the PostgreSQL memory minimum.
+    #[arg(long, value_name = "PATH", default_value = MEMINFO_DEFAULT, conflicts_with = "reset")]
+    pub meminfo: PathBuf,
+
+    /// The least `MemTotal`, in MiB, at which a new selection accepts
+    /// PostgreSQL (default 7168: the 8 GiB instance class reports 7.4 to
+    /// 7.9 GiB). 0 turns the check off.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = POSTGRES_MIN_MEMORY_MIB_DEFAULT,
+        conflicts_with = "reset"
+    )]
+    pub postgres_min_memory_mib: u64,
 
     /// The account that owns the record (the hub's), by name.
     #[arg(long, value_name = "USER", conflicts_with = "reset")]
@@ -220,6 +235,8 @@ impl HubSelectArgs {
             state_dir: self.state_dir.clone(),
             runtime_dir: self.runtime_dir.clone(),
             mountinfo: self.mountinfo.clone(),
+            meminfo: self.meminfo.clone(),
+            postgres_min_memory_mib: self.postgres_min_memory_mib,
             owner,
             postgres_url: self.postgres_url.clone(),
             now: now.to_string(),
@@ -289,6 +306,10 @@ mod tests {
                 "--mountinfo".to_string(),
                 p("mountinfo"),
             ];
+            if !extra.contains(&"--reset") {
+                // These tests are about the command, not the host's memory.
+                argv.extend(["--postgres-min-memory-mib".to_string(), "0".to_string()]);
+            }
             argv.extend(extra.iter().map(|s| s.to_string()));
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             parse(&refs)

@@ -1103,7 +1103,10 @@ pub enum CaptchaCover {
 ///
 /// Called by the daemon's browser host (`ah browser` outside every sandbox)
 /// with the session id the daemon gave it, never with one a session names,
-/// over the daemon's own database.
+/// over the daemon's own database. `registry` is the capability registry the
+/// daemon's server resolves the policy under
+/// ([`super::connector_catalog::load_capability_registry`]), so a policy or a
+/// cap naming a connector key reads here as it does in the server.
 ///
 /// A grant with an amount cap does not cover a solve: a captcha step states
 /// no amount (its cost is known only after the provider answers), and the
@@ -1111,6 +1114,7 @@ pub enum CaptchaCover {
 pub async fn reserve_captcha_cover(
     database: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &ah_rest_api_contract::CapabilityRegistry,
     session_id: &str,
     site: &str,
     attempt_id: &str,
@@ -1132,7 +1136,7 @@ pub async fn reserve_captcha_cover(
     // refused whatever the grants, an unattended one within its entry is
     // settled by the policy.
     if let Some(cover) = super::capability_policy::policy_captcha_cover(
-        database, tenant, session_id, &step, attempt_id,
+        database, tenant, registry, session_id, &step, attempt_id,
     )
     .await?
     {

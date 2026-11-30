@@ -1,0 +1,115 @@
+#+TITLE: A tenant move's =finish --delete-source= can delete source data written after the export
+
+* Issue
+  :PROPERTIES:
+  :status: open (spec amended at dfb3bd39fc, Proposed, awaiting the owner)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e (=agents=); spec last changed at d7a2ca4885
+  :area: specs/Tenant-Data-Moves.md (Protocol, Verification, Tests)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-specs-s1, external deep-think review, checked 2026-11-29 (batch x3ap17)
+  :END:
+
+* Observed
+
+  =specs/Tenant-Data-Moves.md= exports a live recording only up to the
+  point it has reached:
+  - Protocol, step 2: "A live session's recording is exported up to its
+    =acknowledged_seq=, and the session is marked =live-at-source= in the
+    manifest."
+  - TDM-AREQ7: "a live session does not move. Its recording moves up to
+    the point it has reached, and a later run brings the rest."
+
+  Deletion is then offered on the strength of the verification alone.
+  Protocol, step 7: "Deleting the moved items from the source is a
+  separate, explicit act (=ah tenant move finish --delete-source=), and
+  only a verified move offers it." Verification: "A move is *verified*
+  when every item is present with an equal hash."
+
+  Nothing between the verification and the deletion checks that the
+  source still holds what was exported. No rule excludes items marked
+  =live-at-source=, and no rule covers items that changed since the
+  export. TDM-AREQ6 expects such changes: "a repeat run brings over what
+  changed since". A recording that gained frames after its export, or a
+  conversation updated after it, is a "moved item" of a verified move.
+  =finish --delete-source= deletes it, frames and update included, and
+  they never reached the target.
+
+* Expected
+
+  TDM-AREQ4: "The source keeps its data until a verification shows that
+  the target holds every moved item intact, and a person confirms the
+  deletion." Data written to the source after the export is not held by
+  the target, so the source must keep it.
+
+* Evidence
+
+  Measured by a search over the document at 0949f7841e:
+
+  #+begin_example
+  $ grep -n -E "acknowledged_seq|live-at-source|delete-source|only a verified move" specs/Tenant-Data-Moves.md
+  436:   - A live session's recording is exported up to its `acknowledged_seq`,
+  437:     and the session is marked `live-at-source` in the manifest.
+  449:     frames past the target's `acknowledged_seq` for that recording
+  457:   (`ah tenant move finish --delete-source`), and only a verified move
+  471:   - The same generation: frames past the target's `acknowledged_seq` are
+  496:  that covers its moved `acknowledged_seq`. Every moved conversation is
+  563:ah tenant move status <id> | verify <id> | finish <id> [--delete-source] | abandon <id>
+  592:   that item and leaves the move unverified. `finish --delete-source` is
+  $ grep -n -i -E "fence|quiesc|revalidat|re-check|recheck|still match|changed since|since the export" specs/Tenant-Data-Moves.md
+  163:  repeat run brings over what changed since. Two deployments that both keep
+  #+end_example
+
+  The only condition on =--delete-source= is "only a verified move offers
+  it" (457), and its only test (test 4, 592) is a corrupted target item.
+  =live-at-source= is written (437) and never read again. No rule
+  rechecks the source before deleting. The one hit of the second search
+  (163) is TDM-AREQ6, which says that source changes after an export are
+  expected.
+
+  An independent checker (a fresh sub-agent given only the claim and the
+  document) found every quote word for word and upheld the claim as
+  written: kind gap, severity medium, because nothing in the spec is
+  implemented ("Nothing here is implemented"). It noted one possible
+  reading that narrows the gap. =verify= compares the target's hashes
+  "with the source's own recomputation". If that recomputation runs over
+  the current source, it catches frames appended before =verify=. The
+  spec does not say whether it does, and nothing checks again between
+  =verify= and =finish=.
+
+  Searched before filing: =grep -ril= over =issues/= here and in
+  agent-harbor-pm, and =git log -i -S= over =issues/= history, for
+  "Tenant-Data-Moves" and "delete-source". No record.
+
+* Suggested direction
+
+  Delete per item, after rechecking it against the manifest in the same
+  transaction that deletes it: same generation, same plaintext hash, and
+  for a recording the exported =acknowledged_seq=. An item that changed
+  is kept and reported, and a repeated move brings it over. A session
+  marked =live-at-source= is never deleted by the move. A write fence on
+  the whole source tenant would also work, but it stops a live tenant,
+  which TDM-AREQ7 avoids.
+
+* Related
+
+  - =milestones/2026-10-21-Fleet-Session-Archive.milestones.org= FSA12
+    (the spec draft deliverable; no milestone plans the implementation).
+  - TDM-AREQ3, TDM-AREQ6 (repeat runs).
+
+* 2026-11-29: specification amended, remaining gap
+
+  dfb3bd39fc amends =specs/Tenant-Data-Moves.md=. Protocol step 7 now
+  deletes item by item and rechecks each item against the manifest in
+  the deleting transaction: generation, plaintext hash and, for a
+  recording, the exported =acknowledged_seq=. A changed item is kept and
+  reported, and a =live-at-source= session is never deleted. Test 4
+  gains those cases. The status note marks the rule Proposed: an agent
+  wrote it, and the operator's approval of 2026-11-24 predates it.
+
+  Remaining gap: no code to change. Nothing in the spec is implemented
+  (its Implementation Status table: "Import, resume and verification ☐").
+  No milestone plans the implementation; FSA12 delivered only the spec
+  draft. The new rule is built with the rest of the spec. This record
+  closes when the owner accepts or reverts dfb3bd39fc.

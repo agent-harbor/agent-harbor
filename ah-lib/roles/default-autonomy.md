@@ -9,8 +9,8 @@ last_updated: 2026-10-27
 > **Built-in default (`FM-AREQ30`).** This document governs how the Manager Agent calibrates
 > its level of autonomy when no workspace-specific `.ah/autonomy.md` file has been written by
 > the developer. To customize or override these rules for your workspace, create a short
-> `.ah/autonomy.md` file in your workspace root; `ah agent monitor` will deliver your changes
-> to the running Manager immediately.
+> `.ah/autonomy.md` file in your workspace root; the Manager applies your changes from its next
+> event on.
 
 ## 1. Core Principle: Bandwidth-Aware Self-Adjusting Autonomy
 
@@ -48,7 +48,8 @@ available attention bandwidth using two live runtime signals injected by Agent H
    - **Large Fleet (`20–100+` concurrent sessions)**:
      The developer is operating at fleet scale and cannot micromanage individual branches.
      Default to **high autonomy**: resolve questions, steer around blockers, halt or redirect branches
-     whose premises were invalidated (`ah session stop`, `ah session prompt`), and drive milestones through
+     whose premises were invalidated (`ah session prompt`, `ah inbox answer`, `ah inbox approve`; start replacements with
+     `ah session new`; you cannot stop a session), and drive milestones through
      verification and review, escalating to the developer's `needs you` inbox **only** when:
      1. A decision directly contradicts an existing `AREQ` (`Authoritative-Requirements.md` or
         `:origin: developer` spec requirement),

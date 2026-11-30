@@ -114,7 +114,14 @@ test.describe('Complete REST M66 Task Details starting-point observability', () 
       );
       await expect(page.getByTestId('task-details-starting-point-image-gc-status')).toHaveCount(0);
 
-      // The STARTED event leads the timeline.
+      // The STARTED event leads the timeline. A running session opens on its
+      // Terminal (TUI) view; the timeline is the Activity (GUI) view, mounted
+      // but hidden until chosen.
+      await page.getByTestId('center-view-tab-activity').click();
+      await expect(page.getByTestId('center-view-tab-activity')).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
       const event = page.getByTestId('starting-point-event');
       await expect(event).toBeVisible({ timeout: 10_000 });
       const feed = page.getByTestId('activity-timeline-scroll-container');

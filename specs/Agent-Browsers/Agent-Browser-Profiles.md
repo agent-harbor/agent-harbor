@@ -102,6 +102,8 @@ Field definitions (v1):
 - `loginExpectations` (array): Zero or more per‑site discovery hints. Each entry:
   - `origins` (array<string>): Allowed origins for the site (schemes required).
   - `username` (string): Account identifier expected to be logged in (email, handle, or user ID).
+    It binds the profile to that account for the entry's origins
+    (§ [Login Acquisition Workflow](#login-acquisition-workflow), "The expected account").
     Applications MAY include additional, application‑specific keys inside `loginExpectations` entries to support their own check mechanisms; such keys are not standardized by this spec.
 
 #### Schema v2 (additive, backward compatible)
@@ -214,8 +216,12 @@ the migration is idempotent.
 #### Site modes
 
 `siteModes` says, per site, what an agent driving this profile may do there.
-It is written by the operator (by editing `metadata.json`); Agent Harbor reads
-it and never rewrites it.
+It is written by the operator (by editing `metadata.json`). Agent Harbor reads
+it and changes it in one case only: enabling an Extension that declares site
+packs adds a rule for each of a pack's declared domains that no entry covers,
+carrying the pack as its `source`, and disabling the Extension removes exactly
+the entries carrying that source ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4),
+SITE-AREQ4). It never changes or removes an entry without that source.
 
 ```json
 "siteModes": {
@@ -223,7 +229,8 @@ it and never rewrites it.
   "sites": [
     { "site": "shop.example", "mode": "read-only" },
     { "site": "forum.shop.example", "mode": "agent" },
-    { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" }
+    { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" },
+    { "site": "market.example", "mode": "operator-only", "source": "site-pack:market-tools/market" }
   ]
 }
 ```
@@ -241,8 +248,16 @@ Fields:
 - `default` (string, optional): the mode of every host no entry covers.
   Absent: `agent`. An operator who wants agents to only read everywhere except
   named sites sets `"default": "read-only"`.
-- `sites` (array, optional): entries `{ "site": <host>, "mode": <mode> }`.
-  Unknown keys in an entry (such as `note`) are ignored.
+- `sites` (array, optional): entries `{ "site": <host>, "mode": <mode> }`,
+  with an optional `source`. Unknown keys in an entry (such as `note`) are
+  ignored.
+- `source` (string, optional, 1 to 200 characters, no control character): who
+  wrote the entry and why, when it was not the operator by hand.
+  `site-pack:<extension>/<pack>` is an entry enabling that site pack wrote,
+  its mode the pack's declared default mode for one of its domains (the
+  "stated reason" of SITE-AREQ4). It never changes what the entry matches or
+  allows; the normalized form keeps it, and the Electron host re-validates it
+  (`tests/fixtures/browser-site-modes/vectors.json`).
 
 How `site` is matched:
 
@@ -321,14 +336,17 @@ sequence:
 > source store is unreadable, permission-gated, or lacks a valid session.
 
 1. **Check the managed profile's login status.** Drive the automation browser at the
-   provider and run the adapter's `verifyLogin`. If authenticated, proceed — done.
+   provider and run the adapter's `verifyLogin`. If authenticated as the expected account
+   (below), proceed — done.
 2. **Survey the user's installed browsers.** If not authenticated, enumerate the browsers
    installed on the user's system — brand, version, default browser, profile paths, and
    per-OS cookie-store location + encryption scheme — via the browser-detection module
    (see [Session Acquisition and Browser Strategy](../Browser-Automation/README.md#session-acquisition-and-browser-strategy)).
 3. **Try importing an existing session (zero-friction).** For each candidate, check whether
    it holds a valid, unexpired session for the target provider that AH can import; if one
-   imports cleanly and `verifyLogin` then passes, done — no interactive login. Import is
+   imports cleanly and `verifyLogin` then passes as the expected account, done — no
+   interactive login. A candidate signed in as any other account is not used: its import is
+   rolled back and the next candidate is tried. Import is
    **best-effort** and subject to the encryption/robustness limits in the strategy doc and
    the OSCrypt/re-encoding rules below (it fails closed for App-Bound-Encrypted Chrome,
    Device-Bound sessions, or sandboxed Safari stores).
@@ -355,6 +373,14 @@ sequence:
    This choice affects **only how the viewport is surfaced**; the acquisition logic is
    identical either way.
 
+**The expected account.** `verifyLogin` reports the signed-in account identifier
+(`LoginStatus.username`). When the profile's `loginExpectations` entry for the provider's
+origin names a `username`, only that account counts as authenticated, in step 1, after an
+import and after an interactive login; a session for another account fails the operation
+and is never used to send a prompt. A profile with no expectation for the provider takes the
+account of its first verified login and records it as that entry's `username`. Changing the
+account a profile is bound to is an explicit user action, never a side effect of recovery.
+
 6. **Import the confirmed session into the managed profile.** Once `verifyLogin` confirms
    success, persist the resulting cookies into the managed profile the automation drives,
    using the same-store or re-encoding rules in
@@ -372,7 +398,8 @@ sequence re-runs on demand whenever a session later expires.
 > Steps 5–6 (surfacing a login window and waiting for the user) are defined
 > normatively there: the interactive fallback is raised as a durable
 > **`LoginRequest`** that appears in the user's Inbox, the browser surface is
-> **owned by the request** (alive exactly as long as the request is open, no
+> **owned by the request** (never outliving it, spawned on view and reaped when
+> idle per [Login-Surface-Lifecycle.md](../Login-Surface-Lifecycle.md), no
 > `AH_LOGIN_TIMEOUT_SECS`), the surface registry is **per-request** (replacing
 > the single global `ah-remote-view-state.json`), and completion auto-detected by
 > `verifyLogin` resumes the durably-parked requester. The fast path (steps 1–4)
@@ -442,9 +469,13 @@ session may be present without a usable keyring).
    updates the same store. Chromium's store (version 24) keys a row by `host_key`,
    `top_frame_site_key`, `has_cross_site_ancestor`, `name`, `path`, `source_scheme` and
    `source_port`, and records an unpartitioned cookie (empty `top_frame_site_key`) with
-   `has_cross_site_ancestor = 1`. Agent Harbor writes an unpartitioned cookie with
-   `has_cross_site_ancestor = 1`, replaces every row with the same `(host_key, name, path)`,
-   and creates a new store with Chromium's unique index. Otherwise Electron's next update
+   `has_cross_site_ancestor = 1`. Agent Harbor writes each cookie with the identity its
+   `SessionBundle` carries ([Browser-Session-Migration.md](../Browser-Session-Migration.md)):
+   an unpartitioned cookie with `has_cross_site_ancestor = 1`, replacing every unpartitioned
+   row with the same `(host_key, name, path, source_scheme, source_port)`; a partitioned
+   cookie with its own `top_frame_site_key` and `has_cross_site_ancestor`, replacing only the
+   row with that full key. A write never touches a row of another partition. A new store is
+   created with Chromium's unique index. Otherwise Electron's next update
    of the cookie misses Agent Harbor's row and adds a second one, and the store holds two
    rows for one cookie; in a store with the older unique constraint the update fails
    instead and the renewed cookie is lost. Rows written before this rule (an

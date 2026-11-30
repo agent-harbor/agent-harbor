@@ -79,3 +79,29 @@
     (fixed 2026-11-06; this is the same family on the installed 0.6.17 shim,
     reprobuild 0.2.19).
   - [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]
+
+* Also observed on macOS, from =git push='s pre-push hook (2026-11-26)
+
+  On m4 (macOS, reprobuild 0.2.35, agent-harbor-cli 0.6.17), a session started
+  by Agent Harbor has =DYLD_INSERT_LIBRARIES= naming
+  =libah_command_trace_shim.dylib=. Its =git push= of a docs-only branch runs
+  =repro check --mode=pre-push=, which extracts the interface of =repro.nim=.
+  Between 08:20 and 10:45 UTC, three such pushes, from two worktrees, never
+  finished that step. Each was killed at its 30- or 60-minute timeout. The
+  shape is a sleep, not the spin seen on Linux:
+
+  - =nim c … extract_runner_*.nim= (child of =reprobuild-helper internal
+    extract-interface=, under =.reprobuild-wrapped internal io monitor=):
+    state =SN=, 0 % CPU for 58 minutes. Its stack is
+    =execLinkCmd= → =nospwaitForExit= → =__stackable_dispatch_waitpid=
+    (=libah_command_trace_shim=), waiting on its linker child.
+  - That child, the clang-wrapper =bash=: state =SN=, 0 % CPU. Its stack is
+    =__stackable_dispatch_close= → =ah_command_trace_shim::posix::my_close=
+    → =repro_hook_close= (=librepro_monitor_shim=) → =removeFdPath= →
+    =del= → =rawGet= → =__stackable_dispatch_waitpid=. A =close()= passed
+    through the command-trace shim into the monitor shim's fd table, which
+    re-entered the command-trace shim's =waitpid= hook and never returned.
+  - Both shims are mapped in the stuck process (=vmmap=).
+
+  Other pushes from the same host in the same hours did finish, so the hang
+  is intermittent.

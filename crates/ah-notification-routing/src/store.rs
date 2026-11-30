@@ -182,13 +182,23 @@ pub const MIGRATION_0003_SQL: &str =
 pub const MIGRATION_0004_SQL: &str =
     include_str!("../migrations/0004_agent_session_reader_cursors.sql");
 
+/// The fourth forward migration: the Notification Routing A.10 tables —
+/// `push_subscriptions` (the Web Push sink's subscription store),
+/// `notification_escalations` (the persisted reach-order walk and failover
+/// position) and `notification_preferences` (a user's reach order); see
+/// `specs/Notification-Routing.md` § Database Schema.
+///
+/// Applied by the runner below after 0004, on every route to the current
+/// schema.
+pub const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_reach_order_and_push.sql");
+
 /// Every migration file this crate embeds, as `(path relative to the crate,
 /// SQL)`, in the order the runner applies them. A file added to
 /// `migrations/` belongs here and in the runner; `tests/embedded_set.rs`
 /// fails until it is, because the set digest of this list must equal
 /// [`NOTIFICATION_EMBEDDED_SET`], the digest `build.rs` computes from the tree
 /// (specs/Database-Promotion-Gates.md § Rules, rule 4).
-pub const MIGRATION_FILES: [(&str, &str); 4] = [
+pub const MIGRATION_FILES: [(&str, &str); 5] = [
     ("migrations/0001_notifications.sql", MIGRATION_SQL),
     (
         "migrations/0002_agent_notification_channel.sql",
@@ -202,7 +212,16 @@ pub const MIGRATION_FILES: [(&str, &str); 4] = [
         "migrations/0004_agent_session_reader_cursors.sql",
         MIGRATION_0004_SQL,
     ),
+    (
+        "migrations/0005_reach_order_and_push.sql",
+        MIGRATION_0005_SQL,
+    ),
 ];
+
+mod escalation;
+mod push;
+pub use escalation::EscalationRow;
+pub use push::{NewPushSubscription, PushRegistration, PushSubscription};
 
 // `NOTIFICATION_EMBEDDED_SET`: the root, head version, file count and set
 // digest of `migrations/`, computed by `build.rs` from the files on disk.
@@ -237,12 +256,16 @@ const MIGRATION_STATE_SQL: &str = r#"
         EXISTS(
             SELECT 1 FROM sqlite_master
             WHERE type = 'table' AND name = 'agent_session_reader_cursors'
+        ),
+        EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'push_subscriptions'
         )
 "#;
 
 /// The values [`MIGRATION_STATE_SQL`] reads for a database at the current
 /// schema, in its column order.
-const CURRENT_SCHEMA_STATE: (i64, i64, i64, i64, i64, i64, i64) = (0, 1, 0, 1, 1, 1, 1);
+const CURRENT_SCHEMA_STATE: (i64, i64, i64, i64, i64, i64, i64, i64) = (0, 1, 0, 1, 1, 1, 1, 1);
 
 /// Whether the migration lock table exists — probed before the migration
 /// transaction opens. See [`NotificationStore::run_migrations`].
@@ -308,6 +331,33 @@ const AGENT_SESSION_EVENT_COLUMNS: &[&str] = &[
 /// reader).
 const AGENT_SESSION_READER_CURSOR_COLUMNS: &[&str] =
     &["org_id", "session_id", "reader", "last_id", "updated_at"];
+/// Added by 0005 (A.10): the Web Push subscriptions of a user's devices.
+const PUSH_SUBSCRIPTION_COLUMNS: &[&str] = &[
+    "id",
+    "org_id",
+    "user_id",
+    "device_id",
+    "device_label",
+    "platform",
+    "provider",
+    "endpoint",
+    "p256dh",
+    "auth_secret",
+    "created_at",
+    "last_success_at",
+    "last_failure",
+];
+/// Added by 0005 (A.10): where a notification's reach-order walk stands.
+const ESCALATION_COLUMNS: &[&str] = &[
+    "notification_id",
+    "org_id",
+    "route_id",
+    "target_index",
+    "deadline",
+    "escalations",
+];
+/// Added by 0005 (A.10): a user's reach order.
+const PREFERENCE_COLUMNS: &[&str] = &["org_id", "user_id", "reach_order", "updated_at"];
 const DELIVERY_COLUMNS: &[&str] = &[
     "id",
     "notification_id",
@@ -400,6 +450,27 @@ const REQUIRED_INDEXES: &[(&str, &str, &[&str], bool, bool)] = &[
         &["org_id", "session_id", "kind", "correlation_id"],
         true,
         true,
+    ),
+    (
+        "push_subscriptions_endpoint",
+        "push_subscriptions",
+        &["org_id", "endpoint"],
+        true,
+        false,
+    ),
+    (
+        "push_subscriptions_user",
+        "push_subscriptions",
+        &["org_id", "user_id"],
+        false,
+        false,
+    ),
+    (
+        "notification_escalations_deadline",
+        "notification_escalations",
+        &["deadline"],
+        false,
+        false,
     ),
 ];
 
@@ -505,6 +576,27 @@ async fn validate_notification_schema(
         // the organization is in the key for the same reason it is on the
         // queue (0003).
         &["org_id", "session_id", "reader"],
+    )
+    .await?;
+    validate_table_columns(
+        transaction,
+        "push_subscriptions",
+        PUSH_SUBSCRIPTION_COLUMNS,
+        &["id"],
+    )
+    .await?;
+    validate_table_columns(
+        transaction,
+        "notification_escalations",
+        ESCALATION_COLUMNS,
+        &["notification_id"],
+    )
+    .await?;
+    validate_table_columns(
+        transaction,
+        "notification_preferences",
+        PREFERENCE_COLUMNS,
+        &["org_id", "user_id"],
     )
     .await?;
 
@@ -772,6 +864,75 @@ impl NotificationStore {
         Ok(store)
     }
 
+    /// A store over `url` that opens **nothing** until it is used (RA-M1b,
+    /// `specs/Auto-Daemonization.md` § "Work that runs once per host"): no
+    /// connection, no WAL assignment, no migration. The pool connects on its
+    /// first use.
+    ///
+    /// For a process that hands its writes to the daemon, which owns the file
+    /// and its schema, and so should hold no descriptor on it while the daemon
+    /// answers. The first thing that does connect (a read the queue makes
+    /// itself, or a write the daemon declined) first brings the file to the
+    /// state [`Self::open_at_url`] leaves it in ([`Self::prepare`]): the
+    /// preparation runs once, on a connection of its own, before that
+    /// connection is handed out.
+    ///
+    /// The process's [`install_sqlite_connect_hook`] applies, as for
+    /// [`Self::open_at_url`].
+    pub fn lazy_at_url(url: &str) -> Result<Self, StoreError> {
+        let sqlite_url = if url.starts_with("sqlite:") {
+            url.to_string()
+        } else {
+            format!("sqlite:{url}")
+        };
+        let options = SqliteConnectOptions::from_str(&sqlite_url)
+            .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        let file = options.get_filename().to_path_buf();
+        let options = apply_sqlite_connect_hook(&file, options);
+        let prepared = std::sync::Arc::new(tokio::sync::OnceCell::<()>::new());
+        let prepare_options = options.clone();
+        let pool = SqlitePoolOptions::new()
+            .min_connections(0)
+            .max_connections(4)
+            // RA-M7b: what a wrapper reads (the retraction lookup, the wait
+            // gate's log) it reads for a moment; no descriptor stays open.
+            .idle_timeout(Some(Duration::from_secs(5)))
+            .acquire_timeout(Duration::from_secs(10))
+            .after_connect(move |_connection, _metadata| {
+                let prepared = prepared.clone();
+                let options = prepare_options.clone();
+                Box::pin(async move {
+                    // A failed preparation is not remembered: the next
+                    // connection tries again.
+                    prepared
+                        .get_or_try_init(|| async move {
+                            let pool = SqlitePoolOptions::new()
+                                .max_connections(1)
+                                .acquire_timeout(Duration::from_secs(10))
+                                .connect_with(options)
+                                .await?;
+                            let result = Self::new(pool.clone()).prepare().await;
+                            pool.close().await;
+                            result.map_err(|e| sqlx::Error::Protocol(e.to_string()))
+                        })
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect_lazy_with(options);
+        Ok(Self::new(pool))
+    }
+
+    /// Bring the file to the state [`Self::open_at_url`] leaves it in: WAL
+    /// journal mode and the current schema. Idempotent, and takes no write
+    /// lock on a file that is already current ([`Self::run_migrations`]).
+    pub async fn prepare(&self) -> Result<(), StoreError> {
+        ensure_wal(&self.pool).await?;
+        self.run_migrations().await
+    }
+
     /// Borrow the underlying pool — useful for tests + the rest-server
     /// dependency wiring.
     pub fn pool(&self) -> &SqlitePool {
@@ -789,7 +950,7 @@ impl NotificationStore {
     /// is an error, as it was before this probe existed.
     async fn schema_is_current(&self) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let state: (i64, i64, i64, i64, i64, i64, i64) =
+        let state: (i64, i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
         if state != CURRENT_SCHEMA_STATE {
             tx.rollback().await?;
@@ -853,43 +1014,52 @@ impl NotificationStore {
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: (i64, i64, i64, i64, i64, i64, i64) =
+        let state: (i64, i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
             // Fresh database: create the genesis schema, then every
             // migration appended after it.
-            (0, 0, 0, 0, 0, 0, 0) => {
+            (0, 0, 0, 0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
+                tx.execute(MIGRATION_0005_SQL).await?;
             }
             // Genesis-only database, written by a binary that predates
             // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
             // COLUMN` is not idempotent, which is why the pending set is
             // decided by the schema probe above rather than by re-running
             // the files and ignoring errors.
-            (0, 1, 0, 1, 0, 0, 0) => {
+            (0, 1, 0, 1, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
+                tx.execute(MIGRATION_0005_SQL).await?;
             }
             // Written by a binary that had 0002 but not 0003.
-            (0, 1, 0, 1, 1, 0, 0) => {
+            (0, 1, 0, 1, 1, 0, 0, 0) => {
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
+                tx.execute(MIGRATION_0005_SQL).await?;
             }
             // Written by a binary that had 0003 but not 0004 (the hook
             // reader's cursor table).
-            (0, 1, 0, 1, 1, 1, 0) => {
+            (0, 1, 0, 1, 1, 1, 0, 0) => {
                 tx.execute(MIGRATION_0004_SQL).await?;
+                tx.execute(MIGRATION_0005_SQL).await?;
+            }
+            // Written by a binary that had 0004 but not 0005 (the A.10
+            // push, escalation and preference tables).
+            (0, 1, 0, 1, 1, 1, 1, 0) => {
+                tx.execute(MIGRATION_0005_SQL).await?;
             }
             // Current database: nothing to apply; the exact validation below
             // still refuses a catalog that drifted (a dropped index, say)
             // rather than quietly recreating parts of it.
-            (0, 1, 0, 1, 1, 1, 1) => {}
-            (1, 0, 1, 0, _, _, _) => {
+            (0, 1, 0, 1, 1, 1, 1, 1) => {}
+            (1, 0, 1, 0, _, _, _, _) => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(
                     "legacy notification schema: the notification tables still use the \
                      pre-genesis `tenant_id` column. This database predates the genesis \
@@ -904,13 +1074,14 @@ impl NotificationStore {
                      notifications(tenant_id={}, org_id={}, trust={}), \
                      notification_routes(tenant_id={}, org_id={}), \
                      agent_session_events(supersedes={}), \
-                     agent_session_reader_cursors(present={})",
-                    other.0, other.1, other.4, other.2, other.3, other.5, other.6
+                     agent_session_reader_cursors(present={}), \
+                     push_subscriptions(present={})",
+                    other.0, other.1, other.4, other.2, other.3, other.5, other.6, other.7
                 ))));
             }
         }
 
-        let migrated_state: (i64, i64, i64, i64, i64, i64, i64) =
+        let migrated_state: (i64, i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
         if migrated_state != CURRENT_SCHEMA_STATE {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
@@ -918,14 +1089,16 @@ impl NotificationStore {
                  notifications(tenant_id={}, org_id={}, trust={}), \
                  notification_routes(tenant_id={}, org_id={}), \
                  agent_session_events(supersedes={}), \
-                 agent_session_reader_cursors(present={})",
+                 agent_session_reader_cursors(present={}), \
+                 push_subscriptions(present={})",
                 migrated_state.0,
                 migrated_state.1,
                 migrated_state.4,
                 migrated_state.2,
                 migrated_state.3,
                 migrated_state.5,
-                migrated_state.6
+                migrated_state.6,
+                migrated_state.7
             ))));
         }
         validate_notification_schema(&mut tx).await?;
@@ -2035,6 +2208,7 @@ pub(crate) fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
         NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
+        NotificationKind::UrgentCall => "UrgentCall",
     }
 }
 
@@ -2068,6 +2242,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
+        "UrgentCall" => NotificationKind::UrgentCall,
         _ => return None,
     })
 }

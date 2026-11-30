@@ -40,6 +40,10 @@ pub struct UpgradeMarkSets {
     /// The sessions whose runner aborted the preparation of an agent
     /// upgrade, with the reason (`SessionActivity::agent_upgrade_failed`).
     pub agent_upgrade_failed: HashMap<String, String>,
+    /// The servers that have not accepted each session's registration yet
+    /// (`SessionActivity::unregistered_with`), for the sessions that have
+    /// any.
+    pub unregistered_with: HashMap<String, Vec<String>>,
 }
 
 /// Given the ids of the running sessions being returned, returns the ones it
@@ -113,6 +117,7 @@ impl UpgradeMarks {
                     last.runner_behind.remove(&session.id);
                     last.agent_upgrade_pending.remove(&session.id);
                     last.agent_upgrade_failed.remove(&session.id);
+                    last.unregistered_with.remove(&session.id);
                 }
                 match answer {
                     Ok(Ok(marks)) => marks,
@@ -130,6 +135,12 @@ impl UpgradeMarks {
                     running && marks.agent_upgrade_pending.contains(&session.id);
                 session.activity.agent_upgrade_failed =
                     marks.agent_upgrade_failed.get(&session.id).filter(|_| running).cloned();
+                session.activity.unregistered_with = marks
+                    .unregistered_with
+                    .get(&session.id)
+                    .filter(|_| running)
+                    .cloned()
+                    .unwrap_or_default();
             } else {
                 session.activity.runner_behind &= running;
                 session.activity.agent_upgrade_pending &= running;
@@ -150,6 +161,14 @@ fn remember(last: &mut UpgradeMarkSets, asked: &[String], marks: &UpgradeMarkSet
             }
             None => {
                 last.agent_upgrade_failed.remove(id);
+            }
+        }
+        match marks.unregistered_with.get(id) {
+            Some(servers) => {
+                last.unregistered_with.insert(id.clone(), servers.clone());
+            }
+            None => {
+                last.unregistered_with.remove(id);
             }
         }
     }
@@ -215,6 +234,7 @@ mod tests {
                 runner_behind: HashSet::from(["behind".to_string(), "ended".to_string()]),
                 agent_upgrade_pending: HashSet::from(["pending".to_string(), "ended".to_string()]),
                 agent_upgrade_failed: HashMap::new(),
+                unregistered_with: HashMap::new(),
             }
         });
         let mut sessions = vec![
@@ -271,6 +291,7 @@ mod tests {
                 runner_behind: HashSet::from(["s".to_string()]),
                 agent_upgrade_pending: HashSet::new(),
                 agent_upgrade_failed: HashMap::new(),
+                unregistered_with: HashMap::new(),
             }
         });
         let mut sessions = vec![session("s", SessionStatus::Running)];
@@ -339,6 +360,7 @@ mod tests {
                 runner_behind: ids.iter().filter(|id| marked(id)).cloned().collect(),
                 agent_upgrade_pending: ids.iter().filter(|id| marked(id)).cloned().collect(),
                 agent_upgrade_failed: HashMap::new(),
+                unregistered_with: HashMap::new(),
             }
         });
         let read = |id: &str| vec![session(id, SessionStatus::Running)];
@@ -445,6 +467,54 @@ mod tests {
         let mut ended = vec![session("failed", SessionStatus::Completed)];
         marks.attach(&mut ended).await;
         assert_eq!(ended[0].activity.agent_upgrade_failed, None);
+    }
+
+    /// The servers that have not accepted a running session's registration
+    /// are carried while it runs and the source names them; a session the
+    /// source no longer names, or one that ended, carries none. A session
+    /// another machine's daemon registered is not this host's to judge and
+    /// carries none either.
+    #[tokio::test]
+    async fn the_servers_a_running_session_is_unregistered_with_are_carried() {
+        let marks = UpgradeMarks::default();
+        let answer = Arc::new(Mutex::new(vec!["hub".to_string()]));
+        let source = Arc::clone(&answer);
+        marks.install(move |_ids| {
+            let servers = source.lock().unwrap().clone();
+            UpgradeMarkSets {
+                unregistered_with: if servers.is_empty() {
+                    HashMap::new()
+                } else {
+                    HashMap::from([("pending".to_string(), servers)])
+                },
+                ..UpgradeMarkSets::default()
+            }
+        });
+        let mut sessions = vec![
+            session("pending", SessionStatus::Running),
+            session("known", SessionStatus::Running),
+        ];
+        marks.attach(&mut sessions).await;
+        assert_eq!(sessions[0].activity.unregistered_with, ["hub"]);
+        assert!(sessions[1].activity.unregistered_with.is_empty());
+
+        // The hub accepted it.
+        answer.lock().unwrap().clear();
+        marks.attach(&mut sessions).await;
+        assert!(sessions[0].activity.unregistered_with.is_empty());
+
+        // An ended session carries none, whatever the source says.
+        *answer.lock().unwrap() = vec!["hub".to_string()];
+        let mut ended = vec![session("pending", SessionStatus::Completed)];
+        ended[0].activity.unregistered_with = vec!["hub".to_string()];
+        marks.attach(&mut ended).await;
+        assert!(ended[0].activity.unregistered_with.is_empty());
+
+        // Another machine's session keeps what it was given: nothing.
+        let mut remote = vec![session("pending", SessionStatus::Running)];
+        remote[0].withheld = vec!["workspace".to_string()];
+        marks.attach(&mut remote).await;
+        assert!(remote[0].activity.unregistered_with.is_empty());
     }
 
     /// A session another machine's daemon registered carries no abort reason

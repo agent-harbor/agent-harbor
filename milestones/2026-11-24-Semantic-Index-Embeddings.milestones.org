@@ -1,0 +1,218 @@
+#+TITLE: Semantic Index Embeddings Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: SIE3 delivers the providers, the trusted endpoint, per-model vectors, keyword-only notices and the evaluation through each provider; the offline default's result (0.57 natural-language recall@10) is recorded below the target, which moved to SIE4 (Qwen3-Embedding-0.6B measured at 0.81 through the endpoint on gpu-server-002). SIE7 weighs a stronger local default against its reindex time.
+  :last_updated: 2026-11-29
+  :current_milestone: SIE1
+  :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
+  :status: planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `ah search` rank by meaning over the whole workspace, with embeddings from the local ONNX model or from a self-hosted endpoint on a fleet GPU host, and measure it against our own specs (SI-AREQ1 to SI-AREQ6).
+  :related_specs: [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]]
+  :END:
+
+  Implementation tracker for the requirements of [[file:../specs/Semantic-Index.md][Semantic-Index.md]]. The Manager's
+  derived recall ([[file:../specs/Manager-Agent.md][Manager-Agent.md]], Memory Layers) takes this index as its default backend.
+
+  *Executor table.* The Linux hosts do the platform-neutral work. No milestone needs a Mac or Windows host.
+
+  | Milestones      | Host                | Why                                                                          |
+  |-----------------+---------------------+------------------------------------------------------------------------------|
+  | SIE1, SIE2, SIE3, SIE5 | `xps-nixos`  | Linux, spare CPU; no GPU needed (the local ONNX model runs on CPU)          |
+  | SIE4            | `gpu-server-002`, GPU 1 only, about 16 GB of GPU memory | Hosts the endpoint. Named by the operator and main-manager on 2026-11-29: GPU 0 belongs to another workload, and GPU 1 is shared with the voice campaign's speaches and kokoro containers, so SIE4 is capped at about 16 GB there. SIE4's GPU runs wait while the inference-node campaign's (IN11) llama.cpp, vLLM or SGLang benchmarks run on the host |
+  | SIE6            | `xps-nixos`         | After SIE3 and SIE5                                                          |
+
+  *External steps, approved before the campaign starts.* SIE4 changes the machine configuration of a GPU server in
+  =metacraft-labs/infra= and applies it to a real host. The operator names the host, approves the model after the SIE4
+  comparison, and applies the configuration (or approves the deploy agent doing it).
+
+  Context in this repository: the index code is =crates/ah-semantic-index= (=embedding.rs=, =sqlite_backend.rs=,
+  =scanner.rs=); only two unit tests attach an =EmbeddingProvider=, so =ah search= never embeds.
+
+* Milestones
+
+** SIE1: Evaluation set and keyword baseline
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] A committed evaluation set of queries with known target sections: natural-language questions, identifiers (=FM-AREQ22=) and exact phrases, drawn from the specs of this repository (SI-AREQ5).
+    - [x] A test target that runs a configuration against the set and reports recall@5 and recall@10 per query class.
+    - [x] The keyword-only baseline recorded in =specs/Semantic-Index.md= (SI-AREQ5), and the margin on natural-language queries that later milestones must exceed.
+
+*** Verification
+    - test_name: sie1_evaluation_reports_recall_per_query_class
+      description: Runs the evaluation against a fixture corpus with known answers and checks the reported recall per class.
+      status: passing
+    - test_name: sie1_keyword_baseline_is_recorded
+      description: The baseline recorded in the spec equals a fresh keyword-only run on the same commit.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/evaluation.rs
+    - crates/ah-semantic-index/eval/queries.json
+    - crates/ah-semantic-index/tests/sie1_evaluation.rs
+    - crates/ah-semantic-index/src/sqlite_backend.rs
+
+** SIE2: Chunking, section anchors and mirror deduplication
+   :PROPERTIES:
+   :status: completed
+   :depends_on: SIE1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
+    - [x] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
+    - [x] The evaluation of SIE1 re-run on keyword search with chunks.
+
+*** Verification
+    - test_name: sie2_term_defined_deep_in_a_long_spec_finds_its_section
+      description: A fixture spec of several thousand lines; a query for a term defined in its middle returns that section's anchor in the top five.
+      status: passing
+    - test_name: sie2_mirrored_document_appears_once
+      description: A fixture with a symlinked mirror directory returns each document once.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/chunking.rs
+    - crates/ah-semantic-index/src/scanner.rs
+    - crates/ah-semantic-index/src/sqlite_backend.rs
+    - crates/ah-semantic-index/tests/sie2_chunking.rs
+
+** SIE3: Embedding providers wired into =ah search=
+   :PROPERTIES:
+   :status: completed
+   :depends_on: SIE2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [x] =ah search= and the daemon attach the configured provider: the local ONNX model by default, or an OpenAI-compatible HTTP provider (SI-AREQ1, SI-AREQ2).
+    - [x] The =[semantic-index]= configuration keys of the spec are read, and the endpoint is accepted only from a trusted configuration layer (SI-AREQ6).
+    - [x] Each stored vector records its model and dimension; a model change re-embeds the affected chunks.
+    - [x] Keyword-only operation prints the reason (SI-AREQ1).
+    - [x] The evaluation runs with each provider, and the local model's hybrid result is recorded in =specs/Semantic-Index.md= as the offline default's measured result, below the SI-AREQ5 target. Criterion amended 2026-11-30 by memory-mgr: SI-AREQ5 asks that a vector or hybrid configuration beat the baseline, not the offline default, so the target moved to SIE4.
+
+*** Verification
+    - test_name: sie3_evaluation_runs_through_the_endpoint_provider
+      description: The evaluation set over this repository's specs, embedded through the OpenAI-compatible provider (a local stub endpoint), in semantic and hybrid mode; every query is ranked by vectors.
+      status: passing
+    - test_name: sie3_local_default_result_is_recorded
+      description: Real index, real local model, the evaluation set, hybrid mode with the default fusion; the result equals the offline default's result recorded in the spec (0.57 natural-language recall@10, below the 0.73 target). Ignored by default (it embeds the whole corpus); run explicitly.
+      status: passing
+    - test_name: sie3_provider_outage_prints_keyword_only_notice
+      description: An endpoint that refuses connections; the output names keyword-only and the reason.
+      status: passing
+    - test_name: sie3_repository_config_cannot_set_the_endpoint
+      description: A repository-level configuration naming an endpoint is refused.
+      status: passing
+    - test_name: sie3_model_change_re_embeds_chunks
+      description: Changing the configured model re-embeds existing chunks and records the new model id.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/embedding.rs
+    - crates/ah-semantic-index/src/settings.rs
+    - crates/ah-semantic-index/src/sqlite_backend.rs
+    - crates/ah-config-types/src/semantic_index.rs
+    - crates/ah-cli/src/search.rs
+    - crates/ah-rest-server/src/handlers/semantic_search.rs
+    - crates/ah-semantic-index/tests/sie3_embeddings.rs
+
+** SIE4: Self-hosted embeddings endpoint on a GPU server, and the model comparison
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SIE3
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] An embeddings endpoint (vLLM or llama-server, OpenAI-compatible) on the named GPU server, declared in =metacraft-labs/infra= and reachable from fleet hosts through the home link or NetBird, authenticated.
+    - [ ] The evaluation run for at least two candidate models and the local model; the results table committed with the chosen model and the reason.
+    - [ ] The chosen endpoint named as the fleet's =semantic-index= endpoint in the trusted configuration.
+    - [ ] The SI-AREQ5 target met through SIE3's OpenAI-compatible provider against the self-hosted model: natural-language recall@10 of at least the baseline plus the margin (0.73), and no other class below the baseline. Moved here from SIE3 on 2026-11-30 by memory-mgr; SIE4 measured Qwen3-Embedding-0.6B at 0.81.
+
+*** Verification
+    - test_name: sie4_endpoint_embeds_through_the_provider
+      description: Integration test from a fleet host against the real endpoint; the provider returns vectors of the model's dimension.
+      status: pending
+    - test_name: sie4_model_comparison_is_recorded
+      description: The results of the evaluation for each candidate are committed and the chosen model leads on natural-language recall.
+      status: pending
+    - test_name: sie4_endpoint_model_meets_the_natural_language_target
+      description: Real endpoint, the chosen self-hosted model through the OpenAI-compatible provider, the evaluation set over this repository's specs, hybrid mode; natural-language recall@10 is at least the recorded baseline plus the recorded margin, and no class falls below the baseline.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/embedding.rs
+
+** SIE5: Workspace-wide search
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SIE3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] One query fans out over the workspace's repositories and names the repository of each result (SI-AREQ4).
+    - [ ] Per-repository indexes stay per repository; the fan-out merges by fused score.
+
+*** Verification
+    - test_name: sie5_query_spans_repositories_and_names_them
+      description: A fixture workspace of three repositories; the query returns results from each, labelled with the repository.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/search.rs
+
+** SIE6: The Manager's recall uses the index
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SIE3, SIE5
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The default backend of derived recall (Manager-Agent.md, Memory Layers) returns pointers from this index over the journal, specs, knowledge pages and memory.
+    - [ ] The decision on how recall output reaches a spawned session (server-appended or tool) is taken and recorded in the spec.
+
+*** Verification
+    - test_name: sie6_recall_returns_pointers_for_an_event_cue
+      description: A fixture journal and specs; a heartbeat cue returns pointers to the older entries and specs it concerns, with dates.
+      status: pending
+
+*** Key Source Files
+    - specs/Manager-Agent.md
+
+** SIE7: A stronger local default model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SIE3
+   :complexity: medium
+   :END:
+
+   Follow-up decided 2026-11-30 by memory-mgr: the offline default (all-MiniLM-L6-v2) reaches 0.57 natural-language
+   recall@10 against the 0.73 target, and indexing this repository's specs with it takes about 14 minutes on two
+   threads.
+
+*** Deliverables
+    - [ ] The evaluation of a stronger local model run on CPU, for example Qwen3-Embedding-0.6B as ONNX, in hybrid mode, with its reindex time on the same host and threads as all-MiniLM-L6-v2's.
+    - [ ] The decision whether it becomes the offline default, weighing recall against reindex time, recorded in =specs/Semantic-Index.md= with the measurements.
+
+*** Verification
+    - test_name: sie7_local_candidate_results_are_recorded
+      description: The candidate's result and reindex time are committed beside all-MiniLM-L6-v2's in the spec's results, from runs of the evaluation on one host.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/embedding.rs
+    - specs/Semantic-Index.md

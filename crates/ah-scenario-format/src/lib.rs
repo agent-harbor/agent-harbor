@@ -5,6 +5,7 @@
 
 pub mod agent_question;
 mod error;
+pub mod fleet;
 mod loader;
 mod matching;
 mod model;
@@ -12,7 +13,11 @@ mod playback;
 pub mod session_state;
 
 pub use error::{Result, ScenarioError};
-pub use loader::{ScenarioLoader, ScenarioRecord, ScenarioSource};
+pub use fleet::{
+    FleetEvent, FleetEventEntry, FleetScenario, FleetSession, is_fleet_scenario_document,
+    is_fleet_scenario_file,
+};
+pub use loader::{FleetScenarioRecord, ScenarioLoader, ScenarioRecord, ScenarioSource};
 pub use matching::{MatchedScenario, ScenarioMatcher};
 pub use model::*;
 pub use playback::{

@@ -362,15 +362,15 @@
       description: Unit, ah-cli. On the handler-to-listener channel a record, a 5-byte short write and a second record read back as exactly the two records (the short one dropped by itself).
       status: passing 2026-10-23
       falsifying_mutation: The byte-stream channel read with read_exact (the code before) fails it (applied 2026-10-23: red, the second record read shifted, [1515870810, 346, 256]; reverted)
-    - test_name: test_a_kill_from_the_supervisor_reads_as_tree_wide
+    - test_name: test_a_darwin_delivery_the_supervisor_recorded_reads_as_tree_wide
       file: crates/ah-cli/src/agent/launch_wait/tests.rs
-      description: Unit, ah-cli. The macOS origin rule (killed_by): a kill(2) whose si_pid is the supervisor named by AH_TREE_SIGNAL_SENDER is tree-wide; from another pid, or with no supervisor named, it is sent to the launch alone. test_a_signal_the_agent_received_by_itself_is_not_forwarded now asserts the tree-wide case on every platform.
-      status: passing 2026-10-23
+      description: Unit, ah-cli, macOS. The macOS origin rule (siginfo_origin): a delivery the supervisor wrote down for this launch in its record (AH_TREE_STOP_RECORD, ah_proc_contain::tree_stops) is tree-wide whatever si_code and si_pid say, each entry accounting for one delivery; any other is sent to the launch alone (SI_USER) or has no origin. Replaced test_a_kill_from_the_supervisor_reads_as_tree_wide (the si_pid rule, killed_by) on 2026-11-26: Darwin reports si_pid 0, or a child's pid, for a signal that was pending. test_a_signal_the_agent_received_by_itself_is_not_forwarded asserts the tree-wide case on every platform.
+      status: passing 2026-11-26
       falsifying_mutation: Never reading the supervisor's kill as tree-wide fails it (applied 2026-10-23: red, Sent; reverted)
-    - test_name: a_tree_signal_sender_is_a_pid_above_init
-      file: crates/ah-proc-contain/src/walk/tests.rs
-      description: Unit, ah-proc-contain. The AH_TREE_SIGNAL_SENDER value names a supervisor only as a decimal pid above 1 (blanks allowed); empty, signed, 0, 1, non-numeric and out-of-range values name none.
-      status: passing 2026-10-23
+    - test_name: each_recorded_stop_is_taken_once
+      file: crates/ah-proc-contain/src/tree_stops.rs
+      description: Unit, ah-proc-contain. The supervisor's record of tree-wide stops (TreeStopRecord, a 0600 file in a 0700 directory, removed with it) and the launcher's tally (TreeStops): each entry for this process and signal accounts for one delivery; entries for another pid or signal, no record, or a closed one account for none. Replaced a_tree_signal_sender_is_a_pid_above_init (AH_TREE_SIGNAL_SENDER is gone) on 2026-11-26.
+      status: passing 2026-11-26
     - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_completed
       file: crates/ah-cli/tests/branch_exec.rs
       description: Integration, ah-cli, Linux with unprivileged user namespaces (no ZFS, no fs-snapshots daemon). Inside unshare -Urm two tmpfs "datasets" stand for a source and its clone (STAGE_TWO_DATASETS); from the source, with the branch's variables set, ah agent record --session-id <id> --headless --task-manager-socket <the fixture daemon's> -- ah claude --no-record --no-sandbox, its daemon state (AH_HOME with [inbox] default-priority = "high", database, sockets, tmux socket) on the host filesystem. The launch registers the row, finds itself outside the view and re-runs itself inside it (enter_branch_view); the fake claude reports the clone's HEAD (clone-only: it ran in the view) and waits to be released. While it waits the row reads ("high", "running") and the daemon PID file names a live process. Released, it exits 0; the recorder exits 0, and the row reads ("high", "completed") straight from the daemon database while that same daemon process is alive and still the pid in server.pid (so no daemon restart's startup sweep wrote the status).
@@ -423,15 +423,15 @@
       description: Unit, ah-cli, Linux and macOS. LaunchAdoption::after_registration with real PendingStopSignals and no row (the registration failed), handed to AgentStartArgs (hand_to): take_launch_stop_signals — what the sandbox relaunch and both branch-view re-runs call — takes the handling over (once), and a real SIGTERM to the process arrives in the taker's receiver while the process lives (the watcher no longer acts).
       status: passing 2026-10-23
       falsifying_mutation: Handing the handling to the run only with a row (as before: through AdoptedRowLocation) fails it (applied 2026-10-23: red, "the re-run site takes the handling over with no row"; reverted)
-    - test_name: test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts
+    - test_name: test_the_tree_stop_record_is_scrubbed_before_the_agent_starts
       file: crates/ah-cli/src/agent/start_tests.rs
-      description: Unit, ah-cli, Unix. With AH_TREE_SIGNAL_SENDER=4242 the launch reads the supervisor (tree_signal_sender is 4242), and after the production scrub_internal_env_vars the variable is gone.
-      status: passing 2026-10-23
+      description: Unit, ah-cli, Unix. With AH_TREE_STOP_RECORD set the launch reads the record's path (tree_stop_record), and after the production scrub_internal_env_vars the variable is gone while launch_tree_stop_record still names it. Renamed from test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts on 2026-11-26 (AH_TREE_SIGNAL_SENDER replaced).
+      status: passing 2026-11-26
       falsifying_mutation: Removing it from INTERNAL_ENV_VARS fails it (applied 2026-10-23: red, Some("4242"); reverted)
-    - test_name: the_tree_signal_sender_never_reaches_an_acp_agent
+    - test_name: the_tree_stop_record_never_reaches_an_acp_agent
       file: crates/ah-core/src/agent_paths.rs
-      description: Unit, ah-core, Unix. ACP_AGENT_FORBIDDEN_ENV_KEYS — stripped by the ACP client's override filter and at the vendor spawn (ah_agents::agent_init, whose vendor-environment regression iterates the list) — holds ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV.
-      status: passing 2026-10-23
+      description: Unit, ah-core, Unix. ACP_AGENT_FORBIDDEN_ENV_KEYS — stripped by the ACP client's override filter and at the vendor spawn (ah_agents::agent_init, whose vendor-environment regression iterates the list) — holds ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV. Renamed from the_tree_signal_sender_never_reaches_an_acp_agent on 2026-11-26.
+      status: passing 2026-11-26
       falsifying_mutation: Removing it from the list fails it (applied 2026-10-23: red; reverted)
     - test_name: the_first_signal_received_while_forwarding_is_kept
       file: crates/ah-proc-contain/src/forward_signals.rs
@@ -1619,7 +1619,7 @@
 
 *** Deliverables
     - [ ] The CLI, in crates/ah-cli/src/inbox_cmd.rs (ah inbox list exists), over FES-M13's stream and cursors (FM-AREQ16):
-      - ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>];
+      - ah inbox watch [--until-event] [--launched-by <id>] (no --since: the stream keeps no history, specs/CLI/inbox.md);
       - ah inbox next [--cursor <name>] [--focus] and ah inbox prev [--cursor <name>] [--focus].
     - [ ] The multiplexer focus cascade and ah session attach <ID> --running (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs, crates/ah-cli/src/session_cmd.rs and crates/ah-mux/src/lib.rs:
       - Add inbox.navigation = "follow" | "open" (default "follow") to the [inbox] config.

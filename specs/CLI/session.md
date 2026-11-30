@@ -595,7 +595,9 @@ DESCRIPTION
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
   with the session's workspace as its working directory: directly for a local
-  session, inside the container or VM for a devcontainer or VM session, and on
+  session (for a snapshot session, whose workspace is a clone bound over the
+  source path, in a path-preserving view of that workspace, where `sudo` is
+  unavailable), inside the container or VM for a devcontainer or VM session, and on
   the session's executor over its terminal channel for a remote one. `--tty`
   allocates a terminal for an interactive tool. It runs with the caller's
   rights, not under the agent's sandbox policy. This is how the session TUI's
@@ -1202,11 +1204,15 @@ DESCRIPTION
   refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
   session's other ceilings of one level (branch, campaign, role, department
   or org) with it: every ceiling of that level in the delta's unit that
-  would trip again, each by the same amount. When raising the tripped
-  ceiling alone would leave any other ceiling tripping again (an
-  ancestor's, a narrower level's, or another window of the tripped level),
-  the approval is refused and names each level's minimum, the largest gap
-  among its ceilings; nothing is ever topped up automatically.
+  would trip again, each by the same amount when DELTA is an addition, or
+  each to the same new ceiling when it is absolute (`org=$150`; refused
+  when it would lower any of those ceilings or leave any of them tripping
+  again). When raising the tripped ceiling alone would leave any other
+  ceiling tripping again (an ancestor's, a narrower level's, another window
+  of the tripped level, or the own ceiling of a sibling session the
+  approval resumes), the approval is refused and names each level's
+  minimum, the largest gap among its ceilings, and each such sibling;
+  nothing is ever topped up automatically.
   The approver needs `spend.approve` authority within their `[org.spend]`
   monthly envelope; --reason is kept in the override's audit row.
 
@@ -1974,7 +1980,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record
@@ -1989,7 +2004,16 @@ so it costs about what `git status` costs in each repository plus hashing the
 files that differ from the index, never a read of every file. Untracked files
 that no ignore rule covers differ from the index too, so each one is read. The
 repositories are found and captured several at a time (at most eight), never
-one after another.
+one after another. This holds at the session's end too: its capture, the
+pinning of its objects and its badge attribution each go through the
+repositories several at a time. Pinning takes one Git command per repository.
+
+At the end, a repository in which nothing changed since launch costs about a
+`git status`. Every file it lists matches its launch fingerprint, and every
+file of its launch tree is still there. Its end is then its launch tree, and
+no index or tree is written for it. This is the common case in a workspace of
+many repositories (in the pin 25 trial, 286 repositories, most of them
+untouched).
 
 **Launch wait.** A foreground `ah <agent>` launch waits for the baseline before
 it starts the agent, but only for the **launch wait**: 5 s by default, set by
@@ -2064,7 +2088,9 @@ _Observed by:_ `session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end
 `session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured`,
 `session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized`,
 `session_git_end_is_woken_when_the_launch_baseline_producer_dies`,
-`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`.
+`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`,
+`session_git_end_of_many_slow_repositories_fits_the_end_bound`,
+`session_git_end_whose_attribution_outruns_the_end_bound_is_still_recorded`.
 
 **Bounded exit** (serves SESSEND-AREQ1). The Git finalization at a session's
 end has a single bound, the **end bound**. That finalization is: finishing the
@@ -2104,7 +2130,11 @@ finalization would still have waited for.
   (the daemon's) can still record all of it. Pinning and badge attribution of
   the captured end run within the grace after the deadline. They stop when
   the grace runs out, and say so in the log. A repository whose objects were
-  not pinned reads later as unavailable, never as an empty diff.
+  not pinned reads later as unavailable, never as an empty diff. Attribution
+  that runs out does not undo the end: the end stays recorded and pinned,
+  and only the session's badge attribution is missing. (In the pin 25 trial,
+  an attribution that ran past the grace failed the whole end, and the
+  operator saw "could not freeze the session's Git diff".)
 - **Only the launching process.** The end bound applies to the end that the
   launching process records on its way out. The daemon's own recording of a
   session's end is on no process's exit path, so it still captures the whole
@@ -2115,7 +2145,10 @@ finalization would still have waited for.
   recording the session's Git changes and how much longer it will wait at
   most. A quick end says nothing. When a step is abandoned, the launch says
   which step and after how long. For the end capture it also says how many
-  repositories were not captured. The same facts go to the log.
+  repositories were not captured, names the first five, and says that the
+  others are recorded. An abandoned attribution says that the session's Git
+  changes are recorded. The log also names the five slowest repositories of
+  the end and how long each took.
 - **A producer that dies.** If the producer of a wait dies, the wait ends at
   once with the producer's failure. It does not wait for the deadline. A
   panicking capture is one case, a failed publication another.
@@ -2340,7 +2373,7 @@ third-party agent started for itself, as leaves marked `observed`:
   be prompted or stopped; `--json` gives them `"kind": "observed"`.
 
 The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
 
 #### Branching / Forking Agent-Native Sessions
 
@@ -2353,9 +2386,30 @@ When branching or forking an `agent_native` session discovered via federated sea
 - **Non-Interactive Bypass**: For scripts and automation, `--no-snapshot-warning` or `--yes` (`-y`) acknowledges the warning without prompting.
 - **Child Session Behavior**: The child session imports the full conversation history from the native session up to the fork point. Subsequent operations in the child session are fully snapshotted with AgentHarborFS and recorded in AHR.
 
-`ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
-local-only ideas tied to a terminal multiplexer or namespace launcher. They do
-not currently have REST endpoints or implemented top-level CLI commands.
+`ah session attach <SESSION_ID>` is an implemented top-level CLI command
+([ah session attach](#ah-session-attach)). It has no REST endpoint of its own: a
+session on another machine is attached over the session terminal stream,
+`WS /api/v1/sessions/{id}/terminal` (see "Remote sessions" above).
+`ah session run <SESSION_ID>` has no REST endpoint; its CLI command is
+implemented for a session on this machine only
+([ah session run](#ah-session-run)).
+
+### ah session contract
+
+```
+ah session contract <SESSION_ID> [--remote-server <URL>] [--json]
+```
+
+Prints the execution contract a session launched under, read from
+`GET /api/v1/sessions/{id}/execution-contract`: its identity and digest, then,
+for a session started from a named starting point, its **contraction record**
+([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5)):
+the starting point and cache mode, each removed repository with the reason
+admission removed it (`removed <repo>: <reason>`), the remaining repositories,
+the removed or rebuilt cache artifacts and the summary reason, or
+`full selection: nothing removed`. The lines are
+`ContractContraction::display_lines`, the same text the TUI and WebUI session
+views show. `--json` prints the whole contract record.
 
 ### Planned Changes: Session Names, Descriptions, and Questions
 
@@ -2367,7 +2421,7 @@ options) accepts:
   --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
-  --seed-from <SESSION_ID>    Start with a fork of that session's history (`ah session new` only)
+  --seed-from <SESSION_ID>    Start with that session's history, imported (`ah session new` only)
 ```
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
@@ -2394,9 +2448,17 @@ by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
 and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
-`--seed-from` starts the new session from a fork of the named session's history at
-its latest completed turn, with the new session's own role, working directory and
-task; the named session is not changed. See
+☐ `--seed-from` starts the new session with the named session's history up to its
+latest completed turn, with the new session's own role, working directory and
+task; the named session is not changed. The history is the parent's recording,
+imported into the agent `--agent` names, which may differ from the parent's,
+through that agent's `AhrImportCapability` and its import preflight, not a process
+or reconstruction fork. A recording with no completed turn, and a launch with no
+task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
+`note: seeded from …` line to stderr and `--json` reports the import's coverage;
+the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
+the operator (relayed by fm-mgr; FM2 Spec Changes record 10); not built yet (FM2
+slice S3). See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:
@@ -2525,6 +2587,14 @@ DESCRIPTION
   superseded branch work, and optionally deliver an updated premise prompt so
   the session resumes from the clean state.
 
+  A rewind is one recorded operation, all or nothing across a crash. The
+  session's agent is stopped before anything is changed, and nothing is
+  delivered to the session while the operation is open. After a restart, an
+  open rewind is finished or undone before the session is resumed, so a
+  session never runs with the working tree of one turn and the transcript of
+  another. Retrying the same rewind after a failure or a restart rewinds
+  once.
+
   Used by the Manager Agent when an upstream spec/AREQ change, operator
   distillation, or sibling campaign invalidates the premise an in-flight worker
   was building on, avoiding sunk-cost continuation on an obsolete trajectory.
@@ -2599,8 +2669,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
-beside the event id `ah inbox watch --since` takes.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
 
 ---
 

@@ -1,0 +1,144 @@
+#+TITLE: Admission checks the repository grant only when a launch names projects, so an inline repository source or a starting point is not held to the grant
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Execution-Profiles.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Execution-Profiles.md= at =79a928ab07=, § "Profile schema" (the
+  field table):
+
+  #+begin_example
+  | `repositories`       | **grant**: list of repository IDs   | intersect |
+  | `repository-source`  | REST `repo` object                  | replace   |
+  | `workspace-path`, `working-copy-mode`, `starting-point` | strings (REST `workspace_path`, `working_copy_mode`, `fromSnapshot`) | replace |
+  #+end_example
+
+  (columns abbreviated). § "Admission", step 2, is the only place where
+  admission tests the grant:
+
+  #+begin_quote
+  when the contract names projects, the dependency closure — planned purely
+  from the workspace source's recorded resolution snapshot, never by
+  fetching — lies within the repository grant (a dependency outside it is
+  `closure-outside-grant`, naming the repository and why it was added, and
+  nothing is cloned or created)
+  #+end_quote
+
+  § "Shared launch contract" (Planned Changes) states the intent:
+  "Projects describe materialization; repository grants bound what is
+  visible and writable."
+
+  No passage applies the grant to a contract that names no projects. A
+  launch whose profile grants only =frontend= can carry an inline
+  =repository-source= for =backend=, or a =starting-point= (=fromSnapshot=)
+  whose content holds both repositories, and step 2 does not test either.
+  The grant then does not bound what is visible and writable, which is
+  what the intent says it does. =specs/Named-Starting-Points.md= §
+  "Eligibility at admission" adds that "the governed set leaves out a
+  kept repository outside the contract's `repositories` grant, which the
+  session's view still holds", so the documents themselves describe a
+  view that holds a repository outside the grant.
+
+  The independent reader also read the code, and nothing was run: in
+  =crates/ah-rest-server/src/admission.rs= the closure is planned only
+  under =if let (Some(found), Some(projects)) = (&workspace_found,
+  &body.projects)=, and =admit_closure= tests only
+  =planned.plan.repositories=.
+
+* Expected
+
+  § "Shared launch contract": repository grants "bound what is visible and
+  writable". Not specified how admission enforces that for selectors other
+  than projects. Proposed: admission first normalizes every source
+  selector (projects, =repository-source=, =starting-point=, a named
+  starting point) into the one set of repositories the session will see.
+  It refuses a launch when any repository of that set is outside the
+  grant, whatever selector produced it (a diagnostic named like
+  =closure-outside-grant=). It also refuses conflicting selectors. If
+  holding a kept repository outside the grant in a named-starting-point
+  view is deliberate, § "Admission" says so and names the access mode it
+  has there.
+
+* Evidence
+
+  Demonstrated by a search over the documents at agent-harbor =79a928ab07=
+  (branch =agents=): the only grant test in admission is conditional on
+  projects.
+
+  #+begin_src sh
+  git grep -n -e 'when the contract names projects' -e 'outside-grant' \
+    -e 'repository grants bound' 79a928ab07 -- specs/Execution-Profiles.md
+  #+end_src
+
+  #+begin_example
+  79a928ab07:specs/Execution-Profiles.md:214:`closure-outside-grant` error), the executor requirements, the credential
+  79a928ab07:specs/Execution-Profiles.md:247:   when the contract names projects, the dependency closure — planned purely
+  79a928ab07:specs/Execution-Profiles.md:250:   `closure-outside-grant`, naming the repository and why it was added, and
+  79a928ab07:specs/Execution-Profiles.md:450:Projects describe materialization; repository grants bound what is visible and
+  #+end_example
+
+  (Line 214 is the preview's description of the same error.) The review
+  snapshot =d99fdcbdc6= (=origin/dev=) has the same § "Admission" text.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =gap=, severity =medium=.
+  It set aside the named-starting-point contraction as a defeater,
+  because it is decided by the repository LLM policy and dependency cuts,
+  not by the =repositories= grant. It did not read how the REST task
+  handler and the executor materialize =repository-source= after
+  admission.
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =repository grant=, =outside-grant= and
+  =repository-source=: no record of this defect. Two resolved NSP5
+  records concern the same admission function but not the grant (see
+  Related).
+
+  2026-11-29, round 3 (batch z4ah11): a deep-think review of the
+  workspaces-and-execution-profiles cluster raised the same defect at
+  =8b3c12e15= (=agents=), in its sharpest case: a profile sets
+  =repositories = []= (=Execution-Profiles.md= § "Merge and narrowing
+  rules": "`[]` grants nothing") and selects a repository-bearing working
+  copy or starting point without naming projects. § "Admission" step 2 is
+  unchanged ("when the contract names projects, the dependency closure ...
+  lies within the repository grant"), and =Workspace-Repositories.md= §
+  "Server-side preparation under the admitted contract" says "a contract
+  without a closure launches as before", so nothing requires the working
+  copy of such a launch to be empty. An independent reader upheld it at
+  =8b3c12e15= (gap, medium). The review proposes that the sealed contract
+  distinguish a repository-free launch (an empty root), a launch with an
+  authorized repository view, and an unresolved one, and that an absent
+  closure never permit an ambient checkout. Nothing was run.
+
+* Related
+
+  - Resolved, related: =issues/2026-11-21-a-launch-from-a-named-starting-point-that-also-selects-another-starting-point-runs-outside-its-contracted-view.org= and =issues/2026-11-20-a-launch-from-a-named-starting-point-widens-its-own-view-by-not-reporting-its-accounts.org= (both on =named_starting_point_contraction=).
+  - [[file:../specs/Named-Starting-Points.md][Named-Starting-Points.md]] § "Eligibility at admission".
+  - [[file:2026-11-29-the-db-repo-configuration-layer-is-keyed-by-an-undefined-repository-key-that-no-rule-maps-to-a-workspace-member-or-catalog-entry.org]] (which identity a grant's repository IDs name).
+
+* Confirmation
+
+  The spec half is confirmed by the search under =* Evidence=. The
+  security half needs an attack-shaped test in =crates/ah-rest-server/tests=
+  (admission): a profile whose =repositories= grant is =["frontend"]=,
+  and
+  - Case 1: a launch with no projects and an inline =repo= (=repository-source=)
+    for =backend=. Assertion: refused, with a grant diagnostic naming
+    =backend=. Expected today: admitted.
+  - Case 2: a launch with =fromSnapshot= naming a starting point whose
+    recorded content holds =frontend= and =backend=. Assertion: refused
+    or narrowed to =frontend=. Expected today: admitted whole.
+  - Control: a launch naming the project whose closure is =frontend=
+    alone is admitted, and one whose closure reaches =backend= is refused
+    =closure-outside-grant= (the behaviour step 2 already specifies).
+
+  Linux is enough. The test is an access-boundary test. It stays in this
+  repository, which is not public.

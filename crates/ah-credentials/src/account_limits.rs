@@ -60,8 +60,8 @@ pub use snapshot::{
 pub use account_ref::{AccountRefUnavailable, account_ref_for};
 pub use facts::{
     BrowserSessionMetadata, CredentialMetadata, MAX_COOKIE_ORIGINS, StoredCookieSummary,
-    StoredCredentialMetadata, derive_credential_facts, derive_registry_credential_facts,
-    read_credential_metadata, read_factor_metadata, same_facts,
+    StoredCredentialMetadata, account_plan_tier, derive_credential_facts,
+    derive_registry_credential_facts, read_credential_metadata, read_factor_metadata, same_facts,
 };
 
 /// `source_detail` of every imported observation: the registry file it came

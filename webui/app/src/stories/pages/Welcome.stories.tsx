@@ -42,3 +42,9 @@ export const Hosted: Story = { render: () => page('unset') };
 
 /** A hub that keeps no account preferences: the choice stays on this computer. */
 export const LocalOnly: Story = { render: () => page('unavailable') };
+
+/** A phone-width window: one card per row, the buttons full width, Continue first (THM-9e). */
+export const Narrow: Story = {
+  render: () => page('unset'),
+  globals: { viewport: { value: 'mobile1', isRotated: false } },
+};

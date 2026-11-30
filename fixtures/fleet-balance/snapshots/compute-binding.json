@@ -1,0 +1,82 @@
+{
+  "at": "2026-11-09T10:15:00Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 300,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 14,
+      "inference": 30,
+      "backlog": 26,
+      "operator": 24,
+      "throughput": 14,
+      "state": "compute",
+      "deficit_sessions": 10,
+      "waiting_on_operator": {
+        "specs": 0,
+        "plans": 1,
+        "initiatives": 0,
+        "inbox": 0,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 1,
+        "accounts": 0,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 14,
+    "inference": 30,
+    "backlog": 26,
+    "operator": 24,
+    "throughput": 14,
+    "waiting_on_operator": {
+      "specs": 0,
+      "plans": 1,
+      "initiatives": 0,
+      "inbox": 0,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 1,
+      "accounts": 0,
+      "operator": 0
+    }
+  },
+  "perishable": [],
+  "fleet": {
+    "machines": {
+      "room": 0,
+      "ok": 0,
+      "full": 11,
+      "unknown": 0,
+      "offline": 1,
+      "executors": null
+    },
+    "accounts": {
+      "in_rotation": 7,
+      "exhausted": 0,
+      "soonest_reset_at": null,
+      "needs_login": 0
+    },
+    "work": {
+      "running": 14,
+      "ready": 12,
+      "waiting_on_operator": 1
+    }
+  },
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.0,
+    "attention_available_minutes_per_hour": 24.0,
+    "present_latency_p50_seconds": 410,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1260,
+    "capped": false,
+    "away_until": null
+  }
+}

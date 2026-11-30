@@ -218,6 +218,14 @@ const OPENCODE_COLLECTOR_KEYS: &[(&str, ah_account_limits::CredentialFamily)] = 
     ("kimi-code", ah_account_limits::CredentialFamily::KimiCode),
     ("zai-coding-plan", ah_account_limits::CredentialFamily::Zai),
     ("zai", ah_account_limits::CredentialFamily::Zai),
+    // The Token Plan's own models.dev id, which `ah accounts add minimax`
+    // seals since MiniMax Code campaign M22, then the pay-as-you-go id that
+    // earlier accounts used. A China-region key (`minimax-cn-coding-plan`)
+    // is not read: the remains collector asks the international origin only.
+    (
+        "minimax-coding-plan",
+        ah_account_limits::CredentialFamily::Minimax,
+    ),
     ("minimax", ah_account_limits::CredentialFamily::Minimax),
 ];
 

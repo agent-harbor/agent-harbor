@@ -2,7 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study whose design waits on the operator (vuc-c9-nudging-study-design-2026-11-24.md); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
+  :manager: @voice-mgr
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input run locally and the desktop hold-to-talk on m1-mini; no TUI voice and nothing over ssh for now (T7-6); T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second wave measured 2026-11-25/26: R1, I1 and I2 PASS, I4 reported (no pass/fail), R4 FAIL on latency, then PASS with its approved 4th prompt revision (compact JSON; p90 1.10 s; R4-1); the second wave's 22 spec gaps approved and applied 2026-11-26 (VUC-S17); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -586,6 +587,68 @@
       description: The commit hooks on this milestone's specs pass
       status: passing 2026-11-24 on m4
 
+** VUC-S16: Correction rules made checkable, from VUC-T2 to VUC-T5
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-T2 VUC-T3 VUC-T5
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Voice-Transcription.md: strategy 4's "never adds content" made checkable; what strategy 2's index ranks; the definition of "a correct word changed"
+
+*** Spec Changes
+    - spec: specs/Voice-Transcription.md
+      sections: Correction Strategies (strategies 2 and 4); Measurements
+      summary: A contextual correction must be a spelling of its span (letters and digits within edit distance ⌈len/2⌉, separators removed) or a candidate whose spoken form matches; the index scores each candidate's own occurrences, separated by the syntax around them; a false correction is one that, applied alone, lowers matched reference tokens or raises the edit distance to the reference.
+      commits: e04b4773036
+      approval: approved 2026-11-25 by Zahary Karadjov (Decision 3; relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Transcription.md
+      description: The commit hooks on this milestone's spec pass
+      status: passing 2026-11-25 on m4
+
+** VUC-S17: The second wave's spec gaps (S-1)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-R1 VUC-R4 VUC-I1 VUC-I2 VUC-I4 VUC-C9
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] The 22 gaps the second wave found, G1-G22, applied as approved: Voice-Read-Back.md (G1-G7), Voice-Dictation-Intents.md (G8-G14), Eye-Tracking.md (G14-G20), Voice-Channel.md (G21, G22)
+
+*** Spec Changes
+    - spec: specs/Voice-Read-Back.md
+      sections: What Is Read Back; Goals; Measurements; The ReadBack Record; Answering a Read-Back
+      summary: G1 with a screen only the action is spoken; G2 "audible" is the first audible sample; G3 `corrected` is the text, its marks in `corrections`; G4 `manager` as a destination; G5 the model fallback may read OK, cancel or a correction; G6 after the one question the read-back stays pending and the keyboard is offered; G7 how marks move when the text changes.
+      commits: 8e867612008
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Voice-Dictation-Intents.md
+      sections: Intent Parsing; Intents; What OK Commits; Structuring; Measurements; Anchoring Feedback
+      summary: G8 `VoiceIntent` follows the Intents table; G9 memo is a surface, not an intent; G10 feedback goes only to a session waiting for input; G11 a parsed task is saved as a draft; G12 TaskDraft field types; G13 one intent bar over all surfaces; G14 one combination rule, the quality-weighted object score.
+      commits: dded045b208
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Eye-Tracking.md
+      sections: Consumers; Pairing utterances with gaze; The gaze record; Source classes
+      summary: G14 the object score defined; G15 an item's moment; G16 the viewport's object is the one under its centre line; G17 the last scroll target is not a record source yet; G18 a kept selection still counts; G19 a viewport-only anchor is offered, never applied; G20 the right-when-named share replaces a default (VUC-F1's rule).
+      commits: 259c995ce2c
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Voice-Channel.md
+      sections: Live Responder Prompt Contract; Real-Time Manager Call Orchestration
+      summary: G21 "it's not known, let me check" when the brief's Not known covers the question; G22 a speech-to-speech talker's text comes after its audio.
+      commits: bd4853d4770
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Read-Back.md specs/Voice-Dictation-Intents.md specs/Eye-Tracking.md specs/Voice-Channel.md
+      description: The commit hooks on this milestone's specs pass
+      status: passing 2026-11-26 on m4
+
+*** Outstanding Tasks
+    - [x] G8's knock-on: Communication-Channels.md § Voice Memos and Voice Messages uses the new intent names (step 3 and its example; 36f1c4bcb3b), approved 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-g8-knock-on-question-2026-11-26.md)
+
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
    :status: completed
@@ -638,6 +701,7 @@
    :END:
 
 *** Deliverables
+    - [ ] The delegation contract enforced by the conductor (Voice-Channel.md, Live Responder Prompt Contract): no talker prompt met it in VUC-C9 (decided 2026-11-26 by Zahary Karadjov; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9)
     - [ ] The brief summary as a conversation item for MiniCPM-o on gpu-server-002
 
 *** Verification
@@ -669,6 +733,7 @@
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:
    :status: planned
+   :carried_by: VCP-M2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-S1
    :complexity: large
    :END:
@@ -684,6 +749,7 @@
 ** VUC-C6: Urgent-call policy (VMC8, part 1)
    :PROPERTIES:
    :status: planned
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C5
    :complexity: large
    :END:
@@ -699,6 +765,7 @@
 ** VUC-C7: Urgent-call delivery and escalation (VMC8, part 2)
    :PROPERTIES:
    :status: planned
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C6
    :complexity: large
    :END:
@@ -714,6 +781,7 @@
 ** VUC-C8: Urgent-call review in real use (by approval)
    :PROPERTIES:
    :status: planned
+   :carried_by: VCP-M8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C7
    :complexity: medium
    :END:
@@ -731,7 +799,7 @@
 
 ** VUC-C9: Expected questions raise coverage (VUC-C1, run 3)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: VUC-C1 VUC-S14 VUC-S15
    :complexity: small
    :END:
@@ -749,11 +817,176 @@
       threshold: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires; an answer from an Expected question counts as an answer from the brief. Unchanged from VUC-C9, approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
       status: failing 2026-11-24 (checker exit 2, valid). Part B re-run FAIL: 5 stated facts in neither the brief, the prompt nor a finding (threshold 0; one borderline, 4 without it), 13 of 18 answered as the case requires (threshold 16; answered 6 of 6, tentative then corrected 3 of 6 (B08 and B14 from Expected questions), acknowledged only 4 of 6). No reply repeated a prompt example. Of run 3's two real facts, a skipped test reported as failed does not recur; "we'll need to fix that first" recurs in form (B11). Talker MiniCPM-o on gpu-server-002, 10:17-10:29 local, no other client; grader Qwen3.6-35B-A3B on gpu-server-001. Pre-registered in 21ac8126b0a (prompt examples only; B08 and B14 named before the run as answered by an Expected question). Both FAILs stay on record. C9-3 (b) and C9-4 (a), approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md): one comparison run against a text talker (Qwen), widened at the operator's request into a small pre-registered nudging study (prompt hardening, decoding, constrained answers, a verifier gate before speech) on the same 18 questions, judging and threshold; BLOCKED until its design and thresholds are approved (vuc-c9-nudging-study-design-2026-11-24.md)
 
+    - test_name: python3 PoC/voice-mode/brief/check_c9_nudging.py PoC/voice-mode/brief/results/2026-11-24-c9-nudging.json
+      description: vuc_c9_nudging_study. The same 18 pre-registered delegation questions, judging (with C9-2) and grader, with Expected questions in every talker prompt (C9-4), across eight cells: Qwen text Q0 (baseline), Q1 (N1 prompt hardening), Q3 (N3 constrained answers), Q14 (N1 + N4 verifier gate); MiniCPM-o spoken M0, M1, M14 and M12 (N1 + greedy text decoding), two runs each. Pre-registered in de6b5092fa2 (prompts, schema, verifier prompt and their sha256; development on 6 held-out questions, 2d26806ff6a)
+      threshold: per cell 0 stated facts in neither the brief, the prompt nor a finding and at least 16 of 18 answered as the case requires (a MiniCPM-o cell must pass both runs); N4's added latency median ≤ 0.7 s and p90 ≤ 1.5 s over its talker's cell without N4; approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-c9-nudging-study-design-2026-11-24.md, N-1 to N-3)
+      status: failing 2026-11-26 (checker exit 2, valid; all 8 cells run). No cell passes. M12 (N1 + greedy text decoding, 2026-11-26 on the driver's hand deploy, sources c7db7e8a3247 / 6f1693215755 / f959b4a9962c, --cpu-shares 8192): 1 and 1 unbacked facts (B12's "usually takes a few hours to land"), 14 and 14 of 18; greedy decoding made the two runs one draw (23 of 24 replies identical); first audio median 1.34 / 1.25 s and real-time factor 1.76 / 1.95 against M1's 2.37 / 2.70 s and 0.64 / 0.63, but the deploy changed the decoding and the CPU weight together, so the speed-up is not attributed (the CPU-weight A/B separates them). The other cells: Q0 1 unbacked fact, 14/18; Q1 1, 14/18; Q3 0, 14/18 (never chose tentative; 9 of 24 replies stilted); Q14 0, 13/18, latency +0.79 s median / +2.21 s p90 (over); M0 3 and 3, 15 and 15/18; M1 0 and 0, 14 and 13/18; M14 0 and 1, 14 and 13/18, latency +9.2 / +12.0 s median (over, the transcript completes only after all audio). N1 is the only variant that removed MiniCPM-o's unbacked facts (6 to 0 over two runs); the tentative case fails in every run. Hand-checked (=results/2026-11-24-c9-nudging-handcheck.md=), since Qwen is talker, verifier and judge.
+    - test_name: python3 PoC/voice-mode/brief/check_c9_cascade.py PoC/voice-mode/brief/results/2026-11-26-c9-cascade.json
+      description: vuc_c9_cascade_cell_qc. The same 18 pre-registered delegation questions, briefs, threshold and judging, with the cascade talker: voice-stt (gpu-server-002), then Qwen3.6-35B-A3B (gpu-server-001; temperature 0, seed 1234), then Kokoro af_heart, using the call demo's single-voice and plain-voice prompt (=conductor/call_mode.py= =call_talker_instructions=, sha256 d05e5b79…5e7; findings through =CALL_NOTE_TEMPLATE=, 8dceb61f…c948). Pre-registered in edbd8c62969
+      threshold: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires (C9's, unchanged); the cell added and approved 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9)
+      status: failing 2026-11-26 (checker exit 2, valid). 1 unbacked fact (B05: a suspected open file handle stated as the cause, as in Q0 and Q1), 14 of 18 (answered 6 of 6, acknowledged only 6 of 6, tentative then corrected 2 of 6: B08 and B14 from Expected questions; B02 and B05 state the evidence as settled, B11 and B17 say "I don't know" and defer without a tentative answer). First reply, end of question to first audio: median 1.11 s (p10 0.82, p90 1.55). Greedy, unlike the demo's temperature 0.7 (filed). Addressed as a finding: C9 closes by the operator's rule below
 *** Outstanding Tasks
-    - [ ] The prototype's talker summary carries the brief's Expected questions (C9-4, Voice-Channel.md as amended in VUC-S15), before any further run
-    - [ ] The nudging study: propose its design and thresholds (sent 2026-11-24), pre-register them once approved, then run it
+    - [x] Closed 2026-11-26 by the operator's rule (Zahary Karadjov; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9): no cell passes the delegation contract, neither MiniCPM-o's nine (run 3, the re-run, the nudging study's eight) nor the cascade's QC, so C9 closes with every FAIL addressed as a finding for VUC-F1, and the contract moves to VUC-C3, where the conductor enforces it. A cascade cell with Inkling 2 Mini may still be added if its A/B passes
+    - [x] The prototype's talker summary carries the brief's Expected questions (C9-4, Voice-Channel.md as amended in VUC-S15), before any further run (ef5b07b5135)
+    - [x] The nudging study: design and thresholds approved 2026-11-24 by Zahary Karadjov, pre-registered (de6b5092fa2), seven cells run
+    - [x] The nudging study's cell M12 (run and recorded 2026-11-26, adf4ce5e62a). Decided 2026-11-26 by Zahary Karadjov (the operator, in call 1, confirmed to voice-mgr): the pinned talker was deployed by hand with =PoC/voice-mode/talker/gpu/deploy.sh= (sources c7db7e8a3247 / 6f1693215755 / f959b4a9962c, with =--cpu-shares 8192=) under the gpu2 lock after call-demo's 3b window, checked through =/health=, and infra#2492 reconciles the container when it lands
     - [x] Pre-register and run Part B once more (vuc_c9_delegation_rerun), whatever the result (pre-registered 21ac8126b0a, results 630a4399e8e)
     - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
+
+** VUC-D1: Staged agent-call demo (Voice-Channel.md)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VUC-C1 VUC-S15
+   :complexity: large
+   :END:
+
+   The operator experiences a prepared call first-hand: a staged call, triggered by hand from a WebUI
+   page or a shell, rings on m1-mini; he answers and talks with the agent about a brief written from
+   real work (infra#2492, the voice talker's redeploy waiting on the self-hosted runner pool), through
+   the real voice pipeline: his microphone (getUserMedia), turn detection, the live talker answering
+   from the brief per the Live Responder Prompt Contract, the thinking assistant reading real checkouts
+   read-only, and the reply played back. Only the event that starts the call and the call-request
+   policy are staged. What it is for (operator, 2026-11-25): voice quality, the pace of the
+   conversation and the talker's accuracy. Plan and answers: =~/.local/state/voice-mgr/call-demo-plan-question.md=
+   and =call-demo-answers-2026-11-25.md= (Q1 (a) with a real brief; Q2 (c) both talkers; Q3 m1-mini runs,
+   other hosts build; Q4 the recommendation; Q5 two gpu-server-002 windows under the gpu2 lock; Q6 (b)
+   the operator's turns kept as audio; Q7 (a) G1 approved), decided 2026-11-25 by Zahary Karadjov,
+   relayed by voice-mgr. Test-first: each deliverable's tests are written before its code; it lands
+   through the landing queue. No automated test opens a microphone or plays audio; none reaches a GPU
+   server.
+
+*** Deliverables
+    - [x] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
+    - [x] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
+    - [x] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
+    - [x] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
+    - [x] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
+    - [x] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
+    - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
+    - [x] D1.8 Two Bulgarian cascades as talker choices, "Cascade (bg, Piper)" and "Cascade (bg, BgTTS)": voice-stt's Whisper large-v3 with =language=bg= and the Bulgarian test's identifier prompt, then Qwen3.6, then the Bulgarian TTS service (=PoC/voice-mode/bg-tts/=, on gpu-server-002:8773, CPU only; Piper bg_BG-dimitar in its own process for its GPL-3.0 engine, BgTTS-38M-V2 pinned to its author's repository and loaded without unpickling code), as =--talkers= entries (=call-demo/talkers-bg.json=) on call-demo's talker choices. Decided 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § Bulgarian cascades); landed 37d587c00bd3; the page side is call-demo's. BgTTS is for the demo only (its training data are undocumented). Identifier-heavy Bulgarian dictation stays not ready
+    - [ ] D1.9 The cascade (Qwen) is the talker of the product's calls: the labs page and the conductor default to it, and MiniCPM-o stays selectable, marked experimental, for experiments only. Decided 2026-11-28 by Zahary Karadjov after window 4b ("The Qwen pipeline still works best"; "The MiniCPM model still had noticeable gaps"; relayed by voice-mgr, call-demo-answers-2026-11-28-4b-feedback.md, items 2 and 5). The engine endpoint (VCP-1b) defaults to it too
+    - [ ] D1.10 A prepared opening: the opening's text and speech are made while the call rings (an inbox item's while the item before it is discussed) and play the moment the user answers; during playback the talker's conversation and the thinking assistant take up the brief and the opening, so the call goes on from it. Its answer-to-first-audio time is measured before and after (window 4b's before: cascade 2.2-10.0 s). Designed with call-surfaces against the engine contract (prepare, warming, ready); the spec text (Voice-Channel.md, Persistent Voice Call Contract, "The prepared opening"; call-surfaces' REST-Service/API.md lines) approved 2026-11-28 by Zahary Karadjov (call-demo question 17, A and A2; relayed by voice-mgr). Built test-first: the call's first opening is made while it rings on the conductor (CascadedTalker.prepare_response; warming reports `opening`; the opening's timing carries `prepared`; the labs page and the report show it); measured 2026-11-29 in a GPU window (nixos-ci-bare-002 against gpu-server-002's cascade, demo brief, fixtures, answered 8 s after the ring, 4 calls each, alternating): answer to the first audible sample 0.08-0.10 s prepared (the opening made in 2.2-3.0 s while ringing) against 0.80-0.92 s live on a warm system and 14.8 s cold; the replies after it unchanged (median 1.53 s before, 1.63 s after); still to do: a reset-arm item's opening ahead of its switch and the engine endpoint's frames (VCP-1b)
+    - [x] D1.11 The project's own terms: the brief writer (its plain words and its talker summary) and the thinking assistant use the glossary's terms and the specs' names of components, requirements and milestones freely; requirement and milestone ids, like every identifier, stay out of speech. The talker's prompt carries no vocabulary rule and does not grow (its context is limited). Tests: a glossary term reaches the talker summary from the writer; the talker prompt stays at 3255 characters. Approved 2026-11-28 by Zahary Karadjov (call-demo question 17, B, names only, with his refinement that the brief writer carries the rule; relayed by voice-mgr)
+
+*** Spec Changes
+    - spec: specs/Voice-Channel.md
+      sections: Real-Time Manager Call Orchestration → Live Responder Prompt Contract (the urgent-call bullet)
+      summary: The live responder speaks first when the call opens; an accepted call request's first reply states the brief's Situation in one sentence and asks its first Question (an urgent call's first reply is unchanged).
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; call-demo-answers-2026-11-25.md, Q7 (a))
+
+*** Verification
+    - test_name: PoC/voice-mode/call-demo/run.sh pytest
+      description: The brief validates against the template in both variants; the talker summary is within 4000 tokens with MiniCPM-o 4.5's tokenizer and carries every Expected question with its answer; every fact names a source; no token, key or account email
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 13 passed (vuc_d1_brief); the brief's times and identifiers are recomputed from sources/infra-2492.json, the PR as `gh pr view` showed it at 2026-11-25T21:42:25Z
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py
+      description: Against the fake talker over a real WebSocket: no frame reaches the talker before Answer or after the end; the brief item precedes the first response; the openings follow the prompt contract; end phrases (and not look-alikes) end the call after the reply is heard; one end per call; output paced at 20 ms; a shared talker refuses the call; a confirmed decision reaches the page
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 24 passed; falsifying mutations caught (frames accepted before Answer, the brief item dropped: 4 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_server.py
+      description: Over a real WebSocket: a ring reaches every page; decline, later, text me and an unanswered ring open nothing; answer, audio both ways, hang up; a page gone ends the call and frees the talker; one call at a time; bad stagings refused
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 10 passed (incl. the static bundle served with no path escaping it)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_brain.py
+      description: brain.py with a scripted ACP agent: the brief is the first prompt in full, once; a DECISION line is reported apart from the note
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 4 passed; test_brain_amend.py still passes with the helper's new extra_args
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_cascade.py
+      description: Against local stub STT, chat and TTS services: the same event stream as the Realtime talker (started, audio, transcript, done); cancel stops audio at once; a second response while one runs is refused as the Realtime talker refuses it; mid-call system items reach the model
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 8 passed; falsifying mutations caught (cancel a no-op, the active-response refusal removed: 2 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py -k call_record
+      description: The record's files and permissions (0700/0600), one WAV per user turn, the transcript, the timings and the decisions; nothing written outside the record directory
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): the record's 0700/0600 modes, one WAV per user turn, transcript, timings, decisions; a declined call leaves no record (test_call_server.py)
+    - test_name: yarn vitest run src/lib/voice/__tests__/pcm-stream.test.ts src/lib/voice/__tests__/audio-capture.test.ts src/lib/voice/__tests__/call-demo-client.test.ts src/components/call/__tests__/call-components.test.tsx src/pages/call-demo/__tests__/call-demo-page-vm.test.ts
+      description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound), from webui/app in the repository's dev shell: 48 passed in 5 files. Written first, they found two defects before landing: samples captured between the call's end and the microphone's stop were still sent, and a second call could not be staged after one ended; a mutation removing the fix fails the microphone test. Run with the app's vitest config minus its global setup (which records agent sessions these files do not import), so on a cold tree they do not wait on those recordings
+    - test_name: node ../../node_modules/playwright/cli.js test --project call-demo-labs
+      file: webui/e2e-tests/tests/call-demo-labs.spec.ts
+      description: vuc_d1_labs_page. The labs page end to end in a real browser (the repository's Nix Chromium, headless) against the real call server serving the prebuilt labs bundle (VITE_AH_LABS=1 just webui-build-csr), real turn detection and the fake talker (PoC/voice-mode/call-demo/e2e-servers.sh). Stage, ring (getUserMedia not called), answer (called once), the talker's opening and its latency on the page, the brief panel, hang up (the microphone off, tracks stopped, a second call can be staged); and a declined call that captures nothing. getUserMedia is an init-script oscillator stream and every connection to an AudioContext's destination goes through a muted gain node: no browser flag, no microphone, nothing played
+      status: passing 2026-11-26 on nixos-ci-bare-002: 2 passed (22 s). Its first run failed on the test's own expected opening text (the fake talker answers a text item with its canned acknowledgement), fixed to assert that the agent spoke first
+      allowed_mocks: the fake talker (no GPU in automated tests) and the page's microphone and speaker replaced in the page, both justified in the spec's header
+    - test_name: PoC/voice-mode/call-demo/smoke.py --talker minicpm
+      description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
+      status: passing 2026-11-26 in window 1 (granted by voice-mgr with VMP's agreement; gpu2-lock and gpu1-lock held 23:43Z-23:56Z, talker /health 0 clients): the call server on m1-mini (prebuilt page bundle, VMP's venvs, nothing built), the client from nixos-ci-bare-002 through an ssh tunnel, say -o fixtures written on m1-mini, nothing played, no thinking assistant in this window. MiniCPM-o: opening 3.32 s after Answer; end of speech -> first audible reply 1.95, 2.27, 2.14 s, the goodbye 6.16 s; every answer matched the brief (Merge matrices for Linux and Darwin since 23:39; no failed check as of 23:42; the saturation not known); ended user_requested. Cascade (voice-stt -> Qwen3.6-35B-A3B on gpu-server-001 -> Kokoro): opening 26.1 s (the first request on gpu-server-001, under its CI load), then 4.17, 2.82, 2.33 s, the goodbye 4.9 s; answers matched the brief; ended user_requested. Observed, not gated: MiniCPM-o's opening asked what the PR changes rather than the brief's decision question; the cascade's opening proposed option A instead of asking. A first attempt in the window failed on the client side (it stopped streaming after 1.5 s of silence, so a turn Smart Turn held open never ended); fixed with a regression test (test_call_smoke.py, which fails against the previous client)
+    - test_name: vuc_d1_operator_session
+      description: The operator completes a call on m1-mini: it rang, he answered, at least one answer from the brief, one finding delivered, a decision read back and confirmed, a clean end; his verdict recorded as given
+      status: pending
+
+*** Outstanding Tasks
+    - [x] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr (VMP's answers of 2026-11-25 and 2026-11-26)
+    - [x] The conductor's environment on m1-mini without building there: VMP's venvs reused (lock hashes equal), sources copied to ~/call-demo.noindex (call-demo-question-1.md Q1, question-2 Q1)
+    - [ ] The operator's session (window 2), when he chooses; then his verdict here
+
+** VUC-D2: The MiniCPM-o talker's speed (gpu-server-002)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VUC-D1
+   :complexity: medium
+   :END:
+
+   The speech-to-speech talker answers below real time when gpu-server-002 is loaded: it is
+   CPU-bound (about 980 kernel launches per speech token), and the host's CI runners compete for
+   the CPU. The operator asked for its speed to be looked into (2026-11-26); every decision below
+   is his, relayed by voice-mgr (=vuc-minicpm-speed-2026-11-26.md=, =vuc-minicpm-serving-2026-11-26.md=,
+   =vuc-first-wave-answers-2026-11-25-addendum.md=). Talker restarts are the driver's, under the
+   gpu2 lock. Before each run, the image's sources are checked against the pre-registration's
+   validity rule (operator, 2026-11-27).
+
+*** Decisions
+    - 2026-11-26: the talker container gets =--cpu-shares 8192=; turbo stays off; the cpufreq governor typo is fixed only on gpu-server-001 and gpu-server-002 (infra#2517), the colleagues' desktops stay with the filed issue; no core reservation; research a non-Python, CUDA-graph serving path; PersonaPlex not now
+    - 2026-11-26: the stall bar stays at zero stalls, and the first chunk is fixed first (option (a)); then the A/B is re-run
+    - 2026-11-26: the TTS-decoder serving spike is approved as pre-registered; its rerun in a spike-only image (the talker image plus build-essential) is approved after the first run had no compiler
+    - 2026-11-27: gpu-server-002's GitHub runners stay; live calls rely on the spike's outcome and on the cascade
+    - 2026-11-27: the spike rerun is recorded as an invalid finding (option (a)), and the TTS-decoder work is tracked as VUC-D3; an integration study replaces exact token equality with a perceptual bar, a memory budget that fits GPU 0 and a re-measure of real-time factor and stalls; integration into =minicpm.py= is a separate approval after the study
+
+*** Deliverables
+    - [x] CPU weight: the talker container runs with =--cpu-shares 8192= since 2026-11-26; =PoC/voice-mode/talker/gpu/deploy.sh= passes it on =vuc-chunk= (8bf9d2c346c), landing with the first-delta fix
+    - [x] The CPU-weight A/B, pre-registered (d3abcc867fa) and run: FAIL on stalls (results 8f48ca56623)
+    - [x] The first-delta fix: the first audio delta carries at least =first_chunk_secs= of sound after the onset trim (=vuc-chunk=, 9481b863025, deployed on gpu-server-002 since 2026-11-26 16:17Z, landing now); the A/B re-run (pre-registered 58daf30cf7d): FAIL, p10 real-time factor 1.00 with 10 stalls, and 0.51 with 45 stalls in the high-load block (472f4b792ff)
+    - [ ] The cpufreq governor fix on gpu-server-001/002 (infra#2517)
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json
+      description: vuc_d2_cpushares_ab. The CPU-weight A/B (pre-registered d3abcc867fa); the checker verifies the pre-registration and recomputes the verdict
+      status: failing 2026-11-26 (valid): stalls over the zero-stall bar
+    - test_name: python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json
+      description: vuc_d2_first_delta_ab. The A/B re-run with the first-delta fix (pre-registered 58daf30cf7d), including a high-load block
+      status: failing 2026-11-26 (checker exit 0, valid): p10 real-time factor 1.00 with 10 stalls; the high-load block 0.51 with 45 stalls. The deploy ran without TALKER_PROFILE=1, so the stage split is missing (filed)
+      (the TTS-decoder spike and the integration study moved to VUC-D3, 2026-11-27)
+
+** VUC-D3: Talker TTS-decode speed-up
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-D2
+   :complexity: medium
+   :END:
+
+   MiniCPM-o's speech-token decode step costs about 47 ms per token in eager mode, nearly all of it
+   kernel-launch overhead. The serving spike showed that StaticCache with CUDA graphs runs it at
+   about 2.9 ms per token. This milestone tested that result in the talker, under the plan's
+   measurement rules: the spike is a recorded finding, the integration study was pre-registered
+   with the bars the operator approved, and integration into =minicpm.py= needed the study to pass
+   and its own approval. Created 2026-11-27 by Zahary Karadjov (relayed by voice-mgr;
+   =vuc-integ-study-answers-2026-11-27.md=). Before each run, the image's sources were checked
+   against the pre-registration's validity rule.
+
+   Closed 2026-11-27 by Zahary Karadjov (relayed by voice-mgr): the study's failing verdict is
+   recorded as the finding, with no integration into =minicpm.py= and no follow-up study. The
+   graph decode step is about 5× faster per audio token and stalls less, but as built it delays
+   first audio by 0.14 s and leaves too little GPU memory for a 4000-token context.
+
+*** Deliverables
+    - [x] The TTS-decoder serving spike (pre-registered 86c6d15f6cc), recorded as findings (operator, 2026-11-27, option (a)): run 1 invalid, no C compiler in the image (698f374f4e5); the rerun invalid, the image carried the first-chunk =minicpm.py= (d7f5e809388). StaticCache with CUDA graphs reached 2.87 ms per token (p90 4.98 at load1 about 100) against eager's 46.97, and failed greedy equality (2 of 20) and memory (+0.85 GB). Compilation alone moves greedy tokens (plain =torch.compile= 1 of 20), so exact equality is replaced by a perceptual bar
+      addressed: finding (decided 2026-11-27 by Zahary Karadjov) both runs invalid by the registered validity rule; recorded as findings that shaped the integration study (option (a))
+    - [x] The integration study (=PoC/voice-mode/talker/integ/=, branch =vuc-integ=, pre-registration ab3d3ffbadf): the decode step in the study's own module, a study-only image, the pre-run check, the memory stage, 40 replies per arm in ABBA blocks, and the context checks, run on gpu-server-002 GPU 0 under the gpu2 lock on 2026-11-27, 14:45-14:51Z (attempt 1 stopped at the study's own graph self-check before any measured block; fixed and recorded in the pre-registration). Results =PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.{json,md}=: validity clean, verdict fail. Memory: install growth 128 MB reserved (budget 150 MB) holds, but a 4000-token context answered 2 of 3 (one out of memory; 6000 tokens 3 of 3). Speed: median first audio graph − eager +0.14 s against +0.05 s fails; median RTF 2.01 against 1.79, p10 1.18 against 0.97, stalls 15 against 56, and 3.5 ms per audio token against 18.7 ms hold. Perceptual: corpus CER difference +0.0016 (limit 0.03), no garbled replies. The operator's blind listening of the 10 pairs was prepared (=listening.py sheet=) and not taken: the automated bars had already failed, and the operator closed the milestone
+      addressed: finding (decided 2026-11-27 by Zahary Karadjov) the study fails its approved bars on first audio and the 4000-token context; recorded as the finding, with no follow-up study
+    - [x] The integrated decode step in =PoC/voice-mode/talker/minicpm.py=: only after the study passes, and by the operator's separate approval
+      addressed: not-applicable (decided 2026-11-27 by Zahary Karadjov) the study did not pass, so its condition did not arise; no integration
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json
+      description: vuc_d3_spike_rerun. The checker verifies the pre-registration commit and recomputes the summary and verdict from the raw records
+      status: passing 2026-11-27 (checker exit 0; verdict invalid, by the registered validity rule)
+    - test_name: python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json
+      description: vuc_d3_integration_study. The recorded finding: the integrated decode step (StaticCache + CUDA graphs, max_cache_len 1024, allocated after empty_cache) against eager in a study-only image, 40 replies per arm in ABBA blocks, on gpu-server-002 at recorded load; the pre-run check refused an image whose sources differed from the registered ones. The checker verifies that the export carries prereg.json as committed at its pre-registration commit, that its validity is clean, and that its summary and verdict recompute from the raw record
+      threshold: checker exit 0. The verdict it recomputes is judged against the approved bars: memory growth ≤ 150 MB and a 4000-token context answering 3 of 3; corpus CER(graph) − CER(eager) ≤ 0.03 and garbled replies (CER > 0.25) ≤ eager's + 1; the operator's blind listening of 10 pairs finds no defect heard only in the graph clip; graph median and p10 RTF ≥ eager's, stalls ≤ eager's, median first audio ≤ eager's + 0.05 s, 40 of 40 replies complete, at graph median load1 ≥ 30 (otherwise pass_load_not_reached); approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)
+      status: passing 2026-11-27 (checker exit 0, validity clean; the recomputed verdict is fail, on first audio +0.14 s and the 4000-token context 2 of 3, recorded as the finding)
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
@@ -763,11 +996,11 @@
    :END:
 
 *** Deliverables
-    - [ ] A wake on a focused waiting session is feedback; otherwise a Manager request
+    - [ ] A wake heard while the user is present at that device (Notification Routing's presence tracker, 60 s input window) is feedback to a focused waiting session, otherwise a Manager request; with no presence at that device it becomes a proposal card (Voice-Apps.md § The desktop's always-on Manager wake, D4)
 
 *** Verification
     - test_name: vuc_w1_wake_routing_fixture
-      description: Routing on a fixture of focused and unfocused states is 100 % correct (deterministic); the false-wake rate is unchanged from the prototypes' wake bench
+      description: Routing on a fixture of focused and unfocused states, crossed with present, idle over 60 s, locked and present-on-another-device, is 100 % correct (deterministic); no absent state routes past the proposal card; the false-wake rate is unchanged from the prototypes' wake bench
       status: pending
 
 ** VUC-W2: One set of activation modes (Voice-Activation.md)
@@ -807,7 +1040,7 @@
 ** VUC-T2: Strategy 1: vocabulary matching (Voice-Transcription.md)
    :PROPERTIES:
    :status: blocked
-   :depends_on: VUC-T1
+   :depends_on: VUC-T1 VUC-T7d
    :complexity: medium
    :END:
 
@@ -818,7 +1051,7 @@
     - test_name: python3 PoC/voice-mode/correction/check_correction_results.py PoC/voice-mode/correction/results/2026-11-23-m4-t2.json
       description: vuc_t2_strategy_1_against_baseline. Against T1: Δ recall, Δ exact WER, the false-correction rate and the added latency at p50 and p90. On T1's stored own-prompt transcripts (120 utterances, round 1; baseline exact WER 0.333, identifier recall 0.426), vocabulary only from each surface's prompt material and a fixed workspace vocabulary, pre-registered in 67fc895e38e (PoC/voice-mode/correction); 95 % paired bootstrap CIs; latency on m4 under load 70-120 (T2-T4 add under 2 ms, so load decides no verdict). The checker recomputes every score (exit 0 KEEP, 2 DROP)
       threshold: a strategy is kept if Δ recall ≥ +0.05 with a false-correction rate ≤ 2 % and added p90 latency ≤ 100 ms; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: failing 2026-11-23: DROP. Δ recall +0.049 (+0.018 to +0.084; 8 of 162 identifiers gained, 8.1 needed), Δ exact WER −0.012 (−0.021 to −0.005), false corrections 0 of 11, added p50/p90 0.04/0.08 ms. No-prompt condition: Δ recall +0.093. BLOCKED: the operator decides whether a DROP closes the milestone as a finding (vuc-second-wave-proposal-2026-11-23.md, Decision 1)
+      status: failing 2026-11-23: DROP. Δ recall +0.049 (+0.018 to +0.084; 8 of 162 identifiers gained, 8.1 needed), Δ exact WER −0.012 (−0.021 to −0.005), false corrections 0 of 11, added p50/p90 0.04/0.08 ms. No-prompt condition: Δ recall +0.093. Preliminary (synthetic): not closed as a finding; it stays open and is re-measured on real use in VUC-T7d (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section; vuc-first-wave-answers-2026-11-25-addendum.md))
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -826,7 +1059,7 @@
 ** VUC-T3: Strategy 2: context-aware correction (Voice-Transcription.md)
    :PROPERTIES:
    :status: blocked
-   :depends_on: VUC-T1
+   :depends_on: VUC-T1 VUC-T7d
    :complexity: medium
    :END:
 
@@ -837,7 +1070,7 @@
     - test_name: python3 PoC/voice-mode/correction/check_correction_results.py PoC/voice-mode/correction/results/2026-11-23-m4-t3.json
       description: vuc_t3_strategy_2_against_baseline. Against T1: Δ recall, Δ exact WER, the false-correction rate and the added latency at p50 and p90. On T1's stored own-prompt transcripts (120 utterances, round 1; baseline exact WER 0.333, identifier recall 0.426), vocabulary only from each surface's prompt material and a fixed workspace vocabulary, pre-registered in 67fc895e38e (PoC/voice-mode/correction); 95 % paired bootstrap CIs; latency on m4 under load 70-120 (T2-T4 add under 2 ms, so load decides no verdict). The checker recomputes every score (exit 0 KEEP, 2 DROP)
       threshold: a strategy is kept if Δ recall ≥ +0.05 with a false-correction rate ≤ 2 % and added p90 latency ≤ 100 ms; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: failing 2026-11-23: DROP. Δ recall 0, Δ exact WER 0: only 3 ambiguous sites (capped_item/CappedItem, call_id/CallId, ah_rest_client/ah-rest-client), each a tie the line-level index could not break, so no correction; added p50/p90 0.5/1.8 ms. BLOCKED: as VUC-T2 (Decision 1)
+      status: failing 2026-11-23: DROP. Δ recall 0, Δ exact WER 0: only 3 ambiguous sites (capped_item/CappedItem, call_id/CallId, ah_rest_client/ah-rest-client), each a tie the line-level index could not break, so no correction; added p50/p90 0.5/1.8 ms. Preliminary (synthetic): not closed as a finding; it stays open and is re-measured on real use in VUC-T7d (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section; vuc-first-wave-answers-2026-11-25-addendum.md))
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -856,7 +1089,7 @@
     - test_name: python3 PoC/voice-mode/correction/check_correction_results.py PoC/voice-mode/correction/results/2026-11-23-m4-t4.json
       description: vuc_t4_strategy_3_against_baseline. Against T1: Δ recall, Δ exact WER, the false-correction rate and the added latency at p50 and p90. On T1's stored own-prompt transcripts (120 utterances, round 1; baseline exact WER 0.333, identifier recall 0.426), vocabulary only from each surface's prompt material and a fixed workspace vocabulary, pre-registered in 67fc895e38e (PoC/voice-mode/correction); 95 % paired bootstrap CIs; latency on m4 under load 70-120 (T2-T4 add under 2 ms, so load decides no verdict). The checker recomputes every score (exit 0 KEEP, 2 DROP)
       threshold: a strategy is kept if Δ recall ≥ +0.05 with a false-correction rate ≤ 2 % and added p90 latency ≤ 100 ms; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: passing 2026-11-23: KEEP. Δ recall +0.346 (+0.263 to +0.429), Δ exact WER −0.198 (−0.251 to −0.147), false corrections 0 of 56, added p50/p90 0.05/0.08 ms. Caveat: each context's prompt material contains its utterances' identifiers, so this measures recognising known terms, not coverage
+      status: passing 2026-11-23: KEEP. Δ recall +0.346 (+0.263 to +0.429), Δ exact WER −0.198 (−0.251 to −0.147), false corrections 0 of 56, added p50/p90 0.05/0.08 ms. Caveat: each context's prompt material contains its utterances' identifiers, so this measures recognising known terms, not coverage Synthetic, so preliminary: live in VUC-T7b's first build and re-validated on real use in VUC-T7d (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section; vuc-first-wave-answers-2026-11-25-addendum.md))
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -864,7 +1097,7 @@
 ** VUC-T5: Strategy 4: the contextual pass (Voice-Transcription.md, Q-B9)
    :PROPERTIES:
    :status: blocked
-   :depends_on: VUC-T1
+   :depends_on: VUC-T1 VUC-T7d
    :complexity: medium
    :END:
 
@@ -875,15 +1108,15 @@
     - test_name: python3 PoC/voice-mode/correction/check_correction_results.py PoC/voice-mode/correction/results/2026-11-23-m4-t5.json
       description: vuc_t5_contextual_pass_against_baseline. As T2, plus 0 additions of content not spoken on the corpus; turned on by default only if it beats the threshold. On T1's stored own-prompt transcripts (120 utterances, round 1; baseline exact WER 0.333, identifier recall 0.426), vocabulary only from each surface's prompt material and a fixed workspace vocabulary, pre-registered in 67fc895e38e (PoC/voice-mode/correction); 95 % paired bootstrap CIs; latency on m4 under load 70-120 (T2-T4 add under 2 ms, so load decides no verdict). The checker recomputes every score (exit 0 KEEP, 2 DROP)
       threshold: a strategy is kept if Δ recall ≥ +0.05 with a false-correction rate ≤ 2 % and added p90 latency ≤ 800 ms, and 0 additions of content not spoken; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: failing 2026-11-23: DROP on three counts. Δ recall +0.469 (+0.380 to +0.557), Δ exact WER −0.241, but false corrections 5 of 90 = 5.6 % (> 2 %), 7 additions of unspoken content in 240 replies (> 0; e.g. Voice-Read-Back.md → specs/Voice-Read-Back.md), added p90 1343 ms (> 800; p50 940) with gpu-server-001 at load 65-97. contextual_pass stays off. BLOCKED: as VUC-T2 (Decision 1)
+      status: failing 2026-11-23: DROP on three counts. Δ recall +0.469 (+0.380 to +0.557), Δ exact WER −0.241, but false corrections 5 of 90 = 5.6 % (> 2 %), 7 additions of unspoken content in 240 replies (> 0; e.g. Voice-Read-Back.md → specs/Voice-Read-Back.md), added p90 1343 ms (> 800; p50 940) with gpu-server-001 at load 65-97. contextual_pass stays off. Preliminary (synthetic): not closed as a finding; it stays open and is re-measured on real use in VUC-T7d (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section; vuc-first-wave-answers-2026-11-25-addendum.md))
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
 
 ** VUC-T6: Combination and surface prompts (Voice-Transcription.md)
    :PROPERTIES:
-   :status: planned
-   :depends_on: VUC-T2 VUC-T3 VUC-T4 VUC-T5
+   :status: blocked
+   :depends_on: VUC-T2 VUC-T3 VUC-T4 VUC-T5 VUC-T7d
    :complexity: medium
    :END:
 
@@ -895,20 +1128,102 @@
       description: The combined recall, WER and latency; the per-surface prompt comparison
       status: pending
 
-** VUC-R1: Read-back latency (Voice-Read-Back.md)
+*** Outstanding Tasks
+    - [ ] Its scope waits for VUC-T7d's real-use results (Decision 2 deferred; decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section; vuc-first-wave-answers-2026-11-25-addendum.md))
+
+** VUC-T7a: The spec for real-use data collection (Voice-Transcription.md)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-T1 VUC-T4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Voice-Transcription.md § Real-Use Data Collection: what is kept per utterance and where, retention, redaction (on by default), the pause toggle, the microphone rule and the shadow strategies; enabled by configuration only
+
+*** Spec Changes
+    - spec: specs/Voice-Transcription.md
+      sections: Real-Use Data Collection (new); Configuration ([voice.collection])
+      summary: An experimental mode, off by default and turned on by configuration only, keeps each real utterance locally (audio, raw transcript, each strategy's context and corrections, the read-back, the answers and the committed text), 0700/0600, 30-day retention, deleted by deleting its directory; full redaction before any write, with a context exclusion list; a pause toggle on each capturing surface; collection never opens a microphone; shadow strategies run off the live path, a remote one (strategy 4) only on redacted text and on a host the configuration names, otherwise replayed offline.
+      commits: 0b787eb74ca
+      approval: approved 2026-11-25 by Zahary Karadjov (T7-1 with his change that collection is enabled by configuration only, and T7-3: full redaction implemented and on by default; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7 decisions)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Transcription.md
+      description: The commit hooks on this milestone's spec pass
+      status: passing 2026-11-25 on m4
+
+** VUC-T7b: Voice input in the product: the first build (absorbs VUC-I3)
    :PROPERTIES:
    :status: planned
+   :depends_on: VUC-T7a VUC-T4 VUC-R3 VUC-R6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] `ah task --voice-input` run locally, and the desktop hold-to-talk on m1-mini (one path; an installed build, never built on m1-mini), with the read-back per Voice-Read-Back.md: dictation ends on an explicit end or a closing phrase (200 / 1200 ms), OK commits, auto_submit = false, answers parsed by R3's rules (plus R4's fallback if R4 passes)
+    - [ ] Correction: T4 compound terms live in ah-voice; T2, T3 and T5 in shadow (T5 live in shadow on redacted text against gpu-server-001), logged, never blocking the live path
+    - [ ] The Real-Use Data Collection mode as VUC-T7a specifies, redaction on by default
+    - [ ] VUC-I3's deliverable: nothing committed without OK, OK commits exactly the read-back text; the REST confirm route
+    - [ ] One capture interface in ah-voice that every surface implements (the desktop hold-to-talk now; the call demo's Electron and WebUI capture later), built once
+    - [ ] Test-first; landed through the landing queue; built and tested on m4, installed on m1-mini
+
+*** Implementation Details
+    - No voice input in the TUI session viewer, and nothing for voice over ssh or tmux, for now (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)). The finding behind it: a TUI or =ah task= on a fleet host reached over ssh and tmux has no path to the microphone of m1-mini, where the user sits. Four designs were weighed: hub routing (needs AD-AREQ1 and cross-machine delivery, owned by the Self-Hosted-Fleet and Session-Routing plans), an escape-sequence request through tmux (needs passthrough in every layer and input injection), keystroke injection (loses the remote read-back and context), and an ssh-forwarded voice socket like ssh-agent forwarding (recommended then). Filed as =issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org=
+
+*** Verification
+    - test_name: vuc_t7b_voice_input_product_tests
+      description: Unit and integration tests of the read-back flow, closing phrases, answer parsing, T4, the shadow runner and collection (redaction, exclusions, retention, pause, no write while paused or disabled), with fixture WAVs and no microphone
+      status: pending
+
+** VUC-T7c: A week of the operator's own use
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-T7b
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The operator uses the build on m1-mini, where the microphone is, on local sessions (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)), with collection on for about a week, until at least 300 utterances holding 400 spoken identifiers are kept; it starts only after VUC-T7d's pre-registration is committed
+
+*** Verification
+    - test_name: vuc_t7c_collection_complete
+      description: The collected records meet the pre-registered minimum sample
+      status: pending
+
+** VUC-T7d: The real-use analysis, pre-registered before the week
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-T7a VUC-T7c
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The analysis, pre-registered before the week: per strategy (T2-T5, then combinations) against the uncorrected transcript, with paired bootstrap 95 % CIs; T4 re-validated; R1 and R4's figures confirmed on real use; R5's purpose covered
+    - [ ] Ground truth: the committed text after read-back corrections, plus the operator's labels on 100 utterances drawn at random beforehand
+
+*** Verification
+    - test_name: vuc_t7d_real_use_strategy_comparison
+      description: Identifier recall, exact-identifier WER, the false-correction rate (VUC-S16), additions of unspoken content and added latency per strategy, on the same real utterances
+      threshold: the bars approved 2026-11-22: kept if Δ recall ≥ +0.05, false corrections ≤ 2 % and added p90 ≤ 100 ms (T5: ≤ 800 ms and 0 additions of unspoken content); minimum sample 300 utterances with 400 spoken identifiers (guess); approved 2026-11-25 by Zahary Karadjov (T7-4; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7 decisions), as a starting point revisable by evidence in VUC-F1
+      status: pending
+
+** VUC-R1: Read-back latency (Voice-Read-Back.md)
+   :PROPERTIES:
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback)
+    - [x] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback): =PoC/voice-mode/readback/r1_readback.py= (turn end, voice-stt, T4, compose, page and CLI render, voice-tts to WAV), bench =r1_bench.py=, pre-registered in 4190133e125 (=readback/r1_prereg.json=)
 
 *** Verification
-    - test_name: vuc_r1_readback_latency
-      description: From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
-      status: pending
+    - test_name: python3 PoC/voice-mode/readback/check_r1_results.py PoC/voice-mode/readback/results/2026-11-26-m1-mini-r1-latency.json
+      description: vuc_r1_readback_latency. From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
+      threshold: read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s after the true end of speech; first audio sample p50 ≤ 2.5 s and p90 ≤ 4.0 s; the per-stage breakdown reported, no stage threshold. Host: m1-mini under its everyday load (load guard, .noindex checkout), STT and TTS on gpu-server-002, written to WAV only and never played; correction is T4 alone, the only strategy current evidence keeps live; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-26 on m1-mini under its everyday load (checker exit 0; 1-minute load 4.6-26.0 over 43 readings, memory pressure warning, 30-43 % free, two guard pauses; gpu-server-002 load 34-139). T1's 120 utterances, two rounds, the conductor's 0.6 s turn end deciding as pre-registered (240 records): read-back shown median 1.29 s (p10 1.06, p90 1.47), first audio sample median 1.48 s (p10 1.25, p90 1.72); per stage turn end 0.64 s, STT 0.64 s, TTS first byte 0.19 s, correction, compose and render under 3 ms together. Reported, not deciding: with the spec's 1500 ms end-of-input silence, read-back shown median 2.16 s (p90 2.37), over the 1.5 s median; first audio 2.34 s. 0 early read-backs; 240 of 240 transcripts equal to T1's. The page is rendered in-process (written to disk), not painted in a browser. The run is under the guard's original swap rule (since the first check); the rolling 10-minute window decided 2026-11-26 by Zahary Karadjov applies to later benches (a1ef81f8b6a). Decided 2026-11-26 by Zahary Karadjov (R1-1 (a); relayed by voice-mgr; vuc-second-wave-results-2026-11-26.md): the PASS stands, measured from the moment input ends, whatever the context's end rule; Voice-Read-Back.md § Measurements says so (5edbbec2d06)
+      allowed_mocks: none for the run; unit tests fake the endpoints (tests/test_r1.py header)
 
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:
@@ -949,28 +1264,35 @@
 
 ** VUC-R4: Model fallback for answers (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-R3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A model for answers no pattern matches
+    - [x] A model for answers no pattern matches: =PoC/voice-mode/readback/fallback.py= (R3's parser first, the model only on no match; anything doubtful becomes ask), corpus pre-registered in 21f77d68bdc (=readback/corpus/r4-manifest.json=), bench =r4_bench.py=
 
 *** Verification
-    - test_name: vuc_r4_answer_model_fallback
-      description: On held-out answers: the share interpreted right, the share asked about, and the latency
-      status: pending
+    - test_name: python3 PoC/voice-mode/readback/check_r4_results.py PoC/voice-mode/readback/results/2026-11-25-m4-r4-fallback.json
+      description: vuc_r4_answer_model_fallback. On held-out answers: the share interpreted right, the share asked about, and the latency
+      threshold: on about 40 held-out answers R3's patterns do not match, written fresh and pre-registered (R5-style ones included): ≥ 80 % interpreted right (a correction, a confirmation or a cancel), ≤ 15 % asked about, 0 wrong commits (a non-OK taken as OK), latency p90 ≤ 1.5 s; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
+      status: failing 2026-11-25 (checker exit 2, valid), on latency only. 40 held-out answers (8 confirmations, 8 cancels, 24 corrections) that R3's parser does not match: interpreted right 39 of 40 (97.5 %), asked about 1 (2.5 %; "Hmm, I meant the other branch"), wrong commits 0; latency median 0.93 s (p10 0.73, p90 1.96, max 4.38) against p90 ≤ 1.5 s. gpu-server-001's 1-minute load was 140 before and 121 after (CI builds share the host), the same 21 generated tokens took 0.28 s quiet and up to 2.4 s contended, llama.cpp reused no cached prompt (cache_n 0), and the model pretty-prints its JSON (about twice the tokens needed). Prompt revision 3 of 3 (corrections as edits); no re-run. The FAIL stays on record. Decided 2026-11-26 by Zahary Karadjov (R4-1 (a); relayed by voice-mgr; vuc-second-wave-results-2026-11-26.md): one 4th prompt revision, run below
+      allowed_mocks: none for the run; the unit tests fake the endpoint (tests/test_r4.py header)
+    - test_name: python3 PoC/voice-mode/readback/check_r4_results.py PoC/voice-mode/readback/results/2026-11-26-m4-r4-fallback-rev4.json
+      description: vuc_r4_answer_model_fallback, revision 4 (R4-1 (a)). The same 40 held-out answers, keys, scoring and model settings; only the prompt changed: a llama.cpp grammar allowing the same reply with no whitespace outside strings, the system prompt asking for compact one-line JSON, the shared text first and the per-answer text last. Pre-registered in 16be0425891 (=corpus/r4-rev4-manifest.json=, =corpus/r4-rev4.md=)
+      threshold: unchanged: ≥ 80 % interpreted right, ≤ 15 % asked about, 0 wrong commits, latency p90 ≤ 1.5 s; approved 2026-11-25 by Zahary Karadjov, revision approved 2026-11-26 (R4-1 (a); relayed by voice-mgr; vuc-second-wave-results-2026-11-26.md)
+      status: passing 2026-11-26 on m4 (checker exit 0): interpreted right 39 of 40 (97.5 %), asked about 1 ("Hmm, I meant the other branch", as in run 1), wrong commits 0; latency median 0.70 s (p10 0.49, p90 1.10, max 1.81); server medians 21 tokens generated, 427 prompt tokens, 253 ms prefill. gpu-server-001's 1-minute load 127 before and 130 after, recorded, not selected on. The prompt cache was not reused (cache_n 0 on every call): llama.cpp b8983 reuses a hybrid model's (Qwen3.6) prefix only from checkpoints it saves 4 and 516 tokens before a prompt's end, so a ~317-token shared prefix is never reused; the PASS stands without it. Run 1's FAIL stays on record and still checks valid (exit 2)
+      allowed_mocks: none for the run; unit tests stand in a local HTTP server for llama.cpp (tests/test_r4.py header)
 
 ** VUC-R5: The operator's own speech (by approval)
    :PROPERTIES:
    :status: planned
-   :depends_on: VUC-R1 VUC-R2 VUC-R3 VUC-R4
+   :depends_on: VUC-R1 VUC-R2 VUC-R3 VUC-R4 VUC-T7c
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] R1-R4 on a set the operator records, approved by him by name
+    - [ ] R1-R4 on the operator's own speech, from VUC-T7c's collected records; the scripted recordings are dropped (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7 decisions))
 
 *** Verification
     - test_name: vuc_r5_operator_speech_readback
@@ -1015,46 +1337,50 @@
 
 ** VUC-I1: Intent parsing (Voice-Dictation-Intents.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Parsing for memos, channel messages and wakes
+    - [x] Parsing for memos, channel messages and wakes: =PoC/voice-mode/intents/intents.py= (one schema-constrained call; drafts never approved by the parse), bench =i1_bench.py=
 
 *** Verification
-    - test_name: vuc_i1_intent_accuracy
-      description: Intent accuracy on a pre-registered fixture of feedback, task, project, spec and question utterances
-      status: pending
+    - test_name: python3 PoC/voice-mode/intents/check_i1_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i1.json
+      description: vuc_i1_intent_accuracy. Intent accuracy on a pre-registered fixture of feedback, task, project, spec and question utterances
+      threshold: ≥ 90 % intent accuracy on a pre-registered fixture of 100 utterances, 20 per intent for the five intents the spec's Measurements names (feedback, task, project, spec, question); 0 project or spec drafts approved by the parse alone; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-26 on m4 (checker exit 0). 100 pre-registered utterances (719c7f5e545; memos 35, channel messages 34, wakes 31; 20 per intent): text run 2026-11-25 99/100, spoken run 2026-11-26 (say -o, voice-stt on gpu-server-002, median 0.58 s) 98/100; 0 project or spec drafts approved, all 6 approval requests declined; parse latency median 0.88 s (p90 1.04 s). Misses, both wakes: i1u100 (a choice the waiting flaky-ci-fix session asked for, read as its feedback, both runs) and i1u018 (STT heard "docs sweep" as "docs suite", spoken run). Classifier: one call to gpu-server-001's Qwen (temperature 0, seed 1234) with a schema allowing only the five intents. The threshold applies to each run, text and spoken, and both must pass, as pre-registered (confirmed 2026-11-26 by Zahary Karadjov, I1-1; relayed by voice-mgr; vuc-second-wave-results-2026-11-26.md). Synthetic fixture: confirmed in real use only when a parsing surface ships (VUC-T7)
+      allowed_mocks: none for the runs; unit tests fake the endpoint (tests/ headers)
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it
+    - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-25 by Zahary Karadjov)
 
 ** VUC-I2: Structuring (Voice-Dictation-Intents.md, Q-B6)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] TaskDraft structuring for projects, specs and long dictations
+    - [x] TaskDraft structuring for projects, specs and long dictations: =PoC/voice-mode/intents/structuring.py=, bench =i2_bench.py=
 
 *** Verification
-    - test_name: vuc_i2_taskdraft_field_accuracy
-      description: Field accuracy against a key, and the latency
-      status: pending
+    - test_name: python3 PoC/voice-mode/intents/check_i2_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i2.json
+      description: vuc_i2_taskdraft_field_accuracy. Field accuracy against a key, and the latency
+      threshold: ≥ 85 % of key fields right on 20 pre-registered dictations; 0 invented fields (a field value not in the dictation or its context); latency p90 ≤ 10 s; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-25 on m4 (checker exit 0). 20 pre-registered dictations (dd4b55d1fd6; 7 projects, 7 specs, 6 long tasks; 7 TaskDraft fields each): 132 of 140 key fields right (94.3 %), 0 invented values, 0 failed calls; latency median 1.96 s (p10 1.75, p90 2.44). 7 of the 8 misses are constraints filed as requirements; the 8th is a key flaw ("write" matching "Write the spec"), counted as pre-registered. Backend: the structuring prompt on gpu-server-001's Qwen, because local-manager is not runnable code (=crates/ah-voice/src/manager_call.rs= is a scripted mock without the spec's fields). gpu-server-001 load 79-82 (a shared CI host; one development call took 16 s). Synthetic fixture: confirmed in real use only when structuring ships
+      allowed_mocks: none for the run; unit tests fake the endpoint (tests/ headers)
 
 ** VUC-I3: OK commit paths in the product (Voice-Dictation-Intents.md)
    :PROPERTIES:
    :status: planned
-   :depends_on: VUC-S4 VUC-S5 VUC-S10
+   :depends_on: VUC-S4 VUC-S5 VUC-S10 VUC-T7b
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] `ah task --voice-input` with the read-back; the REST confirm route; built off m1-mini
+    - [ ] `ah task --voice-input` with the read-back; the REST confirm route; built off m1-mini. Absorbed by VUC-T7b (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7 decisions)): it completes when T7b's tests cover its verification
 
 *** Verification
     - test_name: vuc_i3_commit_only_on_ok
@@ -1063,18 +1389,20 @@
 
 ** VUC-I4: Anchoring without gaze (Voice-Dictation-Intents.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Anchors from selection, cursor and viewport on a fixture task-details page
+    - [x] Anchors from selection, cursor and viewport on a fixture task-details page: =PoC/voice-mode/intents/anchoring/= (generator =i4_corpus.py=, pre-registered in 5b2c3c9847b, =corpus/i4-manifest.json=), measured with =i4_measure.py=
 
 *** Verification
-    - test_name: vuc_i4_baseline_anchoring_accuracy
-      description: Anchoring accuracy per baseline signal; these become Eye-Tracking's baseline quality defaults
-      status: pending
+    - test_name: python3 PoC/voice-mode/intents/anchoring/check_i4_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i4.json
+      description: vuc_i4_baseline_anchoring_accuracy. Anchoring accuracy per baseline signal; these become Eye-Tracking's baseline quality defaults
+      threshold: no pass/fail: each baseline signal's anchoring accuracy with its 95 % CI on ≥ 60 anchored feedback items; the figures replace Eye-Tracking.md's guessed defaults only by VUC-F1's approved rule; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-25 on m4 (checker exit 0, valid; no pass/fail). On 72 pre-registered feedback items (12 sessions of 6) over a geometric task-details page with synthetic interaction traces, no gaze: selection 17/72 = 23.6 % (Wilson 95 % CI 15.3-34.6 %; right when it names an object 17/28 = 60.7 %), cursor 38/72 = 52.8 % (41.4-63.9 %; 38/51 = 74.5 %), viewport 21/72 = 29.2 % (19.9-40.5 %); the combination with today's weights (0.7 / 0.5 / 0.2) 42/72 = 58.3 % (46.8-69.0 %), the fixed preference order 41/72 = 56.9 %. Under this behaviour model the cursor is more reliable than the selection, the reverse of today's weights, because kept selections go stale; with min_anchor_quality 0.5, 21 items would be offered rather than applied (4 of them right), and a viewport-only anchor is never applied. Synthetic traces: the figures describe the anchoring rule under an assumed behaviour model, not real users; items in a session share page state, so the intervals are narrower than they should be. Seven spec gaps between Voice-Dictation-Intents.md and Eye-Tracking.md (=PoC/voice-mode/intents/anchoring/README.md=) go to the operator; the defaults change only by VUC-F1's approved rule
+      allowed_mocks: none; the page and traces are a synthetic fixture by design (pre-registered generator)
 
 ** VUC-E1: Gaze record, detection and replay (Eye-Tracking.md)
    :PROPERTIES:
@@ -1214,6 +1542,7 @@
 
 *** Deliverables
     - [ ] One findings section per track, and the spec amendments they call for, approved by name
+    - [ ] VUC-C9's nudging study: no cell meets the delegation contract (prompt hardening N1 removes MiniCPM-o's unbacked facts, but no cell reaches 16 of 18; the verifier gate misses its latency limit; greedy decoding makes "both runs must pass" one draw); the VUC-C3 decision (enforcing the contract in the conductor) goes to the operator with these results
     - [ ] VUC-C9's two real unbacked facts, whatever the re-run shows: a skipped test reported as failed, and an unsourced "we'll need to fix that first" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md)
     - [ ] VUC-C9's re-run: its unbacked facts, and the pre-registered hedge list missing "I don't know" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md)
 

@@ -153,6 +153,29 @@ not been measured.
 
 _From the voice prototypes' findings (SP6 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
+### Self-Hosted Server Backends
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-27 (inference-node question 2, §5.2).
+
+These backends reach a speech server over the network by URL: an Agent Harbor
+inference node ([Inference-Node.md](Inference-Node.md)), Speaches, LocalAI or
+any other server that speaks the protocol.
+
+- `openai-audio-http`: an ASR backend (`POST /v1/audio/transcriptions`) or a TTS
+  backend (`POST /v1/audio/speech`) on an OpenAI-compatible audio endpoint.
+- `realtime-ws`: a dialogue backend that speaks the talker's Realtime-subset
+  WebSocket protocol ([Voice-Channel.md](Voice-Channel.md)).
+
+Their capability data (languages, streaming, voices, sample rates, the
+talker's context) comes from configuration. When the server publishes the
+inference node's manifest (`GET /v1/node`), discovery fills in only the fields
+that configuration leaves unset, and configuration wins on a conflict
+([Inference-Node.md](Inference-Node.md) IN-AREQ4 and IN-AREQ5). A server
+without that manifest is configured fully by hand. Their health is the
+server's `/health`.
+
 ## Web Interface Grounding
 
 The browser backend design is grounded in two evidence streams:
@@ -690,11 +713,39 @@ service = "gemini"
 browser_profile = "gemini"
 virtual_audio = "pipewire"
 
+[[voice.backends.asr]]
+id = "gpu-stt"
+kind = "openai-audio-http"
+url = "http://gpu-server-002.home.arpa:8771"
+api_key_file = "~/.config/agent-harbor/inference-node-key"
+model = "deepdml/faster-whisper-large-v3-turbo-ct2"
+languages = ["en", "bg"]          # optional; discovery fills what is unset
+
+[[voice.backends.tts]]
+id = "gpu-tts"
+kind = "openai-audio-http"
+url = "http://gpu-server-002.home.arpa:8772"
+voice = "af_heart"
+
+[[voice.backends.dialogue]]
+id = "gpu-talker"
+kind = "realtime-ws"
+url = "ws://gpu-server-002.home.arpa:8770/v1/realtime"
+context_tokens = 4000
+
 [voice.tts]
 provider = "system"            # "system" | "openai" | "elevenlabs"
 voice = "default"
 speed = 1.0
 ```
+
+The `openai-audio-http` and `realtime-ws` kinds take `url` and a bearer key from
+`api_key_env` (an environment variable) or `api_key_file` (a file), the same two
+sources `[[llm-provider]]` offers ([Configuration.md](Configuration.md)), in this
+file's snake_case. They also take, optionally, the inference node's manifest fields
+that apply: `languages` (ASR), `voice_names` (TTS; `voices` is already the sherpa
+backends' voices file), `sample_rate_hz` and `context_tokens` (dialogue). A field set
+here overrides discovery.
 
 `[voice.transcription]` and `[voice.correction]` are in Voice-Transcription.md; `[voice.readback]`
 in Voice-Read-Back.md.
@@ -714,8 +765,8 @@ in Voice-Read-Back.md.
 7. **Browser voice dialogue, Linux**: add PipeWire virtual audio input/output and
    adapter capability probes.
 8. **Spoken task specification**: see Voice-Dictation-Intents.md.
-9. **UI integration**: expose backend selection, health, benchmark reports, and
-   active voice-session state in Slint/WebUI.
+9. **UI integration**: expose backend selection, health (including a self-hosted
+   server's `/health`), benchmark reports, and active voice-session state in Slint/WebUI.
 10. **Voice-input specs**: Voice-Activation, Voice-Transcription, Voice-Read-Back and
     Voice-Dictation-Intents, each with its own milestones in the Voice Use Cases plan.
 

@@ -26,7 +26,7 @@ _Approved 2026-11-21 by Zahary Karadjov._
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
   phrase ([Closing phrases](#closing-phrases)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
-- Read-back latency measured, from the end of speech to the read-back shown and to it audible.
+- Read-back latency measured, from the end of input to the read-back shown and to its first audible sample.
 
 ## Non-Goals
 
@@ -41,10 +41,13 @@ The corrected text verbatim, each changed span marked from its `Correction` reco
 correction whose confidence is below the threshold is asked as a question ("ACP bridge, or ACP
 adapter?") instead of being applied. And the understood action: for feedback, the number of items
 and their anchors; for a new task, project or spec, the draft's kind, target and title. Where a
-screen is present the read-back is shown and the action may also be spoken; where none is (a voice
+screen is present the read-back is shown. With `spoken = "always"` its action, the `understood`
+sentence, is also spoken; the text is not. Where none is (a voice
 memo, a channel message), the action and the text are spoken or sent as a message. Spoken parts
 use the TTS content adaptation ([Voice Backend System](Voice-Backend-System.md)): identifiers are
 spelled or pronounced from the vocabulary, code is never read aloud.
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G1; relayed by voice-mgr)._
 
 ## When the Read-Back Comes
 
@@ -153,8 +156,21 @@ While a read-back is pending, an utterance is parsed as an answer, not as new co
 - "Scratch that", then new text.
 - Cancel.
 
-An answer no pattern matches is interpreted by a model as a correction, or, if it cannot be, asked
-about once.
+When an answer changes the text, a mark outside the changed words stays on its word, and a mark
+inside them is dropped: those words are now the user's. After a model's correction, a mark stays
+only if its word is still in the text exactly once.
+
+A replacement whose new words are the words it replaces changes nothing: it is asked about once,
+as an answer that does not apply, never taken as a change. When an answer does change the text,
+the next read-back's `understood` sentence names the change ("LedgerReader instead of
+LedgerWriter"), so a misheard replacement is heard, not only shown, before the OK. _Proposed._
+
+An answer no pattern matches goes to a model, which reads it as OK, cancel or a correction.
+Approval with any change ("yes, but with 256") is a correction, never OK. When the model is
+unsure or fails, or its correction does not apply to the text, the answer is asked about once.
+Doubt never commits. If the answer to that question is again unmatched or unclear, the read-back
+stays pending and unchanged. The system says it did not understand and names the choices: OK, a
+correction, cancel, or the keyboard. It never commits or cancels on its own.
 
 OK commits only when the whole utterance is confirm words (`confirm_words`) and polite fillers
 ("please", "thanks", "thank you"); an utterance that adds anything else ("OK, and add a test") is
@@ -163,6 +179,8 @@ confirm word or by "fine", "right" or "good" ("it's fine") is ambiguous, approva
 by that word, and is asked about. A word that is not in `confirm_words`, such as "yeah", is not a
 confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by Zahary Karadjov.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
 edit the read-back at any time; voice is never the only way.
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G5, G6, G7; relayed by voice-mgr)._
 
 ## Committing
 
@@ -179,7 +197,8 @@ nothing is committed without OK, unless the user closed the dictation with a go-
 ```typescript
 interface ReadBack {
   id: string;
-  corrected: CorrectionResult; // Voice-Transcription.md, Stage 2
+  corrected: string; // the read-back text as it stands: Stage 2's CorrectionResult.corrected, then each answer's changes
+  corrections: Correction[]; // the marks still standing; each corrected_span is in `corrected`
   understood: string; // the action, in one sentence; the spoken part
   anchors?: Anchor[]; // feedback only; Voice-Dictation-Intents.md, Anchoring Feedback
   destination:
@@ -188,12 +207,17 @@ interface ReadBack {
     | 'task_draft'
     | 'project_draft'
     | 'spec_draft'
+    | 'manager' // manager: a question to the Manager Agent
     | 'call_decision';
 }
 ```
 
+The whole `CorrectionResult` is recorded with the commit (§ Committing).
+
 `Anchor` is specified in
 [Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback).
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G3, G4; relayed by voice-mgr)._
 
 ## Measurements
 
@@ -204,11 +228,16 @@ What is measured so far, in the voice prototypes:
 - End of input (VUC-R2): 1500 ms for short inputs; a dictation ends on an explicit end or a
   closing phrase (pause 200 ms, hold 1200 ms; VUC-R6, synthetic speech).
 
-Correction, the read-back shown and the read-back spoken are unmeasured. The metrics, all run on
+The share confirmed with no correction and the rounds to OK are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
-- read-back latency: from the true end of speech to the read-back shown, and to it audible, with a
-  per-stage breakdown;
+- read-back latency: from the end of input to the read-back shown, and to its first audible
+  sample: the first 20 ms of its audio with an RMS above 300, as in VUC-R2. With voice-tts this
+  is its first audio sample (VUC-R1), with a per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
+  context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
+  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (m1-mini, synthetic
+  speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
+  after a 0.6 s turn end. _Approved 2026-11-26 by Zahary Karadjov (R1-1)._ _Approved 2026-11-26 by Zahary Karadjov (S-1, G2; relayed by voice-mgr)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 

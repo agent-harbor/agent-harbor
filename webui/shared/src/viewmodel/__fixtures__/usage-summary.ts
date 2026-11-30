@@ -180,11 +180,13 @@ export function replayedSessionSummary(
 }
 
 /**
- * The same session once the account's plan cost is measured for part of it: the
- * real figure differs from the API-equivalent one and carries the `~` mark.
- * The real figures here are invented (412,300 micro-dollars and 1,800,000 an
- * hour): no Rust fixture has a plan-cost estimate yet, and the two chips need
- * distinct numbers to tell the figures apart.
+ * The same session once the account's plan cost is estimated for part of it: two
+ * requests on a plan with an estimate (their share of the plan price), two on a
+ * plan without one yet (the `~` mark) and four on an API key, so the real figure
+ * differs from the API-equivalent one and carries the `~` mark. The real figures
+ * here are invented (412,300 micro-dollars and 1,800,000 an hour): no Rust
+ * fixture has a plan-cost estimate yet, and the two chips need distinct numbers
+ * to tell the figures apart.
  */
 export function planSessionSummary(): SessionUsageSummary {
   const base = replayedSessionSummary();
@@ -195,7 +197,7 @@ export function planSessionSummary(): SessionUsageSummary {
       realMicroUsd: 412_300,
       realApproximate: true,
       requestsWithoutReal: 2,
-      byBasis: { apiKey: 6, planWithoutEstimate: 2, unknown: 0 },
+      byBasis: { apiKey: 4, planWithoutEstimate: 2, unknown: 0 },
     },
     rate: { ...base.rate, realMicroUsdPerHour: 1_800_000 },
   };

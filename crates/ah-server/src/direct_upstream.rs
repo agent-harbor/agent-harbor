@@ -130,6 +130,47 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Deliver the Manager decision `request` to the session, a decision a
+    /// server relays: the status and body this machine's own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers it with for a
+    /// local caller that presents no credential, which makes the claim, wait
+    /// and consent checks here and never relays it further. The default
+    /// serves none.
+    async fn manager_decision(
+        &self,
+        _session_id: &str,
+        _request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Claim, or renew, the item `item_id` of the session for `claimant`, a
+    /// claim a server relays: the status and body this machine's own
+    /// `POST /api/v1/inbox/items/{itemId}/claim` answers it with for a local
+    /// caller that presents no credential, taken in this machine's own
+    /// claims and never relayed further. The default serves none.
+    async fn claim_item(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+        _claimant: &str,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Release `claimant`'s claim on the item `item_id` of the session, a
+    /// release a server relays, answered as this machine's own
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim` answers it. The default
+    /// serves none.
+    async fn release_claim(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+        _claimant: &str,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// List an attachment a server relays among the session's attachments,
     /// for as long as the returned guard lives. The default lists nothing.
     fn relayed_attachment(
@@ -353,11 +394,26 @@ pub struct OutboxState {
     /// answered that it did not know it.
     #[serde(default)]
     pub reregistrations: u32,
+    /// The server has accepted the session's registration at least once.
+    /// Until then the session is unknown there: a reference to it on that
+    /// server answers `404`, so the daemon reports it as unregistered there.
+    /// An outbox written before this field existed reads as `false`; one with
+    /// an acknowledged record was registered all the same
+    /// ([`OutboxState::is_registered`]).
+    #[serde(default)]
+    pub registered: bool,
 }
 
 impl OutboxState {
     fn settled(&self) -> bool {
         self.finalized || self.abandoned.is_some()
+    }
+
+    /// The server has accepted the session's registration: this outbox says
+    /// so, or the server acknowledged a record of it, which it does only for
+    /// a session it knows (an outbox from before [`OutboxState::registered`]).
+    pub fn is_registered(&self) -> bool {
+        self.registered || self.acked > 0
     }
 }
 
@@ -433,6 +489,34 @@ pub fn servers_holding(recordings_dir: &Path, session_id: &str) -> Vec<String> {
     servers
 }
 
+/// The servers (catalog names) that still owe `session_id` its registration:
+/// those whose outbox for it is neither settled nor registered
+/// ([`OutboxState::is_registered`]). A reference to the session on one of
+/// them answers `404` until the daemon's next pass registers it there. Read
+/// from the outboxes, so it survives a restart. Sorted; empty when the id is
+/// not a safe path component or nothing is owed.
+pub fn servers_not_registered(recordings_dir: &Path, session_id: &str) -> Vec<String> {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return Vec::new();
+    }
+    let Ok(outboxes) = std::fs::read_dir(recordings_dir.join(session_id).join("upstream")) else {
+        return Vec::new();
+    };
+    let mut servers: Vec<String> = outboxes
+        .flatten()
+        .filter_map(|outbox| {
+            let name = outbox.file_name();
+            let server = decode_server_name(name.to_str()?.strip_suffix(".json")?)?;
+            read_outbox(recordings_dir, session_id, &server)
+                .filter(|state| !state.settled() && !state.is_registered())
+                .map(|_| server)
+        })
+        .collect();
+    servers.sort();
+    servers.dedup();
+    servers
+}
+
 fn write_outbox(
     recordings_dir: &Path,
     session_id: &str,
@@ -498,7 +582,13 @@ struct Inner {
     device_id: std::sync::OnceLock<String>,
     local: Arc<dyn LocalSessions>,
     config: DirectUpstreamConfig,
+    /// Wakes the upload workers ([`Inner::wake_workers`]), with `wakes`.
     wake: Notify,
+    /// How many times the workers were woken. [`Notify::notify_waiters`]
+    /// stores no permit, so a wake while a worker is in its upload pass would
+    /// otherwise reach it only at its next poll; the worker compares this
+    /// count before it waits instead (HHP-M5).
+    wakes: std::sync::atomic::AtomicU64,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -511,6 +601,17 @@ struct Inner {
     /// Which catalog entry holds the reverse stream to each hub ([`HubsHeld`]).
     hubs_held: HubsHeld,
     supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Inner {
+    /// Wake every server's upload worker: one waiting now at once, one in
+    /// its upload pass when that pass ends ([`run_upload_worker`]). One
+    /// `Notify` serves all the workers, so `notify_one` (which keeps a
+    /// permit) would wake only one of them.
+    fn wake_workers(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
 }
 
 impl Drop for Inner {
@@ -586,7 +687,7 @@ impl DirectUpstream {
                 Ok(Ok(device_id)) => {
                     if let Some(inner) = weak.upgrade() {
                         let _ = inner.device_id.set(device_id);
-                        inner.wake.notify_waiters();
+                        inner.wake_workers();
                     }
                 }
                 Ok(Err(err)) => warn!(
@@ -613,6 +714,7 @@ impl DirectUpstream {
                 local,
                 config,
                 wake: Notify::new(),
+                wakes: std::sync::atomic::AtomicU64::new(0),
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -631,7 +733,7 @@ impl DirectUpstream {
             };
             if let Some(inner) = weak.upgrade() {
                 lock(&inner.tracked).extend(owed.into_iter().map(|(session_id, _)| session_id));
-                inner.wake.notify_waiters();
+                inner.wake_workers();
             }
         });
         let weak = Arc::downgrade(&this.inner);
@@ -688,18 +790,18 @@ impl DirectUpstream {
             );
         }
         lock(&self.inner.tracked).insert(session_id.to_string());
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// The session's recording grew.
     pub fn events_written(&self, _session_id: &str) {
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// The session's recorder disconnected.
     pub fn session_disconnected(&self, session_id: &str) {
         lock(&self.inner.live).remove(session_id);
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// Stop every worker.
@@ -1177,16 +1279,32 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     // reported (once each).
     let mut reported_not_owed: HashSet<String> = HashSet::new();
     let mut backoff = Duration::ZERO;
+    // The session the last pass stopped at, if it stopped: the next pass
+    // starts after it ([`pass_order`]).
+    let mut stopped_at: Option<String> = None;
+    // The wakes this worker has answered: a pass that starts after reading
+    // the count sees what every wake counted in it announced.
+    let mut answered = weak.upgrade().map_or(0, |inner| {
+        inner.wakes.load(std::sync::atomic::Ordering::SeqCst)
+    });
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let wait = inner.config.poll_interval + backoff;
         {
+            // Armed before the count is read: a wake after the read is caught
+            // by the waiter, one before it (during the last pass, say) by the
+            // count, so the worker never waits out the poll for it (HHP-M5).
             let notified = inner.wake.notified();
-            tokio::select! {
-                _ = notified => {}
-                _ = tokio::time::sleep(wait) => {}
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if inner.wakes.load(std::sync::atomic::Ordering::SeqCst) == answered {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
+        answered = inner.wakes.load(std::sync::atomic::Ordering::SeqCst);
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
         let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
@@ -1214,8 +1332,19 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             continue;
         };
         let mut failed = false;
-        for session_id in tracked {
-            let Some(outbox) = outbox_of(&inner, &session_id, &server, &mut reported_not_owed)
+        // First every live session's registration, then every upload: a
+        // registration is one small request, an upload may be a long backlog,
+        // and a live session the server does not know is invisible there
+        // (AD-AREQ2). Each part goes in the order of [`pass_order`].
+        let order = pass_order(&tracked, stopped_at.as_deref());
+        let registrations = order
+            .iter()
+            .filter(|session_id| live.contains(*session_id))
+            .map(|session_id| (session_id, Step::RegisterOnly));
+        let uploads = order.iter().map(|session_id| (session_id, Step::Everything));
+        stopped_at = None;
+        for (session_id, step) in registrations.chain(uploads) {
+            let Some(outbox) = outbox_of(&inner, session_id, &server, &mut reported_not_owed)
             else {
                 continue;
             };
@@ -1226,13 +1355,14 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
-            match pay_session(&inner, &client, &server, &session_id, outbox, entry).await {
+            match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
                 Pass::Done => {
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                 }
                 Pass::Retry => {
                     failed = true;
+                    stopped_at = Some(session_id.clone());
                     break;
                 }
                 Pass::RetrySession => {
@@ -1252,6 +1382,46 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         };
         untrack_settled(&inner);
     }
+}
+
+/// The order a pass takes `tracked` in: session-id order, starting after
+/// `stopped_at`, the session the previous pass stopped at, and wrapping
+/// around, so that session comes last.
+///
+/// A pass stops at the first request that fails as if the server were
+/// unreachable ([`Pass::Retry`]), since then every session would fail alike.
+/// A server that is up but overloaded fails that way too, yet only for some
+/// requests: a long upload times out while a registration goes through. Were
+/// every pass to start again at the first session, the sessions sorted after
+/// the first that timed out would never be reached for as long as the server
+/// stayed slow (issue
+/// `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
+/// Starting after it, each pass gets one session further, and every session
+/// is tried in turn.
+fn pass_order(tracked: &BTreeSet<String>, stopped_at: Option<&str>) -> Vec<String> {
+    let Some(stopped_at) = stopped_at else {
+        return tracked.iter().cloned().collect();
+    };
+    let after = tracked.range::<str, _>((
+        std::ops::Bound::Excluded(stopped_at),
+        std::ops::Bound::Unbounded,
+    ));
+    let up_to = tracked.range::<str, _>((
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Included(stopped_at),
+    ));
+    after.chain(up_to).cloned().collect()
+}
+
+/// How much of what a session owes a pass pays now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Only the registration, if this connection has not accepted the
+    /// current one yet.
+    RegisterOnly,
+    /// The registration, the records past the server's acknowledgement and
+    /// the finalize.
+    Everything,
 }
 
 /// Forget sessions that owe nothing to any server any more.
@@ -1475,8 +1645,10 @@ fn server_lost_session(
     );
     // With `acked` back at 0 the next pass sends the recording again from its
     // first record, batch by batch (`RecordingTail::read` starts over at the
-    // file's first block).
+    // file's first block). The server no longer knows the session, so it is
+    // unregistered there until it accepts the registration again.
     outbox.acked = 0;
+    outbox.registered = false;
     if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
     }
@@ -1492,6 +1664,7 @@ async fn pay_session(
     session_id: &str,
     mut outbox: OutboxState,
     sent: &mut Sent,
+    step: Step,
 ) -> Pass {
     // A session deleted on this machine (locally, or by a server it uploads
     // to) is not uploaded anywhere again: the origin stops uploading a
@@ -1569,6 +1742,14 @@ async fn pay_session(
         match result {
             Ok(answer) => {
                 sent.registration = Some(wanted);
+                if !outbox.registered {
+                    outbox.registered = true;
+                    if let Err(err) =
+                        write_outbox(&inner.recordings_dir, session_id, server, &outbox)
+                    {
+                        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+                    }
+                }
                 let recovered = std::mem::take(&mut sent.registration_failing);
                 log_registered(session_id, server, &registration, local_record, recovered);
                 // SH-AREQ3: the name the server gave the session, when it is
@@ -1608,6 +1789,10 @@ async fn pay_session(
                 return retry_after(&err);
             }
         }
+    }
+
+    if step == Step::RegisterOnly {
+        return Pass::Done;
     }
 
     // Step 1: upload the records past the server's acknowledgement, a batch
@@ -2258,6 +2443,58 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::ManagerDecision {
+            id,
+            session_id,
+            request,
+        } => {
+            // A delivery, as a prompt is, and only for a session this machine
+            // sends to this server: a server may write only to what it was
+            // given. The checks (the claim, the wait, the session's own
+            // consent) are this machine's, made by `manager_decision`.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "manager decision", async move {
+                prompt_for_server(sent_there, async move {
+                    local.manager_decision(&session_id, request).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::ClaimItem {
+            id,
+            session_id,
+            item_id,
+            claimant,
+        } => {
+            // A claim decides who may deliver to the session, so it follows
+            // the delivery's rule: only for a session this machine sends
+            // to this server. It is taken in this machine's own claims, where
+            // its own scheduler claims too.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "claim", async move {
+                prompt_for_server(sent_there, async move {
+                    local.claim_item(&session_id, &item_id, &claimant).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::ReleaseClaim {
+            id,
+            session_id,
+            item_id,
+            claimant,
+        } => {
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "claim release", async move {
+                prompt_for_server(sent_there, async move {
+                    local.release_claim(&session_id, &item_id, &claimant).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2269,8 +2506,10 @@ fn handle_request(
     }
 }
 
-/// Answer a server's `prompt` (specs/REST-Service/API.md, daemon-channel kind
-/// `prompt`): `deliver` for a session this machine sends to that server
+/// Answer a server's `prompt`, `managerDecision`, `claimItem` or
+/// `releaseClaim` (specs/REST-Service/API.md, daemon-channel kinds `prompt`,
+/// `managerDecision`, `claimItem` and `releaseClaim`): `deliver` for a
+/// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
 async fn prompt_for_server(
@@ -2681,6 +2920,10 @@ pub fn registration_of(
         agent_upgrade_pending: session.activity.agent_upgrade_pending,
         // Read from the store, not the API view, by `describe`.
         manager: None,
+        // Where the launch was started here (FES-AREQ10), which the server
+        // records from the first registration. A session this machine did
+        // not record one for sends none, and reads `unknown` there too.
+        origin_front_end: Some(session.origin_front_end.clone()).filter(|origin| origin.is_known()),
     }
     .sanitized()
 }
@@ -2762,14 +3005,18 @@ impl LocalSessions for AppStateLocalSessions {
     }
 
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
-        let view = ah_rest_server::handlers::sessions::get_session(
-            axum::Extension(ah_local_db::TenantContext::default()),
-            axum::extract::State(self.state.clone()),
-            axum::extract::Path(session_id.to_string()),
+        // The registration uses only the record's fields: the view without
+        // the prompt-cache estimate, whose first read of a session decodes its
+        // whole recording. This runs on every upload pass, and for a session
+        // of 913 MB that was gigabytes each time (AH-MEM-CAP, bare-001).
+        let view = ah_rest_server::handlers::sessions::session_view(
+            &self.state,
+            &ah_local_db::TenantContext::default(),
+            session_id,
+            ah_rest_server::handlers::sessions::SessionDetail::Registration,
         )
         .await
-        .ok()?
-        .0;
+        .ok()?;
         let (handle, replace) = own_handle(&self.state, session_id).await;
         let mut registration = registration_of(
             &view.session,
@@ -2870,6 +3117,81 @@ impl LocalSessions for AppStateLocalSessions {
             .await
             .map(axum::response::IntoResponse::into_response),
         )
+        .await
+    }
+
+    /// A relayed Manager decision is answered as this machine's own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers a local caller
+    /// that presents no credential: the claim, wait and consent checks are
+    /// made here, and it is never relayed further
+    /// (specs/REST-Service/API.md § Deliver a Manager decision, "A direct
+    /// session").
+    async fn manager_decision(
+        &self,
+        session_id: &str,
+        request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::manager_decision::manager_decision_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                request,
+            )
+            .await,
+        ))
+        .await
+    }
+
+    /// A relayed claim is taken as this machine's own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` takes it for a local caller that
+    /// presents no credential, in its own claims, and never relayed further
+    /// (specs/REST-Service/API.md § Claim an inbox item, the relay to a
+    /// direct session's origin).
+    async fn claim_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(ah_rest_server::handlers::inbox::claim_inbox_item_here(
+            &self.state,
+            &tenant,
+            &team,
+            session_id,
+            item_id,
+            claimant,
+        )
+        .await))
+        .await
+    }
+
+    /// A relayed release, as this machine's own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim` answers it.
+    async fn release_claim(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::inbox::release_inbox_item_claim_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                item_id,
+                claimant,
+            )
+            .await,
+        ))
         .await
     }
 
@@ -3481,6 +3803,37 @@ mod tests {
             "only the ordinary DELETE tells the parent; {}",
             hint()
         );
+    }
+
+    /// AH-MEM-CAP (bare-001, 2026-11-25): describing a session for its
+    /// registration, which the upstream does on every upload pass, reads no
+    /// history. Before, it took the API's view of the session, whose
+    /// prompt-cache estimate reads the whole history the first time: for a
+    /// 913 MB recording that was a full decode, about 2 GB, each time a pass
+    /// found the estimate not yet installed. The tracker staying unhydrated
+    /// shows that nothing read it.
+    #[tokio::test]
+    async fn describing_a_session_for_its_registration_reads_no_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server_state(dir.path(), "local").await;
+        let tenant = ah_local_db::TenantContext::default();
+        let record = ah_local_db::SessionRecord::new("s-long", "running", "2026-11-06T08:00:00Z");
+        ah_local_db::SessionStore::for_database(&local.db, &tenant)
+            .insert(&record)
+            .await
+            .expect("the launch writes its row");
+        let sessions = AppStateLocalSessions {
+            state: local.clone(),
+            host: Some("build-07".to_string()),
+        };
+        let described = sessions.describe("s-long").await.expect("the session is described");
+        assert_eq!(described.status, SessionStatus::Running);
+        assert_eq!(
+            local.cache_warmth.hydrated_warmth("s-long"),
+            None,
+            "describing the session read its history for the cache-warmth estimate"
+        );
+        assert_eq!(local.cache_warmth.queued_hydrations(), 0);
     }
 
     /// SH-AREQ1: a session launched here with `--name` (its row asks for the

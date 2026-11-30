@@ -1155,6 +1155,9 @@ impl HostedPlatformStore {
         if slug.is_empty() {
             return Err("organization slug cannot be empty".to_string());
         }
+        // Session-Handles.md SH-AREQ9: `responsibility` is never a qualifier.
+        ah_domain_types::session_handle::check_scope_slug(&slug)
+            .map_err(|reserved| reserved.to_string())?;
 
         let mut guard = self.inner.lock().await;
         let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();
@@ -2391,6 +2394,17 @@ pub struct AppState {
     /// aggregator with its recording aggregator.
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 
+    /// The Fleet Balance snapshot source (`specs/Fleet-Balance/Balance-Model.md`,
+    /// Interfaces; skeleton ahead of FBAL-M1/M2).
+    ///
+    /// When `Some`, `GET /api/v1/fleet/balance` serves its current snapshot
+    /// and `GET /api/v1/fleet/events` streams each published one. When
+    /// `None`, no balance is computed on this server and both answer `501`,
+    /// the gap the WebUI and the tray are designed for. Nothing installs a
+    /// source in production yet; tests publish scripted snapshots through
+    /// [`crate::fleet_balance::fleet_balance_channel`].
+    pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
     /// When `Some`, the resident daemon subscribes to every `[servers.<name>]`
@@ -2493,6 +2507,10 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// Each organization's plan-worth listing, kept for a while: the REST
+    /// route serves it and the usage summary prices subscription requests
+    /// with it (`crate::account_limits::plan_worth`, AL-AREQ12).
+    pub plan_worth: Arc<crate::account_limits::plan_worth::PlanWorthCache>,
 
     /// The open session watch streams, counted per credential and per session
     /// (`specs/REST-Service/API.md` § Session watch streams, `crate::watch`).
@@ -2515,6 +2533,12 @@ pub struct AppState {
     /// and detail responses. The daemon's recording aggregator opens and
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// When each session's runner last repeated its unchanged safe-checkpoint
+    /// report (`crate::checkpoint_liveness`): laid over the recording's
+    /// `checkpoint_reported_at` on session list and detail responses. The
+    /// daemon's recording aggregator notes the repetitions it does not
+    /// persist; elsewhere it stays empty.
+    pub checkpoint_liveness: crate::checkpoint_liveness::CheckpointLiveness,
     /// The running sessions whose runner is on an older build than the one
     /// installed, and those with an agent upgrade pending
     /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and
@@ -2527,6 +2551,11 @@ pub struct AppState {
 
     /// Bounded store for persistent voice-call bridge sessions.
     pub voice_calls: Arc<VoiceCallStore>,
+
+    /// The ringing call requests and urgent calls, the first response that
+    /// ends each (`crate::voice_rings`), and the bridge to the call engine
+    /// that runs the answered ones (`crate::voice_engine`).
+    pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
 
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
@@ -3030,6 +3059,22 @@ pub struct AppState {
     /// notification store is `None`, the registry is empty but still
     /// initialized so test code can inject mock sinks.
     pub notification_sinks: ah_notification_routing::SinkRegistry,
+
+    /// Notification-Routing A.10c: the Web Push provider, `Some` when a
+    /// VAPID key is configured (`AH_NOTIFICATION_VAPID_PRIVATE_KEY`). The
+    /// `push` sink in [`Self::notification_sinks`] sends through it, and
+    /// `GET /api/v1/push/vapid-public-key` serves its public key.
+    pub notification_webpush: Option<std::sync::Arc<ah_notification_routing::WebPushProvider>>,
+
+    /// Notification-Routing A.10a: live client attention state, fed by
+    /// `PUT /api/v1/ui/clients/{client_id}` and read by the PresenceTracker
+    /// and the `presence_state` route filter. In memory by design: after a
+    /// restart there are no present screens until clients re-report.
+    pub notification_screens: ah_notification_routing::InMemoryScreens,
+
+    /// Notification-Routing A.10d: per-client notification streams the
+    /// `screen` sink delivers to (`GET /api/v1/notifications/stream`).
+    pub notification_screen_hub: ah_notification_routing::ScreenHub,
 
     /// Notification-Routing A.3: route resolver carrying the in-memory
     /// built-in default routes alongside the persistent store handle.
