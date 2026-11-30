@@ -253,9 +253,13 @@ The two gutters take 4 px each (TDP-24).
   `footer`/status; the focus order is top bar → left → centre (strip, view,
   card) → right → status bar; a visible focus ring everywhere (2 px, ≥ 3:1).
 - **TDP-37** `Escape` peels one layer: lightbox → popup/menu → open question
-  form → nothing; it never collapses a sidebar or switches the view.
-- **TDP-38** Page shortcuts (Next `Alt+]`, priority keys, `Ctrl+K`) do not
-  fire while typing in an input or the terminal.
+  form → a sidebar shown as a narrow-width overlay (TOP-69 in
+  [top-bar.md](top-bar.md); closing it leaves the saved open/closed choice
+  as it was) → nothing; it never collapses a sidebar or switches the view.
+- **TDP-38** Page shortcuts (priority keys, `Ctrl+K`) do not fire while
+  typing in an input or the terminal. Next and Prev in the inbox
+  (`Alt+]`, `Alt+[`) are the exception: they work from a focused input or
+  text area (STAT-36 in [status-bar.md](status-bar.md), TDP-AREQ21).
 - **TDP-39** Sidebar toggle, maximize and restore animate width ≤ 150 ms
   (WHOME-AREQ3), instantly with motion off (Design-System.md § Motion); no infinite
   animation on an idle page or under the terminal
