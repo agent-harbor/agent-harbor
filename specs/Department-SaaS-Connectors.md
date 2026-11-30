@@ -890,8 +890,10 @@ server writing no file, with these differences and additions:
   are flattened by type (text as plain text, select and status as the
   name, dates as `{start, end}`, people as `{full_name, email}`, relations
   as ids, formulas and rollups as their value). `notion.databases.query`
-  takes `edited_after`, a `last_edited_time` filter, and returns rows oldest
-  edit first, which is the cursor a later poll would keep. The mirror is one
+  takes `edited_after`, a `last_edited_time` filter that includes rows edited
+  at that instant (Notion's `on_or_after`), and returns rows oldest edit
+  first, which is the cursor a later poll would keep: a poll that resumes from
+  the newest instant it saved misses no row that shares it. The mirror is one
   way.
 - **Contract intake.** PandaDoc listings return `contract` records (status
   without its `document.` prefix); details add signers as
