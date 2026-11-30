@@ -309,9 +309,25 @@ differences:
    and GraphQL at `https://<ghes-host>/api/graphql` (vs.
    `https://api.github.com/graphql`). The AH adapter automatically
    uses these endpoints when the install row's `platform_base_url`
-   column is populated. The install-callback handler sets this
-   column to `https://<ghes-host>/api/v3` when the install carries
-   a `ghes_host` query parameter.
+   column is populated.
+
+Each host is a separate issuer, with its own App id, private key,
+OAuth client and webhook secret, and installation ids are numbered
+per host, so the same id can name different installations on two
+hosts. AH therefore keeps them apart:
+
+- **Install.** The install flow starts from a configured host: the
+  install state records the `github_ghes_instances[]` entry it was
+  started for, and the callback takes the host from that state, never
+  from a query parameter. The callback uses that host's OAuth client
+  and App credentials, and sets `platform_base_url` to
+  `https://<ghes-host>/api/v3`.
+- **Webhooks.** Each configured host has its own webhook URL,
+  `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/webhook/ghes/<host-key>/${WEBHOOK_SECRET}`,
+  whose `<host-key>` selects the secret `X-Hub-Signature-256` is
+  verified with. The verified delivery is resolved by
+  `(host, installation.id)`: an install of one host never matches a
+  delivery from another, including github.com.
 
 To install the AH App on a GHES instance, the operator must:
 
@@ -322,7 +338,9 @@ To install the AH App on a GHES instance, the operator must:
    subdirectory (e.g. `secrets/github-ghes-<host>/`).
 3. Add a per-GHES entry to the AH config's
    `github_ghes_instances[]` list (one entry per GHES host AH is
-   integrated with).
+   integrated with): its `host-key`, base URL, App id, PEM path,
+   OAuth client id and secret, and webhook secret. Set the App's
+   webhook URL to the host's URL above.
 4. Operators run the canary against the GHES install separately
    (this verification is a per-host canary).
 
