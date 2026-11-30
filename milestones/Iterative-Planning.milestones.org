@@ -972,7 +972,7 @@
 
 ** IP-M13: End-to-end validation against a realistic goal
    :PROPERTIES:
-   :status: completed
+   :status: in_progress
    :depends_on: IP-M10 IP-M11 IP-M12
    :END:
 
@@ -1024,22 +1024,22 @@
       in IP-M13-Live-Validation.md — chosen goal:
       decompose =specs/CLI-FS-Snapshot-Provider-Selection.md=
       into a milestone file)
-    - [X] =ah plan --iteration=auto= run against the test
+    - [ ] =ah plan --iteration=auto= run against the test
       goal in a real branch
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md)
-    - [X] =ah lint= run against the produced milestone file:
+    - [ ] =ah lint= run against the produced milestone file:
       zero violations
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md — offline harness substitutes
       a regex-based org-mode shape check for the live =ah lint=
       pass)
-    - [X] Manual review of the produced file by a human
+    - [ ] Manual review of the produced file by a human
       engineer: judgment on whether the milestones are
       actionable
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md)
-    - [X] Iteration-log review: do the recorded phase
+    - [ ] Iteration-log review: do the recorded phase
       transitions match what the user expected?
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md — the offline harness asserts
@@ -1047,11 +1047,15 @@
       order)
 
 *** Verification
+    The three live entries below wait for the run of
+    [[file:../specs/IP-M13-Live-Validation.md][IP-M13-Live-Validation.md]];
+    the offline harness they cited was removed and never ran =ah lint=,
+    a provider or a human review.
     - test_name: e2e_real_goal_produces_lint_clean_milestone_file
       description: =ah plan= against the chosen test goal
         produces a milestone file that =ah lint= accepts with
         zero violations
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         substitutes a mock-driven pipeline for the live-LLM
@@ -1065,7 +1069,7 @@
       description: The test-goal session converges (both
         reviewers clean) within the default cap of 5
         iterations
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         drives =runOrchestratorLoop= with canned reviewer
@@ -1079,7 +1083,7 @@
         into a re-invocation of =ah plan= against the same
         output path reports "resumable" or "already
         converged" (v1: stub behaviour)
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         writes a multi-phase iteration log via

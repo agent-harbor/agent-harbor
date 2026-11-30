@@ -984,6 +984,21 @@ let
         autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcudart.so.12" ];
       });
     }
+    // lib.optionalAttrs (prev ? sglang) {
+      # SGLang 0.5.23's AWQ configs quantize a fused layer (qkv_proj,
+      # gate_up_proj, in_proj_qkvz) even when the checkpoint keeps all of its
+      # projections unquantized, so those weights never load (agent-harbor
+      # issue 2026-11-30, "SGLang 0.5.23's AWQ path quantizes the layers the
+      # Qwen3.6 AWQ checkpoint keeps unquantized"). Upstream fixed it after
+      # 0.5.23 (sgl-project/sglang#52304); this is that commit backported,
+      # dropped when the pinned release has it. llm-engines-check runs
+      # sglang-patches/check_awq_skips.py against it.
+      sglang = fixed.sglang.overrideAttrs (old: {
+        postInstall = (old.postInstall or "") + ''
+          patch -p1 -d $out/${python.sitePackages} < ${./inference-node/sglang-patches/sglang-52304-awq-fused-shards.patch}
+        '';
+      });
+    }
     // lib.optionalAttrs (prev ? soundfile) {
       soundfile = soundfileWithLibsndfile prev;
     }
@@ -1218,7 +1233,9 @@ let
   # has soundfile loads libsndfile through it; SGLang's launcher answers
   # --help in an empty environment, which imports its server's modules
   # (they failed to import soundfile's library at start in IN11's window on
-  # gpu-server-001, 2026-11-29); and vLLM's OpenAI server module imports.
+  # gpu-server-001, 2026-11-29); vLLM's OpenAI server module imports; and
+  # SGLang's AWQ configs keep the AWQ checkpoint's unquantized layers
+  # unquantized.
   # vLLM's own CLI resolves its platform before it parses arguments, so its
   # --help needs a GPU and cannot be the check.
   llm-engines-check = pkgs.runCommand "inference-node-llm-engines-check" { } ''
@@ -1234,6 +1251,10 @@ let
       exit 1
     fi
     env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${vllm-env}/bin/python -I -c 'import vllm.entrypoints.openai.api_server'
+    # SGLang's AWQ skip decisions for the catalog's AWQ checkpoint (the
+    # carried backport of sgl-project/sglang#52304).
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${sglang-env}/bin/python -I -W ignore \
+      ${./inference-node/sglang-patches/check_awq_skips.py}
     echo ok > $out
   '';
 

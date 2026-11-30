@@ -635,7 +635,6 @@ ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
-ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-balance = { path = "./crates/ah-fleet-balance" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }

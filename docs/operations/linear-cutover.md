@@ -88,6 +88,7 @@ own.
    permissions using scope", Linear's OAuth documentation). It makes
    the grant act as Agent Harbor's identity instead of the installer's,
    and it cannot be added to an existing install.
+
 8. Click **Save application**.
 9. On the resulting application page, copy:
    - **Client ID** → `linear_oauth_client_id`.
@@ -308,11 +309,15 @@ Linear publishes a per-app rate limit of:
 - **5 000 GraphQL requests per rolling hour**, AND
 - **2 000 000 complexity points per rolling hour**
 
-per OAuth access token. AH's adapter records the cumulative
-complexity points from every GraphQL response's
-`X-RateLimit-Complexity-Used` header into the per-install rolling-
-hour window managed by `LinearComplexityTracker`. Two thresholds
-matter for operators:
+per OAuth access token. Every GraphQL response reports what is left
+of both budgets (`X-RateLimit-Requests-Limit`, `-Remaining` and
+`-Reset`, and `X-RateLimit-Complexity-Limit`, `-Remaining` and
+`-Reset`; `X-Complexity` is the cost of that one request). The
+production Linear client records each response's remaining budgets in
+the install's `LinearComplexityTracker` as its current state: the
+latest response replaces the earlier one, nothing is summed, and the
+budget nearer to exhaustion sets the usage. Two thresholds matter for
+operators:
 
 - **80 % budget consumed → "rate-limit pressure" alert.** The
   supervisor flips `install_metadata.last_error = "rate-limit pressure"`

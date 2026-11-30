@@ -40,14 +40,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Component                                                         | Status | Notes                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Chat/session history store and REST endpoints                     | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                                                                                            |
-| Data-source configuration and grants                              | ⚠      | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
+| Data-source configuration and grants                              | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
 | Composition with repository provider/account routing              | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                            |
-| Sandbox hiding of data-source stores                              | ⚠      | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
+| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
 | Daemon authentication, session capability tokens                  | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                                                                                             |
-| Step-up, read budgets, masking, audit                             | ⚠      | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
-| Authenticated endpoints (database and RPC brokers)                | ⚠      | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
-| History conversation model, `ah history`, `ah mcp history`        | ⚠      | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
-| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠      | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
+| Step-up, read budgets, masking, audit                             | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
+| Authenticated endpoints (database and RPC brokers)                | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
+| History conversation model, `ah history`, `ah mcp history`        | ⚠     | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
+| History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠     | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
 
 ## Authoritative Requirements
 
@@ -318,7 +318,7 @@ Everything that is not communication history is a directory source:
 [data-sources."directory:finance"]
 path = "~/Documents/Finance"
 agent-access = "granted"
-allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it
+allowed-accounts = ["custom:home-llm"]   # only the self-hosted model may read it; the session's egress is confined to match
 writable = false
 ```
 
@@ -426,8 +426,8 @@ same store.
 ```toml
 [data-sources.llm-chat-history]
 agent-access = "granted"            # never | granted
-allowed-providers = ["anthropic", "custom:home-llm"]
-allowed-accounts = ["claude:personal"]
+allowed-providers = ["anthropic", "google", "custom:home-llm"]
+allowed-accounts = ["claude:personal", "google:corp"]
 human-access = "step-up"            # open | step-up | locked
 masking = true
 read-budget = { sessions-per-hour = 20, bytes-per-hour = "2MiB" }
@@ -473,6 +473,18 @@ A session `S` can read source `D` only when all three hold:
    `D`. Credential switching, forks and sub-sessions stay within it. An empty
    intersection fails closed with `disjoint-data-source-policy`, naming the
    source.
+
+**Egress of a governed source.** A source whose `allowed-accounts` or
+`allowed-providers` narrows the LLMs that may read it is granted only to a
+session whose sandbox profile confines network egress to those LLMs' endpoints
+and an explicit allowlist. A grant to a session with wider egress is refused,
+naming the source and the profile, unless the grant carries
+`accept-open-egress = true`. That flag is shown at the grant and audited with
+it, and it says that the session can send the source's content outside its
+allowed LLMs. This is how SDS-AREQ4's "no one of them can widen what another
+narrows" holds for egress: the sandbox profile cannot widen, through the
+network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
+[milestones](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org)).
 
 **The sandbox removes every other path.** All profiles hide a
 `sensitive-data` path set:
@@ -954,10 +966,10 @@ lower it, as for the other read-budget keys, and `policy_floor` enforces that.
 or `locked` still requires a grant and still prompts. The user chose that
 configuration (SDS-AREQ8), and the operator's decision concerns the default.
 
-**Unmasking is unchanged.** Revealing one masked value still needs a step-up
-and its own small budget ([§ Display is disclosure](#display-is-disclosure)).
-The operator's decision covers the navigation screen. Whether it should cover
-reveals too is in § Open questions.
+**Unmasking is unchanged.** Lifting masking still needs a step-up grant
+([§ Display is disclosure](#display-is-disclosure)). The operator's decision
+covers the navigation screen. Whether it should cover lifting masking too is in
+§ Open questions.
 
 **Audit.** Every first-party read records the kind `first-party-ui` on the
 policy decision log entry, with the same fields as other reads, so the audit
@@ -977,7 +989,7 @@ step-up was the control against same-user software.
   because the cookie is refused on same-site and cross-site requests. A
   REST credential and agent sessions keep their budgets and never step up. A
   third-party UI credential keeps the step-up. Masking and audit apply to
-  every kind. Per-item reveals keep their step-up.
+  every kind. Lifting masking keeps its step-up.
 - _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
   anything the app displays can be read from the screen. The first-party
   ceiling is what bounds a full extraction through the app, and it is slower
@@ -991,7 +1003,7 @@ step-up was the control against same-user software.
 2. Scripted REST clients with an API key: the spec says they never step up, so
    a scripted loop meets `429` at its budget and there is no step-up point.
    Should a REST credential ever step up?
-3. Should per-item reveals keep the step-up, as proposed, or follow the
+3. Should lifting masking keep the step-up, as proposed, or follow the
    navigation decision?
 
 ### Masking
@@ -1848,8 +1860,13 @@ token, so an agent cannot approve its own request):
 `{"decision": {"action": "allow" | "allow-for-session" | "deny"}}`. An
 unanswered request is refused when the timeout passes (30 seconds, the
 Approval Bus's default; `ServerConfig::endpoint_approval_timeout`), and so is
-one whose surface cannot be reached. An approval for the session admits the
-same canonical operation again without asking.
+one whose surface cannot be reached. A session has at most one endpoint
+approval pending at a time, across all its connections and sources, as the
+Approval Bus asks one question at a time: a dynamic operation that arrives
+while another is pending is refused at once, audited, and not announced. A
+pending request waits without holding a daemon thread, so pending approvals
+cannot exhaust the daemon for other sessions. An approval for the session
+admits the same canonical operation again without asking.
 
 **Audit.** Every connection, every operation decision and every exchange's
 usage is a record of verb `data-source.endpoint` in the hash-chained policy
@@ -1897,11 +1914,6 @@ returned. It never holds a literal value, a result, or the credential.
   SHA-256 of the statement's canonical text, literals included, so a reader
   of the audit log who guesses a low-entropy literal can confirm the guess.
   The audit view is human-UI-only.
-- **Approval requests are not rate-limited.** Each pending request holds a
-  daemon worker thread until it is answered or times out, and a session can
-  open many connections; a session with `allow-dynamic` can flood the
-  approval surface for the length of the timeout
-  ([issue](../issues/2026-10-24-endpoint-approval-requests-are-not-bounded-per-session.org)).
 - **Same-user processes.** The broker refuses connections without the
   session's token, but a same-user process can read the token from the
   agent's environment, as it can read the vault's files and guess its
@@ -1985,13 +1997,18 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the
   daemon's masking as the filter whenever the read is masked (always for an
-  agent), so a masked secret can be neither matched nor quoted in a snippet,
-  and the masked count reaches the audit record. The filter covers every text
+  agent), so a masked secret can be neither matched (by a query or by the
+  `participant` and `partition` filters) nor quoted in a snippet, and the
+  masked count reaches the audit record. The filter covers every text
   field of the model, not only bodies and titles: ids (a message's, its
   author's, its reply parent and thread), reaction labels, attachment kinds,
   the partition, the platform and its conversation id; only the
   conversation's own id (the handle a reader passes back), the fixed
   vocabulary and the times are left as they are;
+- **a read that finds nothing is a read.** A `404` by id and a
+  `chat_recent_history` room lookup that finds nothing are audited as
+  `not-found` records with no content and charged one snippet, so guessing
+  ids or rooms costs budget and leaves a trail like any other read;
 - **sync cursors** are rows of `history_sync_cursors` (source, partition, a
   position sealed under the history key, completion, a count), one per source
   partition. `sync_adapter` drives a `HistoryAdapter` a page at a time and
@@ -2121,16 +2138,6 @@ as before.
   provider account, `SyncPage::account`, and such a page is keyed
   `id:<account id>`.)
 - **The WebUI and the GUI** still read `/api/v1/chat-history`.
-- **Filters see unmasked fields.** The `participant` and `partition` filters
-  are matched against the stored conversation before it is masked, so a
-  masked reader can confirm a guessed secret-shaped participant name one
-  query at a time
-  ([issue](../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org)).
-- **An empty read is free.** A `404` by id, and a `chat_recent_history` room
-  lookup that finds nothing (a decrypting scan of up to 2 000 conversations),
-  are neither charged nor audited, as on the chat-history tree; a search's
-  candidates are bounded in number, not in bytes
-  ([issue](../issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org)).
 - **Platforms.** The CLI, MCP and REST parts are platform-neutral and verified
   on Linux, the sandbox path through the real Linux sandbox; macOS and Windows
   have not run them.
@@ -2377,6 +2384,9 @@ directory source a session is not granted, whatever the session is granted.
   services, with allowlists, dynamic approval, budgets and audit (SDS10).
   Verified on Linux; macOS is type-checked only and Windows has no sandbox
   endpoint path yet ([as implemented](#authenticated-endpoints-as-implemented-sds10)).
+- ☐ A governed source confines the session's egress to its allowed LLMs, with
+  an audited `accept-open-egress` opt-out per grant (SDS29;
+  [§ Session availability](#session-availability-three-conditions-all-required)).
 
 Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
 

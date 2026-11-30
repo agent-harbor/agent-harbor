@@ -1773,7 +1773,7 @@ async fn record_vm_session_state(
                     .filter_map(|message| vm_session_log_event(message, timestamp)),
             );
             let session = InternalSession {
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {

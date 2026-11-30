@@ -27,7 +27,8 @@ class of agents (see [Motivation](#motivation)).
 
 This spec generalizes the allowlist so it is **sourced from the LLM API proxy**
 (the MITM sees each `tool_use` in the model response before the agent executes it)
-and is therefore available to **every** agent on **both** paths. It extracts the
+and is therefore available on **both** paths to every agent whose provider traffic
+the proxy observes. It extracts the
 allowlist management + matching into a **single reusable module** shared by the
 shim (reader/matcher), the ACP client, and the proxy (writers); adds
 **consume-on-match** so an entry is removed the instant its exec is routed; and
@@ -84,8 +85,12 @@ seen by the AH-owned TLS MITM before the response reaches the agent. The proxy
 already extracts this for request-capture (see LLM-Request-Capture.md). We reuse
 that observation to populate the routing allowlist. Consequently:
 
-- **route-everything is retired** as the native routing strategy; native agents
-  run in allowlist mode like ACP agents.
+- **route-everything is retired** as the native routing strategy for every agent
+  whose provider traffic the proxy observes; those native agents run in allowlist
+  mode like ACP agents. A launch the proxy does not observe (an agent with no
+  production capture route, or a remote-mode device-relay launch, per
+  [LLM-Request-Capture.md § Monitoring Capability Model](LLM-Request-Capture.md))
+  has no allowlist source and stays on route-everything.
 - The per-agent native heuristics it required — route-everything itself, gemini's
   `QWEN_CODE_NO_RELAUNCH`-style relaunch flags, grok's static-pie proxy-env
   plumbing into remote spawns, cursor's argv[0] handling — are **replaced by one
@@ -185,15 +190,18 @@ the agent's exec).
 | ACP                    | `session/update` / `tool_call` / `request_permission` frames (existing), AND the proxy `tool_use` as corroboration |
 
 Sources coexist because `insert` is idempotent by `tool_use_id`. The proxy source is
-the universal one; ACP frames corroborate where present (and remain the source
+the primary one; ACP frames corroborate where present (and remain the source
 for any agent whose provider traffic is not proxied).
 
-### Sources compose; no per-agent gating needed
+### Sources compose; the capture decides the mode
 
-The proxy `tool_use` is the universal source (every agent's provider traffic is
-MITM'd after M19), and ACP `session/update` frames corroborate where present.
-Both simply call the idempotent `insert`; there is no per-agent capability flag or
-fallback to configure. A non-match is not a per-agent property — see corner cases.
+The proxy `tool_use` is the source for every launch whose provider traffic the
+proxy MITMs, and ACP `session/update` frames corroborate where present. Both
+simply call the idempotent `insert`. Whether a native launch runs in allowlist
+mode follows from its capture and nothing else: a launch the proxy observes gets
+the proxy-populated allowlist, and one it does not observe has no allowlist socket,
+which the shim treats as route-everything. There is no per-agent capability flag
+to configure. A non-match is not a per-agent property — see corner cases.
 
 ## Corner cases
 
@@ -265,5 +273,5 @@ fallback to configure. A non-match is not a per-agent property — see corner ca
 - No regression: all currently-green real-agent + mock cells; the shim/proto/server
   and ah-agents unit suites; the allowlist module's unit tests (matching;
   consume-on-match; GC; happens-before ordering).
-- Native route-everything retired (the shared allowlist is the sole native routing
-  strategy).
+- Native route-everything retired for every agent the proxy observes (the shared
+  allowlist is their sole native routing strategy).

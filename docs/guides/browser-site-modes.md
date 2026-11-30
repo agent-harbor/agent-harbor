@@ -120,7 +120,9 @@ modes as `ah browser` reads them (or the error).
 
 - The modes are enforced by the Agent Harbor app's browser (the Electron
   automation host), which reads them from `metadata.json` itself each time
-  it opens the profile. The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
+  it opens the profile. A change therefore applies to browsers opened after
+  it: an instance already open keeps the modes it opened with until you close
+  it (`ah browser instance kill <instance>`) and open a new one. The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
   backends refuse a profile that restricts any site rather than ignore the
   modes, and `ah browser` refuses an older app that does not enforce them.
 - `ah browser run-script --os linux` runs inside a guest VM with the guest's

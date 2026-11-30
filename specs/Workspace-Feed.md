@@ -92,6 +92,12 @@ own `workspace-feed/` cache is retired: the server removes it when it starts
 the producer. A server whose fetcher is off (`repository-fetcher.enabled =
 false`) records no commits, since nothing else fetches.
 
+**Merge commits.** A merge commit derives path events only from what the merge
+itself changed: a path whose content in the merge differs from its content in
+every parent (a conflict resolution, or an edit made in the merge). A path that
+one parent already holds as merged is the change of a commit the merge brings
+in, and that commit's own events carry it.
+
 **Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
 per workspace, with `workspace_feed_checkpoints` holding each subscriber's
 checkpoint (`ah_local_db::workspace_feed`). Each event records its fact under a
@@ -111,8 +117,7 @@ records the branch tips as a baseline and appends nothing. Later passes append
 from its paths: `issue.opened` and `issue.closed`, `milestone.status` and
 `plan.executive_summary`, `glossary.entry` and `spec.added`. Each ref update ends with
 `branch.created`, `branch.advanced` or `branch.deleted`. A force-push is a
-`branch.advanced` with `forced` set. Merge commits derive no path events,
-because the commits they bring in are recorded themselves. The producer reads
+`branch.advanced` with `forced` set. The producer reads
 its repositories and branches from a `TrackedRepositorySource`.
 
 The branches a workspace tracks are part of its repository membership

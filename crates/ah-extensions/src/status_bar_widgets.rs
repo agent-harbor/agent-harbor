@@ -29,8 +29,8 @@ use ah_config_types::status_bar_template::{
 };
 use serde_json::Value as J;
 
-use crate::fragment::{disabled_extras, enabled_flags};
-use crate::schema::load_extra;
+use crate::fragment::{disabled_extensions, enabled_flags};
+use crate::schema::load_extension;
 use crate::store::ExtensionStore;
 
 /// The slot location of a status row widget (Plugin-Framework.md
@@ -49,13 +49,13 @@ pub fn contributed_status_bar_widgets<S: ExtensionStore + ?Sized>(
     store: &S,
     merged: &J,
 ) -> BTreeSet<String> {
-    let disabled = disabled_extras(merged);
+    let disabled = disabled_extensions(merged);
     let mut out = BTreeSet::new();
     for name in enabled_flags(merged).into_iter().filter(|n| !disabled.contains_key(n)) {
         let Some(dir) = store.extension_dir(&name) else {
             continue;
         };
-        let Ok(extra) = load_extra(&dir) else {
+        let Ok(extra) = load_extension(&dir) else {
             continue;
         };
         for plugin in &extra.manifest.ui_plugins {

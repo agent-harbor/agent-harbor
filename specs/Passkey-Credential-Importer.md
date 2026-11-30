@@ -63,7 +63,11 @@ authenticator do not depend on the source.
 - **Bitwarden adapter.** Reads the login items that have a non-empty
   `fido2Credentials` array, one item at a time through the `bw` CLI item query.
   It never uses `bw export` (§ Decisions 6). The unlock is interactive per run
-  (§ Decisions 1).
+  (§ Decisions 1). The `bw` child inherits no terminal and no session: its
+  stdin is closed and its stdout and stderr are pipes only the importer reads,
+  so an item's key material reaches the importer's memory and nothing else. A
+  failed query is reported by its step and exit status, never with the
+  child's output.
 - **Browser-native adapter (software-backed only).** Reads a browser's own
   passkey store only where the browser exposes it for export. It is off by
   default and needs its own decision, because no browser offers a stable export
@@ -107,7 +111,9 @@ TOTP seed and the AH-managed soft passkey of
 - **One vault object, syncable.** The passkey is one sealed vault object. It
   syncs like any hard factor: an authorized device that has unlocked the vault
   may obtain it, temporarily, for one sign-in, and keeps no copy afterwards
-  (§ Decisions 3). The import never writes a plaintext copy anywhere.
+  (§ Decisions 3). The import writes no plaintext copy anywhere except the
+  staging of § Source → Staging of key material, which it deletes at the end of
+  the run.
 - **Single-holder session.** The rule that stays single-holder is the session.
   A provider session minted by a passkey sign-in is one rotation family with one
   holder, as any rotating credential is (CRED-AREQ6, Q84). It is never copied

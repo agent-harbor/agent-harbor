@@ -419,7 +419,7 @@ fn task_request(workspace: &Path, budget_total: Option<f64>) -> CreateTaskReques
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels,
         webhooks: Vec::new(),
