@@ -120,3 +120,14 @@
   FM-AREQ52 says "a session with none", which reads as "with no block"
   and does not name =--auto-answer none=, so the order of authority does
   not decide it.
+
+* Update, 2026-11-30: the scheduler text is corrected
+
+  =specs/Manager-Agent.md= § "The evaluation scheduler" ("Which boundary",
+  "Sessions on other servers") now follows FM-AREQ52 (commit
+  "docs(manager): the scheduler does not evaluate a session with no Manager
+  block"): a session with no stored set takes no Manager act, so its items
+  are not evaluated. What remains is the code
+  (=crates/ah-rest-server/src/evaluation_scheduler.rs= still gives such a
+  session a boundary that allows =continue=) and the decision on an
+  explicit =none= below.
