@@ -380,7 +380,7 @@ Q-981	reprobuild-pm	Marketing/Reprobuild-Com-Copy.md (standing promise, /pricing
 Q-982	reprobuild-pm	Marketing/Website-Design-Brief.md §3, §7; spec/Reprobuild-Overview.md	Should the approved W0 hero name only what W0 ships?	open	needs-operator		
 Q-983	reprobuild-pm	Legal/Legal-Readiness.md W1/W2; Research/CRA-Compliance/Rollout-Roadmap.md	May paid hosted processing of customer code start before the DPA is published?	open	needs-operator		
 Q-984	reprobuild-pm	Research/CRA-Compliance/Quote-And-SLA.md §6; Managed-PSIRT-Service.md §3	What does "EU data residency" cover for the managed PSIRT: storage only, or processing and the audit log too?	open	needs-operator		
-Q-985	reprobuild-pm	spec/Home-Profile-Resource-Lifecycle.md § Resource Addresses, § Lifecycle Decision Algorithm	What does `repro home apply` do when a resource's address changes without `repro home resource move`?	open	needs-operator	2026-11-30	
+Q-985	reprobuild-pm	spec/Home-Profile-Resource-Lifecycle.md § Resource Addresses, § Lifecycle Decision Algorithm	What does `repro home apply` do when a resource's address changes without `repro home resource move`?	answered	needs-operator	2026-11-30	2026-12-01
 Q-986	reprobuild-pm (RunQuota)	spec/RunQuota-Host-Configuration.md § The shared per-user daemon (POSIX)	Should an unprovisioned multi-user POSIX host warn about, or refuse, a second user's per-user RunQuota daemon?	open	needs-operator		
 Q-987	agent-harbor	specs/Browser-Automation/Browser-Command.md § Solving a captcha; specs/Configuration.md § [captcha-solver]	Whose is the captcha solver's monthly cap (daemon, user, organization), and what does an overcharge do?	answered	needs-operator	2026-11-30	2026-11-30
 Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs	Should the relaunch watchdog restart a supervisor that exits cleanly before the campaign is done, and is it on for `ah implement --loop agentic`?	answered	needs-operator	2026-12-01	2026-12-01
@@ -448,9 +448,9 @@ Q-1047	codetracer-pm	inbox re045/new:2	Fuel variable-identity map binds no sourc
 Q-1048	codetracer-trace-format-spec	inbox re045/new:3	`ct-print --json` cannot tell decoded-empty from undecodable values (d044 F19, residual)	open	needs-operator		
 Q-1049	codetracer-trace-format-spec	inbox re047/new:1	How do logical-context ids and OS thread ids share `ThreadSwitch`'s id space? (codetracer-trace-format-spec)	open	needs-operator		
 Q-1050	reprobuild-pm	inbox re047/new:2	Is guarded collection membership ever deferred past emission? (reprobuild-pm)	open	needs-operator		
-Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	open	needs-operator		
-Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	open	needs-operator		
-Q-1053	agent-harbor	inbox re048/new:3	"Nothing waiting" claims while a fleet server is unreadable (d061 #5, d061 Q3)	open	needs-operator		
+Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	open	needs-operator	2026-12-01	
+Q-1053	agent-harbor	inbox re048/new:3	"Nothing waiting" claims while a fleet server is unreadable (d061 #5, d061 Q3)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	open	needs-operator		
 Q-1055	agent-harbor	inbox re048/new:5	Does the P3 layout gate judge the `panel` size (d061 #9, d061 Q5)	open	needs-operator		
 Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 sidebar line (d061 #12, d061 Q6)	open	needs-operator		
@@ -601,3 +601,4 @@ Q-1200	agent-harbor	inbox d108/Q2	May the gate run in a different push from the 
 Q-1201	metacraft-pm	inbox d109/followup-1	Q-d109-2 How should the `.github/copilot-instructions.md` and `.agents/AGENTS.md` instruction files work on Windows?	open	needs-operator		
 Q-1202	reprobuild-pm	inbox d111/followup-1	Q-d111-3 Where does the trust anchor that verifies a workspace's root repository come from? [duplicate of Q-1110]	dropped	needs-operator		
 Q-1203	codetracer	hosted CodeTracer sessions (no spec yet)	What keeps a hosted CodeTracer session alive while its browser tab is open?	answered	needs-operator	2026-11-30	2026-11-30
+Q-985a	reprobuild-pm	spec/Configurable-System.md §§ 2-3; spec/Home-Profile-Resource-Lifecycle.md; Q-985	How does a rename reach recorded state, and how is a real move expressed?	answered	needs-operator	2026-11-30	2026-12-01

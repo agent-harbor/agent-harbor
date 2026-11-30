@@ -23,6 +23,14 @@ class Select(unittest.TestCase):
         self.assertEqual(p.select_next(READY, {"c"}, 1, True), [])
 
 
+class Applied(unittest.TestCase):
+    def test_a_rewrapped_entry_is_still_recorded(self):
+        entry = "Applied: 2026-11-30 none: campaign decision (D1) lands on agents; no spec owns it"
+        wrapped = "text\n\nApplied: 2026-11-30 none: campaign decision (D1) lands\non agents; no spec owns it\n"
+        self.assertTrue(p.applied_recorded(wrapped, entry))
+        self.assertFalse(p.applied_recorded("text only", entry))
+
+
 class Restart(unittest.TestCase):
     def test_restart_is_bounded_and_waits(self):
         self.assertFalse(p.should_restart(0, 100))
