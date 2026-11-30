@@ -688,6 +688,14 @@ pub(crate) async fn session_team_scope_middleware(
     // among the candidates it may address, as the resolve route decides:
     // none is not found (under the reference as sent), one is that session,
     // several are `409` listing them.
+    // Session-Handles.md SH-AREQ9: a `responsibility:<label>` `{id}` that
+    // names no one session, answered only now that the caller is
+    // authenticated.
+    if let Some(refused) =
+        req.extensions().get::<crate::session_handles::RefusedSessionPath>().cloned()
+    {
+        return crate::session_handles::responsibility_refusal_response(refused.0);
+    }
     if let Some(ambiguous) =
         req.extensions().get::<crate::session_handles::AmbiguousSessionPath>().cloned()
     {
@@ -6323,20 +6331,31 @@ fn latest_execution_start(events: &[SessionEvent]) -> Option<DateTime<Utc>> {
         .max()
 }
 
-/// The `outcome:` word a settled session's stored report carries, validated
-/// against the closed vocabulary (`ReportedOutcome`) so nothing else a report
-/// file holds can reach a session listing.
-async fn local_report_outcome(database: &FsPath, session_id: &str) -> Option<String> {
-    let report = local_report(database, session_id).await?;
-    let word = report.get("reportedOutcome")?.as_str()?;
-    ah_notification_routing::ReportedOutcome::from_word(word).map(|outcome| outcome.as_str().into())
-}
-
-/// Fill each local session's reported outcome from its stored report.
+/// Fill each local session's reported outcome from its stored report: the
+/// `outcome:` word, validated against the closed vocabulary
+/// (`ReportedOutcome`) so nothing else a report file holds can reach a
+/// session listing. Read from the in-memory index of the reports
+/// (`crate::report_outcomes`, Hub Hot-Path Performance L5): a page costs no
+/// file access while its directory watcher runs, and a `stat` per session
+/// otherwise.
 async fn attach_local_report_outcomes(database: &FsPath, sessions: &mut [Session]) {
+    let Some(index) = crate::report_outcomes::ReportOutcomes::for_database(database) else {
+        return;
+    };
+    let mut outcomes = {
+        let wanted = sessions
+            .iter()
+            .filter(|session| session.activity.reported_outcome.is_none())
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        index.outcomes(&wanted).await
+    };
     for session in sessions {
         if session.activity.reported_outcome.is_none() {
-            session.activity.reported_outcome = local_report_outcome(database, &session.id).await;
+            session.activity.reported_outcome = outcomes.remove(&session.id);
         }
     }
 }
@@ -6380,7 +6399,7 @@ pub async fn resolve_session_reference(
     State(state): State<AppState>,
     Query(query): Query<ResolveSessionQuery>,
 ) -> ServerResult<Response> {
-    use crate::session_handles::{SessionResolution, resolve_reference};
+    use crate::session_handles::{SessionResolution, resolve_reference_with};
     let principal = principal.map(|Extension(principal)| principal).unwrap_or_default();
     let request_principal =
         request_principal.map(|Extension(principal)| principal).unwrap_or_default();
@@ -6392,7 +6411,8 @@ pub async fn resolve_session_reference(
                 .await
         }
     };
-    let resolution = resolve_reference(&state.db, &tenant_ctx, &query.reference)
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    let resolution = resolve_reference_with(&state.db, &tenant_ctx, &query.reference, &context)
         .await
         .map_err(ServerError::Database)?;
     let (session_id, superseded) = match resolution {
@@ -6423,6 +6443,12 @@ pub async fn resolve_session_reference(
         // server holds only in memory, or one of a connected server's
         // (Self-Hosted-Fleet M15), which `get_session` serves by its id.
         SessionResolution::NotFound => (query.reference.clone(), false),
+        // SH-AREQ9: a responsibility that names no one session.
+        SessionResolution::ResponsibilityRefused(refusal) => {
+            return Ok(crate::session_handles::responsibility_refusal_response(
+                *refusal,
+            ));
+        }
     };
     if !may_address(session_id.clone()).await? {
         return Err(ServerError::SessionNotFound(query.reference));
@@ -6605,7 +6631,21 @@ pub async fn session_view(
         .as_ref()
         .and_then(|stored| stored.manager_request.clone())
         .or(internal_session.manager_request);
-    let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    let mut view =
+        SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
+    // The responsibilities it holds (Session-Handles.md SH-AREQ9). A store
+    // that cannot answer leaves them out rather than failing the read.
+    let context = crate::session_handles::ResponsibilityContext::of(&state, &tenant_ctx);
+    match crate::session_handles::responsibilities_of(&state.db, &tenant_ctx, &context, &session_id)
+        .await
+    {
+        Ok(labels) => view.responsibilities = labels,
+        Err(error) => tracing::warn!(
+            %error,
+            session_id,
+            "the responsibilities a session holds could not be read"
+        ),
+    }
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,

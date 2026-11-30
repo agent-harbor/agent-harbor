@@ -3417,9 +3417,10 @@ mod tests {
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
              categories = [\"saas-connector\"]\n\n[connector_policy]\n\
              department = \"finance\"\nallowed_egress_hosts = [\"api.{name}.example\"]\n\
-             read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
+             read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
              shield_patterns = [{}]\n",
-            list.join(", ")
+            list.join(", "),
+            tool = name.replace('-', "_"),
         )
     }
 

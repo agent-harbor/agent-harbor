@@ -226,6 +226,11 @@ fn validate_name(name: &str) -> ServerResult<()> {
             "a workspace name must not contain control characters".into(),
         ));
     }
+    // Session-Handles.md SH-AREQ9: a workspace's name is the slug a
+    // `workspace` handle scope is qualified by, and `responsibility` is never
+    // a qualifier.
+    ah_domain_types::session_handle::check_scope_slug(name)
+        .map_err(|reserved| ServerError::BadRequest(reserved.to_string()))?;
     Ok(())
 }
 

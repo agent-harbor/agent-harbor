@@ -4008,6 +4008,13 @@ pub struct SessionView {
     /// for this. Only `GET /api/v1/sessions/{id}` resolves it; `false` elsewhere.
     #[serde(default, rename = "terminalStatusPersisted")]
     pub terminal_status_persisted: bool,
+    /// The responsibilities this session holds (`specs/Session-Handles.md`
+    /// SH-AREQ9): the labels bound to the handle it holds live. Empty, and
+    /// omitted, for a session that holds none, including one whose handle
+    /// moved on or that has ended. Only `GET /api/v1/sessions/{id}` (and the
+    /// resolve route) fills it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub responsibilities: Vec<String>,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -4092,6 +4099,7 @@ impl SessionView {
             account_affinity: None,
             origin: None,
             terminal_status_persisted: false,
+            responsibilities: Vec::new(),
         }
     }
 

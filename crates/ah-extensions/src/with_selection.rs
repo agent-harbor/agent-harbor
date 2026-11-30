@@ -271,6 +271,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let depends =
             depends_on.iter().map(|dep| format!("\"{dep}\"")).collect::<Vec<_>>().join(", ");
+        // The tool takes the connector segment (no `-`), since a tool
+        // capability's segments are lowercase letters, digits and `_`.
+        let tool_prefix = crate::capability_set::connector_segment(name);
         std::fs::write(
             dir.join("extension.toml"),
             format!(
@@ -278,7 +281,7 @@ mod tests {
                  categories = [\"saas-connector\"]\ndepends_on = [{depends}]\n\n\
                  [connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [{{ tool = \"{name}.things.list\", capability = \"ledger.read\" }}]\n"
+                 read_only_tools = [{{ tool = \"{tool_prefix}.things.list\", capability = \"ledger.read\" }}]\n"
             ),
         )
         .unwrap();
