@@ -1769,7 +1769,7 @@ the statement to prove, then the property, test and experiment that prove it.
 | E18 advisor signals           | 801 to 804, 808              | X8          | FM-13; raw signals                                                          |
 | E19 lever models              | 805 to 807                   | X8          | Replay within 20%; stage 1 only                                             |
 | E20 fail-safe cap             | 116, 106, 117                | X4          | Fail-safe cap cuts 10x breach by a third; a lower configured cap, down to 2 |
-| E28 exponential overdue boost | 515 to 523                   | X14         | FM-23; boost neutral                                                        |
+| E28 exponential overdue boost | 515 to 523                   | X14         | The four measures of `MAS-AREQ7`; boost neutral                             |
 
 ### Rules of the design text
 
