@@ -6,7 +6,7 @@
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 34606cce7
   :area: specs/Agent-Anti-Halting.md (AAH-AREQ3; The conclusion, and what reaches the agent's queue), crates/ah-command-trace-server/src/anti_halting/monitor.rs (AntiHaltingMonitor::check_hang_conditions)
-  :kind: contradiction
+  :kind: divergence
   :severity: medium
   :source: spec-review campaign 2026-11 (deep-think review of the agent-supervision-anti-halting cluster, batch d002), checked 2026-11-30
   :END:
@@ -97,3 +97,14 @@
   than two deadlines. It asserts that no =StallConcluded= is emitted, and
   carries a control in which the tree stops working and is concluded. The
   test fails today on the second deadline.
+
+* Update, 2026-11-30: the spec text is corrected
+
+  =specs/Agent-Anti-Halting.md= § "The conclusion, and what reaches the
+  agent's queue" now follows AAH-AREQ3 (commit "docs(anti-halting): never
+  conclude a progressing command after extensions"): after
+  =max_timeout_extensions=, each later deadline runs the full ladder, and a
+  command found progressing is extended again. What remains is the code:
+  =AntiHaltingMonitor::check_hang_conditions= still sets
+  =progress_aware= to false once the extensions are used up, and its doc
+  comment still states the old rule.
