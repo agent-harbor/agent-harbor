@@ -462,10 +462,10 @@ Q-1061	platform	inbox re049/new:2	(d064 F01, cov-platform-misc, platform)	open	n
 Q-1062	platform	inbox re049/new:3	(d064 F09, platform-admin-operations, platform)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1063	platform	inbox re049/new:4	(d064 F14, platform-go-to-market, platform)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1064	platform	inbox re049/new:5	(d064 F18, platform-identity-access, platform)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1065	platform	inbox re049/new:6	(d064 F19, platform-identity-access, agent-harbor)	open	needs-operator		
-Q-1066	platform	inbox re049/new:7	(d064 F28, platform-partner-program, platform)	open	needs-operator		
-Q-1067	codetracer-pm	inbox re049/new:8	(d065 F19, cov-codetracer-specs-misc-s3, codetracer-pm)	open	needs-operator		
-Q-1068	agent-harbor	inbox re049/new:9	(d066 F02, workflow-graphs-and-triggers, agent-harbor)	open	needs-operator		
+Q-1065	platform	inbox re049/new:6	(d064 F19, platform-identity-access, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1066	platform	inbox re049/new:7	(d064 F28, platform-partner-program, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1067	codetracer-pm	inbox re049/new:8	(d065 F19, cov-codetracer-specs-misc-s3, codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1068	agent-harbor	inbox re049/new:9	(d066 F02, workflow-graphs-and-triggers, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1069	platform	inbox re050/new:1	Does hosted billing alone put a SKU in the 20% tier? (d067 Q1, F00; platform)	open	needs-operator		
 Q-1070	platform	inbox re050/new:2	How does the pricing floor treat a metered capability inside a flat-priced bundle? (d067 Q2, F02; platform)	open	needs-operator		
 Q-1071	platform	inbox re050/new:3	What does a price change do to existing fixed-term commitments and renewals? (d067 Q3, F03; platform)	open	needs-operator		
