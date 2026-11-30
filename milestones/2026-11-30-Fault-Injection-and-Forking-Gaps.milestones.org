@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: per-transport hold limits and the pre-replay recheck of a held request.
+  :executive_summary: Planned: per-transport hold limits, a pre-replay recheck, and agent-home cleanup that keeps resumable sessions.
   :current_milestone: AFG-M1
   :END:
 
@@ -44,3 +44,24 @@
 
 *** Outstanding Tasks
     - [ ] Write the two tests above first. The first fails on today's code, which matches the calibration on the agent alone.
+
+** AFG-M2: Agent-home cleanup keeps every native session a session can still resume
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =prune_agent_home_session_artifacts= (=crates/ah-cli/src/agent/start.rs=) removes the native session files of AH sessions whose status ends their work, one native session at a time, instead of every tree =agent_home_session_artifact_relative_paths= lists for the agent (=.claude/projects=, =.codex/sessions=, the Goose, OpenCode, grok, Gemini CLI and Qwen Code stores) in the shared managed home ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Agent HOME Projection).
+    - [ ] A native session held by a runner replacement or rollback, or belonging to a =Dormant= session, is never removed.
+
+*** Verification
+    - test_name: cleanup_after_one_session_keeps_a_dormant_siblings_native_session
+      description: Two Claude Code sessions share the managed home; the first is interrupted (Dormant), the second completes; after the second's supervised exit the first's transcript is still on disk and its resume's first model request carries its history. Control: the completed session's own transcript is removed.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - =prune_agent_home_session_artifacts=, =agent_home_session_artifact_relative_paths=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which removes the whole tree after any supervised run.

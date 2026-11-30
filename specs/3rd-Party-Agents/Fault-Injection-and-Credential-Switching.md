@@ -56,11 +56,11 @@ pending-candidate state.
 
 Product implementation note (2026-05-22): persistent AH-managed homes do not imply retaining every
 native session artifact indefinitely. After supervised launches where AH regains control, AH prunes
-known redundant native transcript/session trees while preserving credential and configuration
-material needed for future token refreshes. The implemented cleanup covers Claude Code
-`.claude/projects`, Codex `.codex/sessions` and prompt history, Goose session/log directories, and
-OpenCode session/message/part storage. Pure exec launches cannot run post-exit cleanup until a
-later supervised launch regains control.
+the native sessions no AH session can resume any more, while preserving credential and configuration
+material needed for future token refreshes ([§ Agent HOME Projection](#agent-home-projection)). The
+cleanup covers Claude Code `.claude/projects`, Codex `.codex/sessions` and prompt history, Goose
+session/log directories, and OpenCode session/message/part storage. Pure exec launches cannot run
+post-exit cleanup until a later supervised launch regains control.
 
 Product implementation note (2026-05-22): provider web re-authentication is now a first-class
 credential acquisition path for subscription agents. `ah credentials reauth <account> --method web`
@@ -585,8 +585,15 @@ enabled without losing the original host credential material.
 
 Native session cleanup is deliberately allowlisted by agent/version evidence. Claude Code, Codex,
 Goose, and OpenCode have documented session artifact locations in AH's session watchers, so those
-paths are pruned after supervised runs. Agents without a known redundant transcript path keep their
-managed-home state until a future probe identifies which files are safe to remove.
+locations are where cleanup looks after supervised runs. Agents without a known redundant transcript
+path keep their managed-home state until a future probe identifies which files are safe to remove.
+
+The managed home is shared by every session of the agent family, so cleanup removes one native
+session at a time, never a whole tree. A native session is removed only when no AH session can
+resume it: the AH session it belongs to has a status that ends its work (`completed`, `failed`,
+`cancelled`, `finished`, `reclaimed`; [Glossary § Terminal Status](../Glossary.md)), and no runner
+replacement or rollback of that session holds it. The native session of a `Dormant` session
+(`stopped`, `interrupted`, parked) is kept, whichever session's run triggered the cleanup.
 
 ### LLM API Proxy Switching
 
