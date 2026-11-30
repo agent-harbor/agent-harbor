@@ -30,7 +30,7 @@ this design and complete all milestones with their associated automated tests.
 | `Canvas`           | Yes       | Plus/Pro      | Collaborative editing       |
 | `ModelSelection`   | Yes       | Free          | GPT-4o, GPT-4o mini, o1, o3 |
 | `ChatHistory`      | Yes       | Free          | Sidebar with conversations  |
-| `ChatExport`       | Yes       | Free          | Settings → Data Controls    |
+| `ChatExport`       | Yes       | Free          | Conversation read from page |
 | `ChatSharing`      | Yes       | Free          | Share chat link             |
 
 ## Selectors
@@ -693,41 +693,48 @@ async fn test_chatgpt_deep_research() {
 
 ### M-ChatGPT-10: Chat Export
 
-**Goal**: Trigger chat export via settings.
+**Goal**: Export one conversation through `export_chat`.
 
 **Dependencies**: M-ChatGPT-0
 
 **Implementation**:
 
-1. Navigate to Settings → Data Controls
-2. Click export button
-3. Verify export was triggered (confirmation message)
+1. Open the chat by its ID
+2. Scroll back until its first message is loaded, and read every turn with
+   `enumerate_messages`
+3. Serialize the turns in the requested `ExportFormat`; set `complete` only when
+   the first message and the composer after the last turn were both reached
 
-**Test**: `test_chatgpt_export_trigger`
+**Test**: `test_chatgpt_export_chat`
 
 ```rust
 #[tokio::test]
-async fn test_chatgpt_export_trigger() {
+async fn test_chatgpt_export_chat() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    // Navigate to export page
-    page.goto("https://chatgpt.com/settings/DataControls").await?;
+    // A chat with known content, made by this test
+    let mut session = adapter.new_chat(&page).await?;
+    let stream = session
+        .submit("Reply with the word EXPORT-MARKER-1 and nothing else.", &SubmitOptions::default())
+        .await?;
+    stream.collect::<Vec<_>>().await;
+    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
 
-    // Find and verify export button exists
-    let export_button = page.query_selector("button:has-text(\"Export\")").await?;
-    assert!(export_button.is_some(), "Export button should be visible");
+    let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Json).await?;
 
-    // Note: We don't actually click to avoid sending emails
-    // Just verify the functionality is accessible
+    assert_eq!(exported.chat_id, chat_id);
+    assert!(exported.complete, "a two-turn chat must be read whole");
+    let turns: Vec<serde_json::Value> = serde_json::from_str(&exported.content)?;
+    assert_eq!(turns.len(), 2, "the prompt and the reply, and nothing from other chats");
+    assert!(exported.content.contains("EXPORT-MARKER-1"));
 }
 ```
 
 **Acceptance Criteria**:
 
-- [ ] Navigates to export settings
-- [ ] Locates export button
-- [ ] (Optional) Triggers export
+- [ ] Exports the requested chat only, in each `ExportFormat`
+- [ ] Never opens the account data-export settings
 
 ## ChatGPT-Specific Interface
 

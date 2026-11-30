@@ -390,7 +390,12 @@ pub trait ChatHistoryProvider: ChatCapabilities {
         new_title: &str,
     ) -> Result<(), ChatError>;
 
-    /// Export a chat (if ChatExport is supported)
+    /// Export one chat (if ChatExport is supported): open it, read its whole
+    /// history from the page, scrolling back to its first message, and
+    /// serialize that conversation in `format`. The result holds this chat
+    /// only. A provider's account-wide data export (a settings page that mails
+    /// an archive of every chat later) is a different operation and never
+    /// implements this one.
     async fn export_chat(
         &self,
         page: &Page,
@@ -415,6 +420,25 @@ pub trait ChatHistoryProvider: ChatCapabilities {
         }
         Err(ChatError::NotImplemented("share_chat"))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedChat {
+    /// The chat that was exported
+    pub chat_id: String,
+    pub title: Option<String>,
+    pub format: ExportFormat,
+    /// The serialized conversation, in `format`
+    pub content: String,
+    /// `true` only when the reader reached both the first message and the
+    /// composer after the last turn; otherwise part of the history is missing
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
