@@ -113,7 +113,7 @@ The feed has five author roles. Every row belongs to exactly one.
   (`--status-active`) of
   [Design-System.md → Status](../Design-System.md#status).
 - **FEED-4** **Other operators** each get a colour of the operator palette
-  (eight colours: four hues at two lightnesses, activity-feed-gui.md FST-3),
+  (eight colours: four hues, each at two lightness levels; activity-feed-gui.md FST-3),
   which excludes the `self`, agent, sub-agent and status hues. The colour is
   derived from the operator's identity (account id, not display name; the
   rule is FST-4), so the operator has it on every page of a session, in both
