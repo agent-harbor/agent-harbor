@@ -2587,6 +2587,14 @@ DESCRIPTION
   superseded branch work, and optionally deliver an updated premise prompt so
   the session resumes from the clean state.
 
+  A rewind is one recorded operation, all or nothing across a crash. The
+  session's agent is stopped before anything is changed, and nothing is
+  delivered to the session while the operation is open. After a restart, an
+  open rewind is finished or undone before the session is resumed, so a
+  session never runs with the working tree of one turn and the transcript of
+  another. Retrying the same rewind after a failure or a restart rewinds
+  once.
+
   Used by the Manager Agent when an upstream spec/AREQ change, operator
   distillation, or sibling campaign invalidates the premise an in-flight worker
   was building on, avoiding sunk-cost continuation on an obsolete trajectory.
