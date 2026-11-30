@@ -1887,6 +1887,7 @@ Started on SDS14's landed Linux results while SDS14 is still in_progress (Linux 
 - [x] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair. Registered in =crates/ah-config-types/src/data_sources.rs= (a trust-mode-partitioned, narrow-only-governed source, following the chat-history pattern); the per-trust-mode archives, each a distinct X25519 key pair reusing SDS4's lockable-history-key custody, are =crates/ah-screen-archive= (=TrustMode=, =Archive=). Tested on Linux: distinct keys and mutual unreadability.
 - [-] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key. The chunk writer/format library is landed and tested on Linux (=ChunkWriter= holds only the public key; a plaintext chained header; a fresh data key per chunk via =ah_vault_crypto::wrap::seal_to_recipient=; the header is the AEAD AAD). Outstanding: the daemon/CLI capture *loop* that drives the SDS15 building blocks continuously and the macOS/Windows capture readers.
 - [-] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size. The ingest-on-unlock drain (chain-verifying), the page-encrypted SQLCipher FTS5 index and age/size retention are landed and tested on Linux (=ingest::ingest_pending=, =ScreenActivityIndex=, =ingest::sweep=). The sealed chunk files on disk are the spool, drained exactly like SDS4's =ingest_spool::drain_and_apply=. Outstanding: the daemon unlock-trigger and the retention scheduler.
+- [ ] Make retention crash-safe and leave no expired pages: commit the index-row deletion and the new chain front (=retained_from=, =retained_anchor=) in one transaction before removing chunk files, remove leftover expired files on the next sweep, and run the index with =secure_delete= and a WAL checkpoint after each sweep (specs/Screen-Activity-Archive.md § Layer 3: storage).
 
 *** Verification
 
@@ -1907,6 +1908,9 @@ Started on SDS14's landed Linux results while SDS14 is still in_progress (Linux 
   status: passing on Linux 2026-10-29
   file: crates/ah-screen-archive/tests/archive_store.rs
   negative_control: Both the age and size scenarios assert the surviving (recent / in-budget) chunks remain on disk and remain findable by search after the sweep.
+- test_name: test_sweep_interrupted_before_file_removal_keeps_ingest_working
+  description: A sweep stopped after its index transaction and before every expired chunk file is removed leaves ingest working (no ChainBreak::MissingChunk); the next sweep removes the leftover files.
+  status: pending
 - test_name: test_secret_is_ciphertext_at_rest
   description: An invented secret written into a chunk appears nowhere in the chunk's bytes (sealed body or plaintext header); the same secret is recovered after unlock.
   status: passing on Linux 2026-10-29

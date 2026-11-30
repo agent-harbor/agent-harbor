@@ -564,8 +564,16 @@ The archive reuses the write-only path planned for history and recordings in
   page-encrypted SQLite database with FTS5, as `history.sqlite` does
   (SDS3). Until then the chunks sit sealed in a spool, exactly like history
   written while locked.
-- **Retention** deletes whole chunks by age and size, then removes their index
-  rows. Organization archives take their limits from organization policy.
+- **Retention** deletes whole chunks by age and size. A sweep first commits,
+  in one index transaction, the deletion of the expired chunks' index rows
+  and the new front of the retained chain (the first retained sequence
+  number and the previous-chunk hash its header names); only then does it
+  remove the chunk files. Verification starts from that recorded front, so
+  retention never reads as deletion, and a sweep interrupted after its
+  transaction removes the remaining expired files on its next run. The index
+  overwrites deleted pages (`secure_delete`) and the sweep checkpoints its
+  WAL, so expired text leaves no pages on disk (SAA-AREQ8). Organization
+  archives take their limits from organization policy.
 
 Residual leakage, accepted: chunk sizes and times reveal how much activity
 there was and when, not what it was.
