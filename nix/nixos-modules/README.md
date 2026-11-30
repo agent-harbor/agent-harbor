@@ -430,6 +430,27 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
 
+#### Streaming Replication
+
+With `replication.enable`, this instance is a streaming-replication primary
+for the hosts in `replication.replicas`.
+
+Replication carries the WAL of every tenant, so it runs only over TLS.
+`replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
+for each replica is `hostssl replication <replicationUser> <host>/32
+scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+A replica connects with `sslmode=verify-full` against the CA that signed
+`database.sslCert`, so it refuses a primary it cannot authenticate.
+
+Each listed replica has one physical replication slot, named after it. The
+list is the set of slots the module owns: the setup unit creates the slot of
+every listed replica, records the names it created, and drops each recorded
+slot whose replica has left the list. It never drops a slot it did not create.
+A slot retains at most `replication.maxSlotWalKeepSize` of WAL
+(`max_slot_wal_keep_size`, finite by default): a replica that falls further
+behind loses its slot and is re-seeded, instead of filling the primary's
+disk. The lag alerts fire well before that limit.
+
 ### `services.agent-harbor.access-point`
 
 | Option                    | Type    | Default                           | Description                                      |
@@ -625,6 +646,19 @@ services.agent-harbor.access-point = {
 | `monitoring.enable`        | bool   | true        | Enable nginx-prometheus-exporter |
 | `monitoring.port`          | port   | 9113        | Metrics endpoint port            |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address           |
+
+### `services.agent-harbor.observability`
+
+The observability stack (Prometheus, Alertmanager, Grafana, Loki, Promtail and
+Tempo) holds every tenant's metrics, logs and traces, and Loki, Tempo,
+Prometheus and Alertmanager have no authentication of their own. So every
+listener the module starts binds `127.0.0.1` unless the operator sets that
+component's listen address: Prometheus, Alertmanager, Grafana, Loki's HTTP and
+gRPC ports, Promtail, and Tempo's HTTP port and each trace receiver it enables.
+The firewall is not the boundary. A component bound to another address is
+exposed on purpose, and its operator puts authentication and TLS in front of
+it. The module's VM test asserts that no listener of the stack is bound to a
+non-loopback address in the default configuration.
 
 ## Security Considerations
 
