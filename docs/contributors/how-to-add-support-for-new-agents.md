@@ -963,12 +963,21 @@ timeline:
 
 ### 17.2 Create E2E tests
 
-Add tests in `tests/e2e-tests/native-tui-mode/tests/`:
+Add tests in `tests/e2e-tests/native-tui-mode/tests/`. They run whenever the agent binary
+is installed. When it is not, the test records a tracked skip with `ci-skip-tracker`
+([how-to-skip-tests-in-CI.md](how-to-skip-tests-in-CI.md)), never an `#[ignore]`: an ignored
+test does not run even where the binary exists, and
+[Designing-Automated-Tests.md](Designing-Automated-Tests.md) reserves `#[ignore]` for cells
+the platform cannot run.
 
 ```rust
+use ci_skip_tracker::skip;
+
 #[tokio::test]
-#[ignore = "requires your-agent binary"]
 async fn test_your_agent_message_detection_via_scenario() {
+    if which::which("your-agent").is_err() {
+        skip!("your-agent binary not installed");
+    }
     // 1. Start LLM API Proxy with scenario
     // 2. Spawn agent pointing to proxy
     // 3. Capture PTY output and/or monitor session file
