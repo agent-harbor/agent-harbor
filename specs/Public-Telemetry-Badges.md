@@ -752,12 +752,14 @@ On the hosted platform the badge relations (`user_telemetry_badge_configs`,
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the
-service lists the owner's sessions per organization — the organizations the platform's
-membership resolver (`user_memberships`) names for the owner and those the owner's ledger rows
-count under — in that organization's signed request transaction, and reads their events
-there; the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A
-session in an organization the owner has left and whose ledger names no row there is no
-longer listed.
+service reads the owner's sessions in every organization the owner has had a session in
+(recorded in the owner's badge projection while they are a member, and kept after they
+leave), each in that organization's signed request transaction, and reads their events there;
+the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A former
+member's sessions keep feeding their badge until the organization opts out or the owner hides
+it. No attribution row grants a session read by itself. ☐ Not built: the read covers only the
+organizations `user_memberships` names and those the owner's ledger rows count under (M9 in
+the [milestones](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org)).
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
