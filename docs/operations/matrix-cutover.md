@@ -395,10 +395,20 @@ on completion lets other installs proceed. Raise this if you operate
 ### since-token persistence
 
 The supervisor persists every /sync response's `next_batch` to
-`install_metadata.matrix_since_token`. On restart, the worker resumes
-from the stored token so events that arrived during the downtime are
-backfilled by the homeserver. Operators do not need to take any
-action — the recovery is automatic.
+`install_metadata.matrix_since_token`, and only after every event of
+that response has been dispatched or durably queued: an event whose
+dispatch failed keeps the cursor where it was, so the next sync
+returns it again. On restart, the worker resumes from the stored
+token.
+
+A sync after downtime can return a room's timeline with
+`limited: true`: the homeserver sent only the newest events and left a
+gap before them. For such a room the worker pages back with
+`GET /_matrix/client/v3/rooms/{roomId}/messages?dir=b&from=<prev_batch>`
+until it reaches an event it has already processed, dispatches the
+missed events oldest first, and deduplicates every event by its
+`event_id`, so an event seen twice is dispatched once. Operators do
+not need to take any action: the recovery is automatic.
 
 ### Federation considerations
 
