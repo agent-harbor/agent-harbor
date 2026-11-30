@@ -828,3 +828,45 @@ proposals show` prints the target, and an approval approves that target.
     `MCR-Linux-Instruction0.md` XW-3 ("the recording is refused by name at the next check") refuses for the same event,
     and both detect it only after the fact. The finding's three options (`Q-945.md`) are the inputs.
   - The existing specs then point to the new one; no text in them duplicates it.
+
+### Q-950 — Lineage-scoped (2026-11-30)
+
+- Decision: a registered command's SDK token changes operations and runs only within its own lineage; a command that needs to signal a sibling declares it.
+- Applies to: `questions/inbox/d037.md` Q3 (specs/Graph-Workflows.md § Workflow runs). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-950.md`:
+  - **Drafted wording (option 2)**, replacing "creates, cancels, resumes and reconciles operations, delivers wait events, and starts and cancels runs":
+    > creates operations and starts runs, each of which inherits its path (above), and cancels, resumes, reconciles and delivers wait events only to operations and runs within its own lineage; acting on another lineage needs a `crossRun` capability the run's definition declares for that target, and every reconcile receipt names the execution and the evidence that resolved it.
+
+### Q-954 — Re-establish floor first (2026-11-30)
+
+- Decision: an add-on agent that has enrolment state but no sequence floor does not apply automatically: it first re-establishes the host's minimum sequence before applying any manifest.
+- Applies to: `questions/inbox/d040.md` Q2 (spec/ReproOS-Add-On-Mode-Threat-Model.md §6 T2 (residual R2)). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-954.md`:
+
+  **Drafted wording (option 2).** T2 becomes: "**Controlled** (C2, C59). An agent that has enrolment state but no sequence file does not apply automatically. It first obtains the host's minimum sequence from [the producer's signed recovery response / the sink's applied-sequence record], writes it as the floor, and only then reads manifests (C1xx)." R2 is then removed from §2 and T2.
+
+### Q-955 — Fail closed when relaxing (2026-11-30)
+
+- Decision: when the gateway cannot refresh its ratchet anchor and the pushed snapshot's rule is weaker than the stored pool anchor's, the push is rejected.
+- Applies to: `questions/inbox/d040.md` Q3 (spec/Push-Gateway-Wiring-And-Policy.md §4.2 Freshness). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-955.md`:
+
+  **Drafted wording (option 2).** Append to §4.2 "Freshness": "When the refresh fails and the pushed snapshot's rule is weaker than the stored pool anchor's, the push is rejected, and the report names the failed refresh. A stale anchor never loosens a rule; it can only keep one."
+
+### Q-952 — a multi-tenant Manager's ACP host runs on the tenant's executor (2026-11-30)
+
+- Decision: option (a), not the recommendation. On a hosted or multi-tenant server the long-lived Manager ACP host
+  follows session placement: it runs on the tenant's executor, and the server relays its ACP stdio. The
+  executor-side host mode and the relay are built now (not deferred); the host never runs on a multi-tenant server.
+- Applies to: agent-harbor `specs/Manager-Agent.md` § "The long-lived ACP agent host" (Start, and a new "Where"
+  item) and FM-AREQ51; `specs/Hosted-Tenant-Isolation.md` § "Hosted session placement" (cite the host);
+  `notes/manager-acp-host-launch.md`; the `ah agent start` long-lived ACP mode (an executor-side variant) and a
+  server-side relay; inbox d039 Q2. Needs a milestones entry for the executor host mode and the relay.
+- Redrafted wording (`specs/Manager-Agent.md` § "The long-lived ACP agent host", after "Start"):
+
+  > - **Where.** The long-lived host is placed like any session of its tenant. On a server with one tenant it runs
+  >   on the server as described above. On a hosted or multi-tenant server it runs on one of the tenant's own
+  >   executors ([Hosted-Tenant-Isolation.md § Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)),
+  >   started there by `ah agent start` in its executor-side long-lived ACP mode, and the server relays its ACP
+  >   stdio over the executor's connection; the server remains its only ACP client. A multi-tenant server never
+  >   starts a Manager ACP host itself.
