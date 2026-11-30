@@ -420,7 +420,12 @@ The campaign (for the targeted phase) is complete when:
 - Every targeted milestone in the plan has `:status: completed` with all
   deliverables checked `[x]`.
 - Each milestone's Verification tests exist and pass (status `passing`), at the
-  documented layers, with no new skips or weakened assertions.
+  documented layers, with no new skips or weakened assertions. "Pass" means
+  executed: the full-suite report of the completing commit
+  (`just test-results --profile default`) lists each of them by name as passed.
+  A verification test that returned early (`skip_in_ci!` with `CI` set, or a
+  missing prerequisite) has not passed; run it where it executes, or with
+  `AH_RUN_CI_SKIPPED_TESTS=1` so that it fails instead of skipping.
 - The boundary `ah review` for each milestone ran and its findings were resolved
   or recorded as real follow-up items.
 - `just test-rust` (and any package suites the milestones touched — Electron,
