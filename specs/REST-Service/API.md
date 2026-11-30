@@ -840,6 +840,40 @@ serves (on its own listener), with the WebUI's page. The server serves no
 - `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
 - `GET /api/v1/version` → build/version metadata for clients and diagnostics. It needs no authentication and no tenant, in every deployment mode, so a client can ask any hub it knows the address of. The answer is `200` with `{"version": "<string>", "build_info": {"pkg_version", "git_sha", "git_branch", "git_dirty", "git_describe", "build_profile", "build_timestamp", "is_release"}}`: `version` is the server build's version as `ah --version` prints it, without the parenthesised build details (`0.6.17`, or `0.6.17-dev+a1b2c3d.main` for a development build), `pkg_version` the Cargo package version, and the `git_*` fields `null` (`git_dirty` `false`) when the build embeds no Git metadata. The session viewer's version popup shows `version` ([Session-Viewer-Status-Bar.md § Version popup](../Session-Viewer-Status-Bar.md#version-popup)).
 - `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
+
+  _Proposed amendment 2026-11-30 (Note 727; gap (c) of a client's
+  session-driving gap analysis): the published contract describes routes,
+  not only types._ Until now the published contract,
+  `public-repo/api/openapi.json`, carried 934 schemas and `"paths": {}`. A
+  client generated from it, or one checking which routes exist, found none.
+  From now on:
+  - The contract crate's document (`ah_rest_api_contract::openapi_schema()`,
+    which the published file is dumped from) declares the routes a client
+    drives a session with, each with its method, parameters, request and
+    response types and status codes:
+    - `POST /api/v1/tasks`
+    - `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}`
+    - `GET /api/v1/sessions/{id}/events` (SSE) and
+      `GET /api/v1/sessions/{id}/events/history`
+    - `POST /api/v1/sessions/{id}/prompt`
+    - `POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    - `POST /api/v1/sessions/{id}/stop`
+    - `GET /api/v1/session-lifecycle/events` (SSE)
+    - `GET /api/v1/inbox`
+
+    The input, permission-answer and interrupt routes join the list once
+    their contract types exist (gaps (b) and (a)).
+
+  - The routes are described in the contract crate, beside their types, so
+    the published file stays the Apache-2.0 contract and is generated
+    without building the server. `GET /api/v1/openapi.json` serves the
+    server's own document with the contract's routes merged in.
+  - Every `$ref` in the published document names a schema it defines.
+  - A test of the server checks that each path and method the contract
+    publishes is mounted, so the document never promises a route the
+    server does not serve. A route added to the contract without a handler
+    fails that test.
+
 - `GET /docs/` → Swagger UI for the generated schema.
 
 #### Platform Capabilities
@@ -1871,6 +1905,49 @@ the machine and its last-seen time).
 
 - `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
 - `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held. It is the only way to abandon a session: the inbox has no dismiss action. An optional JSON body `{ "reason": "..." }` (`DeleteSessionRequest`) names why; no body, an empty body, `{}`, `{ "reason": null }` and a blank reason (only whitespace) delete without a reason, and any other body is `400 Bad Request` with nothing deleted; a deleted session leaves every channel (the session list and detail, the inbox, session search and the chat history), a recording-only session included, and is not created again (a direct session's re-registration and recording upload answer `410 Gone`, below); a deleted sub-session's reason is published, as unverified text, to its parent as its `session.finished` when the deleting caller can see that parent (operator decision NI-OD6, 2026-11-10; [Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
+
+#### Interrupt the Current Turn
+
+_Proposed 2026-11-30 (Note 727; gap (a) of a client's session-driving gap
+analysis), awaiting approval of the text. The operator approved building it
+on 2026-11-30 (Note 731) and will review this text and the code in the
+landing queue._ A client that drives a session needs the
+"Esc to interrupt" of an agent's own terminal: stop the turn the agent is
+working on and keep the session. Today no route does this. `stop` and
+`DELETE` end the session. The ACP gateway's `session/cancel` stops the
+session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
+`acp_request` only writes a log line.
+
+- `POST /api/v1/sessions/{id}/interrupt` interrupts the agent's current
+  turn. The session stays. The agent returns to its prompt, as after
+  "Esc to interrupt", and the session waits for its next prompt (an
+  `awaiting_input` of kind `turn_ended`).
+  - **How.** The server sends the session's recorder `InterruptTurn` over
+    the recorder's control link (`specs/Auto-Daemonization.md`). The
+    recorder interrupts the agent the way the agent's own front-end does:
+    - for an agent it drives over ACP, the ACP `session/cancel`
+      notification for the agent's session;
+    - for an agent in a terminal, the agent's interrupt keys from its
+      registry entry (`Escape` for Claude Code and Codex). An agent with
+      no interrupt keys in the registry is not interrupted, and the route
+      says so.
+  - **A direct session** is interrupted by its origin, as a prompt to it
+    is delivered: down the origin's reverse stream, request kind
+    `interrupt`.
+  - **Answer.** `200` with
+    `{"sessionId", "accepted", "reason"?, "message"?}`. `accepted: true`
+    means the recorder took the interrupt, not that the agent stopped. The
+    agent's return to its prompt shows on the session's event stream. When
+    nothing took the interrupt, `accepted` is `false` with a `reason`:
+    - `not_running`: the session has no turn under way;
+    - `no_recorder`: no recorder of the session is connected;
+    - `not_interruptible`: the agent has no known way to be interrupted.
+  - **Permissions and consent.** The same as `POST
+/api/v1/sessions/{id}/prompt`: the caller must be able to prompt the
+    session. A Manager's credential needs the session's consent to
+    `continue`.
+  - The route is in the published contract's session-driving routes
+    (§ Health and Version).
 
 #### Pause / Resume
 
@@ -5265,6 +5342,25 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   `404` for an unknown session.
 
 <a id="ui-actions-on-session-files"></a>
+
+_Proposed amendment 2026-11-30 (Note 727; gap (b) of a client's
+session-driving gap analysis): the RunningAgent permission route answers the
+gate too._ `POST /api/v1/sessions/{sessionId}/permissions/{reqId}` with
+`{"allow": true | false}` is the answer to a permission gate the session is
+held on. Until now it wrote a log line and answered `accepted: true`, and the
+gate stayed held. From now on:
+
+- It answers the gate exactly as this route answers it with
+  `{"response": {"confirm": <allow>}}`. `{reqId}` is the gate's `request`.
+  `true` chooses the gate's `allow_once` option, or else another option that
+  allows. `false` chooses `reject_once`, or else another option that rejects.
+  An approval never chooses `allow_always` ahead of `allow_once`.
+- The response is `200` with
+  `{"session_id", "req_id", "allow", "accepted", "reason"?, "message"?}`.
+  `accepted`, `reason` and `message` are this route's: `accepted: false` with
+  `question_not_held` or `no_recorder` when nothing took the answer.
+- Manager consent is unchanged: the act is deciding a permission, which
+  needs `permissions`.
 
 ##### UI actions on a session's files
 

@@ -65,6 +65,23 @@ committed.
   - **User message:** the transcript, the time "18:00" and the room label "office".
   - The model, its version and the request settings are recorded with the run.
 
+## The agent's reasoning (decided 2026-11-30 by ZK, voice-apps q10)
+
+The home model reasons before it answers unless that is turned off, and the pre-registration above
+didn't say which. With reasoning on, one call took 9.3 s and hit the 10 s timeout. The operator
+chose:
+
+- **The gated arm: reasoning off** (`chat_template_kwargs: {"enable_thinking": false}`), 10 s
+  timeout. The thresholds are unchanged.
+- **Reported, not gated: reasoning on,** with a 30 s timeout.
+
+Both arms run in both agent modes, on both transcript sources.
+
+**Disclosed:** before this choice, while timing calls, I sent one labelled item, question 2's example
+"искаш ли после да играем на пансион" (an I item). Reasoning on answered `not` (right); reasoning off
+answered `real` (wrong), three times out of three. No other item was seen in agent mode before the
+runs.
+
 ## Measures
 
 For each mode × transcript source × condition:

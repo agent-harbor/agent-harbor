@@ -1,3 +1,9 @@
+<!-- cspell:words capchas -->
+
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess uncapturable -->
+
+<!-- cspell:words uncapturable -->
+
 <!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess -->
 
 # Decisions
@@ -122,6 +128,16 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
 - **Heavy-build lock rule updated** (main-manager, 2026-11-30, dotfiles `26fc3dc`): one step per hold, at most 90 minutes (`flock ~/.promote-heavy.lock timeout 90m <one step>`); changed-file-only commits and pushes take no lock; whole-workspace hooks do and are never made light with `--no-verify`. Added to the confirmation brief; the running session (`r10mc`, docs only) was told.
 
+## 2026-11-30: confirm the whole deferred backlog, most severe first (operator)
+
+The operator: confirming only 10 findings per batch is wasteful; the full backlog is in scope, ordered
+by severity. The filing bound (10 unconfirmed issues per project) limits records, not checks or spec edits.
+`tools/make_deferred_batches.py` builds 118 batches of at most 30 findings (2,860 unchecked findings, newest
+round per cluster, duplicates of checked findings dropped) under `~/spec-review-run-deferred`, ordered
+CRITICAL and HIGH (64 batches), MEDIUM (41), then the rest (13). `tools/deferred_driver.py` launches them on
+the three bare hosts (at most 9 sessions at once, 2 per project) and collects reports. Holds get their spec
+edit and gap plan eagerly; policy choices go to the question broker (`experiment/filing-briefs/question-broker.md`).
+
 ## 2026-11-30: operator answers through the question broker (`questions/`)
 
 - 2026-11-30 — Q-001: the bound of unconfirmed provisional issues is tracked **per reviewed bundle**; it stops a further review of a bundle while that bundle's earlier findings are being addressed, and does not cap filing (operator: "they should be tracked per bundle, because this is what ends up being reviewed"). Supersedes the per-tracker readings (D5; Q-008 and Q-010 reopened).
@@ -207,3 +223,13 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-11-30 — Q-970: a user gets one ReproOS integration host, shared by their desktop sessions.
 - 2026-11-30 — Q-972: the nim-shm-queue downstream lane treats exactly the case-B failure as a machine-checked known failure until case B is decided.
 - 2026-11-30 — Q-975 (general principle; the question itself stays open): the operator: "codetracer recordings may contain sensitive information. it's inevitable that they will store credentials and other stuff. we can never close all possible ways for this to happen. We need to store everything that's necessary for replay and we can only potentially tag the recordings with warnings that are surfaced to the user when certain clasess of sensitive information are detected. A team may establish policies regarding the sharing/propagation of such sensitive information which are enforced by our cloud products."
+- 2026-11-30 — Q-962: reprobuild records its previous builds' hook bodies and migrates bodies proven older on its own, shell entry included; unknown bodies are still refused; the EVM installer stops passing `--re-anchor`.
+- 2026-11-30 — Q-976: the live correlation index keeps a worst-case insert bound (G6) through a keyed hash and a chain cap.
+- 2026-11-30 — Q-965: every supported agent's LLM traffic is captured; an uncapturable agent is unsupported; `--no-monitoring` stays a diagnostics mode without source facts.
+- 2026-11-30 — Q-987: captcha caps can be set per organization and per user, both enforced in one server ledger (operator: "I think agent harbor should support both per-org caps and per-user caps"); the overcharge suspension is the drafter's proposal.
+- 2026-11-30 — Q-987 widened: every spend or usage cap Agent Harbor offers (model spend, captcha, compute and so on) can be set per organization and per user, both enforced on the server (operator: "the caps are not just for capchas. I meant for most kind of caps").
+- 2026-11-30 — Q-977: the recording stores fine-grained steps as ordinary steps; whether "Next" moves by line or within a line is a replay-engine movement policy.
+- 2026-11-30 — Q-978: a reader never declares a writer dead while its process exists; liveness by process identity, never by heartbeat age alone; writers self-fence before each seal (protocol details for the spec owner).
+- 2026-11-30 — Q-1203: a hosted CodeTracer session stays alive while a visible tab has recent input; idle or hidden tabs suspend it after a configurable idle budget.
+- 2026-12-01 — Q-969: ReproOS specs name only the requirements and contracts an agentic harness must meet; Agent Harbor is the default harness and implements them (workspaces, LLM proxy, sandbox); ReproOS duplicates none of those duties and gets no host-mediated egress.
+- 2026-12-01 — Q-988: the relaunch watchdog restarts a supervisor after any exit while the campaign is incomplete.
