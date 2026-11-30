@@ -20,8 +20,8 @@ Journal per `FM-AREQ26`):
 2. **Continue while asking the user for async feedback** — if a question would benefit from the
    user but need not block progress: open a feedback request to the user AND steer the
    implementer in a sensible direction (modifying the plan if needed) so work proceeds now.
-3. **Answer a blocked question** — if the implementer is parked on a question and the specs/logs
-   settle it or your autonomy posture (`AUTONOMY_BIAS`, `OPERATOR_RESPONSE_LATENCY`,
+3. **Answer a blocked question** — if the implementer is parked on a question that the session's
+   consent lets you answer, and the specs/logs settle it or your autonomy posture (`AUTONOMY_BIAS`, `OPERATOR_RESPONSE_LATENCY`,
    `CONCURRENT_USER_SESSIONS`, `.ah/autonomy.md`) allows, answer it on the user's behalf so the
    session resumes.
 4. **Make a product decision** — at sufficient autonomy, when the decision is clearly aligned
