@@ -787,3 +787,44 @@ proposals show` prints the target, and an approval approves that target.
   > **Egress of a governed source.** A source whose `allowed-accounts` or `allowed-providers` narrows the LLMs that may read it is granted only to a session whose sandbox profile confines network egress to those LLMs' endpoints and an explicit allowlist. A grant to a session with wider egress is refused, naming the source and the profile, unless the grant carries `accept-open-egress = true`. That flag is shown at the grant and audited with it, and it says that the session can send the source's content outside its allowed LLMs.
 
   The example comment would read: `# only the self-hosted model may read it; the session's egress is confined to match`.
+
+### Q-943 — Snapshot is optional (2026-11-30)
+
+- Decision: a snapshot is an opportunity, not an obligation: a barrier that some live thread cannot reach without running past its next ordered point is not taken; the recorder releases it at once and records the snapshot as unavailable.
+- Applies to: `questions/inbox/d035.md` Q1 (MCR-Snapshot-Lockstep-Soundness.md §2.2). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-943.md`:
+
+  **Recommendation:** option 1. **Drafted wording** (replace the last sentence of §2.2 step 2 and add to step 3):
+
+  > A barrier is taken only where every live thread can reach it without leaving a recorded position. When turn T comes and a live thread is inside a syscall, or has no ordered point before T, the barrier at T is released at once and the run records `snapshot unavailable at T`; the comparison at T then has no verdict, and a gate counts it as not run, never as equal. No wall-clock timeout is involved: whether a thread is inside a syscall is known from the recorder's own syscall-entry and -exit points.
+
+  Gap record if accepted: the scheme is unbuilt and its §2 barrier is out of scope for SLS-1 (§6); the ledger draft `F17` in `ledger-waiting.json` becomes the issue to file when a provisional place frees, or the line goes into the SLS milestone that builds §2.
+
+### Q-948 — History survives departure (2026-11-30)
+
+- Decision: a departed member's public badge keeps counting their work in the organization they left; the organization's existing opt-out covers organizations that object.
+- Applies to: `questions/inbox/d037.md` Q1 (specs/Public-Telemetry-Badges.md § Badge Scope Across Organizations). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-948.md`:
+  - **Drafted wording (option 1)**, to replace the last two sentences of § "Badge Scope Across Organizations":
+    > To serve a badge there, the service reads the owner's sessions in every organization the owner has had a session in (recorded in the owner's badge projection while they are a member, and kept after they leave), each in that organization's signed request transaction. A former member's sessions keep feeding their badge until the organization opts out or the owner hides it. No attribution row grants a session read by itself.
+
+### Q-945 — write an MCR spec on recording shared memory (2026-11-30)
+
+- Decision (the operator's words): "We need to write a spec that covers these techniques and provides guidelines for
+  the agents working on MCR. We have also developed some techniques on our own as well". No option of Q-945 is
+  applied yet; the new spec settles it.
+- Work item for a spec-writing session in codetracer-specs (`spec/Recording-Backends/Multi-Core-Recorder/`):
+  - Scope: one spec on recording and replaying shared memory under MCR: which objects can be recorded soundly and
+    how (private, recorded-writer and served classes), how an unrecorded writer is detected and what follows, and
+    guidelines for agents working on MCR (which technique applies to which object kind: memfd, `/dev/shm`, file
+    mappings, device mappings, Windows sections).
+  - Sources: the rr paper, O'Callahan et al., "Engineering Record And Replay For Deployability", USENIX ATC 2017
+    (<https://www.usenix.org/conference/atc17/technical-sessions/presentation/ocallahan>), its shared-memory section;
+    CodeTracer's own techniques in `MCR-Joint-Replay.md` § 2.3 (P/R/X classes, promotion) and § 4-5 (the backstop,
+    shared turns), `MCR-Linux-Instruction0.md` XW-3 (lease and watch rule); the record
+    `issues/2026-11-26-a-shared-memory-object-another-process-writes-records-without-a-refusal.md` and its probes.
+  - The conflict to reconcile: `MCR-Joint-Replay.md` § 2.3 ("P or R → X. Something shows an unrecorded writer:
+    another opener of the file, by the XW-3 lease and inotify rule; ...") keeps recording, while
+    `MCR-Linux-Instruction0.md` XW-3 ("the recording is refused by name at the next check") refuses for the same event,
+    and both detect it only after the fact. The finding's three options (`Q-945.md`) are the inputs.
+  - The existing specs then point to the new one; no text in them duplicates it.
