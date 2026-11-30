@@ -996,11 +996,11 @@
    :END:
 
 *** Deliverables
-    - [ ] A wake on a focused waiting session is feedback; otherwise a Manager request
+    - [ ] A wake heard while the user is present at that device (Notification Routing's presence tracker, 60 s input window) is feedback to a focused waiting session, otherwise a Manager request; with no presence at that device it becomes a proposal card (Voice-Apps.md § The desktop's always-on Manager wake, D4)
 
 *** Verification
     - test_name: vuc_w1_wake_routing_fixture
-      description: Routing on a fixture of focused and unfocused states is 100 % correct (deterministic); the false-wake rate is unchanged from the prototypes' wake bench
+      description: Routing on a fixture of focused and unfocused states, crossed with present, idle over 60 s, locked and present-on-another-device, is 100 % correct (deterministic); no absent state routes past the proposal card; the false-wake rate is unchanged from the prototypes' wake bench
       status: pending
 
 ** VUC-W2: One set of activation modes (Voice-Activation.md)

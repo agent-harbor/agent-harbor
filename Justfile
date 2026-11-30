@@ -7466,6 +7466,13 @@ smoke-hosted-local-with-negative-control:
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
 
+# The hosted-local smoke check asserts a `tracing::info!` line, so it must force
+# the log level of the server it launches instead of inheriting the caller's; the
+# serve script must NOT, so an operator running it in the foreground keeps their
+# own RUST_LOG. Proves itself by mutation on every run.
+test-hosted-local-smoke-log-level-contract:
+    @python3 -I "{{root-dir}}/tests/hosted_local_smoke_log_level_contract.py"
+
 # ----------------------------------------------------------------------------
 # Local TPWI THIRD-PARTY lane (TPWI M30 D5)
 # ----------------------------------------------------------------------------

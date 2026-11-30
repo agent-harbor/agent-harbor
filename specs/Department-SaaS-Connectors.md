@@ -1914,7 +1914,8 @@ These are recorded in the milestone file.
 > decisions (D1, X2, X3, D2 to D4 and D6 to D10 in M8; platform decisions 15
 > to 25), each approved 2026-11-29 by operator (relayed by fm-mgr) and marked
 > where it applies. Nothing here is built except the launch predicate of
-> item 6 (✓, M8 slice A, 2026-11-29). The governing text is the platform's
+> item 6 (✓, M8 slice A, 2026-11-29) and the connector tool gateway's hold
+> of item 7 (✓, M8 slice C, 2026-11-29). The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
 > approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
@@ -2090,7 +2091,7 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    with their tools marked cross-service; the platform's TPWI M31 delivers
    that listing and the grant's record of the consented set, and until then
    item 8's consent condition does not hold (decision X3, approved 2026-11-29
-   by operator (relayed by fm-mgr)). Under a third-party grant every call
+   by operator (relayed by fm-mgr)). ✓ Under a third-party grant every call
    to such a tool is a cross-boundary flow: its effective capability-policy
    effect is `approval` (held through `POST /api/v1/proposals`) or `denied`,
    never `unattended`, whatever the preset says for trusted-local sessions.
@@ -2098,6 +2099,14 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    accepts only write-gated tools), a held read is refused, and the
    session's credential-less connector servers cannot serve it either, so a
    read with the session's credentials is unavailable in such a session.
+   (Built 2026-11-29, M8 slice C, in the connector tool gateway
+   (`ah extensions connector-gateway`): under the session's trust class
+   `third-party-no-store` a read-tier call is refused naming this rule and
+   never forwarded, a `denied` call keeps its refusal, and a write-gated
+   call is held as in every session. The server holds every write-gated
+   call it accepts, because settling an `unattended` one by policy is not
+   built; when it is, the server decides the grant from its own record of
+   the session, item 3, which is not built either.)
    The reverse direction, SaaS data from a connector's results reaching the
    site, gets no egress class or rule of its own (operator, 2026-11-28
    (relayed by fm-mgr)): "How could we possibly enforce this? ... the user
