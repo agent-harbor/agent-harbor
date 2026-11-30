@@ -2578,6 +2578,12 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
   through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
   which serves `listen 443 ssl http2` and proxies each request to the hub over
   HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+- `ah-load-balancer`'s access log records time, method, the path without its
+  query string (`$uri`), status, sizes and duration, and no referrer: a share
+  token travels in the query string (`?st=`), and nginx's default `combined`
+  format would write the request line with it, and the `Referer` of the next
+  page, to disk. Its error log is held to the same rule as the breakage-ingest
+  origin's ([Breakage-Ingestion-API.md § Deployment](../Breakage-Ingestion-API.md#deployment)).
 - The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
   enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
   dev root CA. Once it deploys the WebUI is served at
