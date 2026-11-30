@@ -32,7 +32,8 @@ Agent Harbor uses PostgreSQL for persistent storage with a multi-tenant architec
 
 ### Key Features
 
-- **Full Database Backups**: Complete snapshots of all data
+- **Full Database Backups**: SQL exports of all data (`pg_dump`)
+- **Base Backups**: Physical copies of the cluster (`pg_basebackup`) that archived WAL is replayed onto
 - **Tenant-Scoped Backups**: Isolated backups of individual tenant data
 - **Point-in-Time Recovery (PITR)**: Restore to any point in time using WAL archives
 - **Compression**: zstd or gzip compression to reduce storage costs
@@ -62,11 +63,12 @@ Agent Harbor maintains the following tables with tenant isolation:
 
 ### Recommended Backup Schedule
 
-| Backup Type   | Frequency     | Retention | Purpose                    |
-| ------------- | ------------- | --------- | -------------------------- |
-| Full Backup   | Daily at 2 AM | 30 days   | Complete database snapshot |
-| WAL Archives  | Continuous    | 7 days    | Point-in-Time Recovery     |
-| Tenant Backup | On-demand     | 90 days   | Tenant-specific exports    |
+| Backup Type   | Frequency     | Retention                            | Purpose                            |
+| ------------- | ------------- | ------------------------------------ | ---------------------------------- |
+| Full Backup   | Daily at 2 AM | 30 days                              | SQL export (not a PITR base)       |
+| Base Backup   | Daily         | 30 days                              | The base of Point-in-Time Recovery |
+| WAL Archives  | Continuous    | From the oldest retained base backup | Point-in-Time Recovery             |
+| Tenant Backup | On-demand     | 90 days                              | Tenant-specific exports            |
 
 ### Retention Policy
 
@@ -75,12 +77,13 @@ Agent Harbor maintains the following tables with tenant isolation:
 - Daily full backups: Keep for 30 days
 - Weekly full backups: Keep for 90 days (first Sunday of each week)
 - Monthly full backups: Keep for 1 year (first Sunday of each month)
-- WAL archives: Keep for 7 days (covers typical recovery scenarios)
+- Base backups: Keep for 30 days
+- WAL archives: Retained by chain, from the oldest retained base backup onward ([BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal))
 
 **Development/Staging:**
 
 - Daily full backups: Keep for 7 days
-- WAL archives: Keep for 3 days
+- Base backups: Keep for 7 days, with the WAL from the oldest one onward
 
 ### Storage Requirements
 
@@ -348,11 +351,8 @@ if [[ -n "${S3_BUCKET}" ]]; then
         || exit 1
 fi
 
-# Compress old local WAL files (older than 1 day)
-find "$ARCHIVE_DIR" -name "*.wal" -mtime +1 -exec gzip {} \;
-
-# Delete old local WAL files (older than 7 days)
-find "$ARCHIVE_DIR" -name "*.wal.gz" -mtime +7 -delete
+# WAL is never deleted here by age: it is released with the base backup
+# that needs it (see Retention Policy)
 
 exit 0
 ```
@@ -510,7 +510,7 @@ This requires careful manual intervention and is not recommended.
 
 Restore database to a specific point in time using WAL archives.
 
-**Important**: PITR requires WAL archiving to be configured before the incident.
+**Important**: PITR requires WAL archiving and a physical base backup taken before the target time ([BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal)). A SQL dump cannot be the base for WAL replay.
 
 #### 1. Identify Target Recovery Time
 
@@ -542,13 +542,10 @@ rm -rf "$PGDATA"/*
 
 #### 4. Restore Base Backup
 
+Restore the newest base backup taken before the target time (`tar -xf` into the empty `PGDATA`); never a SQL dump.
+
 ```bash
-# Restore the most recent full backup taken BEFORE the target time
-./scripts/pg-restore.sh \
-    --type=full \
-    --backup-file=/var/backups/postgres/agent_harbor_full_20260209_020000.sql.zst \
-    --decompress=zstd \
-    --target-db=agent_harbor
+tar -xf /var/backups/postgres/base/agent_harbor_base_20260209_020000.tar -C "$PGDATA"
 ```
 
 #### 5. Configure Recovery
@@ -565,8 +562,8 @@ recovery_target_time = '$TARGET_TIME'
 recovery_target_action = 'promote'
 EOF
 
-# Create standby.signal to start recovery mode
-touch $PGDATA/standby.signal
+# Create recovery.signal to start targeted recovery
+touch $PGDATA/recovery.signal
 ```
 
 **PostgreSQL 11:**

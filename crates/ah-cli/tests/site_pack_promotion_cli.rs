@@ -13,7 +13,7 @@
 //! - `ah extensions publish --org-internal` refuses the site-pack Extension;
 //! - `promote` exits non-zero, raises one `site_pack_promotion` request
 //!   (`org.change`) and writes nothing; after the person's approval it adds
-//!   the version to `.ah/org/extras`, and `history` shows its hash and the
+//!   the version to `.ah/org/extensions`, and `history` shows its hash and the
 //!   approval;
 //! - `publish --marketplace` then exits non-zero, raises one
 //!   `site_pack_publication` request (`publication.approve`) and the registry
@@ -226,7 +226,7 @@ fn site_pack_cli_promotes_and_publishes_only_after_approval() {
     let world = World::new("site_pack_cli_promotes_and_publishes_only_after_approval");
     let src = world.write_pack();
     let src_arg = src.display().to_string();
-    let org_set = world.workspace.join(".ah/org/extras");
+    let org_set = world.workspace.join(".ah/org/extensions");
     let market = world.tmp.path().join("market.example");
     let market_arg = market.display().to_string();
     let org_arg = org_set.display().to_string();

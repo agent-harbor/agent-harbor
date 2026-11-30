@@ -1246,7 +1246,7 @@ async fn seed_event_backed_session(
         .session_store
         .insert_session(
             InternalSession {
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,

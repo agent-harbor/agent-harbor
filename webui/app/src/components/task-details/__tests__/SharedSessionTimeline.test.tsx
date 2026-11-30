@@ -93,12 +93,12 @@ describe('SharedSessionTimeline — read-only follower seek control', () => {
       />
     ));
 
-    // The scrubber mounts from the fetched moment index.
-    await waitFor(() => expect(screen.getByTestId('session-timeline-scrubber')).toBeTruthy());
-    expect(screen.getByTestId('moment-marker-m2')).toBeTruthy();
+    // The activity strip mounts from the fetched moment index.
+    await waitFor(() => expect(screen.getByTestId('activity-strip')).toBeTruthy());
+    expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy();
 
     // Scrub to the newest moment → the seek RPC fires and the grid renders.
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
     await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
     expect(seek).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('scrubbed-terminal-grid').textContent).toContain('cargo build');
@@ -133,8 +133,8 @@ describe('SharedSessionTimeline — read-only follower seek control', () => {
       />
     ));
 
-    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
     await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
     expect(screen.queryByTestId('browse-fs-moment')).toBeNull();
   });
@@ -209,8 +209,8 @@ describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a mom
     ));
 
     // Scrub to m2 (resolves to snapshot fs-B).
-    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
 
     // The full-tree browser mounts, keyed to the scrubbed moment's snapshot.
     const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
@@ -250,8 +250,8 @@ describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a mom
       />
     ));
 
-    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
     await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
     expect(screen.queryByTestId('shared-snapshot-browser')).toBeNull();
   });
@@ -317,8 +317,8 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
       />
     ));
 
-    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
 
     const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
     expect(fetchBranches).toHaveBeenCalledTimes(1);
@@ -360,8 +360,8 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
       />
     ));
 
-    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
-    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('activity-strip-marker-moment-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('activity-strip-marker-moment-m2'));
 
     // The snapshot browser still mounts (no crash); the branch panel is simply
     // absent because the branch list degraded to empty.

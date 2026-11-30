@@ -1,0 +1,47 @@
+#+TITLE: history_advanced_panel_two_way_sync misses the typed has:citations check once in four runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor =session-archive= at af73caa7300 (=agents= at edb5e7fc4c6 merged in), gpu-server-002, =just webui-test tests/history-sidebar-filters.spec.ts=
+  :area: =webui/e2e-tests/tests/history-sidebar-filters.spec.ts= (=history_advanced_panel_two_way_sync=, line 461), the history sidebar's advanced search panel
+  :related: [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] "Filter language and advanced search in the history sidebar"
+  :END:
+
+* Observed
+
+  A run of the whole spec (12 tests) passed 11 and failed
+  =history_advanced_panel_two_way_sync= at its first "text -> panel"
+  assertion:
+
+  #+begin_example
+  await typeAtEnd(page, ' has:citations');
+  await expect(page.getByTestId('history-panel-has-citations')).toBeChecked();
+  -> expect(locator).toBeChecked() failed
+  #+end_example
+
+  The test ran about 10 s before failing; its log holds no more than the
+  assertion. The "panel -> text" half before it (kind, providers, account)
+  had passed. A rerun of that test alone with =--repeat-each 3= passed all
+  three. So it fails about once in four runs here, on a host whose load was
+  high (several sessions' builds behind the shared heavy-build lock).
+
+  The spec stubs every REST call with =page.route=, so the failure is in
+  the WebUI's own logic or timing (the typed text reaching the panel's
+  state), not in a server or store.
+
+* Expected
+
+  The panel reflects a typed =has:citations= term reliably: the test passes
+  on every run, or, if the panel updates after a debounce, the test waits
+  for that update explicitly instead of relying on the assertion's default
+  timeout.
+
+* Notes
+
+  Found while running the spec for SDS3's "=ah chat-history= CLI, REST and
+  WebUI unchanged in behaviour" item, to show the WebUI side unchanged; the
+  REST calls it makes are stubbed, so this does not bear on SDS3's store.
+  Not investigated further: whether the typed term is lost (=typeAtEnd= racing
+  the input's own handling) or the panel only updates late.

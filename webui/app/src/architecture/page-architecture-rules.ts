@@ -302,7 +302,6 @@ const STAND_IN_MODULE = /(^|\/)(stand-ins(\/|$)|app-page-frame$)/;
  */
 export const PRESENTATIONAL_COMPONENTS = new Set([
   'FeedbackBadge',
-  'FileIcon',
   'Footer',
   'Icon',
   'PriorityChip',

@@ -33,7 +33,7 @@ use ah_domain_types::scheduled_task::{ConcurrencyPolicy, OnRetire};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::schema::{ExtraError, ExtraManifest};
+use crate::schema::{ExtensionError, ExtensionManifest};
 
 /// The `${options.` marker of an option reference.
 const OPTION_MARKER: &str = "${options.";
@@ -331,9 +331,9 @@ impl WhenExpr {
 /// only to declared options, and literal (non-interpolated) values that are
 /// valid already (a literal `every` a whole number of minutes, a literal
 /// concurrency policy one of the three).
-pub fn validate_schedule_parts(manifest: &ExtraManifest) -> Result<(), ExtraError> {
+pub fn validate_schedule_parts(manifest: &ExtensionManifest) -> Result<(), ExtensionError> {
     let invalid = |part: &str, why: String| {
-        ExtraError::Validation(format!(
+        ExtensionError::Validation(format!(
             "extra '{}': schedule '{part}': {why}",
             manifest.name
         ))
@@ -341,7 +341,7 @@ pub fn validate_schedule_parts(manifest: &ExtraManifest) -> Result<(), ExtraErro
     let mut ids = BTreeSet::new();
     for part in &manifest.schedules {
         if part.id.trim().is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': a schedule has an empty id",
                 manifest.name
             )));
@@ -501,9 +501,9 @@ pub enum Materialized<T> {
 }
 
 /// Materialize schedule `part` of `manifest` with the resolved `options`
-/// ([`ExtraManifest::resolve_options`]).
+/// ([`ExtensionManifest::resolve_options`]).
 pub fn materialize_schedule(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     part: &SchedulePart,
     options: &BTreeMap<String, String>,
 ) -> Materialized<MaterializedSchedule> {
@@ -625,7 +625,7 @@ pub fn materialize_schedule(
 #[derive(Clone, Debug)]
 pub struct EffectiveExtension {
     /// The manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     /// Its resolved option values in the scope, or why they do not resolve
     /// (an unknown option key, a required option with no value): every part
     /// of the Extension fails in the scope then.
@@ -830,7 +830,7 @@ impl PartKind for SchedulePartKind {
 mod tests {
     use super::*;
 
-    fn manifest(extra: &str) -> ExtraManifest {
+    fn manifest(extra: &str) -> ExtensionManifest {
         let text = format!(
             r#"
 name = "fixture-practice"
@@ -853,7 +853,7 @@ default = "product"
 {extra}
 "#
         );
-        let manifest: ExtraManifest = toml::from_str(&text).expect("manifest parses");
+        let manifest: ExtensionManifest = toml::from_str(&text).expect("manifest parses");
         manifest
     }
 

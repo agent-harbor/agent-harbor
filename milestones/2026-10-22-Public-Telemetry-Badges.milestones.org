@@ -1173,3 +1173,21 @@
     - test_name: test_badge_commit_seen_by_two_orgs_survives_one_opt_out
       description: Uploaded sessions of organizations A then B record the same commit; A opts out with no further session activity; the next materialization counts the commit once, under B, with B's time and counts; A opts back in and it counts under A again. The same with B observed first. Control: a commit only A observed stops counting while A is opted out.
       status: pending
+
+** M9: A former member's sessions keep feeding their badge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   =specs/Public-Telemetry-Badges.md= § "Badge Scope Across Organizations" (operator decision 2026-11-30, question Q-948): on the hosted plane the badge service reads the owner's sessions in every organization the owner has had a session in, recorded in an owner-scoped badge projection while they are a member and kept after they leave. Today =member_org_ids= (=crates/ah-rest-server/src/telemetry_badges.rs=) reads current memberships through =user_memberships=, and the materialization adds only the organizations the owner's ledger rows count under, so a former member who never committed in an organization loses that organization's sessions from their badge while one who committed keeps them.
+
+*** Deliverables
+    - [ ] An owner-scoped badge projection relation (owner, =org_id=, first session time), a class-B badge relation written by the badge service path when a session of the owner is recorded or replayed while the owner is a member of its organization, never deleted when the membership ends; a migration seeds it from the owners' existing sessions and ledger rows.
+    - [ ] Materialization lists the owner's sessions in every organization of the projection (each in that organization's signed request transaction), not in =user_memberships= alone; the organization opt-out and the owner's hidden organizations apply as before.
+    - [ ] The included-organizations list of the badge settings shows the projection's organizations, a former one marked as such.
+
+*** Verification
+    - test_name: test_badge_keeps_a_former_members_sessions
+      description: On the hosted plane, a user with sessions (and no ledger rows) in organization A leaves A; the next materialization still counts those sessions. A then opts out of badges and they stop counting; the owner hides A instead and they stop counting. Control: the same user before leaving, whose sessions count.
+      status: pending

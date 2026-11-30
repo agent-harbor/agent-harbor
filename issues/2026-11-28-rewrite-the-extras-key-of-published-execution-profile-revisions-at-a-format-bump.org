@@ -1,0 +1,29 @@
+#+TITLE: Rewrite the extras key of published execution profile revisions at a format bump
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= (milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org=)
+  :area: =crates/ah-config-types/src/execution_profiles.rs= (=ExecutionProfileBody::extensions=, its =extras= alias), =crates/ah-execution-profiles/src/revision.rs=
+  :END:
+
+* Observed
+
+  M9g renamed an execution profile's per-task Extension overrides from
+  =extras= to =extensions=. A configuration file's old key is renamed when
+  its layer loads, with an =ah config= warning. A published revision is not
+  rewritten (manager, 2026-11-28): its id is the =sha256:= of its canonical
+  document, the table refuses UPDATE, and bindings pin revisions by id, so
+  rewriting one would change an id that others refer to. The field therefore
+  keeps =#[serde(alias = "extras")]=, so a revision stored with the old key
+  still reads and verifies under its id; every revision published now is
+  written with =extensions= only (specs/Execution-Profiles.md § "Published
+  revisions and bindings").
+
+* What closes it
+
+  If the revision document format is ever bumped (=SCHEMA_VERSION=), migrate
+  stored revisions to the new format then, including =extras= → =extensions=
+  with the id mapping that bump defines, and drop the alias. Until then the
+  alias stays.

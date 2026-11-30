@@ -1610,7 +1610,7 @@ DESCRIPTION
 VAULT UNLOCK ORDER
   Every command that opens the vault for ordinary use (`unlock --method auto`,
   `sync`/`pull`/`push`, `share`, service credentials, refresh, sealing after
-  `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
+  `mint`/`add`/`import`, launching agents with vault-backed Extensions, and the
   daemon's background sync) unlocks it the same way:
 
   1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE,

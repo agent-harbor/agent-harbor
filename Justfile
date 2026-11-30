@@ -232,7 +232,7 @@ CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
 # `target/debug`; nextest builds the test harness under `target/debug/deps`
 # but does not materialize the standalone binary at the path the E2E cells use.
 CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
-# The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
+# The Extras E2E tests spawn `extensions_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
 CARGO_BUILD_AH_AGENTS := "-p ah-agents"
@@ -5700,7 +5700,7 @@ test-milestone-hook-target-contract:
 
 # Keep public-library Extras integration tests inside required Unix CI.
 test-extras-ci-coverage-contract:
-    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+    @bash "{{root-dir}}/tests/extensions-ci-coverage-contract-test" "{{just_executable()}}"
 
 # CI runs on `agents`, and the Linux integration suites run where their
 # capabilities are (ci.yml `test` and `sandbox-isolation`).

@@ -308,7 +308,7 @@ pub async fn set_plugin_enabled_in_config(
             org_id,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await?;
     let (mut document, enforced) = existing
@@ -321,7 +321,7 @@ pub async fn set_plugin_enabled_in_config(
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced,
                 updated_by: None,
@@ -399,8 +399,9 @@ async fn project_config(
             repo_key: None,
         };
         let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
-        let enabled: Vec<String> =
-            ah_extras::fragment::effective_enabled_set(&resolved.json).into_iter().collect();
+        let enabled: Vec<String> = ah_extensions::fragment::effective_enabled_set(&resolved.json)
+            .into_iter()
+            .collect();
         let options = plugin_options_of(&resolved.json, &enabled);
         if !options.is_empty() {
             options_out.insert(org_id.clone(), options);
