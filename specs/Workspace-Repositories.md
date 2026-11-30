@@ -746,9 +746,13 @@ The descriptor is `WorkspaceStartingPointDescriptor`
 and the semantic inputs: the workspace source (`ws_<ULID>` or canonical URL) and
 its commit, each repository's commit and path, the closure as a set, the
 materializer id, version and protocol version, the recipe's commands and
-environment, and the OS, architecture and toolchain identities. Incidental
-locations (the checkout, the preparer cache, the materializer executable) are
-stored beside the inputs and never hashed.
+environment, the OS, architecture and toolchain identities, and, for each
+repository whose captured state is not its clean commit, a versioned digest of
+that state: tracked modifications and modes, deletions, and the admitted
+untracked content. Two preparations at the same commits with
+different dirty trees therefore never share a key. Incidental locations (the
+checkout, the preparer cache, the materializer executable) are stored beside the
+inputs and never hashed.
 
 This extends the single-repository starting-point layer, whose own launch
 integration is still partial (M7, M8, M15, M23 and M52 in
