@@ -2864,6 +2864,16 @@ impl Server {
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
             )
+            // Session-Handles.md SH-AREQ9/SH-AREQ10: responsibility bindings.
+            .route(
+                "/responsibilities",
+                get(handlers::responsibilities::list_responsibilities),
+            )
+            .route(
+                "/responsibilities/:label",
+                put(handlers::responsibilities::bind_responsibility)
+                    .delete(handlers::responsibilities::unbind_responsibility),
+            )
             // The composers' completion and prompt history (API.md § Composer
             // Autocomplete, § Prompt History).
             .route(

@@ -311,9 +311,15 @@
           node, with a 4-bit safetensors build of the fleet's Qwen3.6 pinned
           in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
           2026-11-29, Q29, text approved in question 14).
-    - [ ] The licence check for vLLM's and SGLang's CUDA kernels, brought to
+    - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
           the operator as for Q24, before any image with them is pushed
-          publicly.
+          publicly: question 15; Q36 (b) approved by Zahary Karadjov,
+          2026-11-29 (the toolchain is fetched on first start).
+    - [ ] The first-start toolchain fetch for public vLLM and SGLang images
+          (Q36 (b)): nvcc, CCCL, Triton's NVIDIA tools and MathDx fetched
+          from PyPI, hash-pinned, only after an explicit licence-acceptance
+          flag, and kept in the volume; a closure test proving the image
+          holds none of them, and a refusal test without the flag.
     - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
           sharing, hybrid checkpoint sharing) as prepared bundles under
           =upstream-patches/llama.cpp-*/=, carried in the node's build.
