@@ -102,6 +102,8 @@ Field definitions (v1):
 - `loginExpectations` (array): Zero or more per‑site discovery hints. Each entry:
   - `origins` (array<string>): Allowed origins for the site (schemes required).
   - `username` (string): Account identifier expected to be logged in (email, handle, or user ID).
+    It binds the profile to that account for the entry's origins
+    (§ [Login Acquisition Workflow](#login-acquisition-workflow), "The expected account").
     Applications MAY include additional, application‑specific keys inside `loginExpectations` entries to support their own check mechanisms; such keys are not standardized by this spec.
 
 #### Schema v2 (additive, backward compatible)
@@ -334,14 +336,17 @@ sequence:
 > source store is unreadable, permission-gated, or lacks a valid session.
 
 1. **Check the managed profile's login status.** Drive the automation browser at the
-   provider and run the adapter's `verifyLogin`. If authenticated, proceed — done.
+   provider and run the adapter's `verifyLogin`. If authenticated as the expected account
+   (below), proceed — done.
 2. **Survey the user's installed browsers.** If not authenticated, enumerate the browsers
    installed on the user's system — brand, version, default browser, profile paths, and
    per-OS cookie-store location + encryption scheme — via the browser-detection module
    (see [Session Acquisition and Browser Strategy](../Browser-Automation/README.md#session-acquisition-and-browser-strategy)).
 3. **Try importing an existing session (zero-friction).** For each candidate, check whether
    it holds a valid, unexpired session for the target provider that AH can import; if one
-   imports cleanly and `verifyLogin` then passes, done — no interactive login. Import is
+   imports cleanly and `verifyLogin` then passes as the expected account, done — no
+   interactive login. A candidate signed in as any other account is not used: its import is
+   rolled back and the next candidate is tried. Import is
    **best-effort** and subject to the encryption/robustness limits in the strategy doc and
    the OSCrypt/re-encoding rules below (it fails closed for App-Bound-Encrypted Chrome,
    Device-Bound sessions, or sandboxed Safari stores).
@@ -367,6 +372,14 @@ sequence:
 
    This choice affects **only how the viewport is surfaced**; the acquisition logic is
    identical either way.
+
+**The expected account.** `verifyLogin` reports the signed-in account identifier
+(`LoginStatus.username`). When the profile's `loginExpectations` entry for the provider's
+origin names a `username`, only that account counts as authenticated, in step 1, after an
+import and after an interactive login; a session for another account fails the operation
+and is never used to send a prompt. A profile with no expectation for the provider takes the
+account of its first verified login and records it as that entry's `username`. Changing the
+account a profile is bound to is an explicit user action, never a side effect of recovery.
 
 6. **Import the confirmed session into the managed profile.** Once `verifyLogin` confirms
    success, persist the resulting cookies into the managed profile the automation drives,
