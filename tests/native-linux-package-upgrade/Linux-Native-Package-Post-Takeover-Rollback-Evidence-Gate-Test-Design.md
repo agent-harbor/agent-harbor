@@ -102,6 +102,13 @@ For all eight proofs, the gate validates:
 - Daemon rollback evidence under version N after the fault, with a restored
   daemon PID different from the pre-fault N daemon PID, plus daemon handoff to
   N+1 after repair.
+- Successor fencing evidence after the fault: the failed N+1 successor
+  daemon's PID and process start time, captured while it ran, and proof that
+  this process has exited; and a daemon status query over the daemon socket,
+  answered by the restored N daemon (its version and PID), listing the
+  surviving sessions. A PID file that names the restored daemon while the
+  successor still runs, or a socket that the successor answers, fails the
+  proof.
 - Old, post-failure, and new runner manifests and `/proc/<pid>/exe` captures.
   Old and post-failure runners must stay rooted at N; new repaired runners must
   use N+1.
@@ -109,6 +116,8 @@ For all eight proofs, the gate validates:
 - `assertions.json` booleans including
   `post_takeover_fault_restored_daemon_from_new_n_process`,
   `post_takeover_fault_logs_reported_takeover_and_rollback_success`,
+  `post_takeover_fault_successor_exited`,
+  `post_takeover_fault_restored_daemon_answers_status`,
   `current_metadata_stayed_on_n_after_fault`, repair success, old-runner
   survival, and package-manager-specific transaction assertions.
 
