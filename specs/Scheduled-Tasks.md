@@ -1357,8 +1357,14 @@ same execution editor as webhook, persistent-agent, and conversation bindings.
 workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
 compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
 shared durable operation API, a scheduled run can execute a multi-stage pipeline with
-**arbitrary gates** — including human approval gates (`wait` on a feedback request),
-CI/verification script gates (`script`), and metric/threshold gates.
+**arbitrary gates** — including human approval gates, CI/verification script gates
+(`script`), and metric/threshold gates. A human approval gate is a `wait` on a
+feedback request that presents the proposed action and its digest, followed by a
+condition on the recorded answer: only an `approve` decision, from a person the
+workflow names as an approver, for the digest the request presented, reaches the
+gated write. A `reject`, any other answer, a timeout, a withdrawal, a cancelled
+run or a proposal whose digest has changed since the request takes the
+non-approval branch. Receiving an answer is not approval.
 
 The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Review**
 ([Manager-Agent.md → Executive / CEO Scheduled Trajectory Reviews](Manager-Agent.md#executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind)):
