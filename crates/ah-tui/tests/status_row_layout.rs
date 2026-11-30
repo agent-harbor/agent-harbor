@@ -4,15 +4,27 @@
 //! The session viewer's status row as each view draws it
 //! (`specs/Session-Viewer-Status-Bar.md` § Layout, § Gutters and § "When the
 //! row is too narrow"; SVSB-AREQ1, SVSB-AREQ2, SVSB-AREQ4, SVSB-AREQ5,
-//! SVSB-AREQ6, SVSB-AREQ10).
+//! SVSB-AREQ6, SVSB-AREQ10, SVSB-AREQ13).
 //!
 //! Layer: the real `SwitchableSession` the live recorder builds
 //! (`SwitchableSession::for_live_recording`) and the one the post-record
 //! viewer builds (`SwitchableSession::new`), fed the way their loops feed
 //! them (PTY bytes, a usage record, the halts and snapshot
 //! figures, the session's agent and snapshot mode) and rendered through the
-//! real renderer into a `TestBackend`. Nothing is mocked; the only stand-in
-//! is the terminal, a `TestBackend` instead of a TTY.
+//! real renderer into a `TestBackend`. The terminal is a `TestBackend`
+//! instead of a TTY.
+//!
+//! # Test doubles
+//!
+//! The `tools` widget tests (SVSB-AREQ13) give the session `RecordingTools`,
+//! a fake of the `WorkspaceTools` port (`ah_tui::workspace_tools`). The port
+//! is the boundary between the session TUI and how a tool is started (the
+//! `[workspace-tools]` configuration, `ah session run` and the multiplexer
+//! placement, the TUI Workspace Tools plan's M3); what these tests check is
+//! the TUI's side of it: which tools have a chip, what each chip shows, and
+//! which tool and which kind of opening a click on it asks the port for.
+//! The fake answers which tools are configured and records every call; it
+//! replaces nothing the TUI does itself.
 //!
 //! The rows are compared whole, cell by cell, gutters and spacer included.
 
@@ -20,19 +32,20 @@ use std::cell::RefCell;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ah_domain_types::AgentSoftware;
 use ah_recorder::TerminalState;
 use ah_rest_api_contract::types::SessionSnapshotFootprint;
 use ah_tui::settings::Settings;
-use ah_tui::switchable::{ActiveUi, SwitchableSession, TerminalModeSwitch};
+use ah_tui::switchable::{ActiveUi, SwitchMouseOutcome, SwitchableSession, TerminalModeSwitch};
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::FsSnapshotMode;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
+use ah_tui::workspace_tools::{ToolOpening, WorkspaceTool, WorkspaceToolError, WorkspaceTools};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -591,4 +604,366 @@ fn leader_mode_row_still_names_the_switch() {
         ),
         "{row:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// SVSB-AREQ13: the `tools` widget
+// ---------------------------------------------------------------------------
+
+/// A recording fake of the `WorkspaceTools` port (justified in the header):
+/// it says which tools are configured and records every opening asked of it.
+#[derive(Clone, Default)]
+struct RecordingTools {
+    configured: Vec<WorkspaceTool>,
+    calls: Arc<Mutex<Vec<(WorkspaceTool, ToolOpening)>>>,
+}
+
+impl RecordingTools {
+    fn with(configured: &[WorkspaceTool]) -> Self {
+        Self {
+            configured: configured.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    fn calls(&self) -> Vec<(WorkspaceTool, ToolOpening)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl WorkspaceTools for RecordingTools {
+    fn is_configured(&self, tool: WorkspaceTool) -> bool {
+        self.configured.contains(&tool)
+    }
+
+    fn open(
+        &mut self,
+        tool: WorkspaceTool,
+        opening: ToolOpening,
+    ) -> Result<(), WorkspaceToolError> {
+        self.calls.lock().unwrap().push((tool, opening));
+        Ok(())
+    }
+}
+
+/// The leader (0x1E, `Ctrl+6`).
+fn leader() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL)
+}
+
+/// The column (cell index) `needle` starts at in `row`, a row of one-cell
+/// glyphs up to it.
+fn column_of(row: &str, needle: &str) -> u16 {
+    let at = row.find(needle).unwrap_or_else(|| panic!("`{needle}` is not in {row:?}"));
+    u16::try_from(row[..at].chars().count()).expect("a column")
+}
+
+/// Click at `column` of the status row.
+fn click(session: &mut SwitchableSession, column: u16) -> SwitchMouseOutcome {
+    session.handle_mouse_click(column, HEIGHT - 1, &mut NoSwitch).expect("click")
+}
+
+/// With `terminal` and `editor` configured, the live recorder's Agent
+/// Activity view's right group reads `t Shell  e Editor` before the switch
+/// affordance and the caption (SVSB-AREQ13's _Observed_; TWT-AREQ3): one chip
+/// per configured tool, each its follower after the leader, the leader named
+/// once by the caption, and no chip for the changes viewer, which is not
+/// configured. The native live view's row shows the same chips (SVSB-AREQ1).
+/// As the row narrows the widget takes its compact form, the keys only
+/// (`t e`, step 5), before it drops (step 7, a tier-3 contextual shortcut),
+/// and it drops before New conversation (step 8); the caption stays while a
+/// leader command is shown.
+///
+/// Negative control: the same session with no tool configured shows no
+/// chip, and its right group is the switch and the caption alone.
+#[test]
+fn status_row_tools_widget_lists_configured_tools() {
+    let mut log = TestLog::new("status_row_tools_widget_lists_configured_tools");
+    let width = 202;
+    let tools = RecordingTools::with(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+    let centre = indicators(&sep(HALTS, CHANGES));
+
+    // The Agent Activity view of the live recorder.
+    let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+    session.set_workspace_tools(Box::new(tools.clone()));
+    session.set_active(ActiveUi::Activity, &mut NoSwitch).expect("activity");
+    let row = status_row(&mut session, width);
+    log.line(format!("activity: {row:?}"));
+    assert_eq!(
+        row,
+        expected_row(
+            width,
+            1,
+            LIVE_SHORTCUTS,
+            &centre,
+            &format!("t Shell  e Editor  F4 Switch to Claude TUI  {CAPTION}"),
+        ),
+    );
+    assert!(
+        !row.contains("Changes "),
+        "no chip for the changes viewer: {row:?}"
+    );
+
+    // The negative control: nothing configured, no chip.
+    let mut bare = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+    bare.set_active(ActiveUi::Activity, &mut NoSwitch).expect("activity");
+    let bare_row = status_row(&mut bare, width);
+    log.line(format!("activity, nothing configured: {bare_row:?}"));
+    assert_eq!(
+        bare_row,
+        expected_row(
+            width,
+            1,
+            LIVE_SHORTCUTS,
+            &centre,
+            &format!("F4 Switch to Claude TUI  {CAPTION}"),
+        ),
+    );
+
+    // The native live view, in Claude Code's gutter of 2.
+    session.set_active(ActiveUi::Native, &mut NoSwitch).expect("native");
+    let row = status_row(&mut session, width);
+    log.line(format!("native: {row:?}"));
+    assert_eq!(
+        row,
+        expected_row(
+            width,
+            2,
+            LIVE_SHORTCUTS,
+            &centre,
+            &format!("t Shell  e Editor  {CAPTION}"),
+        ),
+    );
+
+    // Narrowing (§ "When the row is too narrow"): the native live row walked
+    // one column at a time from 202 columns down, until both the widget and
+    // New conversation are gone. Every transition this test reads (the full
+    // form, the compact form, the widget dropping, then New conversation
+    // dropping) happens above that width, so the walk stops there instead of
+    // building a session for each narrower width no assertion reads (each
+    // costs a whole live session, and the full walk to one column took
+    // minutes on a loaded host).
+    let shows = |words: &[String], needle: &[&str]| -> bool {
+        words
+            .windows(needle.len())
+            .any(|window| window.iter().zip(needle).all(|(a, b)| a == b))
+    };
+    let mut rows: Vec<(u16, Vec<String>)> = Vec::new();
+    for w in (1..=width).rev() {
+        let mut session = live_session(w, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+        session.set_workspace_tools(Box::new(tools.clone()));
+        let row = status_row(&mut session, w);
+        log.line(format!("{w}: {row:?}"));
+        let words: Vec<String> = row.split_whitespace().map(str::to_string).collect();
+        let done = !shows(&words, &["t", "Shell"])
+            && !shows(&words, &["t", "e"])
+            && !shows(&words, &["New", "conversation"]);
+        rows.push((w, words));
+        if done {
+            break;
+        }
+    }
+    let narrowest = |needle: &[&str]| -> u16 {
+        rows.iter()
+            .filter(|(_, words)| shows(words, needle))
+            .map(|(w, _)| *w)
+            .min()
+            .unwrap_or_else(|| panic!("`{needle:?}` is never shown"))
+    };
+    let full = narrowest(&["t", "Shell", "e", "Editor"]);
+    let compact = narrowest(&["t", "e"]);
+    let new_conversation = narrowest(&["New", "conversation"]);
+    log.line(format!(
+        "full {full}, compact {compact}, new {new_conversation}"
+    ));
+    assert!(
+        compact < full,
+        "the compact form `t e` outlasts the full one"
+    );
+    // Steps 1 to 4 shorten other labels first, so one column short of the
+    // full form the widget is compact (step 5), not gone (step 7).
+    let below_full = &rows.iter().find(|(w, _)| *w == full - 1).expect("walked").1;
+    assert!(
+        shows(below_full, &["t", "e"]),
+        "{}: the compact form one column short of the full one: {below_full:?}",
+        full - 1
+    );
+    assert!(
+        new_conversation < compact,
+        "the tools (tier 3, contextual) drop before New conversation (tier 3, global)"
+    );
+    // The compact form is the keys only: where it is shown, no label is.
+    for (w, words) in &rows {
+        if shows(words, &["t", "e"]) && !shows(words, &["t", "Shell"]) {
+            assert!(
+                !words.iter().any(|word| word == "Shell" || word == "Editor"),
+                "{w}: {words:?}"
+            );
+        }
+    }
+}
+
+/// A click on `e Editor` asks the `WorkspaceTools` port for the editor,
+/// opened or focused (`ToolOpening::OpenOrFocus`), exactly what leader `e`
+/// asks for (SVSB-AREQ13: "a click on a chip does what its key does"); the
+/// click needs no leader and reaches nothing else (`Composited`: the
+/// recorder forwards nothing to the agent). It holds on the key's cell and
+/// on the label's, in both views of the live recorder; `t Shell` opens the
+/// terminal. The blanks between the chips are no target.
+///
+/// Negative control: with the editor not configured there is no chip, and a
+/// click where it was drawn asks the port for nothing.
+#[test]
+fn status_row_tools_widget_click_opens_the_tool() {
+    let mut log = TestLog::new("status_row_tools_widget_click_opens_the_tool");
+    let width = 202;
+    let open = |tool| (tool, ToolOpening::OpenOrFocus);
+
+    // What the follower asks for: leader, then `e`.
+    let follower = RecordingTools::with(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+    let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+    session.set_workspace_tools(Box::new(follower.clone()));
+    session.handle_live_key(leader(), false, &mut NoSwitch).expect("leader");
+    session
+        .handle_live_key(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            false,
+            &mut NoSwitch,
+        )
+        .expect("e");
+    assert_eq!(follower.calls(), vec![open(WorkspaceTool::Editor)]);
+
+    for active in [ActiveUi::Native, ActiveUi::Activity] {
+        let tools = RecordingTools::with(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+        let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+        session.set_workspace_tools(Box::new(tools.clone()));
+        session.set_active(active, &mut NoSwitch).expect("view");
+        let row = status_row(&mut session, width);
+        log.line(format!("{active:?}: {row:?}"));
+        let editor = column_of(&row, "e Editor");
+        let shell = column_of(&row, "t Shell");
+
+        // The key's cell, then the label's last cell: the follower's call.
+        for column in [editor, editor + "e Editor".len() as u16 - 1] {
+            let outcome = click(&mut session, column);
+            assert!(
+                matches!(outcome, SwitchMouseOutcome::Composited),
+                "{active:?}, column {column}: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            tools.calls(),
+            vec![open(WorkspaceTool::Editor), open(WorkspaceTool::Editor)],
+            "{active:?}"
+        );
+        assert_eq!(&tools.calls()[..1], follower.calls().as_slice());
+        // The blanks between `t Shell` and `e Editor` are no target.
+        for column in shell + "t Shell".len() as u16..editor {
+            click(&mut session, column);
+        }
+        assert_eq!(
+            tools.calls().len(),
+            2,
+            "{active:?}: a click between the chips"
+        );
+        click(&mut session, shell + 2);
+        assert_eq!(
+            tools.calls().last(),
+            Some(&open(WorkspaceTool::Terminal)),
+            "{active:?}"
+        );
+        assert!(
+            !session.leader_pending(),
+            "{active:?}: a click enters no leader mode"
+        );
+
+        // The negative control: the editor unconfigured, the same column.
+        let unconfigured = RecordingTools::with(&[WorkspaceTool::Terminal]);
+        let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+        session.set_workspace_tools(Box::new(unconfigured.clone()));
+        session.set_active(active, &mut NoSwitch).expect("view");
+        let row = status_row(&mut session, width);
+        log.line(format!("{active:?}, no editor: {row:?}"));
+        assert!(!row.contains("Editor"), "{row:?}");
+        for column in editor..editor + "e Editor".len() as u16 {
+            click(&mut session, column);
+        }
+        assert!(
+            !unconfigured.calls().contains(&open(WorkspaceTool::Editor)),
+            "{active:?}: {:?}",
+            unconfigured.calls()
+        );
+    }
+}
+
+/// The post-record viewer has no leader, so its chips carry no keys: its row
+/// shows `Shell  Changes  Editor` before the switch affordance, in both its
+/// views (SVSB-AREQ13, TWT-AREQ2), and shows no leader caption for them (the
+/// caption is shown only while a leader command is, SVSB-AREQ14). A click on
+/// a chip opens its tool as the live recorder's key would.
+///
+/// Negative control: with no tool configured the row is the one without the
+/// widget (`post_record_viewer_row_keeps_the_switch_affordance`).
+#[test]
+fn status_row_tools_widget_has_no_keys_without_a_leader() {
+    let mut log = TestLog::new("status_row_tools_widget_has_no_keys_without_a_leader");
+    let width = 202;
+    let centre = indicators(&sep(HALTS, CHANGES));
+    for (active, inset, switch) in [
+        (ActiveUi::Native, 2, "F4 Switch to AH TUI"),
+        (ActiveUi::Activity, 1, "F4 Switch to Claude TUI"),
+    ] {
+        let tools = RecordingTools::with(&WorkspaceTool::ALL);
+        let mut session = post_record_session(
+            width,
+            AgentSoftware::Claude,
+            FsSnapshotMode::Enabled,
+            active,
+        );
+        session.set_workspace_tools(Box::new(tools.clone()));
+        let row = status_row(&mut session, width);
+        log.line(format!("{active:?}: {row:?}"));
+        assert_eq!(
+            row,
+            expected_row(
+                width,
+                inset,
+                HELP,
+                &centre,
+                &format!("Shell  Changes  Editor  {switch}"),
+            ),
+            "{active:?}"
+        );
+        assert!(
+            !row.contains("t Shell") && !row.contains("g Changes") && !row.contains("e Editor"),
+            "no chip carries a key: {row:?}"
+        );
+        assert!(!row.contains("then key"), "no leader caption: {row:?}");
+
+        let changes = column_of(&row, "Changes ");
+        let outcome = click(&mut session, changes + 1);
+        assert!(
+            matches!(outcome, SwitchMouseOutcome::Composited),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            tools.calls(),
+            vec![(WorkspaceTool::Changes, ToolOpening::OpenOrFocus)]
+        );
+
+        // The negative control.
+        let mut bare = post_record_session(
+            width,
+            AgentSoftware::Claude,
+            FsSnapshotMode::Enabled,
+            active,
+        );
+        let bare_row = status_row(&mut bare, width);
+        log.line(format!("{active:?}, nothing configured: {bare_row:?}"));
+        assert_eq!(
+            bare_row,
+            expected_row(width, inset, HELP, &centre, switch),
+            "{active:?}"
+        );
+    }
 }

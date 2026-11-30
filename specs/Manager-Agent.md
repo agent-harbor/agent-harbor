@@ -2829,9 +2829,9 @@ development lines in the Manager Journal and milestones plans are progressing, s
 or diverging from product goals).
 
 1. **Scheduled Graph Workflows for Executive / CEO Reviews**:
-   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a visually defined
-     [Graph Workflow](Graph-Workflows.md) (e.g.,
-     `.ah/workflows/ceo-trajectory-review.workflow.toml`), which can include arbitrary
+   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a registered revision
+     of a visually defined [Graph Workflow](Graph-Workflows.md) (e.g.,
+     `ceo-trajectory-review`), which can include arbitrary
      human, metric, or CI gates (`gate:human_approval`, `gate:metric_threshold`).
    - When triggered (on schedule or by an external webhook batch), the workflow spawns
      a fleet Manager session from the journal with the

@@ -220,12 +220,10 @@ const result = await sdk.waitOperation(operation);
   `[operations.integration-actions]` configured: per-organization actions need
   organization-scoped credentials released through the credential system
   ([Trigger Bindings](Trigger-Bindings.md#authority-revisions-and-replay):
-  "Resolve source credentials through the credential system"), and the
-  execution-profile `credential-refs` that release them are owned by
-  [Execution Profiles](Execution-Profiles.md) and delivered by milestones WA4
-  and WA5 of
-  [Workspace and Execution Profiles](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org),
-  which have not landed. The hosted vault cannot stand in for them: it is
+  "Resolve source credentials through the credential system") by the
+  execution-profile `credential-refs` of
+  [Execution Profiles](Execution-Profiles.md), and the operator's registry
+  carries none. The hosted vault cannot stand in for them: it is
   zero-knowledge ([Platform Login and Credential Sync](Platform-Login-and-Credential-Sync.md)),
   so the server cannot read an organization's secrets to send them.
   [status:implemented]
@@ -506,7 +504,9 @@ unchanged. Constructors produce `WorkflowDefinition` data; they do not execute
 tasks during graph construction.
 
 A versioned definition contains `id`, `schemaVersion`, `inputSchema`,
-`outputSchema`, `body`, `assets`, and completion/resource policies. Nodes have
+`outputSchema`, `body`, `output`, `assets`, and completion/resource policies.
+`output` is an optional pure expression, evaluated when `body` completes, over
+what the body exports; it is the workflow's result. Nodes have
 stable `id` and discriminated `kind`; operation nodes carry typed `input`
 bindings and output schemas. Control nodes carry named branches/bodies, join
 policy, collection/iteration limits, and declared carried state. References name
@@ -841,8 +841,9 @@ and every step signed for the run's organization).
   integrity checks; review gates count only successful distinct reviewers.
   General automations complete on their declared validated output predicate;
   they do not inherit a software-review gate merely by using the scheduler.
-  [status:implemented] (GW4): when the body completes, its output is checked
-  against `outputSchema` and the completion policy decides — an
+  [status:implemented] (GW4): when the body completes, the `output` expression
+  is evaluated and checked against `outputSchema` (an `unknown` result
+  blocks completion) and the completion policy decides — an
   `outputPredicate` (false is `completion_gate_unmet`, unknown blocks), the
   built-in `review` gate (the scheduler's own review count over the reviewer
   sessions of the final reviewed round: two distinct reviewers that

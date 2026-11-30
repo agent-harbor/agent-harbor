@@ -112,7 +112,10 @@ The gate fails closed. Missing commands, missing summaries, fewer or more than
 eight proof entries, non-passing matrix records, absent evidence directories,
 missing required files, empty evidence files, malformed JSON, wrong current
 metadata, wrong runner payload roots, absent package-manager failure evidence,
-or failed assertion predicates make the gate fail.
+or failed assertion predicates make the gate fail. Empty evidence files are
+those the [evidence gate](Linux-Native-Package-Evidence-Gate-Test-Design.md#failure-behavior)
+requires to have content; the `dpkg --audit` captures may also be empty, and
+`dpkg-audit-after-repair.txt` is empty in every passing DEB proof.
 
 On failure, the script prints the gate evidence directory and compact log path
 summaries. Detailed package-manager, build, daemon, runner, AI-tool, and
