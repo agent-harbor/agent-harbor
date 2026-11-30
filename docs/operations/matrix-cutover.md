@@ -279,9 +279,12 @@ To install in appservice mode:
      rooms: []
    ```
 
-   Restart Synapse. The homeserver will now POST transactions to
+   Restart Synapse. The homeserver will now `PUT` transactions to
    `https://ah.example.com/_matrix/app/v1/transactions/{txn_id}`
-   carrying `Authorization: Bearer <as_token>`.
+   carrying `Authorization: Bearer <hs_token>` (the Matrix
+   Application Service API: the `hs_token` authenticates the
+   homeserver to the application service, and the `as_token`
+   authenticates the application service to the homeserver).
 
 2. On AH, register the install:
 
@@ -304,8 +307,10 @@ To install in appservice mode:
 "appservice"`. The supervisor's worker for this row does NOT
      run a /sync loop — it parks on its cancel token.
    - The transactions endpoint validates incoming bearer tokens
-     against this stored `appservice_token` and dispatches each event
-     via the per-install dispatcher (same code path as /sync).
+     against this stored `hs_token` and dispatches each event via the
+     per-install dispatcher (same code path as /sync). AH sends the
+     stored `appservice_token` (the registration's `as_token`) on its
+     own requests to the homeserver.
    - 401 on token mismatch; 200 on success.
 
 4. M3 does NOT yet ship the per-tenant virtual-user surface

@@ -155,10 +155,15 @@ that blocks the cutover.
    {
      "tenant_id": "<your-tenant>",
      "platform_base_url": "https://gitlab.com",
+     "group": "<the test group's full path, e.g. acme/platform>",
      "client_id": "<oauth_client_id>",
      "client_secret": "<oauth_client_secret>"
    }
    ```
+
+   `group` names the GitLab group this install serves. The install is
+   for that group and no other: AH never infers the group from the
+   admin's account.
 
    The client secret must remain in the request body; never place it in
    the URL. The AH server redirects to
@@ -168,9 +173,17 @@ that blocks the cutover.
    redirects to
    `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/oauth-callback?code=<code>&state=<jti>`;
    the AH server exchanges the code at `/oauth/token`, fetches the
-   admin's user record via `GET /api/v4/user`, mints per-install
-   webhook + signing secrets, and writes a row in
-   `chat_org_installs`.
+   admin's user record via `GET /api/v4/user`, resolves the requested
+   group via `GET /api/v4/groups/<url-encoded full path>`, and checks
+   that the admin is an Owner of it
+   (`GET /api/v4/groups/{id}/members/all/{user_id}`, `access_level` 50).
+   A group that does not resolve, or an admin below Owner, fails the
+   install and writes nothing. Otherwise it mints per-install webhook +
+   signing secrets and writes a row in `chat_org_installs` whose
+   `platform_org_id` is the group's numeric id (the full path is kept in
+   `install_metadata.group_path`). The GAT of step 3 must belong to the
+   same group, and every later group call (tier check, hook
+   registration, rescue) uses that numeric id.
 
 3. **POST the GAT.** Use the curl from step 7 of section 3 above.
    On gitlab.com Premium+ the response is 200 +
@@ -191,8 +204,8 @@ that blocks the cutover.
    LIMIT  5;
    ```
 
-   You should see one new row whose `platform_org_id` matches the
-   test group's username, `platform_base_url = 'https://gitlab.com'`,
+   You should see one new row whose `platform_org_id` is the test
+   group's numeric id, `platform_base_url = 'https://gitlab.com'`,
    `revoked_at IS NULL`, `webhook_scope = 'group'`, and
    `group_webhook_id` is a positive integer.
 
@@ -218,8 +231,13 @@ that blocks the cutover.
 
 6. **Bind a project + invoke.** In the test group, create an issue
    on any project. Mint a project-bind token via the AH webUI
-   (`Settings → Projects → Generate token for project X`) and post
-   the following as a comment on the issue:
+   (`Settings → Projects → Generate token for project X`). On an
+   install whose `webhook_scope` is `"project"`, minting the token first
+   registers that project's hook (`POST /api/v4/projects/{id}/hooks`
+   with the install's credential), after checking that the credential
+   can administer the project, and the token is shown only once the hook
+   exists: the comment below is delivered through it. Post the
+   following as a comment on the issue:
 
    ```
    /connect <token>
@@ -296,9 +314,9 @@ differences:
 
 3. **Group webhook scope.** Self-hosted Premium installs work
    identically; self-hosted Free installs fall back to per-project
-   webhooks at binding time (the install row records
-   `webhook_scope = "project"` and the project-bind handler
-   registers a hook on `/projects/{id}/hooks` instead).
+   webhooks (the install row records `webhook_scope = "project"`, and
+   minting a project-bind token registers a hook on
+   `/projects/{id}/hooks` before the token is shown; section 5 step 6).
 
 To install on a self-hosted instance, the tenant admin:
 
@@ -386,9 +404,12 @@ state), the rescue procedure is:
    ```
 
 For installs whose `webhook_scope = "project"` (Free tier + per-
-project hook fallback), the rescue endpoint returns 400 — re-running
-the binding flow for each affected project is the operator
-remediation. M4 will lift this restriction.
+project hook fallback), the same endpoint repairs every project hook
+the install registered: for each bound project it deletes the old hook
+(tolerating 404), registers a new one on `/api/v4/projects/{id}/hooks`
+with the fresh secrets, and records the new hook id on the project
+binding, all in one update. No chat command is needed, since none can
+arrive while the hooks are disabled.
 
 ## 9. OAuth refresh-token rotation + needs_reauth
 
@@ -435,9 +456,9 @@ Access Token** from a dedicated bot user account:
    like a GAT, and proceeds without the `/groups/{id}` tier check
    (the install record's `webhook_scope` falls back to `project`
    because PATs cannot register group-level webhooks).
-5. The dispatcher's per-project webhook registration at project
-   binding time handles per-project hooks; everything else flows
-   identically to the GAT path.
+5. Each project's hook is registered when its project-bind token is
+   minted (section 5 step 6), so the `/connect` comment arrives over
+   it; everything else flows identically to the GAT path.
 
 The PAT is bound to the bot user account, not to the group; rotating
 or revoking the bot user disables the integration cleanly.
@@ -467,12 +488,27 @@ included, so a hook registered before 2026-11-18 delivers nothing.
 **Operator step on upgrade:** re-register every existing GitLab hook to
 the per-install URL, with the webhook rescue (`POST
 /api/v1/chat/gitlab/webhook-rescue/<install_id>`, Section 8) or by
-storing the Group Access Token again. The canonical signature
-gate is the `webhook-signature` header (HMAC-SHA256 over the raw body
-with the install's `signing_secret`), enforced by the AH server
-BEFORE the dispatcher runs. Legacy `X-Gitlab-Token` shared-secret
-auth is also supported per-install via `install_metadata.
-signature_scheme = "legacy"`.
+storing the Group Access Token again.
+
+Every delivery is authenticated BEFORE the dispatcher runs, by the
+scheme recorded in `install_metadata.signature_scheme` when the server
+registered the hook, and by that scheme only:
+
+- **`signed`** (GitLab 19.1 and later): the server registers the hook
+  with a signing token (`whsec_<base64 key>`, kept as the install's
+  `signing_secret`). GitLab's `webhook-signature` header carries one or
+  more space-separated `v1,<base64 signature>` values, each an
+  HMAC-SHA256, under the base64-decoded key, of
+  `<webhook-id>.<webhook-timestamp>.<raw body>` from the `webhook-id`
+  and `webhook-timestamp` headers. A delivery is accepted when any
+  listed signature matches (compared in constant time) and the
+  timestamp is within five minutes of the server's clock.
+- **`legacy`** (an instance without signing tokens): the hook is
+  registered with a secret token, and the `X-Gitlab-Token` header must
+  equal it (constant-time comparison).
+
+A delivery that does not satisfy its install's scheme is refused, and
+an install's scheme never falls back to the other.
 
 ## Appendix C: Acceptance criteria summary
 

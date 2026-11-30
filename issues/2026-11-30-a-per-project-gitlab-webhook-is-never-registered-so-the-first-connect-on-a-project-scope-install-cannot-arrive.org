@@ -1,0 +1,63 @@
+#+TITLE: A per-project GitLab webhook is never registered, so the first =/connect= on a project-scope install cannot arrive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/gitlab_oauth.rs, crates/ah-rest-server/src/handlers/chat_webhook.rs, docs/operations/gitlab-cutover.md
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  On an install with =webhook_scope = "project"= (self-hosted Free, or the
+  PAT workaround) the project's hook was to be registered "at binding
+  time", but binding is a =/connect <token>= comment, delivered only
+  through that hook. =register_project_webhook= is defined in
+  =gitlab_oauth.rs= and called nowhere. The only code that binds a GitLab
+  project is the inbound-webhook =/connect= handling in =chat_webhook.rs=.
+  The rescue endpoint answers 400 for project-scope installs.
+
+* Expected
+
+  =docs/operations/gitlab-cutover.md= § 5 step 6: on a project-scope
+  install, minting the project-bind token registers the project's hook
+  (=POST /api/v4/projects/{id}/hooks=) after checking the install's
+  credential can administer the project, and the token is shown only once
+  the hook exists. § 8: the rescue endpoint re-registers every bound
+  project's hook for such installs.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =c190e12aa= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'register_project_webhook' -- crates/
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:731:pub async fn register_project_webhook(
+  #+end_example
+
+* Related
+
+  - =milestones/GitLab-Channel.milestones.org= marks "Free-tier per-project webhook fallback ... registers per-project webhooks at binding time via [=register_project_webhook=]" as done ([X]); the function has no caller.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence= (a defined function with no
+  caller). The regression test owed by the fix, in
+  =crates/ah-rest-server/tests= beside the GitLab M2/M3 tests: an install
+  with =webhook_scope = "project"=, then the project-bind token request;
+  assert that the mock GitLab received =POST /api/v4/projects/{id}/hooks=
+  before the token is returned, and that the rescue endpoint on that
+  install re-registers the hook instead of answering 400. Control: a
+  group-scope install registers no project hook.

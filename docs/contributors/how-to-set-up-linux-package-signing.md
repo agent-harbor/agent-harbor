@@ -168,8 +168,12 @@ repositories at:
 
 ### Document the Fingerprint
 
-Add the key fingerprint to your documentation so users can verify they have
-the correct key.
+The fingerprint is the trust anchor. The key file on the repository host proves
+nothing by itself: whoever can replace the repository can replace the key file
+beside it. Publish the fingerprint where the repository host cannot change it:
+the installation page of the documentation (its source lives in this
+repository) and the installers, which compare the downloaded key against it
+before they trust it.
 
 To obtain the fingerprint from your GPG key:
 
@@ -196,16 +200,26 @@ Agent Harbor packages are signed with the following GPG key:
 
 ## Step 4 — Verify Signatures Locally
 
-After a release, verify that packages are correctly signed.
+After a release, verify that packages are correctly signed by the published
+key. Every check below uses a keyring that holds only the downloaded key, after
+its fingerprint has been compared with the published one, so a signature by any
+other key fails.
+
+```bash
+# The fingerprint from the installation page, without spaces
+EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D
+curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o gpg-key.asc
+gpg --show-keys --with-colons gpg-key.asc | awk -F: '$1 == "fpr" {print $10; exit}' \
+  | grep -qx "$EXPECTED" || { echo "unexpected signing key"; exit 1; }
+gpg --dearmor -o agent-harbor.gpg gpg-key.asc
+```
 
 ### Verify APT Repository Signature
 
 ```bash
-# Download and display the public key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --show-keys
-
-# Verify the InRelease file (signed repository metadata)
-curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease | gpg --verify
+# Verify the InRelease file (signed repository metadata) with that key only
+curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease \
+  | gpgv --keyring ./agent-harbor.gpg
 
 # Verify a .deb package signature
 curl -fsSL https://apt.agent-harbor.com/pool/main/a/agent-harbor/agent-harbor_1.0.0_amd64.deb -o test.deb
@@ -215,13 +229,10 @@ dpkg-sig --verify test.deb
 ### Verify YUM Repository Signature
 
 ```bash
-# Download and display the public key
-curl -fsSL https://yum.agent-harbor.com/gpg-key.asc | gpg --show-keys
-
-# Verify the repomd.xml signature
+# Verify the repomd.xml signature with the checked key only
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml.asc -o repomd.xml.asc
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml -o repomd.xml
-gpg --verify repomd.xml.asc repomd.xml
+gpgv --keyring ./agent-harbor.gpg repomd.xml.asc repomd.xml
 
 # Verify an .rpm package signature
 curl -fsSL https://yum.agent-harbor.com/packages/agent-harbor-1.0.0.x86_64.rpm -o test.rpm
@@ -230,11 +241,19 @@ rpm -K test.rpm
 
 ### Test Installation in Containers
 
+Each recipe compares the key's fingerprint before trusting it, and the client
+configuration checks the signed repository metadata. Run each one a
+second time against a repository signed by a different key, and once with a
+tampered package: both must fail.
+
 ```bash
 # Test APT installation
-docker run --rm -it ubuntu:24.04 bash -c '
+docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D ubuntu:24.04 bash -c '
+  set -e
   apt-get update && apt-get install -y curl gpg
-  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
+  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
+  gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg /tmp/gpg-key.asc
   echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" \
     > /etc/apt/sources.list.d/agent-harbor.list
   apt-get update
@@ -242,9 +261,12 @@ docker run --rm -it ubuntu:24.04 bash -c '
   ah --version
 '
 
-# Test YUM installation
-docker run --rm -it fedora:40 bash -c '
-  rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Test YUM installation (the served .repo file sets repo_gpgcheck=1)
+docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D fedora:40 bash -c '
+  set -e
+  curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
+  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
+  rpm --import /tmp/gpg-key.asc
   curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
   dnf install -y agent-harbor
   ah --version
@@ -265,26 +287,47 @@ configuration from the runner.
 
 ## Key Rotation
 
-GPG keys should be rotated periodically for security. Here's the rotation procedure:
+An installed APT client trusts exactly the keys in its local `signed-by`
+keyring (`/etc/apt/keyrings/agent-harbor.gpg`), which the installer wrote once.
+Changing `gpg-key.asc` on the repository host does not change that keyring, and
+`scripts/build-apt-repo.sh` regenerates `gpg-key.asc` from the signing key on
+every build. A rotation is therefore a change of what clients trust, and it
+differs by whether the old key can still be trusted.
 
-### When to Rotate
+### Planned Rotation
 
-- The key is compromised (immediate rotation required)
-- The key is approaching expiration (if set)
-- Security policy requires periodic rotation (e.g., every 2 years)
+For expiry or a periodic rotation (for example every 2 years), while the old
+key is still sound:
 
-### Rotation Procedure
+1. **Generate the new key** following Step 1 and publish its fingerprint
+   (Step 3) next to the current one.
+2. **Sign with both keys.** Releases sign the repository metadata with the old
+   and the new key, and `gpg-key.asc` carries both public keys. A client that
+   trusts either key accepts the release.
+3. **Bring every installed client to trust the new key** while releases are
+   still signed by the old one, over the channel the old key already
+   authenticates.
+4. **Sign with the new key only** once that has had time to reach installed
+   clients, and drop the old key from `gpg-key.asc` and the published
+   fingerprints.
 
-1. **Generate a new key** following Step 1
-2. **Update GitHub Secrets** with the new key
-3. **Publish both keys** in the repositories during transition:
-   ```bash
-   # Combine old and new public keys
-   cat old-gpg-key.asc new-gpg-key.asc > gpg-key.asc
-   ```
-4. **Sign packages with the new key** for new releases
-5. **Communicate the change** to users with the new fingerprint
-6. **Remove the old key** after a transition period (e.g., 6 months)
+### Compromise
+
+When the private key may be known to anyone else, nothing signed by it can be
+trusted, including a new key delivered through the repository:
+
+1. **Stop publishing.** Pause the release workflow and remove the key from
+   GitHub Secrets.
+2. **Revoke the key.** Publish its revocation certificate and remove its
+   fingerprint from the documentation and the installers.
+3. **Generate a new key** following Step 1, publish its fingerprint (Step 3),
+   and re-sign the current repository metadata and packages with it alone. No
+   overlap period: the old key is never used again.
+4. **Tell users to re-bootstrap**: re-run the installer, or repeat the
+   fingerprint comparison of Step 4 and replace
+   `/etc/apt/keyrings/agent-harbor.gpg` and the imported RPM key by hand.
+   Installed clients keep refusing new releases until they do, which is
+   intended.
 
 ## Troubleshooting
 
@@ -352,10 +395,10 @@ gpg --list-secret-keys --keyid-format long
 
 1. Verify the public key matches the private key used for signing
 2. Check that the package wasn't modified after signing
-3. Ensure the correct key is imported on the verification machine:
-   ```bash
-   curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --import
-   ```
+3. Ensure the verification keyring holds the published key: repeat the
+   fingerprint comparison at the start of Step 4. Never import a key you have
+   not compared, and never verify against your default keyring, which may hold
+   other keys.
 
 ## References
 
