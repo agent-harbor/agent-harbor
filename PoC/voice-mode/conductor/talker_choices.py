@@ -2,21 +2,31 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The talkers a staged call may use, as the page offers them.
 
-Two are built in: MiniCPM-o speech-to-speech ("minicpm") and the English
-cascade ("cascade": Whisper -> Qwen -> Kokoro). More come from a JSON file
+Two are built in: the English cascade ("cascade": Whisper -> Qwen -> Kokoro),
+the default, and MiniCPM-o speech-to-speech ("minicpm"), for experiments only
+(the operator after window 4b, 2026-11-28: the cascade "still works best", and
+MiniCPM-o "still had noticeable gaps"). More come from a JSON file
 (call_server.py --talkers FILE), a list of entries:
 
     {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)", "kind": "cascade",
-     "options": {"tts_url": "...", "tts_voice": "dimitar", "stt_model": "large-v3"}}
+     "options": {"language": "bg", "tts_url": "...", "tts_model": "piper-bg", "tts_voice": "dimitar",
+                 "stt_model": "Systran/faster-whisper-large-v3"}}
 
 An entry with a built-in id replaces it. `kind` is "realtime" (a Realtime
 talker at the server's --talker URL) or "cascade" (cascade.CascadedTalker,
 the server's --stt/--llm/--tts with `options` overriding them). Only the
-options the cascade takes today are accepted; the Bulgarian cascades' own
-settings (the STT language, the instructions' language) are added here once
-VMP confirms the conductor contract (vuc-bg-cascades-page-request,
-2026-11-27). The server sends `public()` to the page in its hello, so the
-page offers whatever it is configured with.
+options the cascade takes are accepted.
+
+`language` ("en", the default, or "bg") is the call's language
+(call_mode.LANGUAGES), the conductor contract of VMP's Bulgarian cascades
+(2026-11-27): it pins STT to that language, adds its hint to the brief's
+identifier prompt, gives the talker that language's instructions and system
+items, its warm-up word, and the brief's summary in that language when the
+brief has one (call_server.cascade_talker). A Bulgarian cascade must name
+its own `tts_url`, since the server's --tts is the English Kokoro service;
+without it the entry is refused. The Bulgarian entries are
+../call-demo/talkers-bg.json. The server sends `public()` to the page in its
+hello, so the page offers whatever it is configured with.
 """
 
 from __future__ import annotations
@@ -27,7 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 KINDS = ("realtime", "cascade")
-CASCADE_OPTIONS = ("stt_url", "stt_model", "llm_url", "llm_model", "tts_url", "tts_model", "tts_voice")
+CASCADE_OPTIONS = ("stt_url", "stt_model", "llm_url", "llm_model", "tts_url", "tts_model", "tts_voice", "language")
+LANGUAGES = ("en", "bg")  # call_mode.LANGUAGES
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 
@@ -38,11 +49,17 @@ class TalkerChoice:
     kind: str
     options: dict = field(default_factory=dict)
 
+    @property
+    def language(self) -> str:
+        """The call's language: the `language` option, else English."""
+        return self.options.get("language", "en")
+
 
 BUILT_IN = (
-    TalkerChoice("minicpm", "MiniCPM-o speech-to-speech", "realtime"),
     TalkerChoice("cascade", "Cascaded (Whisper → Qwen → Kokoro)", "cascade"),
+    TalkerChoice("minicpm", "MiniCPM-o speech-to-speech (experimental)", "realtime"),
 )
+DEFAULT = "cascade"  # a staged call that names no talker; the page offers it first
 
 
 def _choice(entry) -> TalkerChoice:
@@ -62,6 +79,11 @@ def _choice(entry) -> TalkerChoice:
         raise ValueError(f"talker {tid}: unknown option(s) {', '.join(unknown)} for a {kind} talker")
     if not all(isinstance(v, str) and v for v in options.values()):
         raise ValueError(f"talker {tid}: every option must be a non-empty string")
+    language = options.get("language", "en")
+    if language not in LANGUAGES:
+        raise ValueError(f"talker {tid}: option language must be one of {', '.join(LANGUAGES)}, not {language!r}")
+    if language != "en" and "tts_url" not in options:
+        raise ValueError(f"talker {tid}: a {language} cascade needs its own tts_url (the server's --tts is English)")
     return TalkerChoice(tid, label.strip(), kind, dict(options))
 
 

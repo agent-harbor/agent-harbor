@@ -1,0 +1,113 @@
+#+TITLE: =ah plan --iterations N= promises exactly N review-and-fix rounds, while the outer-agent prompt stops at the first clean review
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e154 (=agents=)
+  :area: ah-lib/workflows/iterative-planning/outer-agent.md, specs/Iterative-Planning.md
+  :kind: contradiction
+  :severity: low
+  :source: spec-review campaign, cluster cov-agent-harbor-ah-lib-workflows-part-2, external deep-think review, checked 2026-11-29 (batch z3ap33)
+  :END:
+
+* Observed
+
+  The prompt =ah plan= hands its orchestrator states the =N= mode as an
+  exact count. =ah-lib/workflows/iterative-planning/outer-agent.md=
+  § Inputs:
+
+  #+begin_quote
+  =<N>= — exactly N review-and-fix iterations followed by one final
+  review-only pass to confirm the last fix landed cleanly
+  #+end_quote
+
+  =specs/Iterative-Planning.md= says the same twice: in the flag table
+  ("=N= = exactly N review-and-fix cycles followed by one final
+  review-only pass") and in the list under it ("Any positive integer —
+  exactly N review-and-fix cycles plus one final review-only pass").
+
+  The same prompt's stop rule applies to every mode and ends the run at
+  the first clean review. § "6. Stop when reviewers agree, or when
+  further review won't help": "You decide when to stop. The stop
+  conditions are: Both reviewers report no findings → output the file
+  and stop."
+
+  Its phases cannot both hold when a review comes back clean before
+  round N. § "Phase D — Fix" runs "when the prior review reported
+  findings". § "Phase E — Final review" starts "after the N-th fix in
+  =<N>= mode", and that fix does not happen if an earlier review was
+  clean.
+
+  With =--iterations 3= and a clean first review, one reading stops after
+  one review. The other runs two more review rounds and then the final
+  pass. Both follow the text.
+
+* Expected
+
+  One rule for a clean review before round N in =N= mode, stated once in
+  =specs/Iterative-Planning.md= and followed by =outer-agent.md=. No
+  document decides which rule (see * Decision needed).
+
+* Evidence
+
+  Measured by a search over the two documents at =8b3c12e154= (neither
+  changed since the review snapshot =f75b7d7ab6=):
+
+  #+begin_example
+  $ grep -n -E "exactly N review-and-fix|Both reviewers report no findings|the N-th fix|Phase D — Fix|Phase E — Final" ah-lib/workflows/iterative-planning/outer-agent.md
+  20:  - `<N>` — exactly N review-and-fix iterations followed by one final
+  103:- Both reviewers report no findings → output the file and stop.
+  193:### Phase D — Fix (runs once per iteration in modes `auto` and `<N>` when
+  215:### Phase E — Final review (runs once at the end of modes `auto` and `<N>`)
+  218:the N-th fix in `<N>` mode, run ONE additional review-only pass. The reason:
+  $ grep -n "exactly N review-and-fix" specs/Iterative-Planning.md
+  71:| `--iterations {1\|auto\|N}` | `auto`             | Iteration policy. [...] `N` = exactly N review-and-fix cycles followed by one final review-only pass. |
+  84:- Any positive integer — exactly N review-and-fix cycles plus one final
+  #+end_example
+
+  =crates/ah-cli/src/plan.rs= =IterationMode::Fixed= is documented as
+  "exactly N review-and-fix cycles". It only fills ={{ITERATIONS}}= in the
+  prompt, so the prompt alone decides the behaviour. The superseded
+  milestone =IP-M8= of =milestones/Iterative-Planning.milestones.org= had
+  the "Clean" stop condition apply in every mode, and its cap only in
+  =Auto= mode. =specs/Iterative-Planning-Decisions.md= D5 settles the flag
+  surface, not this question.
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  documents) found the quotes word for word. It corrected the review's
+  claim, and this record applies the correction. The review had said the
+  behaviour on an early clean review is undefined. It is defined, as
+  stop, by principle 6, and that definition contradicts "exactly N" and
+  Phase E. The checker rated the remainder a low-severity
+  contradiction. The harm is a review budget other than the one the
+  caller asked for, and the plan still ends clean.
+
+  Searched =issues/= at =8b3c12e154= and every version of every file
+  ever under =issues/= on =agents= (2902 blobs), and =agent-harbor-pm=
+  =issues/=, for =outer-agent=, =iterative-planning=, =review-and-fix=
+  and =exactly N=. The one hit (=exactly N=) is an unrelated
+  anti-halting record.
+
+* Related
+
+  - =specs/Iterative-Planning.md= § flags, § "The =--iterations= flag".
+  - =specs/Iterative-Planning-Decisions.md= D5.
+  - =milestones/Iterative-Planning.milestones.org= IP-M8 (superseded).
+
+* Decision needed
+
+  In =N= mode, what happens when both reviewers report clean before round N?
+
+  - *N is a maximum.* Stop at the first clean review. Principle 6 stays
+    as it is. The two lines of =Iterative-Planning.md= and the Inputs line
+    say "at most N", and Phase E runs after the last fix, or not at all
+    when the last review was clean. No code change: =plan.rs= only
+    substitutes the value.
+  - *N is exact.* Every round reviews, a clean round has no fix, and the
+    final pass follows round N. Principle 6's clean-stop condition is
+    limited to =auto=. Phase E is keyed to round N, not to the N-th fix.
+
+  The project's order of authority does not settle it. The spec and the
+  prompt say "exactly", but the prompt's own stop rule says otherwise,
+  and no dated decision is recorded.

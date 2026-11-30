@@ -107,6 +107,13 @@ struct ModelEntry {
 ///
 /// A refresh keeps the entry's `supersedes`: on a replacement it is what tells
 /// a reader of the replaced line that it no longer stands.
+///
+/// Only a **standing** entry is refreshed. A withdrawn entry that still holds
+/// the correlation releases it and stays withdrawn, and the append is a new
+/// entry at the tail: the condition returned. The model used to revive the
+/// withdrawn entry where it sat, mirroring an implementation that did; that
+/// hid the returning condition from every reader past it and let a second
+/// retraction of the same id through (HMSG4).
 fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8>, step: usize) {
     let summary = format!("step-{step}");
     if let Some(correlation) = correlation {
@@ -114,9 +121,11 @@ fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8
             .iter_mut()
             .find(|entry| entry.kind == kind && entry.correlation == Some(correlation))
         {
-            existing.summary = summary;
-            existing.retracted = false;
-            return;
+            if !existing.retracted {
+                existing.summary = summary;
+                return;
+            }
+            existing.correlation = None;
         }
     }
     model.push(ModelEntry {
@@ -327,6 +336,24 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
         prop_assert!(
             entries.iter().all(|stored| stored.id != NO_EVENT_SEEN),
             "the sentinel id was assigned to an event",
+        );
+
+        // 2b. No entry is withdrawn twice: whatever appends and retractions
+        //     interleave, at most one retraction event names any id (§ "The
+        //     sink"; a returning condition is a new entry, HMSG4).
+        let mut withdrawn: Vec<EventId> = entries
+            .iter()
+            .filter(|stored| stored.supersession == Some(SupersessionKind::Retraction))
+            .filter_map(|stored| stored.supersedes)
+            .collect();
+        let named = withdrawn.len();
+        withdrawn.sort_unstable();
+        withdrawn.dedup();
+        prop_assert_eq!(
+            withdrawn.len(),
+            named,
+            "an entry was withdrawn more than once at step {}",
+            step
         );
 
         // 3. For every id a reader could hold, read-from-K is exactly the

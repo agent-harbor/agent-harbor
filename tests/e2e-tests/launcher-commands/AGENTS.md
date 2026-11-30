@@ -30,7 +30,8 @@ tests/e2e-tests/launcher-commands/
     ├── launcher_recording.rs          # CLI: recording interface flags, all launchers exist
     ├── launcher_desktop_browser.rs    # CLI: --desktop, --browser, --web in --help
     ├── launcher_acp.rs               # CLI: --acp flag in all launchers
-    └── launcher_resume_carry.rs      # E2E: resumed launch carries the seeded session (real agents)
+    ├── launcher_resume_carry.rs      # E2E: resumed launch carries the seeded session (real agents)
+    └── launcher_task_window.rs       # E2E: `ah task` window holds only the session pane (private tmux)
 ```
 
 Unit tests for flag wiring live in `crates/ah-cli/src/common_agent_flags.rs` (30 tests).

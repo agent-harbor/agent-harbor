@@ -39,6 +39,12 @@ pub fn parse_handle_filter(value: &str) -> Result<SessionHandleFilter, String> {
             qualifier: None,
             name: name.as_str().to_string(),
         }),
+        // A responsibility names a session through a binding, not a handle
+        // a list can be filtered by (SH-AREQ9).
+        SessionRef::Responsibility { .. } => Err(format!(
+            "handle `{value}` is a responsibility, not a handle: resolve it with \
+             `ah session show {value}`"
+        )),
         SessionRef::NotAHandle => match SessionName::parse(value) {
             Ok(name) => Ok(SessionHandleFilter {
                 qualifier: None,

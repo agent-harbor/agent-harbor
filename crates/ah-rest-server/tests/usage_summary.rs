@@ -121,7 +121,7 @@ fn assert_replayed_session_figures(summary: &Value, now_before: u64) {
     assert_eq!(kinds["webSearch"], json!(0));
     assert_eq!(
         summary["cost"]["byBasis"],
-        json!({"apiKey": 8, "planWithoutEstimate": 0, "unknown": 0})
+        json!({"apiKey": 8, "planWithoutEstimate": 0, "unknown": 0, "planEstimate": 0})
     );
 
     // Only req_06, req_07 and req_08 are inside the 5-minute window, whole.
@@ -256,8 +256,9 @@ async fn a_subagent_request_last_does_not_change_the_context_percent() {
     assert_eq!(summary["context"]["tokens"], json!(EXPECTED_CONTEXT_TOKENS));
 }
 
-/// A request served on a subscription plan has no real cost yet: the real
-/// figure uses its API-equivalent cost and carries the `~` mark.
+/// A request served on a subscription plan whose account has no priced plan
+/// (this server lists no plan worth) has no real cost: the real figure uses
+/// its API-equivalent cost and carries the `~` mark.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_request_makes_the_real_figure_approximate() {
     let env = Env::start(None).await;
@@ -283,10 +284,87 @@ async fn a_plan_request_makes_the_real_figure_approximate() {
     assert_eq!(cost_of(&summary, "requestsWithoutReal"), 1);
     assert_eq!(
         summary["cost"]["byBasis"],
-        json!({"apiKey": 8, "planWithoutEstimate": 1, "unknown": 0})
+        json!({"apiKey": 8, "planWithoutEstimate": 1, "unknown": 0, "planEstimate": 0})
     );
     let by_account = rows(&summary, "byAccount");
     assert_eq!(by_account["max-plan"], (plan_micro, plan_micro, 1));
+}
+
+/// A request served on a subscription plan whose account the organization's
+/// plan-worth listing prices (operator decision of 2026-11-23,
+/// `specs/Credentials-Management.md` § Plan cost) has its plan cost as its
+/// real cost, counted in `byBasis.planEstimate`, and no `~`. The record names
+/// its account by its registry name (`max-plan`), the listing by its id
+/// (`claude:max-plan`) with that name.
+///
+/// The listing is stored in the server's plan-worth cache (`AppState::plan_worth`)
+/// instead of computed from seeded accounts and readings: its computation is
+/// covered by `account_limits::plan_worth`'s unit tests and by
+/// `e2e_plan_worth_lists_the_priced_claude_plan_over_rest`, and this case needs
+/// a `K` chosen in advance so the plan cost is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_request_on_a_priced_plan_is_counted_as_a_plan_estimate() {
+    let env = Env::start(None).await;
+    let session = "ses-plan-priced";
+    let anchor = now_ms();
+    env.post_usage(session, &resumed_session(anchor)).await;
+    env.post_usage(session, &[subscription_request(anchor)]).await;
+    env.state.plan_worth.store(
+        "00000000-0000-0000-0000-000000000000",
+        ah_rest_api_contract::PlanWorthList {
+            now_ms: anchor as i64,
+            rows: vec![ah_rest_api_contract::PlanWorthRow {
+                account_id: "claude:max-plan".into(),
+                account_name: "max-plan".into(),
+                provider: "anthropic".into(),
+                plan: "claude-max".into(),
+                assumed_tier: true,
+                mapping_source: "operator decision, 2026-11-15".into(),
+                model_class: "opus".into(),
+                mode: "standard".into(),
+                window: "weekly".into(),
+                // $100 a month: 100 / (30.45 / 7) a week.
+                plan_price_usd_month: 100.0,
+                k_usd: 800.0,
+                k_interval_90_usd: (500.0, 1_300.0),
+                state: "prior".into(),
+                unrescaled: true,
+                prior_derived: false,
+                observations: 0,
+                worth_month_usd: 800.0 * 30.45 / 7.0,
+                worth_per_dollar: Some(800.0 * 30.45 / 7.0 / 100.0),
+            }],
+        },
+    );
+    let summary = env.summary_ok(session).await;
+    // 100_000 output tokens of opus-5-5 at 20 USD per million: 2 USD, a
+    // 1/400 share of K = 800, times the price of a week.
+    let plan_micro = 2_000_000;
+    let real_plan_micro = (2.0 / 800.0 * (100.0 / (30.45 / 7.0)) * 1e6_f64).round() as u64;
+    assert_eq!(
+        cost_of(&summary, "apiEquivalentMicroUsd"),
+        EXPECTED_TOTAL_MICRO_USD + plan_micro,
+        "{summary}"
+    );
+    // The total is rounded once from the sum of the dollars: within a
+    // millionth of the sum of the rounded parts.
+    let real = cost_of(&summary, "realMicroUsd");
+    assert!(
+        real.abs_diff(EXPECTED_TOTAL_MICRO_USD + real_plan_micro) <= 1,
+        "{real}: {summary}"
+    );
+    assert_eq!(
+        summary["cost"]["realApproximate"],
+        json!(false),
+        "{summary}"
+    );
+    assert_eq!(cost_of(&summary, "requestsWithoutReal"), 0);
+    assert_eq!(
+        summary["cost"]["byBasis"],
+        json!({"apiKey": 8, "planWithoutEstimate": 0, "unknown": 0, "planEstimate": 1})
+    );
+    let by_account = rows(&summary, "byAccount");
+    assert_eq!(by_account["max-plan"], (plan_micro, real_plan_micro, 1));
 }
 
 /// The same records read from the session's `events.ahr` (a session with a

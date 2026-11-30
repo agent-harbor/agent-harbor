@@ -878,7 +878,7 @@ pub(crate) fn effective_ssh_command(git: &GitRunner, mirror: &Path) -> String {
 /// <https://git-scm.com/docs/git-config#ENVIRONMENT>,
 /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-urlltbasegtinsteadOf>).
 /// A URL without a password is named as is, by the unchanged runner.
-fn naming_without_password(runner: GitRunner, url: &str) -> (GitRunner, String) {
+pub(crate) fn naming_without_password(runner: GitRunner, url: &str) -> (GitRunner, String) {
     match without_password(url) {
         Some(stored) => (
             runner

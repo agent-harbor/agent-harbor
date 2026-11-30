@@ -1155,6 +1155,9 @@ impl HostedPlatformStore {
         if slug.is_empty() {
             return Err("organization slug cannot be empty".to_string());
         }
+        // Session-Handles.md SH-AREQ9: `responsibility` is never a qualifier.
+        ah_domain_types::session_handle::check_scope_slug(&slug)
+            .map_err(|reserved| reserved.to_string())?;
 
         let mut guard = self.inner.lock().await;
         let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();
@@ -2504,6 +2507,10 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// Each organization's plan-worth listing, kept for a while: the REST
+    /// route serves it and the usage summary prices subscription requests
+    /// with it (`crate::account_limits::plan_worth`, AL-AREQ12).
+    pub plan_worth: Arc<crate::account_limits::plan_worth::PlanWorthCache>,
 
     /// The open session watch streams, counted per credential and per session
     /// (`specs/REST-Service/API.md` § Session watch streams, `crate::watch`).
@@ -3047,6 +3054,18 @@ pub struct AppState {
     /// notification store is `None`, the registry is empty but still
     /// initialized so test code can inject mock sinks.
     pub notification_sinks: ah_notification_routing::SinkRegistry,
+
+    /// Notification-Routing A.10c: the Web Push provider, `Some` when a
+    /// VAPID key is configured (`AH_NOTIFICATION_VAPID_PRIVATE_KEY`). The
+    /// `push` sink in [`Self::notification_sinks`] sends through it, and
+    /// `GET /api/v1/push/vapid-public-key` serves its public key.
+    pub notification_webpush: Option<std::sync::Arc<ah_notification_routing::WebPushProvider>>,
+
+    /// Notification-Routing A.10a: live client attention state, fed by
+    /// `PUT /api/v1/ui/clients/{client_id}` and read by the PresenceTracker
+    /// and the `presence_state` route filter. In memory by design: after a
+    /// restart there are no present screens until clients re-report.
+    pub notification_screens: ah_notification_routing::InMemoryScreens,
 
     /// Notification-Routing A.3: route resolver carrying the in-memory
     /// built-in default routes alongside the persistent store handle.

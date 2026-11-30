@@ -661,6 +661,14 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-cli) & test(=agent::monitor::tests::a_queued_notification_reaches_an_idle_monitor_without_a_poll)'
 slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 
+# RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
+# idle for 5 minutes by design (the plan's verification counts the hub
+# requests over that window), after starting a hub and a workstation daemon:
+# about 6 minutes in all.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no
@@ -748,7 +756,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2167,7 +2175,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2407,6 +2415,7 @@ package(ah-mux) & (
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
   | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
@@ -2687,6 +2696,15 @@ filter = 'package(=ah-cli) & binary(=session_import_load)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA13: the indexing memory test runs a real `ah server
+# start` and a real `ah session import --upload --all` of a synthetic store
+# (minutes in a debug build) and reads the server's peak resident set. The
+# measurement is the server process's own, so it shares the host; the
+# timeout covers a loaded one.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_index_memory)'
+slow-timeout = { period = "180s", terminate-after = 10, grace-period = "10s" }
+
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor
 # (migrations, enrollment, QUIC lease, a placed session) — so it shares the
@@ -2932,6 +2950,7 @@ package(ah-mux) & (
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
   | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )

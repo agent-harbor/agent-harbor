@@ -1,6 +1,6 @@
 # Staged agent-call demo (VUC-D1)
 
-<!-- cspell:ignore noindex deepdml rsync -->
+<!-- cspell:ignore noindex deepdml rsync dimitar BgTTS -->
 
 A call the operator answers on m1-mini. What starts the call is staged: a
 button on the page, or `ring.sh` from a shell. Everything said and heard
@@ -12,6 +12,7 @@ goes through the real voice pipeline:
   Live Responder Prompt Contract. Either talker can be chosen per call:
   - MiniCPM-o speech-to-speech on gpu-server-002;
   - the cascade, voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts;
+  - two Bulgarian cascades, which reply in Bulgarian (§ 10 below);
 - STT for the thinking assistant;
 - the thinking assistant (Claude Code), reading the operator's workspace
   read-only;
@@ -118,6 +119,24 @@ It listens on `127.0.0.1:8790` and keeps call records in
 3. Answer. The microphone opens only then. Hang up, or say "goodbye", to
    end the call.
 
+**The cascade is the default talker,** and MiniCPM-o is labelled
+experimental (the operator after window 4b, 2026-11-28).
+
+**The prepared opening** (Voice-Channel.md, "The prepared opening",
+approved 2026-11-28):
+
+- **While the call rings,** the cascade makes the opening's words and speech
+  (`CascadedTalker.prepare_response`), unheard. Answering plays them at once.
+- **The opening's words join the talker's conversation,** so the user's first
+  reply continues from it.
+- **The page's preparing notice says the opening's state:** making, ready
+  (with seconds), or "opens live" when it could not be made. MiniCPM-o
+  always opens live.
+- **The report marks each opening timing** "(prepared)" or "(live)".
+- **Only the call's first opening is made ahead so far.** A reset-arm
+  item's opening is still asked for at the switch, since its "so far"
+  stitch depends on how the item before it ended.
+
 The page shows, per turn, the time from the end of speech to the first
 audible reply, and to the thinking assistant's finding. The transcript sits
 beside the brief, so each answer can be checked against its facts.
@@ -161,7 +180,9 @@ Nothing is ever typed into or sent to the session.
      --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --branch BRANCH --taken-at TIME \
      --workspace WS --out brief-session/
    ```
-   It writes `situation.json`, `brief.md` and `summary.txt` (0600).
+   It writes `situation.json`, `brief.md`, `summary.txt` and `terms.json` (0600):
+   `terms.json` lists the glossary terms the brief uses, which lead a Bulgarian
+   call's STT prompt.
 4. **The thinking assistant** reads the snapshot (copied with rsync to
    `~/call-demo.noindex/`), never the live checkout: step 3's command with
    `--cwd ~/call-demo.noindex/<snapshot>` and `--brief .../brief-session/brief.md`.
@@ -242,12 +263,66 @@ The page offers the talkers the server is configured with, which it sends in its
     "id": "cascade-bg-piper",
     "label": "Cascade (bg, Piper)",
     "kind": "cascade",
-    "options": { "tts_url": "http://<bg tts>/v1", "tts_model": "piper", "tts_voice": "dimitar" }
+    "options": {
+      "language": "bg",
+      "tts_url": "http://<bg tts>/v1",
+      "tts_model": "piper-bg",
+      "tts_voice": "dimitar",
+      "stt_model": "Systran/faster-whisper-large-v3"
+    }
   }
 ]
 ```
 
 A cascade entry may override `stt_url`, `stt_model`, `llm_url`, `llm_model`, `tts_url`, `tts_model`
-and `tts_voice`. Settings the cascade does not take yet, such as the STT language or the
-instructions' language, are refused. They are added once VMP confirms the conductor contract for
-its Bulgarian cascades.
+and `tts_voice`, and set `language` (`en`, the default, or `bg`). The language pins STT to it, adds
+its hint to the brief's identifier prompt, and gives the talker that language's instructions and
+call items (§ 11). Any other option is refused. So is a non-English entry without its own
+`tts_url`, because the server's `--tts` is the English Kokoro service.
+
+### 11. Bulgarian cascades
+
+<!-- cspell:disable -->
+
+The operator asked for two Bulgarian talker choices on 2026-11-26: "Prepare both cascades and make
+them easy to run." Both use voice-stt with Whisper large-v3, pinned to `language=bg`. Its prompt is
+the Bulgarian test's: the brief's identifiers, then "Говорим на български, а имената от кода пишем
+на латиница." The reply comes from Qwen on gpu-server-001 and is spoken by the Bulgarian TTS
+service (`../bg-tts/`, on gpu-server-002, CPU only):
+
+| Page choice           | `talker` id        | Voice                                                        |
+| --------------------- | ------------------ | ------------------------------------------------------------ |
+| "Cascade (bg, Piper)" | `cascade-bg-piper` | Piper bg_BG-dimitar (its GPL engine runs as its own process) |
+| "Cascade (bg, BgTTS)" | `cascade-bg-bgtts` | BgTTS-38M-V2, with dimitar's timbre                          |
+
+The talker speaks Bulgarian. Its instructions, opening, findings note and follow-up translate
+today's (`../conductor/talker_prompts_bg.py`). The demo brief has Bulgarian plain words
+(`demo_brief.PLAIN_BG`); a brief from `brief_from_session.py` stays English, and the talker answers
+from it in Bulgarian. The call ends on "довиждане", "чао", "това е всичко" or "край на разговора",
+as well as on the English phrases. An inbox item moves on at "следващата точка", "нататък" or
+"пропусни". The thinking assistant gets the user's words through the same Bulgarian STT, with the
+same prompt.
+
+1. **Deploy the service** (the driver does this): from `../bg-tts/`, run `./deploy.sh download`
+   once, then `./deploy.sh`. It is the container `voice-tts-bg` on gpu-server-002:8773, with no GPU
+   device. `./deploy.sh status` checks it.
+2. **The server offers them** from the talkers file `talkers-bg.json` (§ 10), which names the
+   service at `http://gpu-server-002.home.arpa:8773/v1`. `run.sh serve` passes
+   `--talkers talkers-bg.json`. Without the file, the page is not offered them, and staging one is
+   refused.
+3. **Pick one:** on the page, or with `ring.sh --talker cascade-bg-piper` (or `cascade-bg-bgtts`),
+   which sends `{"type": "stage", ..., "talker": "cascade-bg-piper"}`. The server's `hello` lists
+   the choices it offers, as `talkers: [{"id", "label"}]`.
+4. **Check it without the page:** run `../bg-tts/cascade_smoke.py --tts <service>/v1 --out DIR`.
+   It plays one Bulgarian question spoken by `say -v Daria` into each cascade. On 2026-11-27, with
+   both models warm, the first audio came after 1.5 s for Piper and 2.5 s for BgTTS
+   (`../bg-tts/results/2026-11-27-smoke.md`).
+
+**Not ready:** identifier-heavy dictation in Bulgarian. In the Bulgarian test, identifier recall
+inside Bulgarian speech is 0.39 at best, and 18-51 % of identifiers come back in Cyrillic
+(`../bulgarian/results/2026-11-26-bulgarian.md`). A Cyrillic-to-Latin step before T4 is the next
+thing to measure. BgTTS is fit for this internal demo, but not cleared for a product: its training
+data is undocumented (`../bg-tts/README.md` § Licences and provenance). Qwen's Bulgarian has not
+been measured.
+
+<!-- cspell:enable -->

@@ -69,11 +69,16 @@ struct Claims {
 /// A tenant's bearer: its organization in the `org_id` claim, as the hosted
 /// login issues one.
 pub fn bearer(org_id: &str) -> String {
+    bearer_as(org_id, &format!("user-of-{org_id}"), "operator")
+}
+
+/// A bearer of user `sub` of `org_id` holding `role`.
+pub fn bearer_as(org_id: &str, sub: &str, role: &str) -> String {
     let claims = Claims {
-        sub: format!("user-of-{org_id}"),
+        sub: sub.to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         org_id: org_id.to_string(),
-        roles: vec!["operator".to_string()],
+        roles: vec![role.to_string()],
     };
     encode(
         &Header::default(),
@@ -183,6 +188,10 @@ pub struct HubSpec {
     pub executors: Vec<(String, String)>,
     /// The database to run on; the in-memory one when `None`.
     pub database: Option<Arc<Database>>,
+    /// A single-user hub with REST authentication (a `jwt_secret`), so its
+    /// bearers are validated and a Manager token is read as one; every request
+    /// then carries a bearer.
+    pub single_user_jwt: bool,
 }
 
 impl HubSpec {
@@ -193,6 +202,7 @@ impl HubSpec {
             manager_executor: None,
             executors: Vec::new(),
             database: None,
+            single_user_jwt: false,
         }
     }
 }
@@ -216,6 +226,9 @@ pub struct Hub {
     base: String,
     auth: Auth,
     pub client: reqwest::Client,
+    /// The configuration the server started with (a clone: its Manager slots
+    /// are shared handles), for a test that mints as the server does.
+    pub server_config: Option<ServerConfig>,
     /// Where the server keeps each tenant's Manager feed state and journal
     /// (`<feed_state>/<tenant>/journal`), when the hub has a Manager.
     pub feed_state: Option<std::path::PathBuf>,
@@ -243,6 +256,9 @@ impl Hub {
                     byo_executor_enabled: true,
                     ..PlatformConfig::default()
                 };
+                if spec.single_user_jwt {
+                    config.jwt_secret = Some(JWT_SECRET.to_string());
+                }
             }
             Shape::MultiTenant => {
                 config.jwt_secret = Some(JWT_SECRET.to_string());
@@ -268,6 +284,7 @@ impl Hub {
         }
         let feed_state = workdir.path().join("manager-feed");
         let controller = Arc::new(TestTaskController::new());
+        let server_config = config.clone();
         let harness = match spec.database {
             Some(database) => {
                 RestHarness::start_with_config_and_database(controller, config, database).await
@@ -280,7 +297,9 @@ impl Hub {
         Self {
             base: harness.rest_url.clone(),
             harness: Some(harness),
+            server_config: Some(server_config),
             auth: match spec.shape {
+                Shape::SingleUser if spec.single_user_jwt => Auth::Jwt,
                 Shape::SingleUser => Auth::None,
                 Shape::MultiTenant | Shape::Hosted => Auth::Jwt,
             },
@@ -297,9 +316,22 @@ impl Hub {
             base,
             auth,
             client: reqwest::Client::new(),
+            server_config: None,
             feed_state: None,
             _keep: keep,
         }
+    }
+
+    /// Keep `thing` alive as long as the hub, dropped before everything the
+    /// hub already keeps (a server before the fixture it serves).
+    pub fn keep(&mut self, thing: Box<dyn std::any::Any + Send>) {
+        self._keep.insert(0, thing);
+    }
+
+    /// The server's origin (no `/api/v1`), as a session's CLI names it in
+    /// `AH_API_BASE_URL`.
+    pub fn origin(&self) -> &str {
+        &self.base
     }
 
     pub fn url(&self, path: &str) -> String {

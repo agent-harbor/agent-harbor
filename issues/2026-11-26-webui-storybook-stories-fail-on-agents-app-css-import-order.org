@@ -1,0 +1,46 @@
+#+TITLE: WebUI Storybook stories fail on agents: @import must precede all other statements in app.css
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ 1f6ce30800 (agents), in status-bar-m9e
+  :area: webui/app/src/app.css, webui/app/src/components/task-details/gui-style-control.css
+  :END:
+
+* Observed
+
+  =just webui-test-storybook --includeTags account= (through
+  =test-storybook=, with the dev server on port 6006) fails every story of
+  =Pages/TaskDetails= that depends on the preview. Every story reports
+  =TypeError: Cannot read properties of undefined (reading 'storyStore')=, and
+  the Storybook server logs a PostCSS error for =webui/app/src/app.css=:
+
+  #+begin_example
+  @import must precede all other statements (besides @charset or empty @layer)
+  23 | @import '../../shared/src/components/activity-feed/activity-feed.css';
+  24 | @import '../../shared/src/components/activity-feed/sticky-message.css';
+  25 | @import './components/task-details/gui-style-control.css';
+  #+end_example
+
+  The same stylesheet built on 5afe7ff90d (before the latest agents merges)
+  passed these stories (5 of 5). app.css itself is unchanged from agents, so
+  the change is in an imported stylesheet. Not verified: which statement before
+  line 25 is not an import (a hypothesis: an inlined activity-feed stylesheet
+  whose content is no longer only =@import= and rules at its top level).
+
+* Expected
+
+  The stylesheet builds, the Storybook preview loads, and the account stories
+  pass.
+
+* Evidence
+
+  - Storybook log on arch: =~/m9e-sb-account.log= (2026-11-26, workspace
+    =~/ah/fixes/status-bar-m9e=).
+  - =git diff 5afe7ff90d 1f6ce30800 -- webui/shared/src/components/activity-feed/activity-feed.css=.
+
+* Not decided here
+
+  The owner of the agents commit that changed the imported stylesheets should
+  make the fix; it is not made on the M9e branch.

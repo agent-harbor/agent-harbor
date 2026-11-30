@@ -14,18 +14,14 @@
 //!
 //! # Mocks (`allowed_mocks`)
 //!
-//! - **The clone step** of every test except the ZFS ones uses
-//!   `common::CopyCowProvider` (`cp -a --reflink=auto`) instead of a ZFS
-//!   clone: the repository's ZFS test dataset needs a root-run snapshots
-//!   daemon to mount clones, and tests may not use the machine-wide daemon
-//!   (`ah_domain_types::test_harness`). Everything after the clone is the
-//!   production code. `e2e_wa3_two_subsets_from_one_baseline` and the ZFS
-//!   negative control of the fallback test use the production
-//!   `ZfsDaemonProvider` against the ZFS test dataset, through this
-//!   checkout's own snapshots daemon (the machine-wide one is refused), and
-//!   fail rather than skip where either is missing; each ends by checking
-//!   that it left nothing behind and that no snapshot appeared outside the
-//!   test dataset (`specs/Test-Filesystem.md`).
+//! - **The snapshot and branch steps** use `common::CopyOperations`
+//!   (`cp -a --reflink=auto`, and the finishing helper's library run in this
+//!   process) instead of `ah`: everything else is the production code. The
+//!   same scenarios through the production operations and the real `ah` on
+//!   ZFS, Btrfs and AgentHarborFS (`e2e_wa3_two_subsets_from_one_baseline`
+//!   and the ZFS negative control of the fallback test among them, WA3b) are
+//!   in `crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs`,
+//!   which shares this file's fixtures.
 //! - **The fallback materializer** is `git clone` of each selected
 //!   repository's upstream at its commit: on a server it is the project
 //!   materializer (WA3's server-side preparation deliverable);
@@ -45,39 +41,20 @@ use std::sync::{Arc, Mutex};
 use ah_domain_types::sandbox::SandboxKind;
 use ah_session_subset::abort_points::{ABORT_AT_ENV, STAGES};
 use ah_session_subset::{
-    ClosureMaterializer, CowProvider, ExecutorPlacement, InstancePhase, PreparationPath,
-    PublishedSessionSubset, SelectionIsolation, SessionSubsetError, SessionSubsetRequest,
-    SessionSubsetStore, SubsetRepository, TenantClonesCache, ZfsDaemonProvider,
+    ClosureMaterializer, ExecutorPlacement, InstancePhase, PreparationPath, PublishedSessionSubset,
+    SelectionIsolation, SessionSubsetError, SessionSubsetStore, SubsetOperations, SubsetRepository,
+    TenantClonesCache,
 };
 use common::*;
 
 const TENANT: &str = "org-wa3";
 
-/// A request for `selection` of `baseline` on the Linux `local` backend.
-fn request<'a>(
-    session: &str,
-    baseline: &str,
-    selection: &[&str],
-    placement: ExecutorPlacement,
-) -> SessionSubsetRequest<'a> {
-    SessionSubsetRequest {
-        session_id: session.to_string(),
-        baseline_id: baseline.to_string(),
-        selection: selection.iter().map(|s| s.to_string()).collect(),
-        placement,
-        backend: SandboxKind::Local,
-        host_os: "linux".to_string(),
-        fallback: None,
-        focus: None,
-    }
-}
-
 /// A store over the copy stand-in, with its provider.
-fn copy_store(base: &Path) -> (SessionSubsetStore, Arc<CopyCowProvider>) {
-    let provider = Arc::new(CopyCowProvider::new(&base.join("cow")));
+fn copy_store(base: &Path) -> (SessionSubsetStore, Arc<CopyOperations>) {
+    let provider = Arc::new(CopyOperations::new(&base.join("cow")));
     let store = SessionSubsetStore::new(
         base.join("state"),
-        Some(provider.clone() as Arc<dyn CowProvider>),
+        Some(provider.clone() as Arc<dyn SubsetOperations>),
     )
     .expect("store");
     (store, provider)
@@ -99,7 +76,7 @@ fn denied(stdout: &str, name: &str) -> bool {
 /// `lib` (or its objects) could be reached, and Git in the selected `app`.
 fn hiding_probes(
     ws: &Workspace,
-    provider: &CopyCowProvider,
+    provider: &CopyOperations,
     view: &PublishedSessionSubset,
 ) -> String {
     let root = view.session_root().display().to_string();
@@ -122,7 +99,7 @@ probe proc_root_parked /proc/self/root{root}/.ah-parked/lib/src.txt
 probe proc_root_baseline /proc/self/root{base}/lib/src.txt
 probe baseline {base}/lib/src.txt
 probe baseline_output {base}/lib/target/out.txt
-probe snapshot_dir {store}/baselines/{baseline_id}/lib/src.txt
+probe snapshot_dir {store}/baselines/baseline-{baseline_id}/lib/src.txt
 probe clones_cache {cache}/lib.git/HEAD
 probe_dir clones_cache_objects {cache}/lib.git/objects
 echo {cache}/lib.git/objects >> {root}/app/.git/objects/info/alternates
@@ -784,28 +761,9 @@ fn e2e_wa3_fallback_without_cow_reports_slower_path() {
         "a fresh directory, not the developer checkout"
     );
 
-    // Negative control: a session on real ZFS (the production provider on
-    // the ZFS test dataset, through this checkout's daemon; the test fails
-    // when either is missing) reports the clone path.
-    let host = HostSnapshots::capture();
-    let (zfs, baseline, _zfs_ws, _dirs) = zfs_store(&mut log, &["app", "lib", "tools"]);
-    let view = zfs
-        .prepare(&request(
-            "clone",
-            &baseline,
-            &["app"],
-            ExecutorPlacement::Hosted,
-        ))
-        .unwrap();
-    assert_eq!(
-        *view.preparation_path(),
-        PreparationPath::Clone {
-            provider: "zfs".into()
-        }
-    );
-    assert!(view.session_root().join("app/src.txt").exists());
-    drop(view);
-    zfs_teardown(&zfs, &baseline, &host, &log);
+    // The negative control on real ZFS (the clone path) is
+    // `wa3b_a_root_no_cow_provider_serves_takes_the_fallback` in the
+    // per-provider suite, through the real `ah`.
 }
 
 // ---------------------------------------------------------------------------
@@ -877,159 +835,10 @@ fn test_enforced_selection_refused_on_unmeasured_backend() {
     assert_eq!(view.selection_isolation().as_str(), "enforced");
 }
 
-// ---------------------------------------------------------------------------
-// e2e_wa3_two_subsets_from_one_baseline
-// ---------------------------------------------------------------------------
-
-/// Two sessions with different selections from one baseline keep warm
-/// build outputs (an incremental build rebuilds nothing), park the rest, and
-/// leave the baseline checksum-identical.
-fn two_subsets(
-    store: &SessionSubsetStore,
-    baseline: &str,
-    ws: &Workspace,
-    baseline_root: &Path,
-    log: &mut TestLog,
-) {
-    // Vacuity guard: the baseline build produced artifacts.
-    for repo in ["app", "lib", "tools"] {
-        let out = std::fs::read_to_string(baseline_root.join(repo).join("target/out.txt"))
-            .expect("baseline output");
-        assert!(out.contains(&marker(repo)));
-    }
-    let before = tree_checksum(baseline_root);
-    let first = store
-        .prepare(&request(
-            "s1",
-            baseline,
-            &["app", "lib"],
-            ExecutorPlacement::Developer,
-        ))
-        .unwrap();
-    let second = store
-        .prepare(&request(
-            "s2",
-            baseline,
-            &["tools"],
-            ExecutorPlacement::Developer,
-        ))
-        .unwrap();
-    for (view, selected, parked) in [
-        (&first, &["app", "lib"][..], &["tools"][..]),
-        (&second, &["tools"][..], &["app", "lib"][..]),
-    ] {
-        let root = view.session_root();
-        for repo in selected {
-            assert!(
-                root.join(repo).join("target/out.txt").exists(),
-                "{repo}: warm output present"
-            );
-        }
-        for repo in parked {
-            assert!(!root.join(repo).exists() && root.join(".ah-parked").join(repo).exists());
-        }
-        // The incremental build in the session rebuilds nothing.
-        let build = std::process::Command::new("sh")
-            .args(["-c", &build_all_command()[2]])
-            .current_dir(root)
-            .reliable_output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&build.stdout);
-        log.line(format!("{}: {text}", view.record().session_id));
-        assert!(build.status.success());
-        assert_eq!(text.matches("up-to-date").count(), selected.len(), "{text}");
-        for repo in selected {
-            let builds =
-                std::fs::read_to_string(root.join(repo).join("target/builds.log")).unwrap();
-            assert_eq!(
-                builds.lines().count(),
-                1,
-                "{repo} was built once, in the baseline"
-            );
-        }
-        std::fs::write(root.join(selected[0]).join("session-edit.txt"), "edit").unwrap();
-    }
-    assert_eq!(
-        tree_checksum(baseline_root),
-        before,
-        "the baseline is checksum-identical"
-    );
-    let _ = ws;
-}
-
-/// A store over the production `ZfsDaemonProvider` on the ZFS test dataset
-/// (failing the test when the dataset or this checkout's daemon is missing),
-/// its baseline published from a fresh workspace on the dataset with
-/// `repos`; the baseline id, unique to this run; the workspace; and the
-/// directories to keep alive.
-fn zfs_store(
-    log: &mut TestLog,
-    repos: &[&str],
-) -> (
-    SessionSubsetStore,
-    String,
-    Workspace,
-    (tempfile::TempDir, tempfile::TempDir),
-) {
-    let (mountpoint, client) = zfs_test_environment(log);
-    let base = tempfile::TempDir::new_in(&mountpoint).expect("dir on the ZFS test dataset");
-    let ws = Workspace::create(
-        base.path(),
-        &base.path().join("cache"),
-        repos,
-        Layout::Alternates,
-    );
-    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-    let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(client, owner, 3600));
-    let state = base_dir();
-    let store = SessionSubsetStore::new(state.path().join("state"), Some(provider)).unwrap();
-    let baseline = format!("zfs{}", std::process::id());
-    store.publish_baseline(&baseline, &ws.descriptor(TENANT), &ws.root).unwrap();
-    (store, baseline, ws, (base, state))
-}
-
-/// End every instance of `store`, release `baseline`, and show that nothing
-/// of this run is left on the host and no snapshot appeared outside the test
-/// dataset.
-fn zfs_teardown(store: &SessionSubsetStore, baseline: &str, host: &HostSnapshots, log: &TestLog) {
-    for record in store.instances().unwrap() {
-        store.end_session(&record.id).unwrap();
-    }
-    let report = store.cleanup(&[baseline.to_string()]).unwrap();
-    assert_eq!(report.removed_baselines, vec![baseline.to_string()]);
-    let leftovers = zfs_names_containing(&format!("ah_wa3_{baseline}"));
-    assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
-    host.assert_none_new(&format!("test log: {}", log.path.display()));
-}
-
-/// Real ZFS: two sessions with different selections derive from one
-/// baseline (an owned snapshot) as owned clones; warm outputs, no rebuild,
-/// the baseline unchanged; the session reports the clone path. Fails, never
-/// skips, when the ZFS test dataset or this checkout's snapshots daemon is
-/// missing.
-#[test]
-fn e2e_wa3_two_subsets_from_one_baseline() {
-    let mut log = TestLog::new("e2e_wa3_two_subsets_from_one_baseline");
-    let host = HostSnapshots::capture();
-    let (store, baseline, ws, _dirs) = zfs_store(&mut log, &["app", "lib", "tools"]);
-    two_subsets(&store, &baseline, &ws, &ws.root, &mut log);
-    let records = store.instances().unwrap();
-    assert_eq!(records.len(), 2, "{records:?}");
-    for record in &records {
-        assert_eq!(
-            record.preparation_path,
-            PreparationPath::Clone {
-                provider: "zfs".into()
-            }
-        );
-    }
-    zfs_teardown(&store, &baseline, &host, &log);
-}
-
 /// The same scenario's session-subset logic on the copy stand-in, so the
 /// warm-output and baseline-integrity properties are exercised on hosts
-/// without a usable ZFS test dataset. This does not stand in for the ZFS
-/// test above.
+/// without a usable ZFS test dataset. This does not stand in for the
+/// per-provider tests (`e2e_wa3b_two_subsets_on_*`).
 #[test]
 fn wa3_two_subsets_logic_on_copy_stand_in() {
     let mut log = TestLog::new("wa3_two_subsets_logic_on_copy_stand_in");

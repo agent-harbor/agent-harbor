@@ -565,6 +565,9 @@ impl VaultTwoFactorStore {
     /// stored factor.
     async fn decrypt_payload(&self, account: &str, label: &str) -> Result<Value> {
         let path = self.sealed_path(account, label)?;
+        // A vault passphrase change interrupted by a process is finished or
+        // rolled back before a factor is opened (CRED-AREQ12).
+        crate::passphrase_change::recover_interrupted_change(&self.config)?;
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

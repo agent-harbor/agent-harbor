@@ -43,12 +43,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import time
+from dataclasses import dataclass
+from typing import Callable
 
 from audio_io import OUT_RATE
 from conductor import Conductor
 from screen import stt_prompt
+import talker_prompts_bg
+import whisper_tokens
 from talker_prompts import brief_item, talker_instructions
 
 KINDS = ("urgent", "call_request")
@@ -114,6 +119,9 @@ DECISION_CLAUSE = (
 # illusion of talking to a single brain"): speech never mentions a thinking
 # assistant or handing anything on; the talker says "Let me check" or "Let
 # me think about this", and the call keeps that promise (FOLLOW_UP below).
+# The project's own terms are the brief writer's rule, not the talker's: its summary
+# is already in those words, and the talker's context is limited (the operator,
+# question 17 B, 2026-11-28). Nothing about vocabulary is added here.
 PLAIN_VOICE_CLAUSE = (
     "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
     "and what each option means for the user, from the brief's plain words when it has them. Do not read "
@@ -168,10 +176,16 @@ def wants_to_end(text: str) -> bool:
 # The inbox call (specs/Voice-Channel.md § The Inbox Voice Mode): the user may
 # skip an item or move on. Only an utterance that is the phrase itself counts,
 # so "what happens next?" or "the next step" does not move the call on.
+# Window 4b: the recognizer clipped "go on to the next item" to "on the next item",
+# so "(go) on (to) the next item|one|question" counts too, its noun required ("on
+# the next step" and "on the next call, ..." do not move on).
 _NEXT = re.compile(
-    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?(?:go\s+(?:on\s+)?to\s+the\s+)?"
-    r"(?:next(?:\s+(?:item|one|question))?|skip(?:\s+(?:it|this(?:\s+one)?))?|move\s+on"
-    r"(?:\s+to\s+the\s+next(?:\s+(?:item|one))?)?)(?:\s*,?\s*please)?\s*[.!]?\s*$",
+    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?"
+    r"(?:(?:go\s+)?on\s+(?:to\s+)?the\s+next\s+(?:item|one|question)"
+    r"|(?:go\s+(?:on\s+)?to\s+the\s+)?next(?:\s+(?:item|one|question))?"
+    r"|skip(?:\s+(?:it|this(?:\s+one)?))?"
+    r"|mov(?:e|ing)\s+on(?:\s+to\s+the\s+next(?:\s+(?:item|one|question))?)?)"
+    r"(?:\s*,?\s*please)?\s*[.!]?\s*$",
     re.IGNORECASE,
 )
 
@@ -181,6 +195,33 @@ def wants_next(text: str) -> bool:
     return bool(text) and _NEXT.match(text.strip()) is not None
 
 
+def item_context(n: int, of: int) -> str:
+    """Where the call stands, for the talker (window 4a: after item 1's decision it said "Goodbye.")."""
+    if n >= of:
+        return (f"This is item {n} of {of}, the last one: once it is decided or the user moves on, you may "
+                "close the call briefly.")
+    return (f"This is item {n} of {of}. Once its decision is confirmed, say briefly that it is noted and that you "
+            "are moving on to the next one; do not say goodbye, the call goes on.")
+
+
+# The talker's own read-back (the decision contract: "So: [the option]. OK?") and a
+# plain yes to it are a confirmed decision, so a call records it even with no brain
+# (window 4a ran without one, and no read-back's OK was ever recorded).
+# "So: ... OK?", or MiniCPM-o's "So, ... OK" (the 4a rerun), the question mark optional.
+_READ_BACK = re.compile(r"^\s*so[:,]\s*(?P<what>.+?)[\s.,;]*\bok(?:ay)?\??\s*$", re.IGNORECASE | re.DOTALL)
+_YES = re.compile(r"^\s*(?:yes|yeah|yep|ok(?:ay)?|sure|correct|right|exactly|agreed|that'?s (?:right|correct)|"
+                  r"go ahead)\b[\s\w',.!]{0,30}$", re.IGNORECASE)
+_NO = re.compile(r"\b(?:no|not|don'?t|wait|actually|instead|but)\b", re.IGNORECASE)
+
+
+def read_back_decision(reply: str, user_text: str) -> str | None:
+    """The decision a plain yes to the talker's read-back confirms, or None."""
+    m = _READ_BACK.match(reply or "")
+    if not m or not _YES.match(user_text or "") or _NO.search(user_text or ""):
+        return None
+    return m["what"].strip().rstrip(".,;").strip() or None
+
+
 def next_item_text(n: int, of: int) -> str:
     """The system item that opens item `n` of `of` (the opening rule, Voice-Channel.md
     S3 (iii), approved 2026-11-26: who and what, why it matters, then the question)."""
@@ -188,7 +229,7 @@ def next_item_text(n: int, of: int) -> str:
             "the latest \"[call brief]\" note, which replaces the earlier one. Speak first, now: in a few words, "
             "say you are moving on to the next item; then, in plain words, what this item is about, with no "
             "question in that sentence; then why it matters; then ask its first question in one short sentence. "
-            "Name no identifier.")
+            "Name no identifier. " + item_context(n, of))
 
 
 def so_far_text(done: list[dict], next_n: int, of: int) -> str:
@@ -205,6 +246,180 @@ def so_far_text(done: list[dict], next_n: int, of: int) -> str:
         parts.append(line)
     return (f"[so far] This call has covered {len(done)} item(s): " + " | ".join(parts)
             + f". Now comes item {next_n} of {of}. Mention what was decided only if the user asks.")
+
+
+# -- the call's language ------------------------------------------------------
+# The Bulgarian cascades (the operator, 2026-11-26) reply in Bulgarian: their
+# instructions and system items are talker_prompts_bg's translations, and the
+# user's Bulgarian words are matched for the same three things as the
+# English ones: an end phrase, "next", and a promise to check. English
+# phrases still count in a Bulgarian call (a user may say "bye").
+
+# "край на разговора", "затварям", "довиждане", "чао", "това е всичко", ...,
+# as a phrase of its own, like _END ("да затворя ли клона?" is a question).
+_END_BG = re.compile(
+    r"(?:^|[.!?,;]\s*|\b(?:добре|окей|ок|мерси|благодаря|хайде)\s*,?\s*)"
+    r"(?:край на (?:разговора|обаждането)|затварям|затвори(?:те)?|довиждане|дочуване|чао(?: чао)?"
+    r"|това (?:е|беше) всичко|приключваме|приключихме)"
+    r"(?:\s*(?:моля|сега|засега|благодаря|мерси))?\s*(?:[.!?,;]|$)",
+    re.IGNORECASE,
+)
+# "следващата точка", "нататък", "пропусни", "да минем на следващото", ...: only
+# the whole utterance, like _NEXT ("какво е следващото?" does not move on).
+_NEXT_BG = re.compile(
+    r"^\s*(?:(?:добре|окей|ок|хайде|така|чудесно)[,.!]?\s*)?"
+    r"(?:(?:да\s+)?(?:минем|минаваме|продължим|продължаваме)\s+(?:нататък\s+)?(?:на|към)\s+)?"
+    r"(?:следващ(?:ия|ият|ата|ото|ите)(?:\s+(?:точка|въпрос|тема|нещо))?|нататък|пропусни(?:\s+(?:го|я|това))?"
+    r"|продължаваме|да продължим|минаваме нататък)(?:\s*,?\s*моля)?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+# The talker's Bulgarian promises: "Нека проверя.", "Нека помисля.", "Ще проверя", "Един момент".
+PROMISE_BG = re.compile(r"\b(нека (?:проверя|помисля|погледна|видя)|ще (?:проверя|погледна|се върна)|един момент)\b",
+                        re.IGNORECASE)
+
+
+log = logging.getLogger("call_mode")
+
+
+def _term_key(term: str) -> str:
+    """A term's identity for de-duplication, as the brief-terms comparison compared them
+    (../bulgarian/realvoice/briefterms._key): case, spaces and hyphens ignored."""
+    return term.lower().replace(" ", "").replace("-", "")
+
+
+def _unique_terms(terms) -> list[str]:
+    """The brief's terms, stripped, blanks dropped, each once (its first spelling), in order."""
+    out, seen = [], set()
+    for t in terms or ():
+        t = (t or "").strip()
+        if t and _term_key(t) not in seen:
+            seen.add(_term_key(t))
+            out.append(t)
+    return out
+
+
+@dataclass(frozen=True)
+class CallLanguage:
+    """What a call says and listens for in one language: the talker's instructions,
+    its system items, and the phrases matched in the user's and the talker's words."""
+
+    code: str
+    instructions: Callable[[str], str]  # the Manager's name -> the talker's session instructions
+    openings: dict  # kind -> the opening system item
+    note_template: str
+    follow_up: str
+    end: Callable[[str], bool]
+    next: Callable[[str], bool]
+    promise: re.Pattern | tuple
+    next_item: Callable[[int, int], str]
+    so_far: Callable[[list, int, int], str]
+    stt_hint: str | None = None  # appended to the identifier prompt for STT (stt_prompt)
+    stt_glossary: str | None = None  # term names the STT prompt carries (stt_prompt)
+    stt_names: tuple = ()  # all glossary names, to fill a prompt led by the brief's terms (stt_prompt)
+    stt_language: str = "en"  # the language STT is pinned to
+
+    def opening(self, kind: str) -> str:
+        if kind not in KINDS:
+            raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
+        return self.openings[kind]
+
+    def stt_prompt(self, ids, terms=()) -> str | None:
+        """The STT prompt for a call with these identifiers and these brief terms.
+
+        With brief terms and glossary names to fill with (Bulgarian; "BG", adopted 2026-11-28
+        by Zahary Karadjov from the brief-terms comparison,
+        ../bulgarian/realvoice/results/2026-11-28-bg-briefterms.md): see _terms_prompt. Without
+        brief terms, or without a Whisper vocabulary to count with, the prompt is as below.
+
+        Without a glossary: the identifier list (screen.stt_prompt), then the
+        language's hint, as the Bulgarian test's "ids+bg" prompt
+        (../bulgarian/fixture.group_prompts).
+
+        With a glossary (Bulgarian, adopted 2026-11-28 from the real-voice
+        comparison, ../bulgarian/realvoice/): with no identifiers, the hint
+        then the glossary names, the measured prompt byte for byte. With
+        identifiers, the names come first, then the identifiers and the hint:
+        faster-whisper keeps only a prompt's last 223 tokens
+        (https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py,
+        get_prompt), so a prompt that is too long loses glossary names, never
+        the brief's identifiers or the hint. That combination was not measured."""
+        terms = _unique_terms(terms)
+        if terms and self.stt_names and self.stt_hint:
+            try:
+                count = whisper_tokens.counter()
+            except whisper_tokens.Unavailable as e:
+                log.warning("Bulgarian STT prompt: the brief's terms are not used, the glossary prompt is (%s)", e)
+            else:
+                built = self._terms_prompt(ids, terms, count)
+                if built is not None:
+                    return built
+        prompt = stt_prompt(list(ids)) if ids else None
+        if self.stt_glossary and self.stt_hint:
+            if prompt:
+                return f"{self.stt_glossary}. {prompt}. {self.stt_hint}"
+            return f"{self.stt_hint} {self.stt_glossary}"
+        if not self.stt_hint:
+            return prompt
+        return f"{prompt}. {self.stt_hint}" if prompt else self.stt_hint
+
+    def _terms_prompt(self, ids, terms: list[str], count) -> str | None:
+        """BG: the brief's terms, then glossary names not among them, whole names in order, while
+        the prompt stays within whisper_tokens.LIMIT tokens, each list stopping at the first name
+        that does not fit (../bulgarian/realvoice/briefterms.filled_prompt, which this rebuilds
+        byte for byte for every registered prompt).
+
+        With no identifiers: "<hint> <names>", the measured form. With identifiers they keep
+        the glossary prompt's place: "<names>. <identifiers>. <hint>", the whole within the
+        limit, so faster-whisper drops nothing. None when not even one term fits beside the
+        identifiers and the hint; the caller then uses the glossary prompt."""
+        idp = stt_prompt(list(ids)) if ids else None
+
+        def build(names):
+            body = ", ".join(names)
+            return f"{body}. {idp}. {self.stt_hint}" if idp else f"{self.stt_hint} {body}"
+
+        names: list[str] = []
+        for t in terms:
+            if count(build(names + [t])) > whisper_tokens.LIMIT:
+                break
+            names.append(t)
+        if not names:
+            return None
+        have = {_term_key(n) for n in names}
+        for n in self.stt_names:
+            if _term_key(n) in have:
+                continue
+            if count(build(names + [n])) > whisper_tokens.LIMIT:
+                break
+            names.append(n)
+        return build(names)
+
+    def promised(self, text: str) -> bool:
+        patterns = self.promise if isinstance(self.promise, tuple) else (self.promise,)
+        return any(p.search(text) for p in patterns)
+
+
+def _bg_instructions(name: str) -> str:
+    return talker_prompts_bg.BG_TALKER_INSTRUCTIONS_WITH_BRIEF.format(
+        name=name, persona=talker_prompts_bg.BG_DECISION_CLAUSE + talker_prompts_bg.BG_PLAIN_VOICE_CLAUSE)
+
+
+ENGLISH = CallLanguage(
+    code="en", instructions=lambda name: call_talker_instructions(name),
+    openings={"urgent": _OPENING_URGENT, "call_request": _OPENING_REQUEST}, note_template=CALL_NOTE_TEMPLATE,
+    follow_up=FOLLOW_UP, end=lambda t: wants_to_end(t), next=lambda t: wants_next(t), promise=PROMISE,
+    next_item=lambda n, of: next_item_text(n, of), so_far=lambda d, n, of: so_far_text(d, n, of))
+BULGARIAN = CallLanguage(
+    code="bg", instructions=_bg_instructions,
+    openings={"urgent": talker_prompts_bg.BG_OPENING_URGENT, "call_request": talker_prompts_bg.BG_OPENING_REQUEST},
+    note_template=talker_prompts_bg.BG_CALL_NOTE_TEMPLATE, follow_up=talker_prompts_bg.BG_FOLLOW_UP,
+    end=lambda t: wants_to_end(t) or (bool(t) and _END_BG.search(t.strip()) is not None),
+    next=lambda t: wants_next(t) or (bool(t) and _NEXT_BG.match(t.strip()) is not None),
+    promise=(PROMISE_BG, PROMISE), next_item=talker_prompts_bg.bg_next_item_text,
+    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT,
+    stt_glossary=talker_prompts_bg.BG_STT_GLOSSARY, stt_names=talker_prompts_bg.BG_STT_GLOSSARY_NAMES,
+    stt_language="bg")
+LANGUAGES = {"en": ENGLISH, "bg": BULGARIAN}
 
 
 LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
@@ -273,8 +488,8 @@ class CallConductor(Conductor):
     """A Conductor that runs one prepared call and reports it as page events."""
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
-                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
-                 primed=False, multi=False, opening=None, stitch=None):
+                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), stt_terms=(), record=None, screen_sources=None,
+                 primed=False, multi=False, opening=None, stitch=None, language=None, opening_prepared=False):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -295,10 +510,18 @@ class CallConductor(Conductor):
         self.multi = multi
         self.opening = opening
         self.stitch = stitch
+        # The opening was made while the call rang (call_server.py; Voice-Channel.md,
+        # "The prepared opening", approved 2026-11-28): Answer releases it from the
+        # talker (CascadedTalker.release_prepared) instead of asking for it. Whether
+        # it was is reported on the opening's timing as `prepared`.
+        self.opening_prepared = opening_prepared
+        self._opening_was_prepared = False
         self.next_turn = None  # the turn whose words were a "next" phrase
         self.item_decided = False
         self.item_done_sent = False
         self.item_decisions: list[str] = []
+        self._read_back = None  # (turn, text) of the talker's last read-back ("So: ... OK?")
+        self._pending_read_back = None  # a yes to it, held until the brain answers that turn
         self.opening_from = None  # when this item's opening was asked for (its timing counts from it)
         self._page_emit = emit
         self.answered_at = None
@@ -308,6 +531,9 @@ class CallConductor(Conductor):
         # "The brief's identifiers are the ASR prompt for the call"
         # (Voice-Channel.md, The call brief; Voice-Transcription.md).
         self.stt_ids = list(stt_ids)
+        # The brief writer's terms for the call (Brief.terms): a Bulgarian call's STT prompt
+        # leads with them (CallLanguage.stt_prompt, "BG", adopted 2026-11-28 by Zahary Karadjov).
+        self.stt_terms = list(stt_terms)
         self.answered = False
         self.ended = None  # one of END_REASONS once the call has ended
         self.ended_at = None
@@ -322,7 +548,11 @@ class CallConductor(Conductor):
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
-        self.note_template = CALL_NOTE_TEMPLATE
+        # The call's language (CallLanguage): its opening, note item, follow-up and the
+        # phrases matched in the user's and the talker's words. English unless a
+        # Bulgarian cascade was chosen (its talker_choices `language` option).
+        self.language = language or ENGLISH
+        self.note_template = self.language.note_template
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
 
     def audio_stats(self) -> dict:
@@ -330,9 +560,10 @@ class CallConductor(Conductor):
         return talker_audio_stats(self.responses)
 
     def stt_prompt(self):
-        """The STT prompt: the brief's identifiers, else the conductor's own (screen) prompt."""
-        if self.stt_ids:
-            return stt_prompt(self.stt_ids)
+        """The STT prompt: the brief's identifiers and terms (with the call language's hint),
+        else the conductor's own (screen) prompt."""
+        if self.stt_ids or self.language.stt_hint:
+            return self.language.stt_prompt(self.stt_ids, self.stt_terms)
         return super().stt_prompt()
 
     def emit(self, event):
@@ -367,7 +598,12 @@ class CallConductor(Conductor):
         if self.stitch:
             await self.talker.inject_text(self.stitch, role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
-        await self.talker.inject_text(self.opening or opening_text(self.kind), role="system", respond=True)
+        release = getattr(self.talker, "release_prepared", None)
+        released = bool(self.opening_prepared and release is not None and await release())
+        self._opening_was_prepared = released
+        if not released:  # nothing prepared (or not this talker): the opening is asked for now
+            await self.talker.inject_text(self.opening or self.language.opening(self.kind), role="system",
+                                         respond=True)
         if self.max_duration:
             self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
 
@@ -378,11 +614,12 @@ class CallConductor(Conductor):
             return
         self.summary = summary
         self.next_turn, self.item_decided, self.item_done_sent = None, False, False
+        self._read_back = None
         self.item_decisions = []
         self.opening_from = time.time()
         await self.talker.inject_text(brief_item(summary), role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": self.turn_no})
-        await self.talker.inject_text(next_item_text(n, of), role="system", respond=True)
+        await self.talker.inject_text(self.language.next_item(n, of), role="system", respond=True)
 
     def _maybe_item_done(self):
         """An inbox item is done once its decision is confirmed or the user asked to
@@ -484,12 +721,21 @@ class CallConductor(Conductor):
             text = (event.get("text") or "").strip()
             if text:
                 self.emit({"type": "transcript", "role": "user", "turn": event.get("turn"), "text": text})
-            if wants_to_end(text) and self.end_turn is None:
+            if self.language.end(text) and self.end_turn is None:
                 self.end_turn = event.get("turn")
                 self._timers.append(asyncio.create_task(
                     self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
                 self._maybe_end_after_reply()
-            elif self.multi and wants_next(text) and self.next_turn is None:
+            elif self._read_back is not None and self._read_back[0] == event.get("turn", 0) - 1:
+                decided = read_back_decision(self._read_back[1], text)
+                if decided:
+                    confirmed = {"turn": event.get("turn"), "decision": decided, "t": event["t"],
+                                 "source": "read-back"}
+                    if self.brain is None:
+                        self._decision(confirmed)
+                    else:  # the brain's own DECISION for this turn is preferred; this one if it has none
+                        self._pending_read_back = confirmed
+            if self.multi and self.language.next(text) and self.next_turn is None and not self.item_decided:
                 self.next_turn = event.get("turn")
                 self._maybe_item_done()
         elif stage == "talker_response_done":
@@ -497,7 +743,9 @@ class CallConductor(Conductor):
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
-            if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
+            if event.get("kind") == "reply" and _READ_BACK.match(text):
+                self._read_back = (event.get("turn"), text)
+            if event.get("kind") == "reply" and event.get("turn") and self.language.promised(text):
                 self._promise(event["turn"])
         elif stage == "talker_audible_playback":
             # Per-turn latency (what the demo is for: the pace of the conversation):
@@ -505,7 +753,9 @@ class CallConductor(Conductor):
             turn, kind = event.get("turn"), event.get("kind")
             if kind == "opening" and self.opening_from:
                 self.emit({"type": "timing", "turn": 0, "what": "opening",
-                           "secs": round(event["t"] - self.opening_from, 3)})
+                           "secs": round(event["t"] - self.opening_from, 3),
+                           "prepared": self._opening_was_prepared})
+                self._opening_was_prepared = False  # a later item's opening is made when it comes
             elif kind in ("reply", "note"):
                 eos = (self.turns.get(turn) or {}).get("eos")
                 if eos:
@@ -525,6 +775,11 @@ class CallConductor(Conductor):
                 self.brain_outcome[turn] = "finding" if event.get("note") else "nothing"
                 if turn in self.promised and not event.get("note"):
                     self._keep_promise(turn)
+            pending = self._pending_read_back
+            if pending is not None and turn is not None and turn >= pending["turn"]:
+                self._pending_read_back = None
+                if not event.get("decision"):
+                    self._decision(pending)
             outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
             if event.get("status") not in (None, "completed"):
                 outcome.update(state="failed", status=event.get("status"))
@@ -552,16 +807,22 @@ class CallConductor(Conductor):
         item = {"turn": turn, "question": self.promised.get(turn, "")}
         self.open_items.append(item)
         self.emit({"type": "open", **item})
-        self._schedule_note(FOLLOW_UP, turn)
+        self._schedule_note(self.language.follow_up, turn)
         asyncio.get_running_loop().create_task(self.maybe_deliver())
 
     def _decision(self, event):
         if event.get("decision"):
             # The decision contract: the brain reports a decision only after
-            # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF).
-            decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}
+            # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF), and
+            # the talker's own read-back with a plain yes is one too (read_back_decision).
+            # One decision per confirming turn, whichever reports it first.
+            if any(d["turn"] == event.get("turn") for d in self.decisions):
+                return
+            decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"],
+                        "source": event.get("source", "brain")}
             self.decisions.append(decision)
-            self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"]})
+            self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"],
+                       "source": decision["source"]})
             if self.multi:
                 self.item_decisions.append(decision["text"])
                 self.item_decided = True

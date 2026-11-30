@@ -1278,6 +1278,16 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// stored setting that does not parse, or one on a session that also resumes
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
+/// Whether the execution contract a session launches under was admitted for
+/// the launch caller `manager`: the one test of "this is a Manager session"
+/// that holds whatever labels or settings the request carried.
+fn contract_is_manager_launch(contract: Option<&crate::admission::AdmittedContract>) -> bool {
+    contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    })
+}
+
 fn manager_feed_cli_args(
     session: &Session,
     launched_by_manager: bool,
@@ -3066,6 +3076,85 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// The environment [`Self::push_manager_credential_env`] gives session
+    /// `session_id` of `org_id`, read from the session's stored execution
+    /// contract as a launch reads it: a test's window onto what a launch
+    /// would hand the agent.
+    #[cfg(feature = "test-support")]
+    pub async fn manager_credential_env_for_test(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let tenant = ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(org_id).map_err(|error| anyhow::anyhow!("{error}"))?,
+        );
+        let task_id = ah_local_db::SessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(session_id)
+            .await?
+            .and_then(|record| record.task_id);
+        let contract =
+            crate::admission::contract_for_launch(&self.db, org_id, session_id, task_id.as_deref())
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut env = Vec::new();
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref());
+        Ok(env)
+    }
+
+    /// FM23 (B38): the Manager session's credentials for the ordinary CLI,
+    /// `AH_JWT` and `AH_API_BASE_URL`, appended after the session capability
+    /// environment so no override can substitute them. Only a session whose
+    /// execution contract was admitted for the launch caller `manager` gets
+    /// them; any other session's environment is left as it is. A launch that
+    /// cannot be given them (no URL a session reaches the server by, no
+    /// signing key, no installer) goes without and logs why; the credential
+    /// itself is never logged. The credential lives as long as the session's
+    /// capability token and is minted anew by every launch, relaunch
+    /// included.
+    fn push_manager_credential_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+        org_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) {
+        let Some(credentials) = self
+            .session_capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.manager_credentials())
+        else {
+            return;
+        };
+        if !contract_is_manager_launch(contract) {
+            return;
+        }
+        // Whatever the operator's overrides or the launch plan put under these
+        // names is not the Manager's credential.
+        env_vars.retain(|(key, _)| {
+            key != crate::manager_consent::MANAGER_JWT_ENV
+                && key != crate::manager_consent::API_BASE_URL_ENV
+        });
+        let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
+        match credentials.environment(session_id, org_id, principal) {
+            Ok(entries) => {
+                // The session and organization only: the credential is a
+                // secret and is never logged, nor is its payload.
+                info!(
+                    session_id = %session_id,
+                    org_id = %org_id,
+                    "minted Manager session credentials (AH_JWT, AH_API_BASE_URL)"
+                );
+                env_vars.extend(entries);
+            }
+            Err(why) => warn!(
+                session_id = %session_id,
+                org_id = %org_id,
+                "no Manager session credentials: {why}; the session's CLI has no credential"
+            ),
+        }
+    }
+
     /// Create a new task executor with command tracing option.
     ///
     /// When `enable_command_tracing` is true, each spawned agent will have a
@@ -4554,18 +4643,43 @@ impl TaskExecutor {
         if session.session.status.is_terminal() {
             return Ok(false);
         }
+        let daemon_owned = self.retire_owned_agent_process(session_id).await?;
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
+    /// Retire the agent process of a session paused by budget
+    /// ([`crate::dependencies::TaskController::retire_agent_process`]): as
+    /// [`Self::park_task`] retires it, keeping the workspace, snapshots and
+    /// history, but writing no status, so the session stays
+    /// `paused_by_budget` and an approval resumes it through the dormant
+    /// continuation. A process this executor did not launch is not signalled,
+    /// and neither is the process of a session no longer paused by budget (an
+    /// approval resumed it into that process).
+    pub async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status != SessionStatus::PausedByBudget {
+            return Ok(false);
+        }
+        self.retire_owned_agent_process(session_id).await
+    }
+
+    /// Retire the agent process this executor runs for `session_id`, if it
+    /// runs one, and report whether it did. As in `stop_task`, a retirement
+    /// is deliberate, so the recorder is told over its task-manager
+    /// connection before its process is retired, and does not read the
+    /// retirement as a lost execution.
+    async fn retire_owned_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
-            // As in `stop_task`: a park is deliberate, so the recorder is told
-            // over its task-manager connection before its process is retired,
-            // and does not read the retirement as a lost execution.
             #[cfg(unix)]
             self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
-        }
-        if !matches!(session.session.status, SessionStatus::Paused) {
-            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
     }
@@ -4866,6 +4980,12 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -6930,6 +7050,16 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            internal_session
+                .session
+                .org_id
+                .as_deref()
+                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -7323,10 +7453,7 @@ impl TaskExecutor {
 
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
-        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
-            contract.stored.caller_kind
-                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-        });
+        let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -13382,6 +13509,7 @@ pub(crate) fn executor_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: Some(branch_id.to_string()),
+        name: None,
         working_copy: Some(working_copy.to_string()),
         fs_snapshots: fs_snapshots.map(str::to_string),
         cwd: Some(source.to_path_buf()),

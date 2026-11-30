@@ -17,7 +17,7 @@ captured (specs/Voice-Channel.md, "WebUI And Desktop Voice Surfaces").
 Page protocol. Text messages are JSON; binary messages are audio.
 
     page -> server
-      {"type": "stage", "kind": "urgent"|"call_request", "delay_s": 0..300, "talker": "minicpm"|"cascade"}
+      {"type": "stage", "kind": "urgent"|"call_request", "delay_s": 0..300, "talker": <an id from hello's talkers>}
       {"type": "answer", "call_id": ...}
       {"type": "decline"|"later"|"text_me", "call_id": ...}
       {"type": "hangup"}
@@ -32,7 +32,9 @@ Page protocol. Text messages are JSON; binary messages are audio.
               accepted only during the call this page answered
       (ping and player_stats are heard only from the page in the call; others are ignored)
     server -> page
-      {"type": "hello", "kinds": [...], "pages": n}     n: the pages connected, this one included
+      {"type": "hello", "kinds": [...], "pages": n, "talkers": [{"id", "label"}]}
+                                                  n: the pages connected, this one included; talkers: the
+                                                  choices this server offers (talker_choices.public)
       {"type": "pages", "count": n}               when a page connects or goes (window 2: two tabs rang)
       {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "secs"?, "error"?}
                                                   the staged call's parts being prepared (the cold-start guard)
@@ -80,18 +82,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import KINDS, CallConductor, WsOutput, next_item_text, so_far_text, talker_is_shared
+from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
+from talker_choices import DEFAULT as DEFAULT_TALKER
 
 # The live responders the page can choose per call (answers of 2026-11-25,
 # Q2 (c)): the built-in ones, plus any from --talkers (talker_choices.py; VMP's
 # Bulgarian cascades, 2026-11-27).
 TALKERS = tuple(c.id for c in BUILT_IN)
+# The STT model of a Bulgarian cascade that names none: the Bulgarian test's best
+# condition (large-v3, language=bg, the identifier prompt with its hint).
+BG_STT_MODEL = "Systran/faster-whisper-large-v3"
+
+
+def summary_for(brief, language: str) -> str:
+    """The brief summary a talker in `language` gets: the brief's Bulgarian one for a
+    Bulgarian call when it has one (the demo brief does), else the brief's own (the
+    talker replies in Bulgarian from an English brief)."""
+    if language == "bg" and getattr(brief, "summary_bg", None):
+        return brief.summary_bg
+    return brief.summary
 
 MAX_RING_DELAY_S = 300
 RING_TIMEOUT_S = 45  # Voice-Channel.md [voice.call] ring_timeout_s
@@ -140,6 +155,12 @@ class Brief:
     summary: str
     why_now: str | None = None
     identifiers: list = field(default_factory=list)  # the STT prompt for the call
+    # The project's glossary terms the brief uses, each once, in glossary order: the
+    # terms its writer was told to keep (call-demo/brief_from_session.py, terms.json).
+    # The Bulgarian STT prompt leads with them (VUC, approved 2026-11-28); none keeps
+    # the glossary prompt.
+    terms: list = field(default_factory=list)
+    summary_bg: str | None = None  # the summary in Bulgarian, for a Bulgarian talker (summary_for)
 
 
 @dataclass
@@ -147,7 +168,7 @@ class Ring:
     call_id: str
     kind: str
     brief: Brief
-    talker: str = "minicpm"
+    talker: str = DEFAULT_TALKER
     record: CallRecord | None = None
     answered_by: object = None
     conductor: CallConductor | None = None
@@ -168,6 +189,8 @@ class Ring:
     item_idx: int = 0
     item_tasks: list = field(default_factory=list)
     next_prepared: asyncio.Task | None = None
+    brain_session: asyncio.Task | None = None  # the first item's assistant session, made while it rings
+    opening_prepared: bool = False  # the call's opening was made while it rang (Voice-Channel.md, "The prepared opening")
     item_info: list = field(default_factory=list)
     old_brains: list = field(default_factory=list)
     emit: object = None
@@ -213,6 +236,11 @@ class CallServer:
         self.verdicts: set[asyncio.Task] = set()  # verdicts still being written after their call ended
         self.verdict_timeout = VERDICT_TIMEOUT_S
 
+    def _language(self, talker: str):
+        """The call language (call_mode.CallLanguage) of a talker choice: its `language` option."""
+        chosen = find(self.talkers, talker)
+        return LANGUAGES[chosen.language if chosen is not None else "en"]
+
     def app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/call-demo/ws", self.page)
@@ -220,7 +248,18 @@ class CallServer:
         app.router.add_get("/call-demo/health", self.health)
         if self.static_dir is not None:
             app.router.add_get("/{path:.*}", self.static)
+        app.on_shutdown.append(self._on_shutdown)
         return app
+
+    async def _on_shutdown(self, _app):
+        """The server is stopping (SIGTERM): close every page, so its handler ends and
+        a call in progress finishes as the page closing would. aiohttp closes the port,
+        then waits for open handlers and never closes a WebSocket itself; in window 4b
+        an open page kept the server alive after SIGTERM until it was killed.
+        https://docs.aiohttp.org/en/stable/web_advanced.html#graceful-shutdown"""
+        for ws in list(self.pages):
+            with contextlib.suppress(Exception):
+                await ws.close(code=WSCloseCode.GOING_AWAY, message=b"server shutting down")
 
     async def static(self, request):
         """A file of the bundle, or index.html for a client route (a path with
@@ -245,8 +284,8 @@ class CallServer:
             body = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
             body = {}
-        problem = await self.stage(body.get("kind", "urgent"), body.get("delay_s", 0), body.get("talker", "minicpm"),
-                                   arm=body.get("arm"), order=body.get("order"))
+        problem = await self.stage(body.get("kind", "urgent"), body.get("delay_s", 0),
+                                   body.get("talker", DEFAULT_TALKER), arm=body.get("arm"), order=body.get("order"))
         if problem:
             return web.json_response({"error": problem}, status=409 if "already" in problem else 400)
         return web.json_response({"staged": True, "pages": len(self.pages)})
@@ -258,7 +297,7 @@ class CallServer:
     def _in_call(self):
         return self.ring is not None and self.ring.conductor is not None
 
-    async def stage(self, kind, delay_s, talker="minicpm", arm=None, order=None) -> str | None:
+    async def stage(self, kind, delay_s, talker=DEFAULT_TALKER, arm=None, order=None) -> str | None:
         """Ring every page after `delay_s`; a problem string when refused.
 
         For an inbox call (items_provider): `arm` is "long" or "reset" (the
@@ -344,7 +383,11 @@ class CallServer:
         if announce:
             ring.warm = warm
             self.warm_log.append(warm)
-            await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker})
+            chosen = find(self.talkers, ring.talker)
+            # A cascade makes its opening ahead; a speech-to-speech talker opens live.
+            warm["opening"] = "preparing" if chosen is not None and chosen.kind == "cascade" else "none"
+            await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker,
+                                   "opening": warm["opening"]})
         try:
             parts = await self.parts_factory(ring.kind, brief, ring.talker)
             parts.warm = warm
@@ -354,10 +397,16 @@ class CallServer:
                 # (a second conversation would swap its KV cache); Answer refuses the call.
                 warm["error"] = "the talker is in use by another client"
                 return parts
-            await parts.talker.inject_text(brief_item(brief.summary), role="system", respond=False)
+            if announce and ring.items and parts.brain is not None and hasattr(parts.brain, "prepare_session"):
+                # The first item's fresh assistant session (window 4b), beside the talker's warming.
+                ring.brain_session = asyncio.create_task(parts.brain.prepare_session())
+            await parts.talker.inject_text(brief_item(summary_for(brief, self._language(ring.talker).code)),
+                                           role="system", respond=False)
             if hasattr(parts.talker, "warm"):
                 warm.update(await parts.talker.warm())
             warm["ok"] = "error" not in warm
+            if announce:
+                await self._prepare_opening(ring, parts, warm, t0)
             return parts
         except Exception as e:
             warm["error"] = f"{type(e).__name__}: {e}"[:300]
@@ -366,16 +415,51 @@ class CallServer:
             warm["secs"] = round(time.monotonic() - t0, 3)
             if announce:
                 state = {"type": "warming", "state": "ready" if warm["ok"] else "failed", "talker": ring.talker,
-                         "secs": warm["secs"]}
+                         "secs": warm["secs"], "opening": warm.get("opening", "none")}
                 if warm.get("error"):
                     state["error"] = warm["error"]
                 asyncio.get_running_loop().create_task(self._broadcast(state))
+
+    def _call_opening(self, ring) -> str:
+        """The system item the call opens with: an inbox call's first item's, else the kind's."""
+        return self._first_item_opening(ring) if ring.items else self._language(ring.talker).opening(ring.kind)
+
+    async def _prepare_opening(self, ring, parts, warm, t0):
+        """Make the call's opening while it rings (Voice-Channel.md, "The prepared opening",
+        approved 2026-11-28): its words and speech, unheard until Answer releases them. A
+        talker that cannot (MiniCPM-o, no separate TTS) opens live, as before. The opening's
+        state goes into `warm` and, once made, to the pages as one more `warming`."""
+        prepare = getattr(parts.talker, "prepare_response", None)
+        if prepare is None or not warm["ok"]:
+            warm["opening"] = "none" if prepare is None else "failed"
+            return
+        await parts.talker.inject_text(self._call_opening(ring), role="system", respond=False)
+        await prepare()
+        ring.opening_prepared = True
+        warm["opening"] = "preparing"
+
+        async def made():
+            while not parts.talker.prepared_done():
+                if parts.talker.prepared is None:  # answered and released before it was made
+                    return
+                await asyncio.sleep(0.05)
+            warm["opening"] = "failed" if parts.talker.prepared_failed() else "ready"
+            warm["opening_secs"] = round(time.monotonic() - t0, 3)
+            if self.ring is ring or ring.conductor is None:
+                await self._broadcast({"type": "warming", "state": "ready", "talker": ring.talker,
+                                       "secs": warm.get("secs"), "opening": warm["opening"],
+                                       "opening_secs": warm["opening_secs"]})
+
+        ring.tasks.append(asyncio.create_task(made()))
 
     @staticmethod
     async def _release_prepared(ring):
         """A ring that ends unanswered: stop its preparation, close what it made."""
         task, ring.prepared = ring.prepared, None
         await CallServer._release_task(task)
+        session, ring.brain_session = ring.brain_session, None
+        if session is not None and not session.done():
+            session.cancel()  # a session the brain made anyway is its spare, for the next fresh item
 
     @staticmethod
     async def _release_task(task):
@@ -447,7 +531,7 @@ class CallServer:
             return
         kind = m.get("type")
         if kind == "stage":
-            problem = await self.stage(m.get("kind", "urgent"), m.get("delay_s", 0), m.get("talker", "minicpm"),
+            problem = await self.stage(m.get("kind", "urgent"), m.get("delay_s", 0), m.get("talker", DEFAULT_TALKER),
                                        arm=m.get("arm"), order=m.get("order"))
             if problem:
                 await ws.send_json({"type": "error", "message": problem})
@@ -558,9 +642,14 @@ class CallServer:
         if max_duration and ring.answered_at:
             max_duration = max(1.0, max_duration - (time.time() - ring.answered_at))  # the call's, not the item's
         conductor = CallConductor(parts.args, parts.talker, parts.stt, parts.brain, parts.timeline, parts.detector,
-                                  kind=ring.kind, summary=brief.summary, emit=ring.emit, max_duration=max_duration,
-                                  stt_ids=brief.identifiers, record=ring.record, primed=primed,
-                                  multi=bool(ring.items), opening=opening, stitch=stitch)
+                                  kind=ring.kind, summary=summary_for(brief, self._language(ring.talker).code),
+                                  language=self._language(ring.talker), emit=ring.emit, max_duration=max_duration,
+                                  stt_ids=brief.identifiers, stt_terms=brief.terms, record=ring.record, primed=primed,
+                                  multi=bool(ring.items),
+                                  opening=opening if opening is not None or not ring.items
+                                  else self._first_item_opening(ring),
+                                  stitch=stitch, opening_prepared=ring.opening_prepared and opening is None)
+        ring.opening_prepared = False  # only the call's first opening is made while it rings
         ring.parts = parts
         ring.conductor = conductor
         ws = ring.answered_by
@@ -570,6 +659,14 @@ class CallServer:
         if parts.brain is not None:
             ring.item_tasks.append(asyncio.create_task(conductor.brain_loop()))
         await conductor.answer(at=at)
+
+    def _first_item_opening(self, ring) -> str:
+        """An inbox call's first item opens with the call's opening and, in English, where the
+        call stands (item_context: window 4a's talker said "Goodbye." after item 1). The
+        Bulgarian item texts are VMP's (talker_prompts_bg)."""
+        language = self._language(ring.talker)
+        opening = language.opening(ring.kind)
+        return opening + " " + item_context(1, len(ring.items)) if language.code == "en" else opening
 
     # -- an inbox call's items (Voice-Channel.md § The Inbox Voice Mode) -----------
     async def _open_item(self, ring, idx, parts):
@@ -588,7 +685,16 @@ class CallServer:
             ring.record.data.update(arm=ring.arm, order=ring.order, items=ring.item_info)
         brain = parts.brain
         if brain is not None and hasattr(brain, "item"):
-            fresh = ring.arm == "reset" and idx > 0
+            if idx == 0 and ring.brain_session is not None:
+                task, ring.brain_session = ring.brain_session, None
+                try:
+                    await task  # the switch takes the session it made; without it, it makes one
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"{ring.call_id}: no assistant session prepared while it rang: {e}")
+            # A call's first item is a fresh session too: one brain serves call after
+            # call, and window 4b's verdicts judged the previous call's item when its
+            # primed session got the new brief only as a pending switch.
+            fresh = ring.arm == "reset" or idx == 0
             history = None
             if fresh and ring.record is not None:
                 history = str(ring.record.write_private(HISTORY_FILE, self._history_text(ring)))
@@ -633,7 +739,8 @@ class CallServer:
                     self.log(f"{ring.call_id}: no assistant session prepared ahead: {e}")
 
             ring.tasks.append(asyncio.create_task(session()))
-        if ring.talker == "cascade":
+        chosen = find(self.talkers, ring.talker)
+        if chosen is not None and chosen.kind == "cascade":
             ring.next_prepared = asyncio.create_task(self._prepare(ring, brief=ring.items[ring.item_idx + 1]))
 
     async def _prepare_after_close(self, ring, brief, tries=3, wait=1.0):
@@ -666,7 +773,8 @@ class CallServer:
         brief = ring.items[idx]
         if ring.arm == "long":
             await self._open_item(ring, idx, ring.parts)
-            await ring.conductor.next_item(brief.summary, idx + 1, len(ring.items))
+            await ring.conductor.next_item(summary_for(brief, self._language(ring.talker).code), idx + 1,
+                                           len(ring.items))
             return
         # The reset arm: a fresh talker and assistant session, with the "so far" stitch.
         old_conductor, old_parts, old_output = ring.conductor, ring.parts, ring.output
@@ -688,11 +796,12 @@ class CallServer:
                                       {"type": "error", "message": f"the next item could not start: {e}"})
             await old_conductor.end("transport_lost")  # its tasks are stopped; ending it ends the call
             return
-        stitch = so_far_text([{"title": i["title"], "decisions": i["decisions"], "open": i["open"]}
-                              for i in ring.item_info], next_n=idx + 1, of=len(ring.items))
+        language = self._language(ring.talker)
+        stitch = language.so_far([{"title": i["title"], "decisions": i["decisions"], "open": i["open"]}
+                                  for i in ring.item_info], idx + 1, len(ring.items))
         await self._open_item(ring, idx, parts)
         await self._start_conductor(ring, parts, primed=True, at=time.time(),
-                                    opening=next_item_text(idx + 1, len(ring.items)), stitch=stitch)
+                                    opening=language.next_item(idx + 1, len(ring.items)), stitch=stitch)
         self._prepare_next_item(ring)
 
     async def _finish(self, reason):
@@ -840,20 +949,23 @@ def demo_brief_provider(call_demo_dir):
         why_now = f"{b.why_now.text} {b.why_now.cost_of_waiting}" if b.why_now else None
         return Brief(kind=kind, title=b.title, situation=b.situation.replace("`", ""), questions=questions,
                      markdown=demo_brief.markdown(kind), summary=demo_brief.talker_summary(kind),
-                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS))
+                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS), terms=list(demo_brief.TERMS),
+                     summary_bg=demo_brief.talker_summary_bg(kind))
 
     return provide
 
 
 def dir_brief_provider(brief_dir):
     """A brief written into a directory by ../call-demo/brief_from_session.py:
-    situation.json (the writer's record), brief.md and summary.txt."""
+    situation.json (the writer's record), brief.md, summary.txt and terms.json
+    (a brief written before terms.json has no terms)."""
     import re
 
     brief_dir = Path(brief_dir)
     record = json.loads((brief_dir / "situation.json").read_text())
     markdown = (brief_dir / "brief.md").read_text()
     summary = (brief_dir / "summary.txt").read_text().strip()
+    terms = _brief_terms(brief_dir / "terms.json")
     inp = record.get("input") or {}
 
     def section(title):
@@ -875,9 +987,27 @@ def dir_brief_provider(brief_dir):
                                              "until you answer it.")
         return Brief(kind=kind, title=record.get("title") or record.get("id", "call"),
                      situation=section("Situation") or inp.get("what_happened", ""), questions=questions,
-                     markdown=markdown, summary=summary, why_now=why_now, identifiers=list(dict.fromkeys(ids)))
+                     markdown=markdown, summary=summary, why_now=why_now, identifiers=list(dict.fromkeys(ids)),
+                     terms=list(terms))
 
     return provide
+
+
+def _brief_terms(path) -> list[str]:
+    """A brief directory's terms.json: a JSON list of strings, or [] when it has none.
+    A malformed one is a broken brief directory, so it raises ValueError rather than
+    giving the call a partial list."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    try:
+        terms = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path}: terms.json is not JSON ({e})") from e
+    if not isinstance(terms, list) or not all(isinstance(t, str) for t in terms):
+        raise ValueError(f"{path}: terms.json must be a JSON list of strings")
+    return terms
 
 
 def dirs_items_provider(brief_dirs):
@@ -895,6 +1025,28 @@ def cascade_settings(opts, choice) -> dict:
             "voice": o.get("tts_voice", opts.tts_voice)}
 
 
+def cascade_talker(opts, choice, brief):
+    """The cascaded talker for a cascade choice: cascade_settings, plus what its call
+    language sets (talker_choices `language`): STT pinned to it, the brief's identifier
+    prompt with its hint (a Bulgarian one led by the brief's terms, CallLanguage.stt_prompt),
+    its instructions and warm-up word. A Bulgarian cascade with
+    no stt_model gets BG_STT_MODEL."""
+    from call_mode import BULGARIAN, call_talker_instructions
+    from cascade import CascadedTalker
+
+    settings = cascade_settings(opts, choice)
+    if choice is None or choice.language == "en":
+        return CascadedTalker(**settings, instructions=call_talker_instructions(opts.name))
+    language = LANGUAGES[choice.language]
+    if "stt_model" not in choice.options:
+        settings["stt_model"] = BG_STT_MODEL
+    return CascadedTalker(**settings, instructions=language.instructions(opts.name),
+                          name=f"{choice.id}:{settings['llm_model']}", stt_language=language.stt_language,
+                          stt_prompt=language.stt_prompt(getattr(brief, "identifiers", None) or [],
+                                                         getattr(brief, "terms", None) or []),
+                          warm_text="Здравей." if language is BULGARIAN else "Hello.")
+
+
 def real_parts_factory(opts, talkers=None):
     """The call's real parts: the talker, STT and brain at opts' URLs, Silero VAD + Smart Turn."""
     from brain_client import BrainClient
@@ -905,21 +1057,24 @@ def real_parts_factory(opts, talkers=None):
     from timeline import Timeline
     from turns import TurnDetector
 
-    async def make(kind, _brief, choice):
+    async def make(kind, brief, choice):
         args = parse_args(["--note-grace", str(opts.note_grace), "--vad-stop-secs", str(opts.vad_stop_secs),
                            "--smart-turn", opts.smart_turn, "--rebuffer-secs", str(opts.rebuffer_secs), "--quiet"])
         chosen = find(talkers if talkers is not None else BUILT_IN, choice)
+        stt_url, stt_model, stt_language = opts.stt, opts.stt_model, "en"
         if chosen is not None and chosen.kind == "cascade":
-            from cascade import CascadedTalker
-
-            talker = CascadedTalker(**cascade_settings(opts, chosen), instructions=call_talker_instructions(opts.name))
+            talker = cascade_talker(opts, chosen, brief)
+            # The thinking assistant's copy of the user's words: the same model and
+            # language as the talker's own STT (CallConductor adds the prompt and hint).
+            if opts.stt != "none":
+                stt_url, stt_model, stt_language = talker.stt_url, talker.stt_model, talker.stt_language
         else:
             talker = make_talker(opts.talker, instructions=call_talker_instructions(opts.name),
                                  prefill="incremental")
         stt = brain = None
         try:
             await talker.connect()
-            stt = make_stt(opts.stt, opts.stt_model)
+            stt = make_stt(stt_url, stt_model, language=stt_language)
             if stt is not None:
                 await stt.warm()
             if opts.brain != "none":
@@ -978,9 +1133,9 @@ def main(argv=None):
     ap.add_argument("--no-warm", action="store_true",
                     help="prepare the talker at Answer, not while the call rings (for the before/after)")
     ap.add_argument("--talkers", help="a JSON file of more talker choices (talker_choices.py); the built-in "
-                                      "minicpm and cascade are always offered unless a file entry replaces them")
+                                      "cascade and minicpm are always offered unless a file entry replaces them")
     ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
-                                        "(situation.json, brief.md, summary.txt) instead of the demo brief")
+                                        "(situation.json, brief.md, summary.txt, terms.json) instead of the demo brief")
     ap.add_argument("--brief-dirs", help="an inbox call over several such briefs (comma-separated directories): "
                                          "each staged call goes through all of them, in the arm and order staged")
     ap.add_argument("--call-demo-dir", default=str(here.parent / "call-demo"))

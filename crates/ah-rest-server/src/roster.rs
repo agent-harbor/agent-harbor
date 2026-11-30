@@ -58,7 +58,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ah_local_db::RecordingSummaryRecord;
 use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
@@ -115,6 +115,10 @@ pub(crate) struct RosterRecording {
     /// under an active status filter only while this is within
     /// `ACTIVE_LEGACY_RECORDING_SCAN_WINDOW`, as the store path lists it.
     pub(crate) modified_ms: i64,
+    /// The list cost of the row's stored usage fold
+    /// ([`crate::recording_summaries::row_list_cost`]): what a watch card
+    /// shows when the maintainer holds no ledger of the session (HHP-M6).
+    pub(crate) list_cost: Option<ah_rest_api_contract::SessionListCost>,
 }
 
 impl RosterRecording {
@@ -124,6 +128,7 @@ impl RosterRecording {
         Some(Self {
             summary: crate::recording_summaries::listed_summary_of(row)?,
             modified_ms: row.recording_modified_ms,
+            list_cost: crate::recording_summaries::row_list_cost(row),
         })
     }
 }
@@ -136,6 +141,11 @@ pub struct RosterState {
     /// be missing sessions active before the process started, and lists are
     /// answered by the store.
     seeded: AtomicBool,
+    /// Whether a seed is scheduled or running ([`seed_scheduled`], or the
+    /// seed's start, until it ends): what [`await_seed`] waits for.
+    seeding: AtomicBool,
+    /// Notified when a seed ends, seeded or not.
+    seed_ended: tokio::sync::Notify,
     /// While the seed runs, the sessions the feeds wrote: the seed's rows of
     /// these are older than what the feeds gave, and are not applied (a
     /// session ended by a write during the seed must not be entered from the
@@ -148,8 +158,12 @@ impl RosterState {
         self.seeded.load(Ordering::Acquire)
     }
 
+    /// A seed is scheduled or starts: the writes from now on are noted, and
+    /// [`await_seed`] waits for its end. Scheduling and then starting the
+    /// same seed keeps the writes noted since it was scheduled.
     fn begin_seeding(&self) {
-        *self.written() = Some(HashSet::new());
+        self.written().get_or_insert_with(HashSet::new);
+        self.seeding.store(true, Ordering::Release);
     }
 
     /// End the seed; the roster answers lists from now on when it `seeded`.
@@ -157,6 +171,41 @@ impl RosterState {
         *self.written() = None;
         if seeded {
             self.seeded.store(true, Ordering::Release);
+        }
+        self.seeding.store(false, Ordering::Release);
+        self.seed_ended.notify_waiters();
+    }
+
+    /// Wait for a scheduled or running seed to end, at most `bound`, and say
+    /// whether the roster is seeded then. Returns at once when it is seeded,
+    /// or when no seed is scheduled (a store without one, a seed that already
+    /// failed), uncounted: the store answers those. A seed that outlasts
+    /// `bound` or ends unseeded is counted as a fallback.
+    async fn await_seeded(&self, bound: Duration) -> bool {
+        if self.is_seeded() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let ended = self.seed_ended.notified();
+            tokio::pin!(ended);
+            // Registered before the checks, so an end between a check and
+            // the wait is not missed.
+            ended.as_mut().enable();
+            if self.is_seeded() {
+                return true;
+            }
+            if !self.seeding.load(Ordering::Acquire) {
+                return false;
+            }
+            if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                seed_fallback("timeout");
+                return false;
+            }
+            if !self.is_seeded() && !self.seeding.load(Ordering::Acquire) {
+                seed_fallback("failed");
+                return false;
+            }
         }
     }
 
@@ -462,16 +511,64 @@ pub async fn seed(state: &crate::state::AppState) {
     let started = std::time::Instant::now();
     topics.roster.begin_seeding();
     let seeded = seed_topics(state, &topics).await;
+    let seeded_after_ms = started.elapsed().as_millis() as u64;
     topics.roster.end_seeding(seeded.is_some());
+    if seeded.is_some() {
+        // HHP-M6: the seeded sessions' wait rows and card costs, read once
+        // for the restart's reconnect batch.
+        let ids = topics.snapshot().iter().map(|topic| topic.id().to_string()).collect::<Vec<_>>();
+        crate::wait_state::take_startup_facts(state, &ids, crate::wait_state::STARTUP_FACTS_WINDOW)
+            .await;
+    }
     if let Some((rows, recordings)) = seeded {
         tracing::info!(
             rows,
             recordings,
             active = topics.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "the roster of active sessions is seeded"
+            seeded_after_ms,
+            "roster seeded after {seeded_after_ms} ms"
         );
     }
+}
+
+/// The startup [`seed`] of `state`'s roster is about to be spawned: from
+/// now on, requests that read the roster [`await_seed`] it (bounded) rather
+/// than find it unseeded, and the writes made before the seed task runs are
+/// noted as made during it.
+pub fn seed_scheduled(state: &crate::state::AppState) {
+    if let Some(topics) = state.session_store.active_sessions() {
+        topics.roster.begin_seeding();
+    }
+}
+
+/// The longest a request waits for the startup seed ([`await_seed`]) before
+/// it is answered without the roster.
+pub const SEED_WAIT: Duration = Duration::from_secs(2);
+
+/// Wait for the startup seed, at most [`SEED_WAIT`], and say whether the
+/// roster is seeded. Called before [`session_for`] on a path that would
+/// otherwise read the store: right after a start the seed may still be
+/// running when a reconnecting batch arrives, and those requests are then
+/// answered from memory too. A seed that outlasts the wait, or ends
+/// unseeded, sends them to the store, counted
+/// (`ah_hub_roster_seed_fallbacks_total{reason}`), so a stuck seed delays a
+/// request by the bound and never hangs it.
+pub async fn await_seed(topics: &ActiveSessions) -> bool {
+    topics.roster.await_seeded(SEED_WAIT).await
+}
+
+fn seed_fallback(reason: &'static str) {
+    SEED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    ah_hub_metrics::hub().roster_seed_fallbacks_total.with(&[reason]).inc();
+}
+
+static SEED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many requests went without the roster because the seed outlasted
+/// [`SEED_WAIT`] or ended unseeded (`ah_hub_roster_seed_fallbacks_total`).
+pub fn seed_fallbacks_total() -> u64 {
+    SEED_FALLBACKS.load(Ordering::Relaxed)
 }
 
 /// The seed's reads ([`seed`]): returns how many rows and recordings it
@@ -818,6 +915,33 @@ async fn attach_handles(
         session.handle = handles.remove(&session.id);
     }
     Ok(())
+}
+
+/// The stored row of `session_id` when the roster holds it in the caller's
+/// scope (HHP-M6: a stream open's row check with no store read): `None`
+/// when the roster is not seeded, holds no stored row of the session, or
+/// the row is not in scope, and the caller asks the store as before. The
+/// scope is the store's own rule ([`in_scope`]), as the inbox applies it,
+/// for a session with an organization: a row with none (a single-user
+/// server's unscoped rows) is not answered here, and the store decides it
+/// by its `allow_unscoped` rule. (hub-perf-roster's planned `session_for`,
+/// with its signature, without its bounded wait for the seed yet: the
+/// bench's restart batch arrives after the seed.)
+pub(crate) fn session_for(
+    topics: &ActiveSessions,
+    session_id: &str,
+    org_id: &str,
+    team: Option<&str>,
+) -> Option<Arc<Session>> {
+    if !topics.roster.is_seeded() {
+        return None;
+    }
+    let topic = topics.get(session_id)?;
+    let meta = topic.meta();
+    let RosterRow::Present { session, .. } = &meta.roster.row else {
+        return None;
+    };
+    in_scope(session, &meta.roster.team, org_id, team, false).then(|| Arc::clone(session))
 }
 
 /// Whether a list scoped to `org_id` and the selected `team` shows a session

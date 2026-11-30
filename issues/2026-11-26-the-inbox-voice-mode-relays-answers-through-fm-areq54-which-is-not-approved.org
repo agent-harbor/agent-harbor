@@ -2,7 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-27
+  :resolution: FM-AREQ54 is approved for =answer= (decided 2026-11-26 by operator, relayed by fm-mgr: B32) and =ah inbox answer= is built (FM23 step 3a)
   :recorded: 2026-11-26
   :observed_in: agent-harbor agents 7ce10ed1c5, by reading the specs
   :area: Manager inbox actions (=ah inbox answer=)
@@ -26,3 +28,16 @@
   Either FM-AREQ54 is decided by its owner, or Voice-Channel.md names the route the relay uses
   today: the owning manager answers its session the way it does now. This needs the Manager spec's
   owner; Manager-Agent.md is not changed in passing by the voice work.
+
+* Resolution (2026-11-27)
+
+  The premise no longer holds for =answer=. =specs/Manager-Agent.md= FM-AREQ54 is approved for =ah inbox
+  answer= and =ah inbox approve= (decided 2026-11-26 by operator, relayed by fm-mgr: B32; =ah inbox route=
+  was dropped, B33), and =ah inbox answer <ITEM> <TEXT>= exists (FM23 step 3a, =crates/ah-cli/src/inbox_cmd.rs=),
+  a client of =POST /api/v1/sessions/{id}/feedback/{request}/respond=, with the Manager's consent
+  checked by the server. That is the approved, specified route this issue asked for. =specs/Voice-Channel.md=
+  needed no change: its relay ("as an ordinary answer to its question") is what =answer= does.
+
+  Not covered here: the voice relay itself (the inbox voice mode) is not built by this step, and the
+  command answers one item at a time with text; an item that is a permission gate is approved with
+  =ah inbox approve=, not =answer=.
