@@ -74,9 +74,10 @@ key's PIN, checked by your authenticator before it signs (WebAuthn's UV flag).
 3. **Grant the payment capability** (or make it a workspace default) with an
    assertion of purpose `payment_capability` first; each grant uses one up.
 
-The server checks the assertion as a WebAuthn relying party: the origin and
-RP ID (the deployment's canonical `https` origin), the challenge it issued to
-you for that purpose (single use, five minutes), user presence and user
+The server checks the assertion as a WebAuthn relying party: the origin (the
+deployment's canonical `https` origin, a domain name with no port or path) and
+the RP ID (that origin's host; a passkey belongs to it, so a new host needs
+new passkeys), the challenge it issued to you for that purpose (single use, five minutes), user presence and user
 verification, the ES256 signature, and the signature counter (when either the
 stored or the presented value is non-zero, it must increase, and a passkey whose
 counter does not is disabled; a passkey that always reports zero is accepted). Every refusal names
@@ -108,7 +109,8 @@ program running as you could in principle drive it; the step-up of
 A session can be granted the payment capability (Agent Harbor fills a payment
 from the vault within the grant's caps) only on a deployment where the person
 credential works: a single-user daemon whose host can confirm the person, or
-a hosted deployment with an `https` canonical origin, by a person who has
+a hosted deployment with an `https` canonical origin on a domain name with no
+port or path, by a person who has
 registered a passkey (and confirms each grant with it, above).
 Elsewhere, a grant of it, or a workspace default or capability profile that
 includes it, is refused with a message naming APR-AREQ6, and a payment grant
