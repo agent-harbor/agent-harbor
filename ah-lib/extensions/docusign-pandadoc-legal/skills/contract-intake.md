@@ -34,7 +34,9 @@ itself as Markdown when you have it, under `${options.artifact_inbox_dir}/`
 letters, digits and hyphens; each file named by the provider's document id),
 exactly as returned. Summarise the
 missing and changed clauses and what they mean for the deal in a Markdown
-note beside them, citing the clause headings.
+note beside them, citing the clause headings. Without the contract's text
+there is no clause diff: the details name signers and variables, not
+clauses, so the note says the body is missing and gives no clause verdict.
 
 ## Hand off
 

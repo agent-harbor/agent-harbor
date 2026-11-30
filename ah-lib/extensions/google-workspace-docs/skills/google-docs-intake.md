@@ -27,9 +27,14 @@ Save each counterparty contract as Markdown under
 `${options.artifact_inbox_dir}/` (one file per document, named by a slug of
 its title, in lower-case letters, digits and hyphens, and its document id),
 with its comment threads appended and the document id and revision noted at
-the top, exactly as returned. To compare it with the playbook, pass the
-Markdown to `legal.clauses.diff` (the `docusign-pandadoc-legal` connector)
-and save the diff beside it.
+the top, exactly as returned. To compare it with the playbook, pass
+`legal.clauses.diff` (the `docusign-pandadoc-legal` connector) the document
+as it stands: without the comment threads, and with each pending suggestion
+undone (drop `{++inserted++}` text, keep `{--deleted--}` text without its
+markup). The diff reads its input as contract text, so a suggestion or a
+quoted comment passed to it would look like operative wording. Save the diff
+beside the file, and list in the note the pending suggestions that change a
+clause.
 
 ## Propose
 
