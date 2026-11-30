@@ -413,6 +413,15 @@ above does.
 | `backup.schedule.differential` | string | "Mon-Sat 02:00"         | Differential backup schedule   |
 | `backup.schedule.incremental`  | string | "_-_-\* 02,08,14,20:00" | Incremental backup schedule    |
 
+With `backup.encryption.enable` (the default), the repository is
+encrypted with the passphrase in `backup.encryption.passphraseFile`.
+Every pgBackRest process that reads or writes the repository receives
+it: the stanza, full, differential and incremental units, and the
+`archive-push` that PostgreSQL's `archive_command` runs inside
+`postgresql.service`, so archived WAL is encrypted like the backups and
+point-in-time recovery reaches past the last backup. A restore needs
+the same passphrase; keep a copy outside the host.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description              |
