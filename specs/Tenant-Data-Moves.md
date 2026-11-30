@@ -632,6 +632,11 @@ exercise the real stores and keys; no store is mocked.
    tenant's history key, its derived subkeys, or the daemon's master key.
 7. **Catalog completeness.** Every relation with a tenant column, in both
    dialects, is classified as moved, derived or not moved.
+8. **Partial selection.** A move with `--since` and one member, where a
+   selected session's parent and a conversation alias's conversation fall
+   outside the selection: the import succeeds, the links keep their ids,
+   `verify` lists them as unresolved, and a completed `history_sync_cursors`
+   row whose earlier conversations were not selected is not moved.
 
 ## Open Questions
 
