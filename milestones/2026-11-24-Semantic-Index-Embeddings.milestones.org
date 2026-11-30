@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SIE3's providers, trusted endpoint, per-model vectors and keyword-only notices are in place, but no local model reaches the natural-language target (0.57 against 0.73 at recall@10). SIE4's host is named (gpu-server-002, GPU 1, about 16 GB), and its self-hosted Qwen3-Embedding-0.6B reaches 0.81 through the OpenAI-compatible provider; whether SIE3's criterion is amended to accept that, and whether SIE5 starts before SIE3 closes, is for the manager to decide.
+  :next_steps: SIE3 delivers the providers, the trusted endpoint, per-model vectors, keyword-only notices and the evaluation through each provider; the offline default's result (0.57 natural-language recall@10) is recorded below the target, which moved to SIE4 (Qwen3-Embedding-0.6B measured at 0.81 through the endpoint on gpu-server-002). SIE7 weighs a stronger local default against its reindex time.
   :last_updated: 2026-11-29
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
@@ -89,22 +89,25 @@
 
 ** SIE3: Embedding providers wired into =ah search=
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SIE2
    :complexity: large
    :END:
 
 *** Deliverables
     - [x] =ah search= and the daemon attach the configured provider: the local ONNX model by default, or an OpenAI-compatible HTTP provider (SI-AREQ1, SI-AREQ2).
-    - [x] The =[semantic_index]= configuration keys of the spec are read, and the endpoint is accepted only from a trusted configuration layer (SI-AREQ6).
+    - [x] The =[semantic-index]= configuration keys of the spec are read, and the endpoint is accepted only from a trusted configuration layer (SI-AREQ6).
     - [x] Each stored vector records its model and dimension; a model change re-embeds the affected chunks.
     - [x] Keyword-only operation prints the reason (SI-AREQ1).
-    - [x] The evaluation re-run in hybrid mode with the local model.
+    - [x] The evaluation runs with each provider, and the local model's hybrid result is recorded in =specs/Semantic-Index.md= as the offline default's measured result, below the SI-AREQ5 target. Criterion amended 2026-11-30 by memory-mgr: SI-AREQ5 asks that a vector or hybrid configuration beat the baseline, not the offline default, so the target moved to SIE4.
 
 *** Verification
-    - test_name: sie3_hybrid_search_beats_keyword_baseline_on_natural_language
-      description: Real index, real local model, the evaluation set; hybrid recall on natural-language queries exceeds the recorded baseline by the recorded margin. Ignored by default (it embeds the whole corpus); run explicitly. Measured 2026-11-29: natural-language recall@10 is 0.57 with the default model and fusion, against a target of 0.73; no local model measured reaches it (specs/Semantic-Index.md, Vector and hybrid results). SIE4 reports (memory-mgr, 2026-11-30) that the self-hosted Qwen3-Embedding-0.6B reaches 0.81 through the OpenAI-compatible provider with every other class at the baseline, so the local default need not meet the target; this criterion names the local model, and amending it is for the plan's owner.
-      status: failing
+    - test_name: sie3_evaluation_runs_through_the_endpoint_provider
+      description: The evaluation set over this repository's specs, embedded through the OpenAI-compatible provider (a local stub endpoint), in semantic and hybrid mode; every query is ranked by vectors.
+      status: passing
+    - test_name: sie3_local_default_result_is_recorded
+      description: Real index, real local model, the evaluation set, hybrid mode with the default fusion; the result equals the offline default's result recorded in the spec (0.57 natural-language recall@10, below the 0.73 target). Ignored by default (it embeds the whole corpus); run explicitly.
+      status: passing
     - test_name: sie3_provider_outage_prints_keyword_only_notice
       description: An endpoint that refuses connections; the output names keyword-only and the reason.
       status: passing
@@ -135,7 +138,8 @@
 *** Deliverables
     - [ ] An embeddings endpoint (vLLM or llama-server, OpenAI-compatible) on the named GPU server, declared in =metacraft-labs/infra= and reachable from fleet hosts through the home link or NetBird, authenticated.
     - [ ] The evaluation run for at least two candidate models and the local model; the results table committed with the chosen model and the reason.
-    - [ ] The chosen endpoint named as the fleet's =semantic_index= endpoint in the trusted configuration.
+    - [ ] The chosen endpoint named as the fleet's =semantic-index= endpoint in the trusted configuration.
+    - [ ] The SI-AREQ5 target met through SIE3's OpenAI-compatible provider against the self-hosted model: natural-language recall@10 of at least the baseline plus the margin (0.73), and no other class below the baseline. Moved here from SIE3 on 2026-11-30 by memory-mgr; SIE4 measured Qwen3-Embedding-0.6B at 0.81.
 
 *** Verification
     - test_name: sie4_endpoint_embeds_through_the_provider
@@ -143,6 +147,9 @@
       status: pending
     - test_name: sie4_model_comparison_is_recorded
       description: The results of the evaluation for each candidate are committed and the chosen model leads on natural-language recall.
+      status: pending
+    - test_name: sie4_endpoint_model_meets_the_natural_language_target
+      description: Real endpoint, the chosen self-hosted model through the OpenAI-compatible provider, the evaluation set over this repository's specs, hybrid mode; natural-language recall@10 is at least the recorded baseline plus the recorded margin, and no class falls below the baseline.
       status: pending
 
 *** Key Source Files
@@ -185,3 +192,27 @@
 
 *** Key Source Files
     - specs/Manager-Agent.md
+
+** SIE7: A stronger local default model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SIE3
+   :complexity: medium
+   :END:
+
+   Follow-up decided 2026-11-30 by memory-mgr: the offline default (all-MiniLM-L6-v2) reaches 0.57 natural-language
+   recall@10 against the 0.73 target, and indexing this repository's specs with it takes about 14 minutes on two
+   threads.
+
+*** Deliverables
+    - [ ] The evaluation of a stronger local model run on CPU, for example Qwen3-Embedding-0.6B as ONNX, in hybrid mode, with its reindex time on the same host and threads as all-MiniLM-L6-v2's.
+    - [ ] The decision whether it becomes the offline default, weighing recall against reindex time, recorded in =specs/Semantic-Index.md= with the measurements.
+
+*** Verification
+    - test_name: sie7_local_candidate_results_are_recorded
+      description: The candidate's result and reindex time are committed beside all-MiniLM-L6-v2's in the spec's results, from runs of the evaluation on one host.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/embedding.rs
+    - specs/Semantic-Index.md
