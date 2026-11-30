@@ -358,7 +358,7 @@ fenceResult(hosts: {host1: consistent, host2: consistent, ...})
     └──▶ hostStarted(host3) ──▶ hostLog*(host3) ──▶ hostExited(host3, code)
             │
             ▼ (all hostExited received)
-        summary(passed: [...], failed: [...])
+        summary(passed: [...], failed: [...], unknown: [...])
 ```
 
 ## Test Scenarios
@@ -401,13 +401,13 @@ expected_output:
 
 ### Scenario Types
 
-| Scenario          | Description              | Key Assertions                                |
-| ----------------- | ------------------------ | --------------------------------------------- |
-| `happy-path`      | All hosts succeed        | All exit codes 0, summary shows all passed    |
-| `partial-failure` | One host fails           | Non-zero aggregate, failed list contains host |
-| `sync-timeout`    | Fence takes too long     | Timeout error, no host events                 |
-| `host-disconnect` | Host disconnects mid-run | Reconnection or failure handling              |
-| `selector-filter` | Tag-based selection      | Only matching hosts receive commands          |
+| Scenario          | Description              | Key Assertions                                                                                                                                        |
+| ----------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `happy-path`      | All hosts succeed        | All exit codes 0, summary shows all passed                                                                                                            |
+| `partial-failure` | One host fails           | Non-zero aggregate, failed list contains host                                                                                                         |
+| `sync-timeout`    | Fence takes too long     | Timeout error, no host events                                                                                                                         |
+| `host-disconnect` | Host disconnects mid-run | `hostExited` outcome `unknown`, summary lists it under `unknown`, non-zero aggregate ([Failure Modes](../../specs/Multi-OS-Testing.md#failure-modes)) |
+| `selector-filter` | Tag-based selection      | Only matching hosts receive commands                                                                                                                  |
 
 ## Execution Modes
 

@@ -250,7 +250,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_extended_thinking"))
     }
 
-    /// Start a deep research session
+    /// Start a deep research session.
+    ///
+    /// When the service stops for the user to review its research plan, the
+    /// stream yields `ResearchPlanCreated { awaiting_approval: true, .. }`.
+    /// With `options.plan_approval == PlanApproval::Auto` (the default) the
+    /// adapter then accepts the plan as shown and research continues. With
+    /// `PlanApproval::Caller` the stream yields nothing more until the caller
+    /// answers through `respond_to_research_plan`; dropping the stream or
+    /// calling `stop_generation` abandons the research, and nothing ever
+    /// starts it without an accept.
     async fn start_deep_research(
         &self,
         page: &Page,
@@ -262,6 +271,36 @@ pub trait ChatInterface: ChatCapabilities {
         }
         Err(ChatError::NotImplemented("start_deep_research"))
     }
+
+    /// Answer a research plan that is awaiting approval: start it as shown, or
+    /// ask the service to revise it (the stream then yields a new
+    /// `ResearchPlanCreated`)
+    async fn respond_to_research_plan(
+        &self,
+        page: &Page,
+        decision: ResearchPlanDecision,
+    ) -> Result<(), ChatError> {
+        if !self.supports(ChatFeature::DeepResearch) {
+            return Err(ChatError::FeatureNotSupported(ChatFeature::DeepResearch));
+        }
+        Err(ChatError::NotImplemented("respond_to_research_plan"))
+    }
+}
+
+/// Who answers a research plan that awaits approval
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlanApproval {
+    /// The adapter accepts the plan as shown
+    #[default]
+    Auto,
+    /// The caller answers through `respond_to_research_plan`
+    Caller,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResearchPlanDecision {
+    Accept,
+    Revise { instructions: String },
 }
 
 /// Selector with fallback options
@@ -411,12 +450,26 @@ pub struct ChatSummary {
     pub url: Option<String>,
 }
 
-/// A loaded chat session with message access
+/// A loaded chat session with message access.
+///
+/// A session is bound to the page it was opened on: it keeps that page's
+/// handle, and its operations take no other page. Navigation and submission on
+/// that page are serialized through the session while it lives. Before every
+/// operation the session checks that the page still shows its conversation
+/// (the page URL resolves to `id` on `service_id`, and the signed-in account is
+/// `account`), and fails with `ChatError::ConversationMismatch` otherwise; it
+/// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
+/// submission is acknowledged; the session then adopts the conversation ID the
+/// service assigns and checks it from then on.
 pub struct ChatSession {
-    pub id: String,
+    pub id: Option<String>,
     pub title: Option<String>,
     pub service_id: String,
+    /// The provider account the session was opened under
+    pub account: String,
     pub url: String,
+    /// The page this session is bound to
+    page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
     /// Reference to the chat interface for sending new messages
@@ -434,21 +487,26 @@ impl ChatSession {
         &self.messages
     }
 
-    /// Refresh messages from the page
-    pub async fn refresh_messages(&mut self, page: &Page) -> Result<(), ChatError> {
-        self.messages = self.interface.enumerate_messages(page).await?;
+    /// Refresh messages from the session's page
+    pub async fn refresh_messages(&mut self) -> Result<(), ChatError> {
+        self.verify_page().await?;
+        self.messages = self.interface.enumerate_messages(&self.page).await?;
         Ok(())
     }
 
     /// Submit a prompt in this session
     pub async fn submit(
-        &self,
-        page: &Page,
+        &mut self,
         prompt: &str,
         options: &SubmitOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
-        self.interface.submit_prompt(page, prompt, options).await
+        self.verify_page().await?;
+        self.interface.submit_prompt(&self.page, prompt, options).await
     }
+
+    /// Fails with `ConversationMismatch` unless the page shows this session's
+    /// conversation under this session's account
+    async fn verify_page(&self) -> Result<(), ChatError>;
 }
 ```
 
@@ -475,6 +533,13 @@ pub enum ChatStreamEvent {
         duration_ms: Option<u64>,
     },
 
+    /// Generation stopped before the service finished the response
+    /// (`stop_generation`, the service, or a lost session); the text emitted
+    /// so far is partial. Never reported as `Completed`
+    Stopped {
+        message_id: Option<String>,
+    },
+
     /// Stream failed
     Failed {
         error: String,
@@ -499,10 +564,12 @@ pub enum ChatStreamEvent {
 
     // === Research Events (Deep Research) ===
 
-    /// Research plan created
+    /// Research plan created. `awaiting_approval` is true when the service
+    /// will not start research until the plan is accepted
     ResearchPlanCreated {
         steps: Vec<ResearchStep>,
         estimated_duration: Option<Duration>,
+        awaiting_approval: bool,
     },
 
     /// Research step progress
@@ -522,8 +589,14 @@ pub enum ChatStreamEvent {
 
     // === Response Content Events ===
 
-    /// Main response text delta
+    /// Main response text delta: text appended after everything emitted so far
     TextDelta {
+        content: String,
+    },
+
+    /// The whole response text so far, replacing everything emitted before
+    /// (the page re-rendered text that was already emitted)
+    TextReplace {
         content: String,
     },
 
@@ -846,43 +919,54 @@ async fn deep_research(
 
 ## DOM Observation Strategy
 
-For streaming observation, implementations should use MutationObserver:
+For streaming observation, implementations use a MutationObserver on the one
+response element that belongs to this submission, and emit text by comparing
+that element's whole text with what has already been emitted:
+
+- **Which element.** Before submitting, the adapter records the response
+  containers already on the page. The response element is the first
+  `response_selector` match that was not among them. Observation starts on it,
+  not on the first match of the selector in the document.
+- **What is emitted.** After each batch of mutations the observer reads the
+  element's whole text (`innerText`, so added element subtrees count). When it
+  extends the emitted text, the new suffix is a `TextDelta`. When it does not
+  (the page re-rendered earlier text), the whole text is a `TextReplace`. A
+  batch that changes nothing emits nothing.
+- **The check at the end.** When the response is complete, the adapter extracts
+  the final message the way `enumerate_messages` does. If it differs from the
+  emitted text, the adapter emits a `TextReplace` with the extracted text before
+  `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
+  (or since `Started`) therefore always yields the final response.
 
 ```rust
-/// Observe DOM mutations for streaming content
+/// Observe one response element and emit text deltas
 async fn observe_streaming(
     page: &Page,
-    container_selector: &str,
+    response_selector: &str,
+    existing_responses: usize,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
     let js = format!(r#"
-        const container = document.querySelector('{}');
-        const observer = new MutationObserver((mutations) => {{
-            for (const mutation of mutations) {{
-                if (mutation.type === 'childList') {{
-                    // Handle new nodes
-                    for (const node of mutation.addedNodes) {{
-                        if (node.nodeType === Node.TEXT_NODE) {{
-                            window.__streamCallback({{ type: 'text', content: node.textContent }});
-                        }}
-                    }}
-                }} else if (mutation.type === 'characterData') {{
-                    // Handle text changes
-                    window.__streamCallback({{ type: 'text', content: mutation.target.textContent }});
-                }}
+        const target = document.querySelectorAll('{}')[{}];
+        let emitted = '';
+        const flush = () => {{
+            const text = target.innerText;
+            if (text === emitted) return;
+            if (text.startsWith(emitted)) {{
+                window.__streamCallback({{ type: 'text_delta', content: text.slice(emitted.length) }});
+            }} else {{
+                window.__streamCallback({{ type: 'text_replace', content: text }});
             }}
-        }});
-
-        observer.observe(container, {{
-            childList: true,
-            subtree: true,
-            characterData: true
-        }});
-
+            emitted = text;
+        }};
+        const observer = new MutationObserver(flush);
+        observer.observe(target, {{ childList: true, subtree: true, characterData: true }});
+        flush();
         return observer;
-    "#, container_selector);
+    "#, response_selector, existing_responses);
 
-    // Execute and set up callback channel
+    // Wait for the element at index `existing_responses`, execute, and
+    // forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```
@@ -915,6 +999,9 @@ pub enum ChatError {
 
     #[error("Navigation failed: {url}")]
     NavigationFailed { url: String },
+
+    #[error("Page shows {found:?}, not this session's conversation {expected:?}")]
+    ConversationMismatch { expected: Option<String>, found: Option<String> },
 
     #[error("Streaming error: {0}")]
     StreamingError(String),
