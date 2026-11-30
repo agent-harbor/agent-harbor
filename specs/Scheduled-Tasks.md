@@ -719,9 +719,8 @@ status):
 - otherwise `Succeeded` if at least one session carries the outcome
   succeeded ([Terminal Outcome](Glossary.md): `finished` and `reclaimed`
   carry none and count for nothing here).
-- otherwise `Failed` with the error `downstream task <id>: no session
-  carries an outcome`: a run is never green because its sessions went
-  quiet. A failed run of a task with `notify_on_failure` publishes
+- otherwise `Failed`, with an `error` that says no session carries an
+  outcome: a run is never green because its sessions went quiet. A failed run of a task with `notify_on_failure` publishes
   `ScheduledTaskFailed`.
 
 A `delegated_agent_inbound` fire's run ends `Succeeded` when the inbound
