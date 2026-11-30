@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: per-transport hold limits, a pre-replay recheck, and agent-home cleanup that keeps resumable sessions.
+  :executive_summary: Planned: per-transport hold limits, pre-replay recheck, cleanup that keeps resumable sessions, contained fault runs.
   :current_milestone: AFG-M1
   :END:
 
@@ -65,3 +65,25 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code, which removes the whole tree after any supervised run.
+
+** AFG-M3: Fault-injection runs are contained by a loopback-only network boundary
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =scripts/probe_agent_fault_matrix.py= (=just probe-agent-fault-matrix=) runs every no-cost scenario inside =unshare -rnm= with only loopback and the private mount namespace of the credential-switching probe, with the proxy's outbound set loopback-only ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Experiment Matrix).
+    - [ ] A run against a real provider needs an explicit flag naming its allowed hosts, account and spending limit.
+
+*** Verification
+    - test_name: a_fault_run_that_passes_f0_cannot_reach_an_unlisted_host
+      description: After F0 passes, the fixture agent opens a connection to a non-loopback address and to a second hostname; both fail inside the boundary and the run reports the attempt. Control: the same connection outside the harness succeeds against a local listener.
+      status: pending
+
+*** Key Source Files
+    - scripts/probe_agent_fault_matrix.py - the fault-matrix runner.
+    - scripts/probe_agent_credential_switch.py - the measurement probe whose boundary it reuses.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's runner, which starts no network namespace.

@@ -1356,8 +1356,14 @@ Required scenarios:
 | F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ✓            | 429 with `5h` or `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}, 3600\text{s}\}$)    | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
 | F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$, same-org & cross-account) | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ (both native agent resume and proxy header rewrite) | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation and post-429 cache survival via MITM (`RAR1`; harness landed, findings below).                                                                      |
 
-The test harness should make F0 mandatory before F1-F9. This prevents the Codex bypass observed on
-2026-05-20 from recurring unnoticed.
+Every run that must not reach a real provider runs inside a network boundary the kernel enforces,
+for the whole run: the agent, the proxy and every process they start see only loopback, and the
+proxy's own outbound connections are loopback-only, as
+[Credential-Switching-Measurement.md § Protocol](Credential-Switching-Measurement.md#protocol) sets
+up its runs. F0 runs first, inside that boundary, and asserts that the agent's requests reach the
+mock: it checks routing, and the boundary is what contains the run. A run against a real provider is
+a separate, explicit run with its own allowlist of hosts, a disposable account and a spending
+limit.
 
 ### F8/F9 Prompt-Cache Account Affinity Findings (2026-10-16)
 
