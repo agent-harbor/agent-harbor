@@ -23,7 +23,7 @@ ssh -o BatchMode=yes "$host" "test -f ~/$d/report.md" || {
   exit 2
 }
 read -r born done_at < <(ssh -o BatchMode=yes "$host" "echo \$(stat -c %W ~/$d) \$(stat -c %Y ~/$d/report.md)")
-for f in report.md checks.json ledger-waiting.json candidates.json resolutions.json new-questions.md; do
+for f in report.md checks.json ledger-waiting.json candidates.json resolutions.json new-questions.md applied.tsv; do
   scp -q "$host:$d/$f" "$out/" 2>/dev/null || true
 done
 scp -q "$host:$d/friction-notes-$slug.md" "$root/reports/friction-$slug.md" 2>/dev/null || true
@@ -38,3 +38,7 @@ printf '%s\t%s\t%s\t%s\t%s\n' "$slug" "$host" "$(python3 -c 'import sys,time; pr
 fleet-campaign landcheck "$host" "~/$d"
 fleet-campaign close "$host" "confirm-$slug@spec-review"
 echo "collected $slug: $(((done_at - born) / 60)) minutes"
+# The session is closed and its results are copied: remove its work directory (the clones are 1-4 GB each) and
+# its Claude scratchpad, unless a clone holds work that exists nowhere else (clean_session_dirs.sh keeps those
+# and says why; the landcheck above names them too).
+ssh -o BatchMode=yes "$host" "bash -s -- --apply $slug" <"$here/tools/clean_session_dirs.sh" || true

@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,19 @@ def save_rounds(path: Path, rounds: list[dict]) -> None:
                                   for r in rounds])
 
 
+def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
+    """An `awaiting-decision` ref that is not a global question id (``Q-123``) is local to its session
+    (``new:1``, ``Q1``): prefix it with the session slug so two sessions' ids never collide."""
+    out = []
+    for r in resolutions:
+        r = dict(r)
+        ref = str(r.get("ref", ""))
+        if r.get("state") == "awaiting-decision" and ref and not re.fullmatch(r"Q-\d+", ref) and "/" not in ref:
+            r["ref"] = f"{slug}/{ref}"
+        out.append(r)
+    return out
+
+
 def select_next(ready: dict[str, dict], changed: set[str], min_clusters: int, idle: bool) -> list[str]:
     """Names of the bundles for the next review: ready and changed. Fewer than `min_clusters` wait,
     unless `idle` (nothing else is in flight, so waiting would stall the loop)."""
@@ -122,11 +136,25 @@ class Pipeline:
         lost = 0
         for p in files:
             try:
-                lost += len(fs.ingest(rows, json.loads(p.read_text(encoding="utf-8")), self.order()))
+                lost += len(fs.ingest(rows, qualify_refs(json.loads(p.read_text(encoding="utf-8")), p.parent.name),
+                                      self.order()))
             except (ValueError, KeyError, TypeError):
                 lost += 1
         fs.save(self.ledger, rows)
         self.unmatched = lost
+
+    def record_applied(self) -> None:
+        """Append each edit session's `applied.tsv` line to the real question file (once), and treat the
+        question as taken: a decision that is in the specs is not given to another edit session."""
+        taken_p = self.questions / "edit-launches.tsv"
+        for tsv in sorted(self.hostfiles.glob("*/applied.tsv")):
+            for line in tsv.read_text(encoding="utf-8").splitlines():
+                qid, _, rest = line.partition("\t")
+                qf = self.questions / f"{qid}.md"
+                entry = "Applied: " + rest.replace("\t", " ")
+                if qf.is_file() and entry not in qf.read_text(encoding="utf-8") and not rest.startswith("none:"):
+                    with qf.open("a", encoding="utf-8") as fh:
+                        fh.write(f"\n{entry}\n")
 
     # --- 2. jobs -----------------------------------------------------------------------------
     def collect_jobs(self) -> None:
@@ -149,12 +177,15 @@ class Pipeline:
         slug = f"{kind[:2]}{dd.next_number(state) + 1:03d}"
         brief = BRIEFS / ("reconcile.md" if kind == "reconcile" else "apply-decisions.md")
         env = dict(os.environ, BRIEF=str(brief))
+        # Reserve the slug before launching: a restart between the launch and the record must not issue it
+        # again (a reused slug replaces the running session's host directory).
+        state.append([slug, kind, host, str(batch_dir), "running"])
+        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
         res = subprocess.run([str(HERE / "launch_filing.sh"), str(self.root), batch_dir.parent.name,
                               batch_dir.name, host, slug, "10"], env=env)
         if res.returncode != 0:
+            dd.write_state(self.jobs_path, [r for r in state if r[0] != slug], JOB_COLUMNS)
             return False
-        state.append([slug, kind, host, str(batch_dir), "running"])
-        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
         return True
 
     def launch_work(self) -> None:
@@ -173,7 +204,9 @@ class Pipeline:
             if r[1] == "reconcile" and cf.is_file():
                 skip.update((f["cluster"], f["title"]) for f in json.loads(cf.read_text())["file_first"])
         # edit sessions first: an answered question is the operator's time already spent
-        qs = mj.answered(mj.read_index(self.questions / "index.tsv"), (self.questions / "answers-for-sessions.md").read_text())
+        applied = {f.stem for f in self.questions.glob("Q-*.md") if "\nApplied: " in f.read_text(encoding="utf-8")}
+        qs = mj.answered(mj.read_index(self.questions / "index.tsv"), (self.questions / "answers-for-sessions.md").read_text(),
+                         applied)
         taken_p = self.questions / "edit-launches.tsv"
         taken = {ln.split("\t")[0] for ln in taken_p.read_text().splitlines()} if taken_p.is_file() else set()
         for project, group in mj.edit_groups(qs, taken, self.a.questions_per_batch):
@@ -197,7 +230,7 @@ class Pipeline:
             root = Path(r["root"])
             if r["stage"] == "reviewing" and not alive(r.get("review_pid")):
                 n = len(list((root / "answers").glob("*.md")))
-                total = len((root / "names.txt").read_text().split())
+                total = len(set((root / "names.txt").read_text().split()))
                 if n < total:
                     r["note"] = f"review driver stopped with {n} of {total} answers"
                     continue
@@ -260,6 +293,7 @@ class Pipeline:
     def cycle(self) -> str:
         self.refresh_ledger()
         self.collect_jobs()
+        self.record_applied()
         self.launch_work()
         self.advance_rounds()
         verdict = self.next_review()
