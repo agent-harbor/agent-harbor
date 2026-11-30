@@ -234,10 +234,10 @@ surfaces a bug that blocks the cutover.
    LIMIT  5;
    ```
 
-   Multiple delivery rows for the inbound `AppUserNotification`
-   events (note the `webhookId` in each row's `delivery_id` column —
-   Linear's idempotency key lives in the envelope body, not in a
-   header), and one active project binding for the test team.
+   One delivery row per inbound `AppUserNotification` event, each
+   with a distinct `delivery_id` (the event's `Linear-Delivery`
+   header, Appendix B), and one active project binding for the test
+   team.
 
 7. **Verify thread fetch context.** The bot's response should
    reflect the cycle + project context. In an issue assigned to a
@@ -443,16 +443,16 @@ hermetic tests).
 
 ## Appendix B: Idempotency
 
-Linear's `AppUserNotification` envelope carries a top-level
-`webhookId` field — Linear's idempotency key. Unlike GitHub and
-GitLab which publish their idempotency key in an HTTP header, Linear
-puts it in the body. The AH webhook handler reads `webhookId` from
-the parsed envelope and dedups via the standard
+Linear identifies each payload by its `Linear-Delivery` header
+(`specs/External-Conversation-Routing.md`, per-network feature
+matrix). The body's `webhookId` names the webhook subscription and is
+the same for every event it sends, so it is not a delivery key. The
+AH webhook handler reads `Linear-Delivery` and dedups via the standard
 `chat_webhook_deliveries.delivery_id` table. A retry of an
-already-processed `webhookId` 200-acks immediately and does NOT
-re-invoke the dispatcher (this is the contract the M3
-`linear_webhook_retry_idempotent` verification entry covers
-end-to-end).
+already-processed delivery 200-acks immediately and does NOT
+re-invoke the dispatcher; two distinct events from one subscription
+are each dispatched. The `linear_webhook_retry_idempotent`
+verification covers both cases end-to-end.
 
 ## Appendix C: Acceptance criteria summary
 
