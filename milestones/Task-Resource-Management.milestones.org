@@ -2824,6 +2824,23 @@
       description: The authority advances a session from epoch 7 to 8; before the replacement's first write the old instance submits an epoch-7 result and an epoch-7 push through the sinks; both are rejected and nothing reaches the canonical remote. Control: the replacement's epoch-8 write commits.
       status: pending
 
+** M22: Hosted resources carry their owning organization
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M18
+   :END:
+
+   [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] §2 R3 item 3: on a multi-tenant deployment every created resource also carries =ah-org= and =ah-alloc=, and inventory holds a resource whose organization it cannot establish as unassignable. Today the mandatory tags are the branch/lease id and =ah-owner=<deployment-id>= only, and hosted ledger rows (=owner_org_id=, =TenantResourceIntentStore=) cannot be rebuilt for a resource created after a database restore point. The hosted reaper is tracked separately in =Hosted-Tenant-Isolation.milestones.org=.
+
+*** Deliverables
+    - [ ] Every substrate that creates a hosted resource writes =ah-org= and =ah-alloc= through its native mechanism (cloud tag, label, dataset property).
+    - [ ] Inventory rebuilds a missing hosted ledger row from those tags, and records a resource without a known organization as unassignable.
+
+*** Verification
+    - test_name: test_restored_hosted_ledger_reassigns_a_post_restore_volume
+      description: A hosted branch, its intent and a volume are created after a database backup; the backup is restored; inventory finds the volume and rebuilds its ledger row under the right organization. A volume whose =ah-org= names no known organization is listed as unassignable and not deleted. Control: a volume recorded before the backup is matched to its existing row.
+      status: pending
+
 * References
   - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
   - [[file:../specs/AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).

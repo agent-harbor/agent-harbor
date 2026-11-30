@@ -187,7 +187,14 @@ _undiscoverable_ resource.
   1. its **owning branch/lease id** (so a discovered resource can be matched
      back to its intent row even if R2's write-back never happened), and
   2. an **`ah-owner=<deployment-id>`** marker (so inventory can enumerate
-     "everything this AH deployment owns" independent of any DB row).
+     "everything this AH deployment owns" independent of any DB row), and
+  3. on a multi-tenant deployment, its **owning organization and allocation
+     incarnation** (`ah-org=<org-id>`, `ah-alloc=<intent id>`), written by the
+     server when it creates the resource, so a resource created after the
+     restore point of a restored database can be given its hosted ledger row.
+     A discovered resource whose tags name no organization, or one the ledger
+     does not know, is held as **unassignable** for the operator: it is neither
+     deleted nor assigned to an owner inferred from its name.
 
   The mechanism is provider-specific — a cloud tag, a k8s label, a ZFS dataset
   naming convention (`…-ah_branch_<id>`, `ah_snapshot_<id>`), an FSKit backing
