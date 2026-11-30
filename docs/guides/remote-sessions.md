@@ -56,8 +56,10 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
 ## Prerequisites
 
 - SSH access to the remote host (you can already `ssh user@host`).
-- A writable working directory on the remote (defaults to a daemon-managed
-  scratch path under the remote user's home unless `--remote-workdir` is given).
+- A writable working directory on the remote (defaults to the remote login
+  directory unless `--remote-workdir` is given). The daemon's per-session
+  scratch directory holds only its sockets, binary and logs, and is the only
+  thing teardown removes.
 - The `ah-remote-session-daemon` binary available locally (it is deployed to the
   remote automatically and checksum-verified). Set
   `AH_REMOTE_SESSION_DAEMON_BIN` to point at it explicitly if it is not next to
