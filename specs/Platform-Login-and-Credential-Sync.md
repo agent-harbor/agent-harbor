@@ -482,12 +482,15 @@ the UMK wrapped to its public key:
   wraps the UMK under the chosen unlock path(s), uploads only ciphertext + public
   keys.
 - **Additional device**: generates its keypair, uploads its public key, and
-  requests enrollment. An **already-trusted device** (or the user
-  re-authenticating with passphrase/passkey) wraps the UMK to the new device's
-  public key. To defend against a malicious server substituting a public key, the
-  approving device displays a **fingerprint / verification phrase** for
-  out-of-band comparison, and the inviter **signs** the new device key with their
-  Ed25519 key.
+  requests enrollment. An **already-trusted device** wraps the UMK to the new
+  device's public key, or the user bootstraps the new device from vault
+  recovery material: the 2SKD passphrase and Secret Key, or the recovery key
+  ([Recovery](#recovery)). A platform sign-in or a passkey is never such a path
+  ([Unlock Paths](#unlock-paths)). To defend against a malicious server
+  substituting a public key, the approving device displays a **fingerprint /
+  verification phrase** for out-of-band comparison, and the inviter **signs**
+  the new device key with their Ed25519 key. The ceremony is
+  [Self-Hosted-Fleet.md §3.6.1](Self-Hosted-Fleet.md#361-enrolling-a-device-into-an-existing-vault-g2).
 - **Device revocation** (`ah credentials device revoke` or `ah logout
 --forget-device`): the platform drops that device's wrapped UMK and public
   keys, and the revoking device rotates the vault so that the revoked device,
