@@ -498,7 +498,8 @@ timeline, measured from the moment it entered the inbox:
   [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
   with the draft injected as its recommendation; `--auto-answer` remains the hard
   gate, and a category outside it is never answered, whatever the timer says. The
-  `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+  `continue` action needs `allow_continue`, as
+  [Mapping onto `ConsentBoundary`](#mapping-onto-consentboundary) gives it.
 - **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
   `--auto-answer-timing`. Under `cache-deadline` the answer fires at the cache
   deadline minus the fire margin instead, when that deadline applies; under
