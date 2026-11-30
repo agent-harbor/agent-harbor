@@ -290,3 +290,21 @@
     - test_name: test_gw_sibling_child_runs_share_parent_limits
       description: A parent run with =maxConcurrency: 1= and a token budget runs a registered router that starts three child runs before returning; the second child is refused =limit_exceeded= naming the parent, two children that write the task's workspace are refused =policy_violation=, and cancelling the parent cancels the admitted child. Control: the same children started by the Manager as top-level runs are admitted.
       status: pending
+
+** GW14: Commands and completion gates pinned by their whole registration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4
+   :complexity: small
+   :END:
+
+   =specs/Graph-Workflows.md= § Shared operation API, § Operation executions on an organization's executor and § Workflow runs: a =workflow= operation pins the command's registration digest (program digest, interpreter, fixed arguments, schemas, =idempotent=, =timeoutSeconds=), placement matches =<name>@<registration digest>=, and a run pins its =commandGate= at admission. Today =OperationRecord.pinned= and =workflowPins= carry the program digest only, and =crates/ah-rest-server/src/workflow_run.rs= =command_gate= resolves the gate's command by name when the body completes.
+
+*** Deliverables
+    - [ ] A canonical registration digest computed by the server and by executors (=workflowCommands=), pinned in =OperationRecord.pinned= and advertised in =workflowPins=; a mismatch at execution is =asset_unavailable=.
+    - [ ] Run admission pins the =commandGate= command's registration digest on the run; the gate operation uses that pin.
+
+*** Verification
+    - test_name: test_gw_gate_registration_change_after_admission_is_refused
+      description: A run is admitted with a command gate; the gate command's fixed arguments are changed in the registration while the body waits; when the body completes the gate operation is =asset_unavailable= rather than running the changed registration. A second executor advertising the same program bytes with different fixed arguments receives no placement. Control: an unchanged registration runs the gate.
+      status: pending

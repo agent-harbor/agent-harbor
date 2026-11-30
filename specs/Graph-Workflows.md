@@ -153,8 +153,11 @@ const result = await sdk.waitOperation(operation);
   (`[operations.workflow-commands]`: program, interpreter, fixed arguments,
   input/output schemas, `idempotent`) — on a hosted deployment, in its
   organization's executors' own configuration
-  ([below](#operation-executions-on-an-organizations-executor)); the program's digest is pinned when the
-  operation is created (`OperationRecord.pinned`), and a program changed since
+  ([below](#operation-executions-on-an-organizations-executor)); the command's
+  **registration digest** — the `sha256:` of its canonical registration:
+  program digest, interpreter, fixed arguments, input/output schemas,
+  `idempotent` and `timeoutSeconds` — is pinned when the operation is created
+  (`OperationRecord.pinned`), and a registration changed since in any of these
   is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
   SDK route can mint, no model-token reservation), admitted through
@@ -421,8 +424,8 @@ the same containment, lease and ambiguity rules as a server's own executor.
   ([Executor Enrollment §6.8](Executor-Enrollment.md#68-capability-advertisement)).
   Its attributes carry the workflow commands the executor's own configuration
   registers (`workflowCommands`: per name the program's `sha256:` digest, its
-  interpreter, `idempotent`, `timeoutSeconds` and schemas), one
-  `workflowPins` entry `<name>@<digest>` per command, and the script
+  interpreter, fixed arguments, `idempotent`, `timeoutSeconds` and schemas),
+  one `workflowPins` entry `<name>@<registration digest>` per command, and the script
   interpreters on the `PATH` its executions run with (`interpreters`, GW4;
   `[operations] execution-path` of its `operations-config`, else its own
   `PATH`): a `script` execution is placed only on an executor listing its
@@ -444,12 +447,12 @@ the same containment, lease and ambiguity rules as a server's own executor.
   hosted deployment refuses to start with one configured. A `workflow`
   operation names a command the organization's executors register in their
   own configuration (`operations-config` of the enrollment, the same TOML
-  section) and advertise; its pin is the advertised digest, read in the
+  section) and advertise; its pin is the advertised registration digest, read in the
   organization's signed transaction from the executor the task already runs
   on, else from another executor of the fleet that registers it. A command no
   reachable executor registers is `not_registered`, and the operation's
   execution is placed only on an executor whose `workflowPins` contains
-  exactly the pinned `<name>@<digest>`.
+  exactly the pinned `<name>@<registration digest>`.
 - **The command.** Placement records an `ExecuteOperation` command for the
   chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
   the session, task, operation id, key and attempt, the program — a script's
@@ -818,8 +821,8 @@ and every step signed for the run's organization).
   records changed mappings and invalidates affected results.
   [status:implemented] for pinning (GW4): a run stores its definition's
   canonical JSON (re-verified against its digest on every read) and its asset
-  bundle, and a `workflow` node runs the registered command at the program
-  digest it pins; drafts and migration are GW11.
+  bundle; a `workflow` node and a command gate run the registered command at
+  the registration digest they pin (GW14); drafts and migration are GW11.
 - Parallelism does not imply filesystem independence. Require isolation or
   declared serial/resource constraints for conflicting writes.
   [status:implemented] (GW4): two nodes that run in the task's workspace and
@@ -902,11 +905,13 @@ of these:
   integrations, a `script` or `workflow` where no executor can run operation
   programs;
 - every `workflow` node invokes a registered workflow command AT the revision
-  it pins — the command's program digest (`sha256:…`) — else
+  it pins — the command's registration digest (`sha256:…`) — else
   `asset_unavailable` (or `not_registered`); a registry revision of a graph is
   resolved through the registry (GW7);
 - a `commandGate` other than the built-in `review` names a registered workflow
-  command (`not_registered`);
+  command (`not_registered`), and its registration digest is pinned on the run
+  at admission: the gate operation created when the body completes runs that
+  pin, so the gate that judges a run is the one it was admitted with;
 - workspace isolation of nodes that may run at once (above);
 - the input satisfies the definition's `inputSchema`;
 - the **nested-workflow path**, derived from the AUTHENTICATED ORIGINATOR of
