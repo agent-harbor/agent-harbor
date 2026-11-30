@@ -121,3 +121,14 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   marker). One record got `no test` because the fix must add the interface a test would assert on. The ros-b1 test
   was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
 - **Heavy-build lock rule updated** (main-manager, 2026-11-30, dotfiles `26fc3dc`): one step per hold, at most 90 minutes (`flock ~/.promote-heavy.lock timeout 90m <one step>`); changed-file-only commits and pushes take no lock; whole-workspace hooks do and are never made light with `--no-verify`. Added to the confirmation brief; the running session (`r10mc`, docs only) was told.
+
+## 2026-11-30: operator answers through the question broker (`questions/`)
+
+- 2026-11-30 — Q-001: the bound of unconfirmed provisional issues is tracked **per reviewed bundle**; it stops a further review of a bundle while that bundle's earlier findings are being addressed, and does not cap filing (operator: "they should be tracked per bundle, because this is what ends up being reviewed"). Supersedes the per-tracker readings (D5; Q-008 and Q-010 reopened).
+- 2026-11-30 — Q-002: the ~17 design-level `Proposed` spec commits do not stand as reported; each goes to the operator, presented as a short situation with the personas or components involved. That presentation technique is filed as manager guidance in the dotfiles guide and in ah-lib.
+- 2026-11-30 — Q-003: a spec keeps only a status marker and a link to the record of the gap; narrative about today's behaviour moves into the record (owners sweep at their next edit).
+- 2026-11-30 — Q-511: no bulk approval for the ~55 single-record owner decisions (codetracer-specs, reprobuild-specs, RunQuota); each is asked one by one.
+- 2026-11-30 — Q-501: RunQuota keeps running leases in a shared-memory file with its own lifetime; the record layout is a versioned contract kept across upgrades (the operator's own design).
+- 2026-11-30 — Q-503: hostile actions or same-user code are a documented limit of the `trusted` profile and are closed in `hardened` (M8), one rule for about ten reprobuild records.
+- 2026-11-30 — Q-502: a non-administrator's host-wide RunQuota query returns aggregates only; rows go to their owner or an administrator.
+- 2026-11-30 — Q-004: agent-harbor issue records move to `agent-harbor-pm/issues/` (no in-repo deviation); the move gets its own plan.
