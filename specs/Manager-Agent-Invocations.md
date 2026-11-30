@@ -88,14 +88,14 @@ system fills with the situation's context. Conventions:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | New-task triage                     | A user creates a new task                                                                                                                                                         | `manager/New-Task-Triage.md` (with the existing `workflows/manager-{transparent,opaque}-mode.md` mode prompt) | Select an execution strategy and kick off the campaign                                                                                                                                            |
 | Heartbeat decision                  | Scheduled/triggered heartbeat over a running campaign                                                                                                                             | `manager/Heartbeat-Decision.md`                                                                               | Review the implementer and choose + carry out: continue, continue-while-asking-async, answer a blocked question, or make a product decision                                                       |
-| Answer implementer question         | A session parked on a feedback request (`SessionAwaitingInput`)                                                                                                                   | `manager/Answer-Implementer-Question.md`                                                                      | Decide whether/what to answer within the autonomy/consent boundary; deliver it (or defer to the human)                                                                                            |
+| Answer implementer question         | A session parked on a feedback request (`SessionAwaitingInput`)                                                                                                                   | `manager/Answer-Implementer-Question.md`                                                                      | Answer it, reframe it for the operator, or pass it on, within the autonomy/consent boundary (FM-AREQ55)                                                                                           |
 | Workspace-pinned channel message    | An inbound message on a channel **pinned to one workspace** — a group/room chat, an issue-tracker/PR/MR thread, or an email thread                                                | `manager/Channel-Message.md` (parametric)                                                                     | Interpret intent and act: reply on-channel/thread, adjust the plan, and/or deliver an instruction to the relevant session(s)                                                                      |
 | Personal-assistant DM               | An inbound **private 1:1 DM** that is **not** pinned to a workspace (the user may reach several)                                                                                  | `manager/Personal-Assistant-Message.md`                                                                       | Disambiguate which workspace/project (ask if needed), then act/dispatch into it                                                                                                                   |
 | Voice call turn                     | A spoken turn on a live voice call                                                                                                                                                | (voice live-responder prompt — see [`Voice-Channel.md`](Voice-Channel.md))                                    | Answer briefly in real time; delegate deeper work to background thinking assistants                                                                                                               |
 | Call request                        | The Manager (or a session) needs the user on one situation                                                                                                                        | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §The Prepared Call)                              | Write the call brief, publish the call request                                                                                                                                                    |
 | Urgent call decision                | An `UrgentCallProposal`, or the Manager's own finding of an urgent reason                                                                                                         | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §Urgent Calls)                                   | Check the reason and the budget, write the brief with Why now, place the call or downgrade it to a request                                                                                        |
 | Feedback recommendation             | Recommendation due (immediately / on UI gesture / after elapsed time)                                                                                                             | `manager/Feedback-Recommendation.md`                                                                          | Conduct heavy web research and record a recommendation for an outstanding question (without acting unless configured)                                                                             |
-| ☐ Draft answer                      | A waiting item reaches `time-to-prepare-draft` with no answer ([answering timeline](Agent-Question-Automation.md#the-answering-timeline))                                         | `manager/Draft-Answer.md`                                                                                     | Record a draft answer on the item for the operator to send with one click; deliver nothing                                                                                                        |
+| ☐ Draft answer                      | A waiting item reaches `time-to-prepare-draft` with no answer ([answering timeline](Agent-Question-Automation.md#the-answering-timeline))                                         | `manager/Draft-Answer.md`                                                                                     | Record a proposal (the draft answer) for one-click Send draft, and reframe or pass on the question (FM-AREQ55); deliver nothing                                                                   |
 | ☐ Summary refresh                   | The operator is about to see an item whose session they have not recently interacted with, and its summary is stale                                                               | `manager/Refresh-Executive-Summary.md`                                                                        | Bring the plan's `:executive_summary:` (or the session's summary) up to date from the record                                                                                                      |
 | ☐ Turn executive summary            | A turn that needs the user parks while the user's GUI style is Executive ([Executive-Turn-Summary.md → ETS-AREQ4](Executive-Turn-Summary.md#ets-areq4-when-the-manager-is-asked)) | `manager/Write-Executive-Turn-Summary.md`                                                                     | Publish a responsive HTML executive summary of the turn, written for the reader hints, and record whether the plan's `:executive_summary:` was reused                                             |
 | ☐ Initiative intake                 | The operator asks the fleet manager for new work                                                                                                                                  | `manager/Initiative-Intake.md`                                                                                | Start the initiative pipeline: a spec-writing session on a branch, the approval request, later the plan and the campaign manager                                                                  |
@@ -146,9 +146,13 @@ system fills with the situation's context. Conventions:
 - **Desired outcome.** First read every relevant spec file from the Workspace Index and any
   relevant artifacts referenced in the Manager Journal (`FM-AREQ26`) to check whether the specs
   or prior fleet decisions already settle the question; then decide, within the boundary and
-  self-adjusting autonomy posture, whether to answer and with what; deliver via
-  [`Session::deliver`](Session-Lifecycle.md) (a Manager continuation → prevented halt) and
-  log the resolution in `.ah/manager-journal/`, or leave it for the human.
+  self-adjusting autonomy posture, which action of FM-AREQ55 to take: answer it, delivered
+  via [`Session::deliver`](Session-Lifecycle.md) (a Manager continuation → prevented halt)
+  with its spec quotes and the sources it read; reframe it as a feedback request carrying
+  only the specs' gaps, each option's implications, links and citations; or pass it on to
+  the operator as the sub-agent's own, with an optional note. It researches online when
+  the answer turns on facts outside the workspace. It may record the action in
+  `.ah/manager-journal/`, as the journal's guidelines say.
 - **Context sufficiency.** Answering needs the question + options + the in-prefix Workspace
   Index and Manager Journal + the goals/bias/operator-bandwidth signals + any prior
   recommendation — all present or injected. If it must research and none exists, the prompt
@@ -165,7 +169,9 @@ and an implementer question for a question. Its prompt tells the Manager the fol
 - **No stalling.** Every tool the Manager runs, runs with an appropriate timeout. The scheduler
   waits for its reply only for `manager.claim-lifetime` and then cancels the evaluation.
 - **It may ask the operator instead, or as well.** The Manager may reframe the question for the
-  operator, or ask the operator any number of additional questions. Those questions go to the
+  operator and own it until either is answered, or pass it on as the asking agent's own
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)),
+  or ask the operator any number of additional questions. Those questions go to the
   operator's inbox. When the operator answers them, the Manager uses that input to answer the
   question in the original session.
 - **What it weighs.**
@@ -260,26 +266,21 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
 
 ### ☐ Draft answer
 
-- **Where it runs.** Chosen by `manager.drafter`
-  ([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)):
-  `campaign-manager` runs it in a short-lived fork of the session's campaign manager
-  (`ah session prompt --btw`), so the draft is written with everything that manager
-  holds about the campaign and its context is not spent; `fresh-agent` starts a new
-  session given the context below. `campaign-manager` falls back to `fresh-agent`
-  for a session without one, or whose agent cannot fork.
+- **Where it runs.** In the Manager's event fork (FM-AREQ25), which takes the campaign's
+  context from the journal and the specs (approved 2026-11-27 by ZK (ah-manager-questions q2), removing `manager.drafter`).
 - **Injected context.** The waiting item (question and options, or the ended turn's
   last message, or the feedback request); the asking session's
   `ah session status`; its plan path and milestone; `{{SPEC_ROOT}}` with the
   instruction to read the specs the question touches; the operator's recent
   answers to the same session; the autonomy bias; any recommendation already
   recorded.
-- **Desired outcome.** One draft: the chosen option or the text, a one-paragraph
+- **Desired outcome.** One proposal: the chosen option or the text, a one-paragraph
   rationale that cites the spec passage or record it rests on, and a confidence
-  (`settled-by-spec` | `judgment` | `needs-operator`). Recorded on the item; never
-  delivered by this invocation.
-- **Context sufficiency.** The fresh-agent path has no campaign memory, so it is
-  told to read the plan and the specs rather than guess; a question they do not
-  settle is drafted with `needs-operator`. ✔
+  (`settled-by-spec` | `judgment` | `needs-operator`), recorded on the item and never
+  delivered by this invocation. With it, the fork reframes the question or passes it on
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
+- **Context sufficiency.** The fork reads the plan, the journal and the specs rather
+  than guess; a question they do not settle is drafted with `needs-operator`. ✔
 
 ### ☐ Summary refresh
 

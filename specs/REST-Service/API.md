@@ -2891,6 +2891,13 @@ and `project_id` query filters.
   (`manager` on [`GET /api/v1/sessions/{id}`](#get-session)). A Manager's scheduler on another server
   reads them
   ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+- ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
+  a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
+  `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
+  `sources` and, for `reframed`, `reframedRequestId`
+  ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
+  An item the Manager owns is not listed; its reframed question is, with
+  `reframes` naming it.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `nextChangeAt` is the next instant the order or an explanation changes on
@@ -4757,17 +4764,33 @@ A feedback request flows through four stages:
     contract text (implied by `sourceCapture`); a marker without that
     disclaimer, or a `disclaimer` outside `derived`, is refused with `422`
     ([Agent-Feedback.md §Derived mockups](../Agent-Feedback.md#derived-mockups)).
-  - `options` _(required for `type: "options"`, ignored otherwise)_:
-    array of [`FeedbackOption`](../Agent-Feedback.md#options) entries.
-    Each option can carry its own `attachments`.
+  - `options` _(required for `type: "options"` unless `questions` is given,
+    ignored otherwise)_: array of [`FeedbackOption`](../Agent-Feedback.md#options)
+    entries. Each option can carry its own `attachments`.
+  - ☐ `questions` _(optional, `type: "options"` only)_: up to four questions
+    asked together, each `{header, question, multiSelect?, options}`, whose
+    options may name the choices they need with `requires`
+    ([Agent-Feedback.md → Related options](../Agent-Feedback.md#related-options);
+    approved 2026-11-27 by ZK (ah-manager-questions q2); not built). A set
+    of `requires` that leaves an option impossible to choose is refused with
+    `400`, naming the option.
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
     (`24h`, `30m`). After expiry the server moves the request to
     `expired` and emits a `feedback_expired` SSE event.
-  - `sessionId` _(optional)_: the session that created the request. Used
+  - `sessionId` _(required; ☐ proposed, operator 2026-11-27, not built: a
+    request without it is refused with `400`)_: the session that created the
+    request. Every feedback request names its session, so an async request is an
+    inbox item of that session. Used
     by the loop driver to route the response back via the system-message
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
+  - ☐ `reframes` _(set by the server, never by the caller)_: on a request a
+    Manager's event fork creates while it evaluates an inbox item,
+    `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
+    sends `reframes` naming any other item is refused with `400`
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
+    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded
@@ -9492,7 +9515,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   device's vault id, 32 lowercase hex), `vault_fingerprint` (lowercase hex
   SHA-256 of the vault's identity Ed25519 public key, which every device of
   the vault shares) and `held_accounts`, `[{ "agent", "account",
-  "holder_device", "since", "state", "state_changed_at" }]` (at most 512)
+"holder_device", "since", "state", "state_changed_at" }]` (at most 512)
   with `state` one of `ok`, `refreshing`, `refresh_unavailable`,
   `needs_login`, `reuse_detected`: the rotating logins the proxy host
   holds, names and states only (never a token or a token hash), pushed
@@ -9603,7 +9626,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 
   **Kept across a restart.** While the hub does not take its posts, the
   proxy keeps the backlog in `usage-backlog.json` in `serve-remote
-  --state-dir`, the directory `serve-remote` already requires: from the first
+--state-dir`, the directory `serve-remote` already requires: from the first
   failed post until the backlog is empty again it rewrites the file at most
   every 5 seconds when the backlog changed, and removes it once the backlog
   is empty. The file is `{"format": "ah-usage-backlog/v1", "items": [...]}`,
