@@ -6676,8 +6676,11 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
   must cover the act, with the categories read as the Manager's own consent
   boundary reads them: answering a question needs `questions` (or `all`), deciding a
   permission needs `permissions` (or `all`), and prompting the session needs
-  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
-  `continue` included. The refusal is `403` and names consent.
+  `continue` (or any category that implies it). A session with no block, an empty set or `none`
+  takes no Manager act at all, a bare `continue` included. A session whose set is `continue` takes
+  only `continue`: a prompt that urges the session on and decides nothing
+  ([Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values)).
+  The refusal is `403` and names consent.
 
 The token is owner-scoped in its tenant, but a request authenticated by a token that
 carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,

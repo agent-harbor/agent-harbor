@@ -202,15 +202,16 @@ config / CLI / REST surface.
 
 Comma-separated, extensible, with two shortcuts:
 
-| Value               | Meaning                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------- |
-| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                   |
-| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals. |
-| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                  |
-| `product-decisions` | The Manager decides an open product question itself rather than waiting.            |
-| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).         |
-| `all`               | Shorthand for every category above **except** `safety-prompts`.                     |
-| `none`              | Shorthand for the empty set (no category auto-answered).                            |
+| Value               | Meaning                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                                                                    |
+| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals.                                                  |
+| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                                                                   |
+| `product-decisions` | The Manager decides an open product question itself rather than waiting.                                                             |
+| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).                                                          |
+| `continue`          | The Manager may urge the session on with a `continue` that decides nothing. Every category above except `safety-prompts` implies it. |
+| `all`               | Shorthand for every category above **except** `safety-prompts`.                                                                      |
+| `none`              | Shorthand for the empty set: no category, not even `continue`.                                                                       |
 
 `safety-prompts` is the odd one out, deliberately. It does not cover a question Agent Harbor
 asks or relays; it covers the confirmation screen a third-party agent raises for itself before a
@@ -233,19 +234,19 @@ The recognizers, the gate, and the logging are specified in
 
 The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFramework::decide`:
 
-| Category                           | `ConsentBoundary` flag    |
-| ---------------------------------- | ------------------------- |
-| `questions`                        | `allow_answer_blocking`   |
-| `permissions`                      | `allow_answer_permission` |
-| `feedback`                         | `allow_async_feedback`    |
-| `product-decisions`                | `allow_product_decision`  |
-| `safety-prompts`                   | _(none — see below)_      |
-| _(always, independent of the set)_ | `allow_continue = true`   |
+| Category                                                  | `ConsentBoundary` flag    |
+| --------------------------------------------------------- | ------------------------- |
+| `questions`                                               | `allow_answer_blocking`   |
+| `permissions`                                             | `allow_answer_permission` |
+| `feedback`                                                | `allow_async_feedback`    |
+| `product-decisions`                                       | `allow_product_decision`  |
+| `safety-prompts`                                          | _(none — see below)_      |
+| `continue`, or any category above except `safety-prompts` | `allow_continue`          |
 
-`all` sets every flag; `none` sets all four gated flags `false` while leaving
-`allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
-implementer to continue / steer it (the safest action), but it will **not** answer questions,
-approve gates, resolve feedback, or make product decisions on the user's behalf.
+`all` sets every flag. `none` sets every flag `false`, `allow_continue` included: the Manager
+takes no act on a `none` session, not even `continue`. `--auto-answer continue` sets only
+`allow_continue`: the Manager may urge the session on, and it answers no question, approves no
+gate, resolves no feedback and makes no product decision.
 
 `questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
 synchronous, blocking waits released the same way (`Session::deliver`), and both are the
@@ -271,7 +272,7 @@ the agent is waiting on) takes whatever is delivered to it as the question's rep
 the release bridge resolves the held RPC with the first message that arrives, and
 on an approval gate it selects the allow option. A Manager steer to such a session
 would therefore decide the question, and on an approval gate approve the gated
-operation, although `continue` is allowed under every `--auto-answer` set.
+operation, although the session's set allows `continue`.
 
 So a session held on its question receives **only an answer to the question**
 (`answer_blocking_question`, and only when the boundary allows it). Every other
