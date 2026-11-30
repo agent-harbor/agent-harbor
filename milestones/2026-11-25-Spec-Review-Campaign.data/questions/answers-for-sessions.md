@@ -1452,3 +1452,56 @@ read` and the chrome title `No known input required`." For `control-center-error
   > `POST /{runId}/budget` (`If-Match` its ETag; `{manager, supervisor}`) raises a frozen run's `maxDurationSeconds` or `maxCostTokens`, within every ancestor's budget, and the run resumes. A run that is `blocked` is otherwise left by `cancel`.
 
   **Gap record once answered:** a GW milestone deliverable (GW4 follow-up or GW11) and a run-layer test in `crates/ah-rest-server/src/workflow_run_tests.rs`. The test runs a definition whose router tests an absent optional input field after an operation node has succeeded. Under (a) it expects `failed`; today it gets `blocked`. The control is the same definition with the field present.
+
+### Q-1069 — Billing doesn't count (2026-12-01)
+
+- Decision: Schelling Point's checkout and invoicing alone do not count as AH Infrastructure, so hosted billing does not by itself put a SKU in the 20% tier.
+- Applies to: Inbox entry `re050/new:1` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1069.md`:
+  - **Drafted wording (a).** Program § 3, Managed-Infrastructure row: "The Bundled Offering relies,
+    in whole or in part, on AH Infrastructure that serves the end customer (e.g., the hosted control
+    plane, Managed Executors). Schelling Point's checkout, invoicing and collection under the
+    Referred sub-model (§7.1) do not count. Schedule B §2 is the operative test." Schedule B § 2
+    and PA § 3.2 drop "hosted billing" and gain the same sentence about commerce-only services; PA
+    § 3.2 points to Schedule B § 2 instead of restating the test.
+
+### Q-1070 — Declare included quantity (2026-12-01)
+
+- Decision: a metered capability inside a flat-priced bundle declares its included quantity, and overage is charged at no less than the Schedule A rate, so the floor stays checkable.
+- Applies to: Inbox entry `re050/new:2` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1070.md`:
+  - **Drafted wording (a)**, after the "same unit and service period" sentence of program § 6.2 and
+    PA § 5.2: "A Bundled Offering that includes a usage-metered AH Capability states the quantity
+    included in its price, and bills usage beyond it at no less than the Schedule A rate. For the
+    floor, `StandalonePrice_AH(c)` of such a Capability is its Schedule A price for the included
+    quantity."
+
+### Q-1071 — the floor follows the current Schedule A, after advance notice to Partners (2026-12-01)
+
+- Decision (operator: "I think we must enforce the rule that a partner cannot undercut SPL, but sufficient notices should be given to the partners for this type of changes"): the absolute pricing floor (Q-992) is enforced against the Schedule A in force; a
+  Schedule A price change takes effect for Partners only after an advance notice period, so a Partner can reprice
+  its bundles before the new floor binds. **The period is the drafter's proposal: 60 days.**
+- **Open, not decided (for the spec owner):** whether an end customer's already-committed fixed term keeps the price
+  it was sold at. The operator did not address it; the session must not decide it, and records it as an open
+  question in program § 6.3.
+- Applies to: Inbox entry `re050/new:3` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording (program § 6.3 and PA § 5.3, replacing the recommendation's draft):
+
+  > Schelling Point gives Partners written notice of a Schedule A price change at least 60 days before it takes
+  > effect. From its effective date the pricing floor (§ 5.2, absolute) is checked against the changed Schedule A,
+  > for new orders and renewals alike; a Partner reprices its bundles within the notice period. _Open: whether a
+  > fixed-term commitment ordered before the effective date keeps its price until the end of its term._
+
+### Q-1072 — each content item's training regime follows the SKU that served it (2026-12-01)
+
+- Decision: option 2, not the recommendation. Every operation records the SKU it ran under, and that SKU's training
+  regime governs the content it produced, so a workspace served by several SKUs carries content under different
+  regimes. A white-labeled customer's opt-out reaches Schelling Point through the Partner, which relays it.
+- Applies to: Inbox entry `re050/new:4` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. Needs per-operation SKU attribution in the data pipeline (a gap record or milestone).
+- Drafted wording (program § 13.4 first bullet and Schedule L § 4.1):
+
+  > Each operation records the SKU it ran under, and the training regime of that SKU governs the content the
+  > operation handled. A workspace served by several SKUs therefore holds content under several regimes; no SKU's
+  > regime extends to content another SKU handled. An end customer's opt-out applies to every SKU serving the
+  > workspace. A White-Labeled Offering's end customer opts out through the Partner, which relays the opt-out to
+  > Schelling Point within the period Schedule L sets.
