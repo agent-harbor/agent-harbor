@@ -70,6 +70,12 @@ pub struct EnrolledRepository {
     pub workspace_id: String,
     /// The repository's URL, as the materializer reports it.
     pub url: String,
+    /// The credential reference the membership names for it, if any (never
+    /// a secret): a multi-tenant fetcher fetches the remote with the secret
+    /// the server's credential store keeps under it for the repository's own
+    /// organization (`specs/Repository-State-Fetcher.md` § "Credentials",
+    /// "Per-tenant credentials"; [`crate::credentials`]).
+    pub credential: Option<String>,
 }
 
 /// What the set is computed from, apart from the fetcher's own store.
@@ -220,7 +226,13 @@ impl RepositoryFetcher {
         if exclusions.excludes_path(&candidate.path) {
             return Vec::new();
         }
-        let runner = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let runner = match self.base_runner() {
+            Ok(runner) => runner.with_timeout(self.settings.probe_timeout),
+            Err(error) => {
+                debug!(checkout = %candidate.path.display(), "repository fetcher: cannot read the checkout: {error:#}");
+                return Vec::new();
+            }
+        };
         let path = candidate.path.clone();
         // Read every remote that matters first, so an excluded remote is
         // never registered (it gets no model row).
@@ -283,11 +295,25 @@ impl RepositoryFetcher {
         url: &str,
         exclusions: &Exclusions,
     ) -> anyhow::Result<Option<RemoteSpec>> {
+        self.register_remote_url_with_credential(org_id, url, None, exclusions).await
+    }
+
+    /// [`Self::register_remote_url`], with the credential reference the
+    /// repository's membership names ([`EnrolledRepository::credential`]).
+    pub async fn register_remote_url_with_credential(
+        &self,
+        org_id: &str,
+        url: &str,
+        credential: Option<&str>,
+        exclusions: &Exclusions,
+    ) -> anyhow::Result<Option<RemoteSpec>> {
         let (key, fetch_url) = remote_key(url, url, Path::new("/"))?;
         if exclusions.excludes_remote(&key) {
             return Ok(None);
         }
-        self.register_url(org_id, key, &fetch_url).await.map(Some)
+        self.register_url_with_credential(org_id, key, &fetch_url, credential)
+            .await
+            .map(Some)
     }
 
     /// Compute the repository set from `inputs` and the store's live
@@ -322,7 +348,15 @@ impl RepositoryFetcher {
             }
         }
         for repository in &inputs.enrolled {
-            match self.register_remote_url(&repository.org_id, &repository.url, exclusions).await {
+            match self
+                .register_remote_url_with_credential(
+                    &repository.org_id,
+                    &repository.url,
+                    repository.credential.as_deref(),
+                    exclusions,
+                )
+                .await
+            {
                 Ok(Some(spec)) => admit(&spec, RemoteTier::Active),
                 Ok(None) => {}
                 Err(error) => debug!(

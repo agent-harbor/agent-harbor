@@ -64,3 +64,45 @@
 
   =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5 (a promotion
   schedule needs =Forbid= that holds only while a run's task is running).
+
+* Addendum 2026-11-29: the spec specifies no recovery for an abandoned run
+
+  Added by the spec-review campaign 2026-11 (deep-think review of the
+  workflow-graphs-and-triggers cluster, batch ah-b4), checked 2026-11-29.
+  It found the same window from the specification side. Read at
+  agent-harbor =79a928ab07= (=agents=). Nothing was run.
+
+  - =specs/Scheduled-Tasks.md= § "Scheduler runtime", "Multi-host
+    coordination": "a row's \"fire ownership\" for a given `fire_at` is
+    claimed by the first host to insert the matching `scheduled_task_runs`
+    row ... Late-claiming hosts observe the row and skip." No lease, owner,
+    fencing generation or reclamation of an abandoned =Pending= or
+    =Running= run is specified anywhere in the document:
+    =git show 79a928ab07:specs/Scheduled-Tasks.md | grep -n -i -E
+    'late-claiming|lease|reclaim|fenc|abandon|orphan'= prints only line
+    964 (the sentence above) and an unrelated line 1354.
+  - The code goes beyond the spec for =Pending=: per the independent
+    reader, =dispatch_pending_runs= on every host re-dispatches due
+    =Pending= runs through the conditional =claim_pending_run=, or records
+    them =Skipped(Misfire)= after =misfire_lateness_threshold_secs=. That
+    behaviour is unspecified. The =Running=-without-=target_task_id= window
+    that this record describes is the one left unrecovered, and the reader
+    found it the same way at =79a928ab07= (=list_in_flight_runs_with_timeout=
+    filters on =t.timeout_secs IS NOT NULL=).
+  - A latent half for the =delegated_agent_inbound= target: § "Task spec
+    (the target union)" gives the inbound body as
+    ={"scope_key": …, "inbound_payload": <inbound_payload_json>, "origin": "scheduled_task"}=.
+    It carries no occurrence key, so the idempotency that § "Relationship
+    to existing systems" gives a =task= target ("its run is the
+    idempotency key (`scheduled-task-run:<run>`, so a re-dispatched fire
+    recovers its contract instead of launching twice)") does not reach an
+    inbound fire. Nothing re-dispatches an inbound fire today. A recovery
+    pass of the kind this record suggests would need that key before it
+    re-dispatches inbound runs. The record's own direction already
+    excludes dispatchers without an idempotent launch.
+
+  Proposed addition to =* Expected=: § "Scheduler runtime" specifies the
+  recovery the code needs. Which host may re-dispatch an abandoned
+  =Pending= or =Running= run, after what grace period, and how a second
+  host is fenced out. The inbound body carries the run's idempotency
+  key.

@@ -1,0 +1,131 @@
+#+TITLE: The supervisor role prompts answer STOP for both a green milestone and a fatal violation, while the milestone loop knows only COMPLETE and reads STOP as CONTINUE
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ ae0acafd4
+  :area: ah-lib/roles/supervisor/full-prompt.md, ah-lib/roles/supervisor/lite-prompt.md, ah-lib/loops/milestone-execution.ts (SupervisorAction, readDecision), ah-lib/workflows/milestone-execution/supervision.md, specs/Long-Horizon-Task-Execution.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the ah-lib roles cluster, batch d003), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =ah-lib/roles/supervisor/full-prompt.md= § "Structured Decisions" gives
+  the decision's =action= as ="CONTINUE"= | ="NEW_REVIEW_ROUND"= | ="STOP"=.
+  =ah-lib/roles/supervisor/lite-prompt.md= § "Governance & Steering" defines
+  =STOP= as "Milestone is fully green and ready for closure, or a fatal
+  invariant violation requires human operator intervention": one value for
+  two opposite outcomes.
+
+  The loop that reads the decision has a different vocabulary.
+  =ah-lib/loops/milestone-execution.ts= declares
+  =export type SupervisorAction = 'CONTINUE' | 'NEW_REVIEW_ROUND' | 'COMPLETE';=,
+  and =readDecision= keeps only those three values; any other action, =STOP=
+  included, falls through to =return { action: 'CONTINUE' };=.
+  =ah-lib/workflows/milestone-execution/supervision.md= defines =COMPLETE=
+  ("the milestone is done and can go through the closure gate") and says it
+  "is a recommendation, not a closure".
+
+  =specs/Long-Horizon-Task-Execution.md= (the supervisor decision diagram)
+  has three terminal decisions: =DEVELOPMENT_COMPLETE= ("exit loop
+  successfully"), =NOTIFY_MANAGEMENT= ("pause for human input (blocking
+  feedback)") and =STOP_DEVELOPMENT= ("exit loop with failure").
+
+  So a supervisor that follows its role prompt and answers =STOP= for a
+  fatal invariant violation neither stops the loop nor reaches the
+  operator: the loop runs the implementer again, until its iterations run
+  out. One that answers =STOP= for a green milestone does not close it
+  either. The loop has no value that escalates to the operator.
+
+  The claim as the review raised it, that a driver could advance the
+  campaign on a fatal =STOP=, does not hold for the loop in use: =COMPLETE=
+  goes through =ah review milestone=, and =STOP= is never read as success.
+
+* Expected
+
+  Not specified which vocabulary governs; the choices are under
+  * Decision needed. Proposed: the role prompts use the loop's values, and
+  the loop gains one terminal value that pages the operator (answer 1).
+
+* Evidence
+
+  Demonstrated by a comparison over the documents and the loop at
+  agent-harbor =ae0acafd4= (=agents=; the cited files are unchanged since
+  the review snapshot =f75b7d7ab6=):
+
+  #+begin_src sh
+  set -o pipefail
+  grep -n '"STOP"\|`STOP`' ah-lib/roles/supervisor/full-prompt.md ah-lib/roles/supervisor/lite-prompt.md
+  grep -n "export type SupervisorAction" ah-lib/loops/milestone-execution.ts
+  grep -n "if (action === 'COMPLETE'" ah-lib/loops/milestone-execution.ts
+  grep -n "return { action: 'CONTINUE' }" ah-lib/loops/milestone-execution.ts
+  grep -n 'NOTIFY_MANAGEMENT →\|STOP_DEVELOPMENT →' specs/Long-Horizon-Task-Execution.md
+  #+end_src
+
+  #+begin_example
+  ah-lib/roles/supervisor/lite-prompt.md:10:  - `STOP`: Milestone is fully green and ready for closure, or a fatal invariant violation requires human operator intervention.
+  ah-lib/roles/supervisor/full-prompt.md:10:  - `action`: `"CONTINUE"` | `"NEW_REVIEW_ROUND"` | `"STOP"`
+  141:export type SupervisorAction = 'CONTINUE' | 'NEW_REVIEW_ROUND' | 'COMPLETE';
+  408:    if (action === 'COMPLETE' || action === 'NEW_REVIEW_ROUND' || action === 'CONTINUE') {
+  770:    if (action === 'COMPLETE') {
+  401:  if (!fs.existsSync(decisionPath)) return { action: 'CONTINUE' };
+  414:  return { action: 'CONTINUE' };
+  1462:│       - NOTIFY_MANAGEMENT → pause for human input (blocking feedback)   │
+  1464:│       - STOP_DEVELOPMENT → exit loop with failure                       │
+  #+end_example
+
+  Line 414 is the fall-through of =readDecision= that an unrecognised
+  action, =STOP= included, reaches.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim in part: it found the loop's =COMPLETE= and
+  the =STOP=-to-=CONTINUE= coercion, which narrow the failure from "advances
+  on a fatal STOP" to "never escalates", and rated it a medium
+  contradiction.
+
+  Searched every version of every record under =issues/= of agent-harbor
+  (=agents=, full history, 3035 blobs) and of agent-harbor-pm (=latest=)
+  for =NEW_REVIEW_ROUND=, =STOP_DEVELOPMENT=, =NOTIFY_MANAGEMENT= and
+  "supervisor decision": no record of this contradiction.
+
+* Related
+
+  - =ah-lib/workflows/milestone-execution/review.md= and =supervision.md=
+    (closure is the supervisor's boundary call through =ah review milestone=).
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence. A check that stays
+  useful as a lint once decided: every =action= value named in
+  =ah-lib/roles/supervisor/*-prompt.md= and =supervision.md= is a member of
+  =SupervisorAction= in =ah-lib/loops/milestone-execution.ts=, and every
+  member is named in each; it fails today on =STOP= and =COMPLETE= and
+  passes under either answer below. Once decided, a test in
+  =ah-lib/tests/implement-loop.test.ts= drives a supervisor decision of the
+  escalation value and asserts the loop stops and reports to the operator
+  instead of running the implementer again; the control is a =CONTINUE=
+  decision, which runs another iteration.
+
+* Decision needed
+
+  Which terminal dispositions does a supervisor decision have, and which
+  document owns the list?
+
+  1. The loop's values, plus escalation: =CONTINUE=, =NEW_REVIEW_ROUND=,
+     =COMPLETE= (a request for the closure gate) and a new =ESCALATE= that
+     stops the milestone and pages the operator with the rationale. The role
+     prompts and =supervision.md= are corrected to it, and
+     =milestone-execution.ts= gains =ESCALATE=. Recommended: it keeps the
+     shipped loop's three values and adds only what is missing.
+  2. The spec's values: =DEVELOPMENT_COMPLETE=, =NOTIFY_MANAGEMENT=,
+     =STOP_DEVELOPMENT= beside =CONTINUE= and =NEW_REVIEW_ROUND=. The loop,
+     =supervision.md= and the role prompts all change, and failure becomes a
+     third outcome distinct from escalation.
+
+  The project's order of authority does not settle it: neither text is an
+  authoritative requirement, and the role prompts, the loop and the spec
+  each state their own list. Either answer removes =STOP= from the role
+  prompts.

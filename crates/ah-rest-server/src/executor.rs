@@ -812,7 +812,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: session
             .task
@@ -1593,7 +1593,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
 const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 
 /// Write the MCP servers a session's Extensions deliver through its launch
-/// (Claude Code; [`crate::extras_consume::ConsumedExtras::launch_mcp_servers`])
+/// (Claude Code; [`crate::extensions_consume::ConsumedExtensions::launch_mcp_servers`])
 /// into an owner-only file in the session's private directory, for
 /// `ah agent start --mcp-config`. The launcher merges it into the session's own
 /// `--mcp-config` under the agent's home, so the servers reach the agent
@@ -1603,7 +1603,7 @@ const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 /// left is removed and `None` is returned.
 ///
 /// Every launch writes it afresh from the request stored with the session
-/// ([`stored_task_extras_request`]): the first launch, and a relaunch, which
+/// ([`stored_task_extensions_request`]): the first launch, and a relaunch, which
 /// cannot reuse the first launch's file because a park removes it
 /// ([`TaskExecutor::cleanup_session_socket`]) and a restarted server may run
 /// with another private directory.
@@ -1648,7 +1648,7 @@ fn session_extension_mcp_config(
 
 /// Hand the task's credentialed connectors (their Extension directories) to
 /// the launcher this server spawns, in
-/// [`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
+/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
 /// Connectors M7d): the launcher starts the session's egress broker for them,
 /// materializes their credentials as broker placeholders and gives their
 /// servers its proxy and CA. Nothing is added when there are none.
@@ -1663,7 +1663,7 @@ fn push_brokered_connectors_env(
     env_vars: &mut Vec<(String, String)>,
     connectors: &[PathBuf],
 ) -> Result<()> {
-    let name = ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
+    let name = ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
     env_vars.retain(|(key, _)| key != name);
     if connectors.is_empty() {
         return Ok(());
@@ -1675,19 +1675,21 @@ fn push_brokered_connectors_env(
 }
 
 /// The Extensions request stored with a session
-/// ([`crate::models::InternalSession::extras_request`]): `None` when its task
+/// ([`crate::models::InternalSession::extensions_request`]): `None` when its task
 /// named no Extension, an error naming the reason when one was stored but
 /// cannot be read. Every launch of the session reads it from there (the first,
 /// and a relaunch after a park or a server restart), so none of them runs
 /// without the Extensions its task asked for.
-fn stored_task_extras_request(
+fn stored_task_extensions_request(
     internal_session: &crate::models::InternalSession,
     session_id: &str,
-) -> Result<Option<ah_rest_api_contract::ExtrasRequest>> {
-    match internal_session.extras_request.as_ref() {
+) -> Result<Option<ah_rest_api_contract::ExtensionsRequest>> {
+    match internal_session.extensions_request.as_ref() {
         None => Ok(None),
-        Some(crate::models::StoredExtrasRequest::Request { request }) => Ok(Some(request.clone())),
-        Some(crate::models::StoredExtrasRequest::Unreadable { error }) => Err(anyhow::anyhow!(
+        Some(crate::models::StoredExtensionsRequest::Request { request }) => {
+            Ok(Some(request.clone()))
+        }
+        Some(crate::models::StoredExtensionsRequest::Unreadable { error }) => Err(anyhow::anyhow!(
             "refusing to launch session {session_id}: its task named Extensions, and the \
              stored request cannot be read ({error})"
         )),
@@ -2653,13 +2655,13 @@ pub struct TaskExecutor {
     /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
     proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
     /// The paid-Extra entitlement source consulted when materializing a task's
-    /// structured `ExtrasRequest` server-side (EX9). Production wires the real
+    /// structured `ExtensionsRequest` server-side (EX9). Production wires the real
     /// platform HTTP client
-    /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
+    /// ([`crate::extensions_entitlement::PlatformEntitlementSource`]) via
     /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
-    entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    entitlement_source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     /// Whether this executor may claim and start sessions at all. False in a
     /// hosted deployment ([`crate::hosted_placement::local_execution_allowed`]):
     /// there every session runs on its organization's executor, and this one
@@ -3252,7 +3254,7 @@ impl TaskExecutor {
             // Fail-closed default: an empty in-memory source refuses every paid
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
-            entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            entitlement_source: Arc::new(ah_extensions::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
             execution_settings: crate::operation_execution::ExecutionSettings::new(
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
@@ -3432,11 +3434,11 @@ impl TaskExecutor {
 
     /// Inject the paid-Extra entitlement source consulted during server-side
     /// Extras materialization (EX9). Production wires the real platform HTTP
-    /// client ([`crate::extras_entitlement::PlatformEntitlementSource`]); the
+    /// client ([`crate::extensions_entitlement::PlatformEntitlementSource`]); the
     /// default is the fail-closed empty in-memory source.
     pub fn with_entitlement_source(
         mut self,
-        source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+        source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     ) -> Self {
         self.entitlement_source = source;
         self
@@ -4643,18 +4645,43 @@ impl TaskExecutor {
         if session.session.status.is_terminal() {
             return Ok(false);
         }
+        let daemon_owned = self.retire_owned_agent_process(session_id).await?;
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
+    /// Retire the agent process of a session paused by budget
+    /// ([`crate::dependencies::TaskController::retire_agent_process`]): as
+    /// [`Self::park_task`] retires it, keeping the workspace, snapshots and
+    /// history, but writing no status, so the session stays
+    /// `paused_by_budget` and an approval resumes it through the dormant
+    /// continuation. A process this executor did not launch is not signalled,
+    /// and neither is the process of a session no longer paused by budget (an
+    /// approval resumed it into that process).
+    pub async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status != SessionStatus::PausedByBudget {
+            return Ok(false);
+        }
+        self.retire_owned_agent_process(session_id).await
+    }
+
+    /// Retire the agent process this executor runs for `session_id`, if it
+    /// runs one, and report whether it did. As in `stop_task`, a retirement
+    /// is deliberate, so the recorder is told over its task-manager
+    /// connection before its process is retired, and does not read the
+    /// retirement as a lost execution.
+    async fn retire_owned_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
-            // As in `stop_task`: a park is deliberate, so the recorder is told
-            // over its task-manager connection before its process is retired,
-            // and does not read the retirement as a lost execution.
             #[cfg(unix)]
             self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
-        }
-        if !matches!(session.session.status, SessionStatus::Paused) {
-            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
     }
@@ -4861,7 +4888,7 @@ impl TaskExecutor {
         // inherited (`push_brokered_connectors_env`).
         envelope
             .env_remove
-            .push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+            .push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -4890,14 +4917,14 @@ impl TaskExecutor {
         }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
-        // the session (`stored_task_extras_request`), because the file the first
+        // the session (`stored_task_extensions_request`), because the file the first
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
         let mut brokered_connectors = Vec::new();
-        if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
+        if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, brokered) = self
-                .consume_task_extras(session_id, &session, None, &extras_request)
+                .consume_task_extras(session_id, &session, None, &extensions_request)
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
@@ -5697,9 +5724,9 @@ impl TaskExecutor {
     /// The installed Extensions with the built-ins of the server's ah-lib
     /// (packaged or embedded) beneath them: built-ins are installed by default
     /// and contribute their default enablement (Enabled-Practices EP1).
-    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
+    fn extras_store_with_builtins() -> ah_extensions::builtin::InstalledWithBuiltins {
+        ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extensions::store::extensions_store_roots(),
         )
     }
 
@@ -5709,7 +5736,7 @@ impl TaskExecutor {
     /// a credential, before its workspace is provisioned and before its launch
     /// is routed (local, a remote REST executor or a delegated VM). No route
     /// from this server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// ([`crate::extensions_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
     /// may hold a third-party session's connector credential until M8. A
     /// session whose task named no Extensions is not consumed and so not
     /// checked.
@@ -5718,12 +5745,12 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
     ) -> Result<()> {
-        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+        let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unlaunchable_connector_set(
+        crate::extensions_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
@@ -5737,9 +5764,9 @@ impl TaskExecutor {
         .with_context(|| format!("refusing to launch session {session_id}"))
     }
 
-    /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
+    /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]).
+    /// ([`crate::extensions_consume::consume_task_extras`]).
     ///
     /// Fail-closed: an Extension set the final enablement-resolution step
     /// refuses (`specs/Extensions.md` §"Slots"; Enabled-Practices EP1), or one
@@ -5753,13 +5780,13 @@ impl TaskExecutor {
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
     /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extras_consume::ConsumedExtras::brokered_connectors`]).
+    /// ([`crate::extensions_consume::ConsumedExtensions::brokered_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
-        request: &ah_rest_api_contract::ExtrasRequest,
+        request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
@@ -5778,7 +5805,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,
@@ -5806,7 +5833,7 @@ impl TaskExecutor {
                     roles = consumed.roles.len(),
                     artifacts = consumed.artifacts.len(),
                     launch_mcp_servers = consumed.launch_mcp_servers.len(),
-                    "Consumed structured ExtrasRequest into task workspace"
+                    "Consumed structured ExtensionsRequest into task workspace"
                 );
                 let mcp_config =
                     session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
@@ -6752,7 +6779,7 @@ impl TaskExecutor {
             }
         }
 
-        // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
+        // EX13/EX14: CONSUME the structured `ExtensionsRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
         // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
@@ -6763,18 +6790,18 @@ impl TaskExecutor {
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         // The request is the one stored with the session
-        // (`InternalSession::extras_request`), so a relaunch reads the same one;
+        // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
-        let stored_extras = stored_task_extras_request(&internal_session, session_id);
-        let task_extras_request = stored_extras.as_ref().ok().cloned().flatten();
-        let consumed = match (&stored_extras, task_extras_request.as_ref()) {
+        let stored_extras = stored_task_extensions_request(&internal_session, session_id);
+        let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
+        let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
             (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
-            (Ok(_), Some(extras_request)) => Some(
+            (Ok(_), Some(extensions_request)) => Some(
                 self.consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    extras_request,
+                    extensions_request,
                 )
                 .await,
             ),
@@ -6828,7 +6855,7 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
-            task_extras_request.as_ref(),
+            task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
         .await
@@ -7445,7 +7472,7 @@ impl TaskExecutor {
         env_remove.extend(telemetry_remove);
         // M7d: the launcher brokers only the connectors this server named
         // (`push_brokered_connectors_env`), never ones this process inherited.
-        env_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+        env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent

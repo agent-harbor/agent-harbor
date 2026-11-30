@@ -1,0 +1,143 @@
+#+TITLE: Trigger Bindings sends level-triggered ownership to Server-Initiated Workflows, which defers the controller back to Trigger Bindings, so no document specifies the campaign record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Trigger-Bindings.md, specs/Server-Initiated-Workflows.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 3 (deep-think review of the workflow-graphs-and-triggers cluster, batch z4ah11), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Trigger-Bindings.md= § "Dispatch semantics" defines a
+  =level-triggered= mode and hands its mechanism to Server-Initiated
+  Workflows:
+
+  #+begin_quote
+  | Level-triggered | One unfinished campaign per binding/scope while its authoritative condition requires work; events only wake reconciliation. |
+  #+end_quote
+
+  #+begin_quote
+  Level-triggered bindings reuse
+  [Server-Initiated Workflows](Server-Initiated-Workflows.md): fenced ownership,
+  unknown observations, startup/periodic repair, resumable obligations, and verified
+  completion.
+  #+end_quote
+
+  =specs/Server-Initiated-Workflows.md= says it has no such general
+  mechanism and names Trigger Bindings as its home. Status line: "A generic
+  level-triggered controller framework is deferred." § "Deferred: Generic
+  Level-Triggered Controllers":
+
+  #+begin_quote
+  ☐ A general controller — declared condition, durable binding, fenced lease,
+  generation, launch intent — would let any Extension maintain an arbitrary
+  condition reactively instead of periodically. It is deferred until a use case
+  needs lower latency than a schedule provides. [Trigger Bindings](Trigger-Bindings.md)
+  and [Graph Workflows](Graph-Workflows.md) are the expected home for it:
+  #+end_quote
+
+  What Server-Initiated Workflows does specify (fencing, repair, verified
+  convergence) is for its two cases, the promotion workflow and persistent
+  agents, driven by a schedule (§ "Overview": "Periodic re-evaluation by a
+  schedule plus an idempotent workflow gives the level-triggered property
+  this needs ... without a separate controller framework").
+
+  The plans agree that the controller belongs to Trigger Bindings and do not
+  specify it either: =milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org=
+  "it deliberately has no generic level-triggered controller. If reactive
+  bindings need one, it belongs here, in Trigger Bindings";
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= "generic
+  level-triggered bindings, if needed, belong to Trigger Bindings".
+
+  The use case exists already: Trigger Bindings § "Source adapters" gives
+  =fleet.away_spare= and =fleet.backlog_low= bindings the =level-triggered=
+  mode ("keeps one unfinished campaign per binding while the condition holds
+  ... events only wake reconciliation"), with an =on-clear= of =drain=,
+  =pause= or =continue= and "A clear is not an authorised stop, so the
+  campaign resumes when the condition starts again".
+
+  So each document points at the other, and neither defines the record that
+  makes "one unfinished campaign per binding/scope" hold: its key, the
+  observation it was started from, the owner's lease or fencing epoch, the
+  clear and rearm transitions, and the marker of an authorised stop. Two
+  server replicas that see =fleet.away_spare= become true after a restart,
+  while an earlier campaign is draining, have no specified record that says
+  whether to resume that campaign or start another, so two implementers
+  would build incompatible controllers.
+
+* Expected
+
+  =specs/Trigger-Bindings.md= owns the level-triggered mode, as
+  =Server-Initiated-Workflows.md= § "Deferred: Generic Level-Triggered
+  Controllers" and both plans say. It specifies the campaign record of a
+  level-triggered binding (unique per tenant, binding and scope), how an
+  observation starts, resumes or clears it, how ownership is fenced across
+  replicas, and what an authorised stop is, reusing the promotion and
+  persistent-agent rules of Server-Initiated Workflows where they apply.
+  Server-Initiated Workflows then points to it and stops describing the
+  general controller as deferred.
+
+* Evidence
+
+  Demonstrated by a comparison over the two documents at agent-harbor
+  =8b3c12e15= (=agents=). Nothing was built or run.
+
+  #+begin_example
+  $ grep -n -A3 "Level-triggered bindings reuse" specs/Trigger-Bindings.md
+  174:Level-triggered bindings reuse
+  175-[Server-Initiated Workflows](Server-Initiated-Workflows.md): fenced ownership,
+  176-unknown observations, startup/periodic repair, resumable obligations, and verified
+  177-completion. A promotion webhook causes an observation of current remote refs;
+  $ grep -n -B1 -A1 "expected home for it" specs/Server-Initiated-Workflows.md
+  217-needs lower latency than a schedule provides. [Trigger Bindings](Trigger-Bindings.md)
+  218:and [Graph Workflows](Graph-Workflows.md) are the expected home for it: bind
+  219-conditions and actions to pinned graph or program workflow revisions, with the
+  $ grep -n "A generic level-triggered controller framework is deferred" specs/Server-Initiated-Workflows.md
+  6:> lifecycle. A generic level-triggered controller framework is deferred.
+  $ grep -n -i -E "lease|epoch|campaign record|rearm|deliberate stop|authorised stop" specs/Trigger-Bindings.md
+  55:profile. The binding's source `credential` is never released to a run: a
+  56:profile whose `credential-refs` lists it is refused, and a released credential
+  203:  until organization-scoped credential references are released by
+  #+end_example
+
+  The last search finds no lease, epoch or campaign record in Trigger
+  Bindings (the three hits are about credentials).
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim (gap, medium) and found the two plan entries
+  quoted above; it found no issue record and no plan item that specifies the
+  record. Both specifications are ☐ Proposed, so no code implements either
+  statement.
+
+  Searched =issues/= at =8b3c12e15= and the names of every resolved record
+  (=git log --diff-filter=D --name-only -- issues/=, full history) for
+  level-triggered, trigger binding, Server-Initiated and =away_spare=: no
+  record.
+
+* Related
+
+  - [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]] § "Dispatch semantics", § "Source adapters" (=fleet.away_spare=, =fleet.backlog_low=).
+  - [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated-Workflows.md]] § "Deferred: Generic Level-Triggered Controllers".
+  - [[file:../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph-Workflows-and-Triggers.milestones.org]], [[file:../milestones/2026-10-06-Enabled-Practices.milestones.org][Enabled-Practices.milestones.org]].
+  - [[file:../ah-lib/guides/Issue-Hunting-Triggers.md][Issue-Hunting-Triggers.md]], which relies on a level-triggered binding on =fleet.backlog_low=.
+
+* Confirmation
+
+  Confirmed by the comparison under * Evidence: it fails while Trigger
+  Bindings delegates the level-triggered mechanism to Server-Initiated
+  Workflows and Server-Initiated Workflows defers it back, and passes once
+  one document defines the campaign record and the other points to it. A
+  lint that checks it is cheap: assert that the document named as the home
+  of the level-triggered controller does not itself say "deferred" and
+  defines a campaign record.
+
+  When the controller is built, the behaviour test belongs with the
+  trigger-binding runtime: two replicas restart while a level-triggered
+  campaign on a fleet condition is draining; the condition becomes true
+  again; assert that exactly one campaign is unfinished for the binding and
+  scope, and that it is the earlier one resumed.

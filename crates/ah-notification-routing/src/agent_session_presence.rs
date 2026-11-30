@@ -373,6 +373,78 @@ impl MonitorPresence {
     }
 }
 
+/// The state of a session's own-monitor presence record at one moment
+/// ([`MonitorPresence::observe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceRecord {
+    /// No record: no own monitor ever ran, or the last one withdrew when its
+    /// stream ended.
+    Absent,
+    /// A heartbeat younger than [`MONITOR_PRESENCE_TTL`]: a monitor is
+    /// attached.
+    Fresh,
+    /// A record whose last heartbeat (`updated_at`, as stored) is older than
+    /// [`MONITOR_PRESENCE_TTL`], or does not parse: the monitor that wrote it
+    /// died without withdrawing.
+    Stale {
+        /// The record's stored heartbeat stamp. It names the dead monitor's
+        /// last sign of life, so one dead monitor is one stale record.
+        updated_at: String,
+    },
+}
+
+/// What [`MonitorPresence::observe`] reads about a session's own monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorObservation {
+    /// The presence record.
+    pub presence: PresenceRecord,
+    /// The furthest event the session's own monitor has ever written out
+    /// (the [`MONITOR_DELIVERED_READER`] row), [`crate::agent_event::NO_EVENT_SEEN`]
+    /// when it has written none.
+    pub delivered: EventId,
+}
+
+impl MonitorPresence {
+    /// Read the session's own-monitor presence record and how far its
+    /// monitors have delivered (`monitor-delivered`), for the proxy's re-arm
+    /// of an ended watch (`specs/Agent-Notification-Channel.md` § "Keeping the
+    /// monitor armed: proxy re-arm after expiry"): a stale record keys a
+    /// re-arm, and the delivered position is its `--since`.
+    pub async fn observe(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<MonitorObservation, QueueError> {
+        let rows: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT reader, last_id, updated_at FROM agent_session_reader_cursors \
+             WHERE org_id = ? AND session_id = ? AND reader IN (?, ?)",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(MONITOR_READER)
+        .bind(MONITOR_DELIVERED_READER)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut observation = MonitorObservation {
+            presence: PresenceRecord::Absent,
+            delivered: crate::agent_event::NO_EVENT_SEEN,
+        };
+        for (reader, last_id, updated_at) in rows {
+            if reader == MONITOR_READER {
+                observation.presence = if heartbeat_is_fresh(&updated_at, now) {
+                    PresenceRecord::Fresh
+                } else {
+                    PresenceRecord::Stale { updated_at }
+                };
+            } else if let Ok(delivered) = EventId::try_from(last_id) {
+                observation.delivered = delivered;
+            }
+        }
+        Ok(observation)
+    }
+}
+
 /// Whether a presence heartbeat stamped `updated_at` is younger than
 /// [`MONITOR_PRESENCE_TTL`] at `now`. A stamp that does not parse cannot prove
 /// a live reader; one from the future (clock skew between writers) is fresh.

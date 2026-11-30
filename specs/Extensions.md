@@ -550,13 +550,54 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
-☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
+**Where the owner grant lives.** On a machine, the installer/owner grant is the
+machine owner's own configuration (the user scope); every other configuration
+layer either sets the administrator ceiling (the system scope and the database
+organization, team, workspace and repository scopes) or can approve nothing
+(repository files, the environment, flags). A server organization has no
+configuration layer of its own that may approve: every database scope is an
+administrator ceiling. Its owner grant therefore lives in the **organization's
+owner grants record**, one `extensions`-rooted document per organization in the
+server's database, holding the install record (`extensions.<name>.installed`,
+`.parts`) and the approvals (`extensions.<name>.grants`) of each Extension the
+organization installed. Only the server's install, approve and revoke routes
+write it, each authorized as an organization owner or operator; it is the owner
+layer the runtime grant broker reads for that organization. The organization's
+`extensions` configuration fragment stays the administrator ceiling over it.
+(Operator decision, 2026-11-27.)
+
+The install record also names each UI plugin it installed by its
+`ah-plugin.json` id (`extensions.<name>.installed.ui-plugins`, id → part id).
+That is the **link** from a plugin the plugin host runs to its installed
+Extension, its part and its publisher: a plugin whose id no installed
+Extension of the organization names has no link, and nothing it asks for is
+granted ([Intents](Intents.md) § Capabilities, "Whose grant"). The plugin host
+runs one plugin per id, so an install whose UI plugin's id another installed
+Extension already uses is refused.
+
+_Known limit (manager, 2026-11-27):_ on hosted PostgreSQL the owner grants
+record's table takes the forced tenant floor with no serving authority, like
+the other tables only a single-tenant server uses, because installing an
+Extension on a multi-tenant server is not offered yet. Until it is, a hosted
+organization has no owner layer, so none of its hosted plugins holds a grant
+(issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
+
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
+2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a
 part capability. A part capability is what the part may reach. A connector
 capability names the effect of one call and who may decide it, and comes from a
 closed registry the manifest cannot extend
 ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+A tool entry or rule names a top-level capability of that registry: a family
+capability for a read or local call, a write's named capability for a write.
+The server derives the connector and tool capabilities beneath it from the
+installed connector's name and tool names, so installing a connector adds
+those names but no family, class or bundle (revised 2026-11-27 to the
+operator's answer of that day, relayed by fm-mgr, and on 2026-11-28 to cover
+writes as well;
+[Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 The two are granted separately: a part capability at install, a connector
 capability to an org role or a session.
 
@@ -1439,11 +1480,11 @@ written. An Extension with several packs needs each pack's approval; one
 request per pack.
 
 **Promotion to the organization's set.** The organization's set is the
-signed, versioned registry at `<workspace>/.ah/org/extras` that
-`ah extensions install --marketplace .ah/org/extras` already reads:
+signed, versioned registry at `<workspace>/.ah/org/extensions` that
+`ah extensions install --marketplace .ah/org/extensions` already reads:
 
 ```text
-.ah/org/extras/
+.ah/org/extensions/
 ├── publishers.toml                       # trust anchor (Registry)
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
@@ -1481,7 +1522,7 @@ history file held from the presence check to the history line, so two
 promotions of the same version racing each other write it once: the second
 finds the first one's artifact and adds no second record.
 
-`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extensions/publish`
 with `orgInternal`, which routes a site-pack Extension here) writes the set
 only when a person holding `org.change` approved each pack's exact version for
 that set: an approval request of step kind `site_pack_promotion`, category
@@ -1504,7 +1545,7 @@ person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
 
 **Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
---marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+--marketplace <REGISTRY>` (or `POST /api/v1/extensions/publish` with
 `marketplace`) sends an Extension outward only when both hold:
 
 1. each pack's exact version was **reviewed**: the set holds these bytes and
@@ -1544,7 +1585,7 @@ approval only adds the local decision; no second history line is written).
 
 **What the gates do not cover.** The gates are the paths Agent Harbor
 offers. `.ah/org/` is a directory in the organization's repository, so a
-commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+commit that writes `.ah/org/extensions` by hand, or an org sync pulling one, is an
 `org.change` edit governed by the review of that commit
 ([Organizational-Context → Gated org changes](Organizational-Context.md)),
 not by these approval requests; such a version has no line in

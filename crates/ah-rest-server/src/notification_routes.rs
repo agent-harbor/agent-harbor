@@ -73,7 +73,35 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
     };
     let routes = routes_router(nr_state);
     let inbox = notifications_router(api_state);
-    Some(routes.merge(inbox).layer(axum::middleware::from_fn(inject_tenant_id)))
+    // Notification-Routing A.10c: the push-subscription surface, served from
+    // the same store (subscriptions are hub state, beside the inbox).
+    let push = ah_notification_routing::push_router(ah_notification_routing::PushApiState::new(
+        state.notification_routes.clone().expect("store present"),
+        state.notification_webpush.clone(),
+    ));
+    // A.10b: the user's reach order.
+    let preferences = ah_notification_routing::preferences_router(
+        ah_notification_routing::PreferenceApiState::new(
+            state.notification_routes.clone().expect("store present"),
+        ),
+    );
+    // A.10a: client attention reports feed the live attention state.
+    let attention = ah_notification_routing::attention_router(
+        ah_notification_routing::AttentionApiState::new(state.notification_screens.clone()),
+    );
+    // A.10d: the live clients' notification streams.
+    let screen = ah_notification_routing::screen_router(
+        ah_notification_routing::ScreenApiState::new(state.notification_screen_hub.clone()),
+    );
+    Some(
+        routes
+            .merge(inbox)
+            .merge(push)
+            .merge(preferences)
+            .merge(attention)
+            .merge(screen)
+            .layer(axum::middleware::from_fn(inject_tenant_id)),
+    )
 }
 
 /// Build the notification-routes router pre-nested under `/api/v1`.

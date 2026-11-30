@@ -25,22 +25,22 @@ The Manager Agent focuses purely on **orchestration decisions**: choosing execut
 
 ### Capability Surface & REST Mapping
 
-| SDK Method                                                                               | Underlying REST Endpoint                            | Purpose                                                                                                                 |
-| :--------------------------------------------------------------------------------------- | :-------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| `sdk.spawnSession({ role, prompt, requires?, tier?, outputSchema? })`                    | `POST /api/v1/tasks/{taskId}/sub-sessions`          | Spawn an `implementation`, `reviewer`, `research`, `planning`, `coordinator`, or `supervisor` sub-session.              |
-| `sdk.subscribeEvents(sessionId)`                                                         | `GET /api/v1/sessions/{id}/events`                  | Async iterator over real-time SSE session events (`turn_complete`, tool calls, output).                                 |
-| `sdk.readSession(sessionId)`                                                             | `GET /api/v1/sessions/{id}`                         | Read the authoritative persisted status of a sub-session after its event stream closes.                                 |
-| `sdk.branchSession({ moment_id, prompt, role? })`                                        | `POST /api/v1/sessions/{id}/branch`                 | Fork a session from a specific timeline moment, inheriting its snapshot and executor.                                   |
-| `sdk.putGraph(graph)` / `sdk.readGraph()`                                                | `PUT` / `GET /api/v1/tasks/{taskId}/graph`          | Submit or inspect a declarative, server-scheduled acyclic `TaskGraph` with `If-Match` concurrency.                      |
-| `sdk.submitResult(value)`                                                                | Sub-session result endpoint                         | Called inside a sub-session to validate and record its structured output against `outputSchema`.                        |
-| `sdk.feedback.ask(req)` / `queue(req)` / `get(id)` / `withdraw(id)` / `explore(id, exp)` | `/api/v1/tasks/{taskId}/feedback/*`                 | Request blocking or non-blocking human input via the Smart Inbox (or record speculative exploration).                   |
-| `sdk.appendMilestoneEntry({ type, milestoneId, payload })`                               | `POST /api/v1/tasks/{taskId}/milestones/append`     | Append `deliverable_marked_done`, `milestone_started`, `milestone_completed`, `manager_note`, or `supervisor_decision`. |
-| `sdk.readLoopState()` / `sdk.writeLoopState(json)`                                       | `GET` / `PUT /api/v1/tasks/{taskId}/loop-state`     | Read/write `.ah/loop-state/loop-state.json` with `If-Match` optimistic concurrency.                                     |
-| `sdk.contextFiles.{list,get,put,append,delete}`                                          | `/api/v1/tasks/{taskId}/context-files/*`            | Manage task context files (curated backlog, learned context cache, instruction inbox).                                  |
-| `sdk.memory.{search,read,write,append}`                                                  | `/api/v1/tasks/{taskId}/memory/*`                   | Semantic search and atomic read/write/append on `.ah/memory/*.md` (1 MiB per file, 50 MiB per workspace).               |
-| `sdk.channels.notify({ category, urgency, title, body, links? })`                        | `POST /api/v1/manager/notifications`                | Send a notification through the user's active communication channel (Slack, Telegram, etc.).                            |
-| `sdk.ask({ prompt, providers, modality, schema? })`                                      | `POST /api/v1/tasks/{taskId}/ask`                   | Fan out a query to web LLM chat sessions / agent CLIs with optional server-validated JSON `schema`.                     |
-| `sdk.budget()` / `sdk.contextBudget()` / `sdk.requestCompaction(reason)`                 | `GET /api/v1/tasks/{taskId}/budget` + local helpers | Inspect remaining task spend budget, check current context window usage, or trigger session compaction.                 |
+| SDK Method                                                                               | Underlying REST Endpoint                            | Purpose                                                                                                                                                                              |
+| :--------------------------------------------------------------------------------------- | :-------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sdk.spawnSession({ role, prompt, requires?, tier?, outputSchema? })`                    | `POST /api/v1/tasks/{taskId}/sub-sessions`          | Spawn an `implementation`, `reviewer`, `research`, `planning`, `coordinator`, or `supervisor` sub-session.                                                                           |
+| `sdk.subscribeEvents(sessionId)`                                                         | `GET /api/v1/sessions/{id}/events`                  | Async iterator over real-time SSE session events (`turn_complete`, tool calls, output).                                                                                              |
+| `sdk.readSession(sessionId)`                                                             | `GET /api/v1/sessions/{id}`                         | Read the authoritative persisted status of a sub-session after its event stream closes.                                                                                              |
+| `sdk.branchSession({ moment_id, prompt, role? })`                                        | `POST /api/v1/sessions/{id}/branch`                 | Fork a session from a specific timeline moment, inheriting its snapshot and executor.                                                                                                |
+| `sdk.putGraph(graph)` / `sdk.readGraph()`                                                | `PUT` / `GET /api/v1/tasks/{taskId}/graph`          | Submit or inspect a declarative, server-scheduled acyclic `TaskGraph` with `If-Match` concurrency.                                                                                   |
+| `sdk.submitResult(value)`                                                                | Sub-session result endpoint                         | Called inside a sub-session to validate and record its structured output against `outputSchema`.                                                                                     |
+| `sdk.feedback.ask(req)` / `queue(req)` / `get(id)` / `withdraw(id)` / `explore(id, exp)` | `/api/v1/tasks/{taskId}/feedback/*`                 | Request blocking or non-blocking human input via the Smart Inbox (or record speculative exploration).                                                                                |
+| `sdk.appendMilestoneEntry({ type, milestoneId, payload })`                               | `POST /api/v1/tasks/{taskId}/milestones/append`     | Append `deliverable_marked_done`, `milestone_started`, `milestone_completed` (only once `ah milestone complete` has closed the milestone), `manager_note`, or `supervisor_decision`. |
+| `sdk.readLoopState()` / `sdk.writeLoopState(json)`                                       | `GET` / `PUT /api/v1/tasks/{taskId}/loop-state`     | Read/write `.ah/loop-state/loop-state.json` with `If-Match` optimistic concurrency.                                                                                                  |
+| `sdk.contextFiles.{list,get,put,append,delete}`                                          | `/api/v1/tasks/{taskId}/context-files/*`            | Manage task context files (curated backlog, learned context cache, instruction inbox).                                                                                               |
+| `sdk.memory.{search,read,write,append}`                                                  | `/api/v1/tasks/{taskId}/memory/*`                   | Semantic search and atomic read/write/append on `.ah/memory/*.md` (1 MiB per file, 50 MiB per workspace).                                                                            |
+| `sdk.channels.notify({ category, urgency, title, body, links? })`                        | `POST /api/v1/manager/notifications`                | Send a notification through the user's active communication channel (Slack, Telegram, etc.).                                                                                         |
+| `sdk.ask({ prompt, providers, modality, schema? })`                                      | `POST /api/v1/tasks/{taskId}/ask`                   | Fan out a query to web LLM chat sessions / agent CLIs with optional server-validated JSON `schema`.                                                                                  |
+| `sdk.budget()` / `sdk.contextBudget()` / `sdk.requestCompaction(reason)`                 | `GET /api/v1/tasks/{taskId}/budget` + local helpers | Inspect remaining task spend budget, check current context window usage, or trigger session compaction.                                                                              |
 
 ### TypeScript Example: Sequential Sub-Session, Feedback & Memory
 
@@ -67,11 +67,12 @@ const { confirmed } = await sdk.feedback.ask({
   attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
 });
 
-// 4. Append a typed entry to the .milestones.org file
+// 4. Record the decision in the .milestones.org file. Approval is not completion:
+//    `ah milestone complete M2` closes M2 afterwards, and a rejected merge closes nothing.
 await sdk.appendMilestoneEntry({
-  type: 'milestone_completed',
+  type: 'supervisor_decision',
   milestoneId: 'M2',
-  payload: { mergedBy: 'manager', userApproved: confirmed },
+  payload: { decision: confirmed ? 'merge' : 'reject', userApproved: confirmed },
 });
 
 // 5. Persist architectural context in Agent Memory (.ah/memory/decisions.md)
@@ -114,8 +115,7 @@ const graph = sdk.pipeline(
     id: `impl-${m.id}`,
     role: 'implementation',
     prompt: `Complete milestone ${m.id}: ${m.title}`,
-    onFailure: 'retry',
-    maxAttempts: 2,
+    onFailure: 'fail', // commits and pushes: never re-run blindly
   }),
   (prev, m) => ({
     id: `review-${m.id}`,
@@ -156,10 +156,14 @@ confirmation = await sdk.feedback.ask(
     attachments=[{"type": "url", "src": f"/sessions/{impl['id']}/diff"}],
 )
 
+# Approval is not completion: `ah milestone complete M2` closes M2 afterwards.
 await sdk.append_milestone_entry(
-    type="milestone_completed",
+    type="supervisor_decision",
     milestone_id="M2",
-    payload={"mergedBy": "manager", "userApproved": confirmation["confirmed"]},
+    payload={
+        "decision": "merge" if confirmation["confirmed"] else "reject",
+        "userApproved": confirmation["confirmed"],
+    },
 )
 
 await sdk.memory.append(

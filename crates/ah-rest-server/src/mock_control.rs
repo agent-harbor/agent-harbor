@@ -408,7 +408,7 @@ impl TenantMockState {
         if let Some(status) = status_filter {
             self.sessions
                 .values()
-                .filter(|s| s.status.to_string().to_lowercase() == status.to_lowercase())
+                .filter(|s| ah_rest_api_contract::session_status_filter_matches(status, &s.status))
                 .cloned()
                 .collect()
         } else {

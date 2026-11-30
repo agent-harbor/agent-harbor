@@ -100,7 +100,7 @@ fn task_request() -> CreateTaskRequest {
         output: OutputConfig::default(),
         task_executor: None,
         manager: None,
-        extras: None,
+        extensions: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

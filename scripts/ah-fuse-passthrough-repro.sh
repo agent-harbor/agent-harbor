@@ -11,10 +11,8 @@
 # kernel-side debugging.
 #
 # Prerequisites:
-#   1. AgentHarborFS snapshots daemon running with passthrough enabled:
-#        touch /tmp/ah-fuse-enable-passthrough
-#        sudo scripts/stop-ah-fs-snapshots-daemon.sh
-#        sudo scripts/start-ah-fs-snapshots-daemon.sh
+#   1. The checkout's AgentHarborFS snapshots daemon running with passthrough
+#      (the default), started as yourself: `just restart-ah-fs-snapshots-daemon`.
 #   2. A daemon-mounted HostFs FUSE at $1 (default /tmp/repro-mount):
 #        daemonctl fuse mount --backstore hostfs \
 #            --hostfs-root /tmp/repro-backing \

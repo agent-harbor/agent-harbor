@@ -82,7 +82,7 @@ in Figma either way — the question is only where the _iteration_ happens.)
 
 ## 4. The wireframing workflow (per product)
 
-1. **Source the copy.** Prepared copy in Figma wins (e.g. CodeTracer):
+1. **Source the copy.** Prepared copy in Figma wins (e.g. CodeTracer), within the guardrails of § 5:
    pull it via the official read tools / Framelink. Otherwise derive from
    `Marketing/Website-IA.md` + `Product-One-Pagers.md` — never invent claims.
 2. **Map page → frame.** One frame per Website-IA page, in
@@ -103,7 +103,10 @@ in Figma either way — the question is only where the _iteration_ happens.)
 ## 5. Guardrails
 
 - The wireframe **arranges approved copy; it writes no new claim** (Claims
-  firewall). Prepared Figma copy wins over re-derivation.
+  firewall). Prepared Figma copy wins over re-derivation, but not over the
+  approved sources: a prepared claim that `Marketing/Website-IA.md` no longer
+  supports, or that Do-Not-Say forbids, takes the approved wording and is
+  flagged in the review.
 - One primary conversion per frame; segment per Website-IA; never delete a
   sibling page's load-bearing fact.
 - Render via REST `/images`, not the bridge exporter. Cache PNGs (30-day

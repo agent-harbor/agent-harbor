@@ -412,8 +412,9 @@ pub struct BudgetApproval {
     /// again.
     pub ancestors: Vec<BudgetAncestorCeiling>,
     /// The explicit top-ups of other levels, at most one per level and unit,
-    /// each an addition (an absolute top-up is resolved to its difference
-    /// before the transaction, as the tripped ceiling's is).
+    /// each an addition or an absolute new ceiling ([`BudgetTopUpAmount`]),
+    /// which the transaction turns into each window's difference from its
+    /// ceiling in force.
     pub ancestor_top_ups: Vec<BudgetAncestorTopUp>,
     /// The approving account, when one is authenticated.
     pub approved_by_user_id: Option<String>,
@@ -447,16 +448,71 @@ pub struct BudgetAncestorCeiling {
 }
 
 /// An explicit top-up of one level in one unit: it raises each of that
-/// level's ceilings in that unit that would otherwise trip again, each by
-/// the same amount.
+/// level's ceilings in that unit that would otherwise trip again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetAncestorTopUp {
     /// The level.
     pub level: SpendScopeKind,
     /// The unit.
     pub unit: SpendApprovalUnit,
-    /// The top-up, in the unit's integer. Positive.
-    pub delta: u64,
+    /// How much each re-tripping ceiling of the level is raised.
+    pub amount: BudgetTopUpAmount,
+}
+
+/// What an explicit top-up of a level does to each of its ceilings in the
+/// unit that would trip again (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah
+/// session resume <id> --approve-budget <delta>`", the `--top-up` grammar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetTopUpAmount {
+    /// Raise each of them by the same amount, in the unit's integer
+    /// (positive). It must cover the largest of their gaps.
+    Add(u64),
+    /// Make the amount, in the unit's integer, the new ceiling of each of
+    /// them (operator decision of 2026-11-24, M5-1 (b)): each gets its own
+    /// row, recorded as its difference from that window's ceiling in force.
+    /// It must be above every such ceiling in force and leave every such
+    /// window below its hard threshold
+    /// ([`BudgetApprovalOutcome::AbsoluteTopUpInvalid`] otherwise).
+    Set(u64),
+}
+
+impl BudgetTopUpAmount {
+    /// The amount as given: the addition, or the new ceiling.
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Add(value) | Self::Set(value) => value,
+        }
+    }
+}
+
+/// Why an absolute top-up ([`BudgetTopUpAmount::Set`]) cannot be the new
+/// ceiling of one of its level's windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsoluteTopUpFault {
+    /// It is not above the window's ceiling in force, so it would lower the
+    /// ceiling or leave it as it is.
+    NotAboveCeiling,
+    /// It is not above what the window already spent.
+    NotAboveSpend,
+    /// It is above both, but the window's spend would still stand at its hard
+    /// threshold (a `hard_limit_percent` below 100), so it would trip again.
+    StillTrips,
+}
+
+/// One ceiling that would trip again after an approval, with the smallest
+/// top-up that clears it: the per-ceiling detail behind a
+/// [`BudgetAncestorGap`], so a refusal can name whose ceiling it is (a
+/// resumed sibling's own, M5-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetCeilingGap {
+    /// The level.
+    pub level: SpendScopeKind,
+    /// The window.
+    pub key: SpendRollupKey,
+    /// The unit.
+    pub unit: SpendApprovalUnit,
+    /// The smallest top-up that clears it; `None` when none does.
+    pub minimum: Option<u64>,
 }
 
 /// A level with a ceiling that would trip again after the approval, with the
@@ -552,6 +608,30 @@ pub enum BudgetApprovalOutcome {
     AncestorTopUpsRequired {
         /// Each such level with its smallest sufficient top-up.
         gaps: Vec<BudgetAncestorGap>,
+        /// Each ceiling that would trip again, in the order of
+        /// [`BudgetApproval::ancestors`], with its own smallest top-up.
+        ceilings: Vec<BudgetCeilingGap>,
+    },
+    /// An absolute top-up of a level cannot be the new ceiling of one of the
+    /// level's windows that would trip again; nothing written. The first such
+    /// window, in the order of [`BudgetApproval::ancestors`], is named.
+    AbsoluteTopUpInvalid {
+        /// The level.
+        level: SpendScopeKind,
+        /// The window.
+        key: SpendRollupKey,
+        /// The unit.
+        unit: SpendApprovalUnit,
+        /// The new ceiling the top-up asked for.
+        new_ceiling: u64,
+        /// The window's ceiling in force.
+        in_force: u64,
+        /// The window's committed spend.
+        spent: u64,
+        /// The window's hard threshold, 0-100.
+        hard_limit_percent: u8,
+        /// Why it cannot be the window's new ceiling.
+        fault: AbsoluteTopUpFault,
     },
     /// An explicit top-up names a level and unit with no ceiling that would
     /// trip again; nothing written.
@@ -564,6 +644,20 @@ pub enum BudgetApprovalOutcome {
         /// none would trip again) or not.
         bound: bool,
     },
+}
+
+/// One other ceiling as the approval transaction found it
+/// ([`SpendLedgerStore::approve_budget`], checks 3 and 4).
+struct Standing<'a> {
+    ancestor: &'a BudgetAncestorCeiling,
+    /// The window's committed spend.
+    spent: u64,
+    /// The policy's cap plus the window's approved top-ups.
+    in_force: u64,
+    /// Whether the resumed session's next turn would trip it again.
+    trips_again: bool,
+    /// The smallest top-up that clears it ([`minimum_top_up`]).
+    minimum: Option<u64>,
 }
 
 /// Whether `spent` is below the hard threshold of `ceiling`: the trip rule of
@@ -956,15 +1050,21 @@ impl<'a> SpendLedgerStore<'a> {
     ///    plus every approved top-up of the window, this one included;
     /// 3. every explicit top-up of another level names a level and unit with
     ///    a ceiling that would trip again without it
-    ///    ([`BudgetApprovalOutcome::TopUpNotRequired`]);
+    ///    ([`BudgetApprovalOutcome::TopUpNotRequired`]), and an absolute one
+    ///    ([`BudgetTopUpAmount::Set`]) is above the ceiling in force and the
+    ///    spend of each such window of its level and leaves each below its
+    ///    hard threshold ([`BudgetApprovalOutcome::AbsoluteTopUpInvalid`],
+    ///    naming the first window it fails);
     /// 4. every other ceiling ([`BudgetApproval::ancestors`]) that would trip
     ///    again on the resumed session's next turn (the same rule as check 2,
     ///    on the ceiling in force: the policy's cap plus the window's approved
     ///    top-ups) has an explicit top-up of its level and unit that clears
     ///    it ([`BudgetApprovalOutcome::AncestorTopUpsRequired`], naming every
     ///    such level and its smallest sufficient top-up, the largest over the
-    ///    level's re-tripping ceilings in the unit). Each such ceiling then
-    ///    gets its own audit row, with the level's one amount;
+    ///    level's re-tripping ceilings in the unit; an absolute top-up was
+    ///    checked per window in 3). Each such ceiling then gets its own audit
+    ///    row: the level's one addition, or its own difference to the
+    ///    absolute top-up's new ceiling;
     /// 5. the approver's USD approvals since [`BudgetApproval::month_start_ms`],
     ///    this one included, stay within their monthly envelope
     ///    ([`BudgetApprovalOutcome::EnvelopeExceeded`]). An approval is
@@ -989,7 +1089,7 @@ impl<'a> SpendLedgerStore<'a> {
             return Err(Error::generic("a budget top-up must be positive"));
         }
         for (index, top_up) in approval.ancestor_top_ups.iter().enumerate() {
-            if top_up.delta == 0 {
+            if top_up.amount.value() == 0 {
                 return Err(Error::generic("an ancestor top-up must be positive"));
             }
             if approval.ancestor_top_ups[..index]
@@ -1003,8 +1103,10 @@ impl<'a> SpendLedgerStore<'a> {
                 )));
             }
             // Checked here, before anything is written, so the row insert
-            // below cannot fail half way.
-            column_count("delta", top_up.delta)?;
+            // below cannot fail half way. A row's delta is at most the amount
+            // (an absolute top-up's is its difference from a positive ceiling
+            // in force below it).
+            column_count("delta", top_up.amount.value())?;
         }
         let override_id = uuid::Uuid::now_v7().to_string();
         let key = &approval.key;
@@ -1084,17 +1186,21 @@ impl<'a> SpendLedgerStore<'a> {
             let spent =
                 spent_in_window(&mut tx, &approval.org_id, &ancestor.key, ancestor.unit).await?;
             let in_force = ancestor.policy_cap.saturating_add(approved);
-            let trips_again = !below_hard_threshold(spent, in_force, ancestor.hard_limit_percent);
-            let minimum = minimum_top_up(spent, in_force, ancestor.hard_limit_percent);
-            standing.push((ancestor, trips_again, minimum));
+            standing.push(Standing {
+                ancestor,
+                spent,
+                in_force,
+                trips_again: !below_hard_threshold(spent, in_force, ancestor.hard_limit_percent),
+                minimum: minimum_top_up(spent, in_force, ancestor.hard_limit_percent),
+            });
         }
         for top_up in &approval.ancestor_top_ups {
             let of_level = || {
-                standing.iter().filter(|(ancestor, _, _)| {
-                    ancestor.level == top_up.level && ancestor.unit == top_up.unit
+                standing.iter().filter(|ceiling| {
+                    ceiling.ancestor.level == top_up.level && ceiling.ancestor.unit == top_up.unit
                 })
             };
-            if !of_level().any(|(_, trips_again, _)| *trips_again) {
+            if !of_level().any(|ceiling| ceiling.trips_again) {
                 tx.rollback().await?;
                 return Ok(BudgetApprovalOutcome::TopUpNotRequired {
                     level: top_up.level,
@@ -1102,61 +1208,102 @@ impl<'a> SpendLedgerStore<'a> {
                     bound: of_level().next().is_some(),
                 });
             }
+            // An absolute top-up is the new ceiling of each of the level's
+            // windows that would trip again (M5-1 (b)): it must raise every
+            // one of them and clear every one of them.
+            if let BudgetTopUpAmount::Set(new_ceiling) = top_up.amount {
+                for ceiling in of_level().filter(|ceiling| ceiling.trips_again) {
+                    let fault = if new_ceiling <= ceiling.in_force {
+                        Some(AbsoluteTopUpFault::NotAboveCeiling)
+                    } else if new_ceiling <= ceiling.spent {
+                        Some(AbsoluteTopUpFault::NotAboveSpend)
+                    } else if !below_hard_threshold(
+                        ceiling.spent,
+                        new_ceiling,
+                        ceiling.ancestor.hard_limit_percent,
+                    ) {
+                        Some(AbsoluteTopUpFault::StillTrips)
+                    } else {
+                        None
+                    };
+                    if let Some(fault) = fault {
+                        tx.rollback().await?;
+                        return Ok(BudgetApprovalOutcome::AbsoluteTopUpInvalid {
+                            level: top_up.level,
+                            key: ceiling.ancestor.key.clone(),
+                            unit: top_up.unit,
+                            new_ceiling,
+                            in_force: ceiling.in_force,
+                            spent: ceiling.spent,
+                            hard_limit_percent: ceiling.ancestor.hard_limit_percent,
+                            fault,
+                        });
+                    }
+                }
+            }
         }
         // One gap per level and unit, in the order the levels first appear;
         // a level whose ceilings in the unit trip again needs the largest of
         // their minimums (none clears it when one of them cannot be cleared).
         let mut gaps: Vec<BudgetAncestorGap> = Vec::new();
-        for (ancestor, trips_again, minimum) in &standing {
-            if !trips_again {
-                continue;
-            }
+        let mut ceilings: Vec<BudgetCeilingGap> = Vec::new();
+        for ceiling in standing.iter().filter(|ceiling| ceiling.trips_again) {
+            let ancestor = ceiling.ancestor;
+            ceilings.push(BudgetCeilingGap {
+                level: ancestor.level,
+                key: ancestor.key.clone(),
+                unit: ancestor.unit,
+                minimum: ceiling.minimum,
+            });
             match gaps
                 .iter_mut()
                 .find(|gap| gap.level == ancestor.level && gap.unit == ancestor.unit)
             {
                 Some(gap) => {
-                    gap.minimum = gap.minimum.zip(*minimum).map(|(a, b)| a.max(b));
+                    gap.minimum = gap.minimum.zip(ceiling.minimum).map(|(a, b)| a.max(b));
                 }
                 None => gaps.push(BudgetAncestorGap {
                     level: ancestor.level,
                     unit: ancestor.unit,
-                    minimum: *minimum,
+                    minimum: ceiling.minimum,
                 }),
             }
         }
-        let given = |gap: &BudgetAncestorGap| {
+        let given = |level: SpendScopeKind, unit: SpendApprovalUnit| {
             approval
                 .ancestor_top_ups
                 .iter()
-                .find(|top_up| top_up.level == gap.level && top_up.unit == gap.unit)
-                .map(|top_up| top_up.delta)
+                .find(|top_up| top_up.level == level && top_up.unit == unit)
+                .map(|top_up| top_up.amount)
         };
-        if gaps
-            .iter()
-            .any(|gap| !matches!((gap.minimum, given(gap)), (Some(minimum), Some(delta)) if delta >= minimum))
-        {
+        // An addition must cover the level's largest gap. An absolute top-up
+        // was checked against each of the level's windows above.
+        let cleared = |gap: &BudgetAncestorGap| match (gap.minimum, given(gap.level, gap.unit)) {
+            (Some(minimum), Some(BudgetTopUpAmount::Add(delta))) => delta >= minimum,
+            (Some(_), Some(BudgetTopUpAmount::Set(_))) => true,
+            _ => false,
+        };
+        if !gaps.iter().all(cleared) {
             tx.rollback().await?;
-            return Ok(BudgetApprovalOutcome::AncestorTopUpsRequired { gaps });
+            return Ok(BudgetApprovalOutcome::AncestorTopUpsRequired { gaps, ceilings });
         }
 
-        // Each other ceiling that would trip again gets its own row, carrying
-        // its level's one top-up: a level with several such windows (the
-        // organization's week and month) raises each by the same amount.
+        // Each other ceiling that would trip again gets its own row: with an
+        // addition, the level's one amount (a level with several such windows,
+        // the organization's week and month, raises each by the same amount);
+        // with an absolute top-up, that window's difference to the new ceiling.
         let mut raised = Vec::new();
-        for (ancestor, trips_again, _) in &standing {
-            if !trips_again {
-                continue;
-            }
-            let Some(delta) = approval
-                .ancestor_top_ups
-                .iter()
-                .find(|top_up| top_up.level == ancestor.level && top_up.unit == ancestor.unit)
-                .map(|top_up| top_up.delta)
-            else {
-                // Unreachable: the gaps check above refused it.
-                tx.rollback().await?;
-                return Err(Error::generic("an ancestor ceiling has no top-up"));
+        for ceiling in standing.iter().filter(|ceiling| ceiling.trips_again) {
+            let ancestor = ceiling.ancestor;
+            let delta = match given(ancestor.level, ancestor.unit) {
+                Some(BudgetTopUpAmount::Add(delta)) => delta,
+                // Above the ceiling in force, as checked above.
+                Some(BudgetTopUpAmount::Set(new_ceiling)) => new_ceiling - ceiling.in_force,
+                None => {
+                    // Unreachable: the gaps check above refused it.
+                    tx.rollback().await?;
+                    return Err(Error::generic("an ancestor ceiling has no top-up"));
+                }
             };
             let ancestor_override_id = uuid::Uuid::now_v7().to_string();
             insert_override(

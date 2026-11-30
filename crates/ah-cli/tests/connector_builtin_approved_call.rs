@@ -28,6 +28,11 @@
 //! CRM connector handlers, "WordPress.com: every call is an approved call"),
 //! with the executor's `wordpress-com-write-oauth`.
 //!
+//! **M6** adds the legal and knowledge connectors' writes
+//! (`approving_a_held_legal_write_runs_it_once_with_the_executor_credential`).
+//! M6 S1 builds Notion's; the Google Workspace and PandaDoc/DocuSign slices
+//! add their cases to that test.
+//!
 //! What is real: the REST handlers over a real (in-memory) database, the
 //! server's Extension store with its built-in catalog, the proposal store and
 //! approver credential, the `ah` this crate builds (`AH_BIN`) running the
@@ -39,8 +44,8 @@
 //!
 //! What is a stand-in, and why: **the SaaS APIs are one loopback TLS server**
 //! (`common/connector_saas.rs`) answering for `api.stripe.com`,
-//! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com` and the
-//! CMS/social hosts and recording every request,
+//! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com`, the
+//! CMS/social hosts and `api.notion.com` and recording every request,
 //! because which credential and idempotency key reach the provider can only be
 //! read off a receiver. Its answers are minimal provider-shaped JSON (a USD
 //! charge for Stripe's currency check). The broker trusts its test root only
@@ -98,6 +103,8 @@ const XERO_WRITE_TOKEN: &str = "xero-M45+WRITE/xero-executor=5";
 const HUBSPOT_WRITE_TOKEN: &str = "pat-na1-M45+WRITE/hubspot-executor=2";
 const WEBFLOW_WRITE_TOKEN: &str = "wf_M45+WRITE/webflow-executor=3";
 const WORDPRESS_WRITE_TOKEN: &str = "wpcom-M45+WRITE/wordpress-executor=6";
+const NOTION_WRITE_TOKEN: &str = "secret_M6+WRITE/notion-executor=7";
+const NOTION_SESSION_TOKEN: &str = "secret_M6+READ/notion-session=8";
 
 /// Sets the process environment the in-process server (and the `ah` it
 /// starts) runs with, and restores it when dropped. The tests of this file
@@ -985,4 +992,118 @@ async fn approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_post
             "the executor's token is in what the session can read; log: {log}"
         );
     }
+}
+
+/// M6: approving a held legal or knowledge write of a built-in connector runs
+/// it once through the real executor and the production `ah-mcp-connector`,
+/// with that connector's executor credential and never the session's
+/// (`specs/Department-SaaS-Connectors.md` § Legal and knowledge connector
+/// handlers, "Write tools", "Credentials").
+///
+/// M6 S1 covers `notion.databases.create_row` of `notion-knowledge`: the
+/// vault holds both Notion credentials, the session's read-only
+/// `notion-integration-token` and the executor's `notion-write-token`, which
+/// the manifest injects into the same `NOTION_ACCESS_TOKEN`. Notion receives
+/// one `POST /v1/pages` with the database parent, `Notion-Version:
+/// 2022-06-28` and the executor's token, and the session's token reaches no
+/// request. Notion takes no idempotency key, so none is sent; the receipt
+/// carries the proposal id with `provider_deduplicates: false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_legal_write_runs_it_once_with_the_executor_credential() {
+    const DATABASE: &str = "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f";
+    const ROW: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+    let responder: Responder = Arc::new(|method: &str, target: &str| match (method, target) {
+        ("POST", "/v1/pages") => (
+            200,
+            json!({"object": "page", "id": ROW, "url": "https://www.notion.so/Initech-3c4d5e6f",
+                   "last_edited_time": "2026-11-29T10:20:00.000Z",
+                   "parent": {"type": "database_id", "database_id": DATABASE},
+                   "properties": {"Name": {"id": "title", "type": "title",
+                                           "title": [{"plain_text": "Initech"}]}}})
+            .to_string(),
+        ),
+        _ => (
+            404,
+            json!({"object": "error", "status": 404, "code": "object_not_found"}).to_string(),
+        ),
+    });
+    let fx = fixture(
+        "approving_a_held_legal_write_runs_it_once_with_the_executor_credential",
+        &[
+            Sealed {
+                name: "notion-write-token",
+                service: "notion",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: NOTION_WRITE_TOKEN,
+                host: "api.notion.com",
+            },
+            Sealed {
+                name: "notion-integration-token",
+                service: "notion",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: NOTION_SESSION_TOKEN,
+                host: "api.notion.com",
+            },
+        ],
+        &["api.notion.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let properties = json!({"Name": {"title": [{"text": {"content": "Initech"}}]},
+                            "Status": {"status": {"name": "Onboarding"}}});
+    let done = hold_and_approve(
+        &fx,
+        "notion-knowledge",
+        "notion.databases.create_row",
+        json!({"database_id": DATABASE, "properties": properties}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    assert_eq!(done.approval_category, "publication.approve");
+    assert!(
+        done.artifact_path.starts_with("departments/ops/outbox/notion-rows/"),
+        "{}",
+        done.artifact_path
+    );
+
+    let posts = fx.requests("POST", "/v1/pages");
+    assert_one_write_with(&fx, &posts, NOTION_WRITE_TOKEN);
+    assert_eq!(
+        posts[0].header("notion-version").as_deref(),
+        Some("2022-06-28"),
+        "log: {log}"
+    );
+    let body: Value = serde_json::from_slice(&posts[0].body).unwrap_or(Value::Null);
+    assert_eq!(
+        body,
+        json!({"parent": {"database_id": DATABASE}, "properties": properties}),
+        "log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent; log: {log}"
+    );
+    for request in fx.mock.requests() {
+        assert!(
+            !leaks(&request.raw, NOTION_SESSION_TOKEN),
+            "the session's Notion token reached Notion; log: {log}"
+        );
+        assert!(
+            request.header("idempotency-key").is_none(),
+            "Notion takes no idempotency key; log: {log}"
+        );
+    }
+
+    let receipt = done.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let output = &receipt.response["result"]["structuredContent"];
+    assert_eq!(output["record"]["source_id"], ROW, "log: {log}");
+    assert_eq!(
+        output["idempotency"],
+        json!({"key": done.id, "provider_deduplicates": false}),
+        "log: {log}"
+    );
 }

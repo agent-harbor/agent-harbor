@@ -977,6 +977,12 @@ anymore as well"
   only the rows near the viewport are in the DOM, between two spacers,
   measured as they render (the shared `createRowVirtualizer`, TDP-AREQ7's
   "the GUI feed is virtualized"); a seek is an index lookup and a scroll.
+  The bound holds for expanded rows too: the members of an expanded Compact
+  group (FST-B-18) and the entries of an unfolded Executive turn
+  (FST-B-19) are windowed with the top-level rows, so expanding a group of
+  3,000 calls puts only the members near the viewport in the DOM; they stay
+  inside their parent row (no fork point between them), and the expanded
+  row's header keeps focus and its place on screen.
   Group titles (FST-B-48) measure in one batch per frame and code blocks
   on their resize observer's first report, so a scroll that mounts rows
   lays the page out once. Measured on the 2,000-call story

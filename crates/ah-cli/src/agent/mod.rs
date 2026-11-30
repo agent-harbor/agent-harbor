@@ -25,9 +25,9 @@ pub mod devcontainer_session_launcher;
 pub mod endpoint_access;
 pub mod enroll;
 pub mod evidence;
-pub mod extras_entitlement;
-pub mod extras_launch;
-pub mod extras_remote;
+pub mod extensions_entitlement;
+pub mod extensions_launch;
+pub mod extensions_remote;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
@@ -55,6 +55,8 @@ pub mod turn_boundary;
 // analog is a follow-up milestone, so gate the CLI-side bindings to unix too.
 #[cfg(unix)]
 pub mod network;
+/// The session prompt's notification section (ANC-AREQ4).
+pub mod notification_prompt;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;

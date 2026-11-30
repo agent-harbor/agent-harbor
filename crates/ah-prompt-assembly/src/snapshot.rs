@@ -100,7 +100,8 @@ impl RoleSelection {
 pub struct PromptSnapshot {
     /// [`PROMPT_SNAPSHOT_FORMAT`].
     pub format: u32,
-    /// The session's role.
+    /// The session's role; empty for a launch without one (ANC-AREQ4), whose
+    /// system text is the base prompt and the fragments that name no role.
     pub role: String,
     /// The delivery tier (`lite` or `full`).
     pub tier: String,
@@ -117,7 +118,8 @@ pub struct PromptSnapshot {
     pub task_text: String,
     /// The base prompt reference that was loaded.
     pub base_reference: String,
-    /// The role prompt reference that was loaded.
+    /// The role prompt reference that was loaded; empty for a launch without
+    /// a role.
     pub role_reference: String,
     /// The role's resolved Extension set, with versions and origins.
     #[serde(default)]

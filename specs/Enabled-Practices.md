@@ -127,22 +127,32 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 ✓ Implemented (EP2). The assembly function is
 `ah_prompt_assembly::assemble` (`crates/ah-prompt-assembly`), shared by the CLI
-launchers and the REST server's task executor and hosted dispatch. The CLI assembles a `--role`
+launchers and the REST server's task executor and hosted dispatch. The CLI assembles every
 launch from its own configuration, once per launch: the refusal check before
 any side effect, the delivered prompt and an empty start's first follow-up
 read that one assembly, and a relaunch of the same launch (the delegated
-cgroup scope, the branch view) receives it rather than assembling again. The
+cgroup scope, the branch view) receives it rather than assembling again. A
+`--role` launch is assembled for its role. A launch without `--role` is
+delivered the base prompt too
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ4):
+its system text is the base prompt of its tier and the `target = "base"`
+fragments of the task's Extension set that name no role, its task turn the
+`target = "task"` fragments that name none; it has no role prompt and no
+`target = "role"` fragment, its mode is `prompts.system-prompt-mode` (else
+`auto`), and its snapshot records an empty role. The
 server assembles every session whose labels name a role the registry knows
 (`sdk.role`, else `role`) and hands the launcher the snapshot through the
 internal `--prompt-snapshot` flag, which delivers it verbatim. A session with
 no role, an execution session and a role without a prompt (the SDK's
-`coordinator` and `synthesizer`) get no assembled prompt. Snapshots are
+`coordinator` and `synthesizer`) get no server-assembled snapshot; an agent
+the server starts for one through `ah agent start` is given the no-role
+prompt that launcher assembles from its own configuration. Snapshots are
 recorded in `session_prompt_snapshots` (one row per session, written once). A
 sub-session inherits from the first session in its `parent_session_ids` that
 recorded a snapshot, including the parent's per-task option selections, its
 task request's per-role selections and the virtual files it read; a
 sub-session with no such parent assembles from its own configuration. A REST
-task request's per-role selection (`extras.roles.<role>.with/without`) shapes
+task request's per-role selection (`extensions.roles.<role>.with/without`) shapes
 that role's prompt as it shapes the role's materialized Extensions, its
 options layered over the task's.
 
@@ -196,9 +206,14 @@ the prompt.
 A launch that is a _sub-session launch_ (launched by another agent session)
 additionally receives the sub-session reporting fragment; which launches qualify
 and what it says are owned by [Sub-Session-Reporting.md](Sub-Session-Reporting.md).
+Every launch whose session a notification reader reaches also receives the
+notification section of its delivery tier, a launch-time fragment like that
+one and, like it, not part of the snapshot; which section and where it goes are
+owned by
+[Agent-Notification-Channel.md § "The session prompt's notification section"](Agent-Notification-Channel.md#the-session-prompts-notification-section).
 
-All launch paths that give an agent Agent Harbor instructions — `ah agent start
---role`, the `ah <agent>`, `ah acp client` and `ah session new` launchers, SDK
+All launch paths that give an agent Agent Harbor instructions — `ah agent
+start` with or without `--role`, the `ah <agent>`, `ah acp client` and `ah session new` launchers, SDK
 and workflow spawns (including sub-sessions a session spawns for itself,
 wherever they are placed), and review agents — use one assembly function:
 
@@ -209,7 +224,8 @@ wherever they are placed), and review agents — use one assembly function:
    `prompts.base-full-prompt`, planned in
    [Configuration → Planned Changes: Enabled Practices](Configuration.md#planned-changes-enabled-practices))
    and the role prompt (`prompts.roles.<role>.<tier>-prompt`, then
-   `prompts.<tier>-prompt`, then the built-in) through the existing ah-lib
+   `prompts.<tier>-prompt`, then the built-in; a launch without a role has
+   none) through the existing ah-lib
    replacement and overlay resolution, expanding
    [include markers](Configuration.md#shared-fragments-in-role-prompts) in both.
 3. Add the `[[prompt_fragments]]` contributed by the resolved Extensions for
@@ -457,11 +473,9 @@ rules are:
   land by fast-forward. No gate bypass, no destructive force-push.
 
 ☐ Planned (EP9). For a `product` repository the practice owns one schedule: every
-`promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)
-if `agents` has commits that `dev` lacks or a promotion is unfinished. The
-schedule uses the `Forbid` concurrency policy, so a running promotion is never
-started twice; the workflow itself is idempotent, so a duplicate or missed fire is
-harmless. Other repository classes own no schedule.
+`promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)'s
+reconciliation pass, which owns the concurrency and lifetime rules. Other
+repository classes own no schedule.
 
 ### The reprobuild practice
 

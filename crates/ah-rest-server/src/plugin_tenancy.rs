@@ -84,7 +84,7 @@ pub fn register_plugin_db(db: &Arc<Database>) {
 }
 
 /// Upgrade the registered database handle, if a server registered one.
-fn current_plugin_db() -> Option<Arc<Database>> {
+pub(crate) fn current_plugin_db() -> Option<Arc<Database>> {
     PLUGIN_DB.read().ok()?.as_ref()?.upgrade()
 }
 
@@ -208,7 +208,7 @@ pub fn reset() -> std::io::Result<()> {
 /// re-plans its per-tenant executions. Awaits until a fresh host is observed up, so
 /// on return the new enablement is LIVE. No-op when no host is registered.
 pub async fn reload_host() {
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         sup.reload().await;
     }
 }
@@ -308,7 +308,7 @@ pub async fn set_plugin_enabled_in_config(
             org_id,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await?;
     let (mut document, enforced) = existing
@@ -321,7 +321,7 @@ pub async fn set_plugin_enabled_in_config(
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced,
                 updated_by: None,
@@ -399,8 +399,9 @@ async fn project_config(
             repo_key: None,
         };
         let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
-        let enabled: Vec<String> =
-            ah_extras::fragment::effective_enabled_set(&resolved.json).into_iter().collect();
+        let enabled: Vec<String> = ah_extensions::fragment::effective_enabled_set(&resolved.json)
+            .into_iter()
+            .collect();
         let options = plugin_options_of(&resolved.json, &enabled);
         if !options.is_empty() {
             options_out.insert(org_id.clone(), options);
@@ -472,7 +473,7 @@ pub async fn reload_plugin_options(
         changes
     })?
     .unwrap_or_default();
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         for change in &changes {
             info!(
                 tenant = %change.tenant,

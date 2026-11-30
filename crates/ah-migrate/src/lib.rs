@@ -767,6 +767,9 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `direct_sessions`: the device each direct session was registered from.
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
+/// * `session_responsibilities`: the responsibility labels bound to handles
+///   (Session-Handles.md SH-AREQ9; migration
+///   `20261129000100_session_responsibilities`), served where handles are.
 ///
 /// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
 /// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
@@ -860,7 +863,18 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `vcs_activity_reports`: the last pass's counts;
 /// * `vcs_authors` and `vcs_author_features`: the author registry's stored
 ///   sources (migration `20261127000100_vcs_activity_authors`), which only
-///   that consumer and the local `ah vcs-activity authors` read and write.
+///   that consumer and the local `ah vcs-activity authors` read and write;
+/// * `vcs_forge_lookups`: what that consumer's forge import asked each forge
+///   (migration `20261127000200_vcs_activity_forge_import`).
+///
+/// Each organization's owner grants record (Extensions.md "Capability-bearing
+/// parts and grants"; migration `20261127000300_extension_owner_grants`),
+/// which the server's Extension install, approve and revoke routes write.
+/// Installing an Extension on a multi-tenant server is not offered yet, so no
+/// hosted path reads or writes it:
+///
+/// * `extension_owner_grants`: one organization's approvals and install
+///   records.
 ///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
@@ -869,7 +883,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 49] = [
+const UNSERVED_TENANT_TABLES: [&str; 52] = [
     "agents",
     "runtimes",
     "operations",
@@ -904,6 +918,7 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "spend_window_rollups",
     "spend_budget_overrides",
     "session_handles",
+    "session_responsibilities",
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",
@@ -919,6 +934,8 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "vcs_activity_reports",
     "vcs_authors",
     "vcs_author_features",
+    "vcs_forge_lookups",
+    "extension_owner_grants",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

@@ -12,9 +12,12 @@
 //!   the hidden `--prompt-snapshot <PATH>` flag (server sessions, SDK and
 //!   workflow sub-sessions, reviewers, resumed and forked sessions) — it is
 //!   delivered verbatim, never re-assembled from this host's configuration;
-//! * otherwise, for a launch with `--role`, it is assembled here from the
-//!   launch's configuration and its role's resolved Extension set through the
-//!   shared [`ah_prompt_assembly::assemble`].
+//! * otherwise it is assembled here from the launch's configuration through
+//!   the shared [`ah_prompt_assembly::assemble`]: for a launch with `--role`,
+//!   from that role's resolved Extension set; for a launch without one, from
+//!   the task's set, as the base prompt and the fragments that name no role
+//!   (`specs/Agent-Notification-Channel.md` ANC-AREQ4: every session Agent
+//!   Harbor launches receives the `ah-lib` base prompt).
 //!
 //! The assembly itself lives in the `ah-prompt-assembly` library so the server
 //! and the CLI cannot assemble differently.
@@ -68,9 +71,10 @@ struct PromptInputs {
 }
 
 impl AgentStartArgs {
-    /// The session's assembled prompt, or `None` when this launch gives the
-    /// agent no Agent Harbor instructions (no `--role` and no server-assembled
-    /// snapshot).
+    /// The session's assembled prompt: the server-assembled snapshot, the
+    /// `--role` prompt, or for a launch without a role the base prompt
+    /// (ANC-AREQ4). `Some` for every launch this resolves for; the `Option`
+    /// stays for the callers that read it on paths without a local assembly.
     ///
     /// Resolved once per launch ([`ResolvedPrompt`]) and answered from that
     /// one resolution afterwards, in this process and — through
@@ -108,10 +112,8 @@ impl AgentStartArgs {
         if let Some(path) = &self.prompt_snapshot {
             return read_snapshot(path).map(Some);
         }
-        let Some(role) = self.role.as_deref().map(str::trim) else {
-            return Ok(None);
-        };
-        if let Some(snapshot) = take_handoff(role)? {
+        let role = self.role.as_deref().map(str::trim);
+        if let Some(snapshot) = take_handoff(role.unwrap_or_default())? {
             return Ok(Some(snapshot));
         }
         self.assemble_role_prompt(role).map(Some)
@@ -119,8 +121,8 @@ impl AgentStartArgs {
 
     /// The environment entry that hands this launch's already-assembled
     /// snapshot to a re-run of the same launch, or `None` when there is
-    /// nothing to hand over (no role, or a server-assembled snapshot, which
-    /// the re-run receives on its own `--prompt-snapshot` argument).
+    /// nothing to hand over (a server-assembled snapshot, which the re-run
+    /// receives on its own `--prompt-snapshot` argument).
     ///
     /// # Errors
     ///
@@ -152,8 +154,9 @@ impl AgentStartArgs {
         )))
     }
 
-    /// Assemble `role`'s prompt from this launch's configuration.
-    fn assemble_role_prompt(&self, role: &str) -> anyhow::Result<PromptSnapshot> {
+    /// Assemble `role`'s prompt from this launch's configuration, or for a
+    /// launch without a role (`None`) its base prompt.
+    fn assemble_role_prompt(&self, role: Option<&str>) -> anyhow::Result<PromptSnapshot> {
         // The repository the policy-floor gate and every other session
         // resolution read (`session_repo_root`), not `--cwd` literally: a launch
         // from a subdirectory must assemble the prompt from the repository's
@@ -172,31 +175,41 @@ impl AgentStartArgs {
             })
             .unwrap_or_default();
 
-        let store =
-            crate::extras_resolve::resolution_store_over(&config, self.extras_store_roots());
-        let (role_additions, role_removals) = self.role_selections(role)?;
-        let role_set = role_extension_set(
-            role,
-            &task_set,
-            &config.resolved_json,
-            &role_additions,
-            &role_removals,
-            &store,
+        let store = crate::extensions_resolve::resolution_store_over(
+            &config,
+            self.extensions_store_roots(),
         );
-        for ineligible in &role_set.ineligible {
-            tracing::warn!(
-                target: "ah::agent::prompt",
-                role = %role,
-                extension = %ineligible.extra,
-                "Per-role Extension not eligible: {}",
-                ineligible.reason
-            );
-        }
+        // A launch without a role assembles from the task's own set: there is
+        // no role whose `[roles.<role>]` or `--role-with` could change it.
+        let effective = match role {
+            Some(role) => {
+                let (role_additions, role_removals) = self.role_selections(role)?;
+                let role_set = role_extension_set(
+                    role,
+                    &task_set,
+                    &config.resolved_json,
+                    &role_additions,
+                    &role_removals,
+                    &store,
+                );
+                for ineligible in &role_set.ineligible {
+                    tracing::warn!(
+                        target: "ah::agent::prompt",
+                        role = %role,
+                        extension = %ineligible.extra,
+                        "Per-role Extension not eligible: {}",
+                        ineligible.reason
+                    );
+                }
+                role_set.effective
+            }
+            None => task_set.clone(),
+        };
 
-        let describe_scope = crate::extras_resolve::scope_describer(&config);
+        let describe_scope = crate::extensions_resolve::scope_describer(&config);
         let per_task = per_task_options(&self.with_extras);
         let origin = |name: &str| {
-            ah_extras::enablement::describe_enablement_origin(
+            ah_extensions::enablement::describe_enablement_origin(
                 name,
                 &config.provenance,
                 &self.with_extras,
@@ -205,7 +218,7 @@ impl AgentStartArgs {
             )
         };
         let extensions = load_extensions(
-            &role_set.effective,
+            &effective,
             &store,
             &config.resolved_json,
             &per_task,
@@ -257,7 +270,7 @@ impl AgentStartArgs {
     fn role_selections(&self, role: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let mut additions = Vec::new();
         for selection in &self.role_with_extras {
-            let (selected, reference) = ah_extras::role::parse_role_with(selection)
+            let (selected, reference) = ah_extensions::role::parse_role_with(selection)
                 .map_err(|error| anyhow::anyhow!(error))?;
             if selected == role {
                 additions.push(reference);
@@ -265,7 +278,7 @@ impl AgentStartArgs {
         }
         let mut removals = Vec::new();
         for selection in &self.role_without_extras {
-            let (selected, extension) = ah_extras::role::parse_role_without(selection)
+            let (selected, extension) = ah_extensions::role::parse_role_without(selection)
                 .map_err(|error| anyhow::anyhow!(error))?;
             if selected == role {
                 removals.push(extension);
@@ -401,7 +414,7 @@ fn take_handoff(role: &str) -> anyhow::Result<Option<PromptSnapshot>> {
 fn per_task_options(with: &[String]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for entry in with {
-        if let Ok(selector) = ah_extras::parse_with_selector(entry) {
+        if let Ok(selector) = ah_extensions::parse_with_selector(entry) {
             if !selector.options.is_empty() {
                 per_task
                     .entry(selector.name().to_string())

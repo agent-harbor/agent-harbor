@@ -9,9 +9,9 @@
 //! threads, Notion pages as a one-way Markdown mirror, PandaDoc documents as
 //! contract records; the clause diff runs in the connector and sends
 //! nothing; DocuSign, which has no API base until the per-tenant host
-//! template is approved, is never reached; and the tools whose approval
-//! category waits on operator decision O are listed in no mode and never
-//! run.
+//! template is approved, is never reached; and the write tools whose slice
+//! is not built yet are listed in no mode and never run. Notion's write
+//! tools, built in M6 S1, are driven by `legal_write_functions.rs`.
 //!
 //! What is a stand-in, and why:
 //!
@@ -73,20 +73,27 @@ fn invalid(answer: &Value) -> bool {
     answer["error"]["code"] == -32602
 }
 
-/// Each connector lists exactly its packaged Extension's read tier in both
-/// modes: none of the three has a write tier while operator decision O is
-/// open, so `write-gated` mode lists nothing more. No forbidden tool is
-/// listed, no manifest forbids the `"*"` catch-all, and nothing touches the
-/// network.
+/// Each connector lists exactly its packaged Extension's tiers in each mode:
+/// the read tier in `read-only` mode, and the read tier followed by the write
+/// tier in `write-gated` mode. `notion` has a write tier (§ Legal and
+/// knowledge connector handlers, "Write tools"; M6 S1); the other two have
+/// none yet, so their `write-gated` mode lists nothing more. No forbidden
+/// tool is listed, no manifest forbids the `"*"` catch-all, and nothing
+/// touches the network. What the write tools do when called is
+/// `legal_write_functions.rs`.
 #[tokio::test]
 async fn each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
     for (handler, extension) in CONNECTORS {
         let (read, write, forbidden) = manifest_tiers(extension);
         assert!(!read.is_empty(), "{extension}");
-        assert!(
-            write.is_empty(),
-            "{extension} has no write tier while decision O is open: {write:?}"
-        );
+        if handler == "notion" {
+            assert_eq!(write, notion::WRITE_TOOLS, "{extension}");
+        } else {
+            assert!(
+                write.is_empty(),
+                "{extension} has no write tier until its slice is built: {write:?}"
+            );
+        }
         assert!(
             !forbidden.iter().any(|tool| tool == "*"),
             "{extension}: no catch-all, so the decision-O tools stay unclassified"
@@ -100,7 +107,11 @@ async fn each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
             )
             .await;
             let listed = session.list().await;
-            assert_eq!(listed, read, "{handler} --mode {mode}");
+            let mut expected = read.clone();
+            if mode == "write-gated" {
+                expected.extend(write.iter().cloned());
+            }
+            assert_eq!(listed, expected, "{handler} --mode {mode}");
             for tool in &forbidden {
                 assert!(!listed.contains(tool), "{handler} lists forbidden {tool}");
             }
@@ -113,10 +124,11 @@ async fn each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
 /// The write tools whose approval category the catalog makes conditional
 /// (Google Docs suggestions and comment replies "`legal.approve` for legal
 /// folders"; DocuSign and PandaDoc drafts and sends, whose column reads
-/// "`legal.approve` / `publication.approve`") and the Notion writes, whose
-/// category is not stated, wait on operator decision O. No manifest tier names them, no mode
-/// lists them, and a call with valid arguments is an unknown tool (-32602)
-/// that sends nothing, even with the credentials present.
+/// "`legal.approve` / `publication.approve`") wait on their slice of M6's
+/// write tools (and `gdocs.suggestions.create` on an operator question). No
+/// manifest tier names them, no mode lists them, and a call with valid
+/// arguments is an unknown tool (-32602) that sends nothing, even with the
+/// credentials present. The Notion writes left this list with M6 S1.
 #[tokio::test]
 async fn decision_o_tools_are_in_no_tier_and_never_run() {
     /// One connector's decision-O tools: the handler, its Extension, the
@@ -128,20 +140,13 @@ async fn decision_o_tools_are_in_no_tier_and_never_run() {
         Vec<(&'a str, &'a str)>,
         fn(&str) -> Value,
     );
-    let cases: [Case<'_>; 3] = [
+    let cases: [Case<'_>; 2] = [
         (
             "google-workspace",
             "google-workspace-docs",
             google_workspace::BLOCKED_ON_DECISION_O,
             vec![("GOOGLE_WORKSPACE_ACCESS_TOKEN", GOOGLE_TOKEN)],
             |_| json!({"document_id": "doc-msa-1", "comment_id": "AAAA1", "content": "Agreed"}),
-        ),
-        (
-            "notion",
-            "notion-knowledge",
-            notion::UNCLASSIFIED_WRITE_TOOLS,
-            vec![("NOTION_ACCESS_TOKEN", NOTION_TOKEN)],
-            |_| json!({"page_id": NOTION_PAGE, "properties": {"Status": "Active"}}),
         ),
         (
             "docusign-pandadoc",

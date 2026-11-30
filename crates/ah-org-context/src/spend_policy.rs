@@ -40,6 +40,16 @@ use ah_config_types::spend::{SpendCeilings, SubscriptionAccountingMode, Unpriced
 pub const DEFAULT_SOFT_WARN_PERCENT: u8 = 80;
 /// Default hard limit when no layer sets one.
 pub const DEFAULT_HARD_LIMIT_PERCENT: u8 = 100;
+/// Default grace, in seconds, before the idle agent process of a session
+/// paused by budget is retired: 90 minutes (the operator's decision of
+/// 2026-11-24, `specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+pub const DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS: u64 = 5_400;
+/// Default time, in seconds, a trip page of a workspace spend circuit breaker
+/// waits for an acknowledgement before the next reachable person of the
+/// `spend.approve` chain is paged: 30 minutes (the operator's answer M7-3 (b)
+/// of 2026-11-29, `specs/Spend-Circuit-Breakers.md` § "Workspace-Template
+/// Circuit Breaker", item 10).
+pub const DEFAULT_BREAKER_ESCALATION_AFTER_SECS: u64 = 1_800;
 
 /// A configuration layer that can carry spend policy. The variants are declared
 /// in trust order, most trusted first, so the derived `Ord` is precedence.
@@ -302,6 +312,12 @@ fn numeric_fields() -> Vec<(&'static str, CeilingAccessor)> {
         ("subscription_window_max_percent", |c| {
             c.subscription_window_max_percent.map(u64::from)
         }),
+        ("paused_process_retire_after_secs", |c| {
+            c.paused_process_retire_after_secs
+        }),
+        ("breaker_escalation_after_secs", |c| {
+            c.breaker_escalation_after_secs
+        }),
     ]
 }
 
@@ -318,6 +334,8 @@ pub fn resolve_spend_policy(layers: &[SpendLayerPolicy]) -> EffectiveSpendPolicy
             hard_limit_percent: Some(DEFAULT_HARD_LIMIT_PERCENT),
             subscription_accounting: Some(SubscriptionAccountingMode::ApiEquivalent),
             unpriced_model_policy: Some(UnpricedModelPolicy::Refuse),
+            paused_process_retire_after_secs: Some(DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS),
+            breaker_escalation_after_secs: Some(DEFAULT_BREAKER_ESCALATION_AFTER_SECS),
             ..SpendCeilings::default()
         },
         pins: SpendPins::default(),

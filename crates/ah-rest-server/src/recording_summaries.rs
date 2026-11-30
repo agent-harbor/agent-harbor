@@ -75,13 +75,50 @@ use crate::state::AppState;
 /// which the readers copy.
 pub const FOLD_VERSION: i64 = 3;
 
-/// How many recordings are decoded at once, on the blocking pool, where the
-/// session event streams and the history loads decode too. Their rows are
-/// written by the fold writer, outside this limit.
+/// The oldest fold version whose rows are current under this one: a fold
+/// resumes from such a row and the backfill leaves it as it is, and the row
+/// is written at [`FOLD_VERSION`] when its recording next changes. Raise it
+/// to [`FOLD_VERSION`] only when a bump changes what the blocks already
+/// folded mean; a bump that changes only what a row keeps leaves it.
+/// Version 2 differs from 3 only by the wait its fold state kept, which a
+/// version 3 fold ignores ([`FoldState`] reads a version 2 state as it is).
+/// Before this, the 2 -> 3 bump folded every recording again from its first
+/// block: each live session's at its first append after the start, two at a
+/// time and unpaced, and every other one by the backfill. On 25.3
+/// (2026-11-30, about 29,500 recordings under a two-core quota) those
+/// decodes took the hub's whole CPU.
+pub const FOLD_COMPATIBLE_FROM: i64 = 2;
+
+/// Whether a row of `fold_version` is current ([`FOLD_COMPATIBLE_FROM`]).
+fn fold_current(fold_version: i64) -> bool {
+    (FOLD_COMPATIBLE_FROM..=FOLD_VERSION).contains(&fold_version)
+}
+
+/// How many recordings are decoded at once, at most, on the blocking pool,
+/// where the session event streams and the history loads decode too. Their
+/// rows are written by the fold writer, outside this limit.
 pub const FOLDS_AT_ONCE: usize = 2;
+
+/// How many recordings are decoded at once on a host whose runtime may use
+/// `parallelism` CPUs (`available_parallelism`, which honours a CPU quota):
+/// one where there are two or fewer, so the decodes never take every CPU
+/// the async workers have, else [`FOLDS_AT_ONCE`].
+fn folds_at_once(parallelism: Option<usize>) -> usize {
+    match parallelism {
+        Some(cpus) if cpus <= 2 => 1,
+        _ => FOLDS_AT_ONCE,
+    }
+}
 
 /// How often the backfill compares every recording with its row.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How many recordings a backfill folds between two passive WAL checkpoints
+/// ([`RecordingSummaryMaintainer::backfill`]).
+pub const BACKFILL_BATCH: usize = 64;
+
+/// How often a backfill looks whether the fold it asked for has ended.
+const BACKFILL_POLL: Duration = Duration::from_millis(5);
 
 /// How many sessions' usage folds the maintainer keeps in memory (HHP-M2
 /// L1): the sessions it folded lately, the active ones among them. A fold of
@@ -124,6 +161,10 @@ pub struct RecordingSummaryMaintainer {
     /// change arrived since that fold started.
     folding: Mutex<HashMap<String, bool>>,
     folds: tokio::sync::Semaphore,
+    /// The sessions the backfill asked to fold, which alone may fold a
+    /// recording again from its start over a row of a version that is not
+    /// current ([`fold_current`]). Taken by the session's next fold.
+    refold_allowed: Mutex<HashSet<String>>,
     /// Held across a fold's check for the deletion marker and its row write,
     /// and across [`forget`]'s removal of a row: a fold that read the
     /// recording before its session was deleted cannot write the row back
@@ -138,6 +179,10 @@ pub struct RecordingSummaryMaintainer {
     /// truncation: lets a test make one happen there.
     #[cfg(test)]
     after_row_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Each backfill fold, in order, with how many folds were queued or
+    /// running when it began ([`Self::backfill`]).
+    #[cfg(test)]
+    backfill_folds: Mutex<Vec<(String, usize)>>,
     /// Makes the wait-state write of every fold fail ([`Self::fail_wait_state_writes`]).
     #[cfg(test)]
     fail_wait_state: std::sync::atomic::AtomicBool,
@@ -508,11 +553,16 @@ impl RecordingSummaryMaintainer {
             recordings_dir,
             runtime,
             folding: Mutex::new(HashMap::new()),
-            folds: tokio::sync::Semaphore::new(FOLDS_AT_ONCE),
+            folds: tokio::sync::Semaphore::new(folds_at_once(
+                std::thread::available_parallelism().ok().map(usize::from),
+            )),
+            refold_allowed: Mutex::new(HashSet::new()),
             row_writes: tokio::sync::Mutex::new(()),
             truncations: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_row_write: Mutex::new(None),
+            #[cfg(test)]
+            backfill_folds: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_wait_state: std::sync::atomic::AtomicBool::new(false),
             wait_changed: Mutex::new(None),
@@ -821,7 +871,25 @@ impl RecordingSummaryMaintainer {
     /// What the recording of `session_id` makes of its stored row. Reads the
     /// recording without its events lock.
     async fn read_fold(&self, session_id: &str) -> anyhow::Result<(Folded, Option<UsageLedgerAt>)> {
+        let refold_allowed = self
+            .refold_allowed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
         let stored = RecordingSummaries::get(&self.pool, session_id).await?;
+        // A row of a version that is not current is kept, and listed as it
+        // is, until the backfill folds its recording again, paced: an append
+        // never folds a whole recording again (25.3, [`FOLD_COMPATIBLE_FROM`]).
+        if let Some(row) = stored.as_ref().filter(|row| !fold_current(row.fold_version)) {
+            if !refold_allowed {
+                debug!(
+                    session_id = %session_id,
+                    fold_version = row.fold_version,
+                    "a row of an older fold version is kept until the backfill folds it again"
+                );
+                return Ok((Folded::Unchanged, None));
+            }
+        }
         let mut ledger = stored.as_ref().and_then(|row| {
             self.usage_ledgers.lock().unwrap_or_else(|poison| poison.into_inner()).take(
                 session_id,
@@ -1009,7 +1077,15 @@ impl RecordingSummaryMaintainer {
         }
         if !rows.is_empty() {
             let transaction = std::time::Instant::now();
-            let result = self.commit_rows(&rows).await;
+            // HHP-M6: the wait rows the fold writes are installed in the
+            // startup facts once the transaction committed.
+            let (result, written_waits) =
+                crate::wait_state::collect_writes(self.commit_rows(&rows)).await;
+            if result.is_ok() {
+                crate::wait_state::install_writes(&written_waits);
+            } else {
+                crate::wait_state::forget_writes(&written_waits);
+            }
             committed = Some((rows.len(), transaction.elapsed()));
             match result {
                 Ok(written) => {
@@ -1111,6 +1187,7 @@ impl RecordingSummaryMaintainer {
             &queued.row,
         )
         .await?;
+        let mark = crate::wait_state::writes_mark();
         match self.advance_wait_state(&mut savepoint, session_id, &queued.wait, status).await {
             Ok(Some(wait_changed)) => {
                 savepoint.commit().await?;
@@ -1124,6 +1201,7 @@ impl RecordingSummaryMaintainer {
             Ok(None) => {
                 // The row was written since it was read: fold again from the
                 // row as it is now.
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 Ok(RowKept::Again)
             }
@@ -1138,6 +1216,7 @@ impl RecordingSummaryMaintainer {
                     session_id = %session_id,
                     "advancing a session's wait state failed; it is rebuilt: {error:#}"
                 );
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
                 RecordingSummaries::upsert_in_tx(
@@ -1243,9 +1322,20 @@ impl RecordingSummaryMaintainer {
 
     /// Compare every recording with its row and fold each one that differs:
     /// no row, another file, another length or modification time, an older
-    /// [`FOLD_VERSION`], or a row whose recording is gone or deleted. The
-    /// folds run in the background like any other; [`Self::settle`] waits
-    /// for them.
+    /// [`FOLD_VERSION`], or a row whose recording is gone or deleted.
+    ///
+    /// The recordings that need a fold are folded at background priority,
+    /// in this call: one at a time, the most recently written first (the
+    /// active sessions before the history), each through the session's
+    /// ordinary fold (so it never races a live append's), with a rest after
+    /// each one ([`crate::background_pace`]: about a quarter of the time
+    /// working, and longer while the database is busy) and a passive WAL
+    /// checkpoint after every [`BACKFILL_BATCH`]. A new [`FOLD_VERSION`]
+    /// makes every recording differ: on a production copy (23,395
+    /// recordings, 25.2 staging, 2026-11-27) folding them all at once, two
+    /// decodes at a time back to back, starved the hub for minutes and its
+    /// writes outran the checkpoints. A row whose recording is gone is
+    /// removed at once (no decode). Live appends fold as before, unpaced.
     pub async fn backfill(self: &Arc<Self>) -> anyhow::Result<()> {
         let recordings_dir = self.recordings_dir.clone();
         let recordings =
@@ -1257,6 +1347,7 @@ impl RecordingSummaryMaintainer {
             .collect::<HashMap<_, _>>();
         let mut seen = HashSet::new();
         let mut differing = 0_usize;
+        let mut to_fold: Vec<(i64, String)> = Vec::new();
         for recording in recordings {
             seen.insert(recording.session_id.clone());
             let position = positions.get(&recording.session_id);
@@ -1265,7 +1356,7 @@ impl RecordingSummaryMaintainer {
                 (None, true) => true,
                 (Some(_), true) | (None, false) => false,
                 (Some(position), false) => {
-                    position.fold_version == FOLD_VERSION
+                    fold_current(position.fold_version)
                         && Some(&position.file_identity) == recording.identity.as_ref()
                         && position.recording_len == recording.len
                         && position.recording_modified_ms == recording.modified_ms
@@ -1273,7 +1364,7 @@ impl RecordingSummaryMaintainer {
             };
             if !current {
                 differing += 1;
-                self.notify(&recording.session_id);
+                to_fold.push((recording.modified_ms, recording.session_id.clone()));
             }
         }
         for session_id in positions.keys().filter(|session_id| !seen.contains(*session_id)) {
@@ -1281,7 +1372,62 @@ impl RecordingSummaryMaintainer {
             self.notify(session_id);
         }
         debug!(differing, "compared the recordings with their summaries");
+        // The most recently written first: the active sessions' rows are the
+        // ones the lists and the inbox show.
+        to_fold.sort_unstable_by(|a, b| b.cmp(a));
+        let pace = crate::background_pace::Pace::new(Some(self.pool.clone()));
+        for (folded, (_, session_id)) in to_fold.into_iter().enumerate() {
+            // The maintainer was dropped (its registry is gone): this pass,
+            // which may run for hours on a large hub, holds it no longer.
+            if Arc::strong_count(self) <= 1 {
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            #[cfg(test)]
+            {
+                let running =
+                    self.folding.lock().unwrap_or_else(|poison| poison.into_inner()).len();
+                self.backfill_folds
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push((session_id.clone(), running));
+            }
+            self.refold_allowed
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.clone());
+            self.fold_and_wait(&session_id).await;
+            pace.rest_after(started.elapsed()).await;
+            if (folded + 1) % BACKFILL_BATCH == 0 {
+                self.checkpoint_passive().await;
+            }
+        }
         Ok(())
+    }
+
+    /// Fold `session_id` ([`Self::notify`]) and wait until no fold of it is
+    /// queued or running: a backfill's folds then run one at a time.
+    async fn fold_and_wait(self: &Arc<Self>, session_id: &str) {
+        self.notify(session_id);
+        while self
+            .folding
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(session_id)
+        {
+            tokio::time::sleep(BACKFILL_POLL).await;
+        }
+    }
+
+    /// Ask SQLite for a passive WAL checkpoint, between two batches of a
+    /// backfill, so its writes never run far ahead of the checkpoints. A
+    /// passive checkpoint waits for no reader or writer. Not SQLite (the
+    /// statement fails): nothing to do.
+    async fn checkpoint_passive(&self) {
+        if let Err(error) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&self.pool).await
+        {
+            debug!("no passive checkpoint between backfill batches: {error}");
+        }
     }
 
     /// Wait until no fold is queued or running.
@@ -1478,6 +1624,31 @@ struct FoldState {
     failed_in_latest_execution: bool,
 }
 
+/// How many blocks the folds decoded, per recording (tests).
+#[cfg(test)]
+static FOLDED_BLOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn count_folded_block(path: &Path) {
+    *FOLDED_BLOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry(path.to_path_buf())
+        .or_default() += 1;
+}
+
+/// How many blocks of the recording at `path` the folds decoded so far (tests).
+#[cfg(test)]
+fn folded_blocks(path: &Path) -> usize {
+    FOLDED_BLOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// [`fold_recording_with_usage`] with no usage fold to resume (tests).
 #[cfg(all(test, unix))]
 fn fold_recording(
@@ -1533,7 +1704,9 @@ fn fold_recording_with_usage(
     // The usage fold the row holds, kept as it is when this fold has none to
     // advance: the list shows it as the last one known.
     let stored_usage_fold = stored.as_ref().and_then(|row| row.usage_fold.clone());
-    let stored = stored.filter(|row| row.fold_version == FOLD_VERSION);
+    // A row of an older current version is folded on from its position and
+    // written at this version ([`FOLD_COMPATIBLE_FROM`]).
+    let stored = stored.filter(|row| fold_current(row.fold_version));
     let table = crate::budget::price_table().ok();
     let UsageInput {
         ledger: resumed_usage,
@@ -1610,6 +1783,8 @@ fn fold_recording_with_usage(
         }
         TailBlock::Block(block_events) => {
             placed = true;
+            #[cfg(test)]
+            count_folded_block(&path);
             if let (Some(state), Some(table)) = (usage_state.as_mut(), table) {
                 window_changed |= fold_usage_records(&block_events, state, table);
             }
@@ -2062,6 +2237,92 @@ pub(crate) async fn usage_fold_of(state: &AppState, session_id: &str) -> UsageFo
     .unwrap_or_default()
 }
 
+/// The list cost `row`'s stored usage fold shows (its totals, at the row's
+/// position or behind it, as [`list_costs`] shows them); `None` without a
+/// fold or a usage source.
+pub(crate) fn row_list_cost(
+    row: &RecordingSummaryRecord,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(row.usage_fold.as_deref()?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
+}
+
+/// A watch card's cost (HHP-M6), with no pooled read when the hub holds it:
+/// the maintainer's ledger when it holds the session's; else `known`, the
+/// cost of the roster's recording summary (folded from the same row, kept
+/// current by each fold); else the row's stored fold, one read on the read
+/// pool. A card shows the totals only, so the usage window is never read
+/// ([`usage_fold_of`] reads both, on the main pool).
+pub(crate) async fn card_cost_of(
+    state: &AppState,
+    session_id: &str,
+    known: Option<Option<ah_rest_api_contract::SessionListCost>>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let maintainer = state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries());
+    if let Some(ledger) = maintainer.and_then(|maintainer| maintainer.usage_ledger(session_id)) {
+        return ledger.state.list_cost(false);
+    }
+    if let Some(cost) = known {
+        return cost;
+    }
+    if let Some(cost) = crate::wait_state::startup_cost(state, session_id) {
+        return cost;
+    }
+    // Coalesced with the other cards that open at once (the restart batch):
+    // one usage_folds read on the read pool for all of them.
+    let pool = state.db.read_pool().clone();
+    CARD_COSTS
+        .load(
+            std::sync::Arc::as_ptr(&state.db) as usize,
+            session_id,
+            move |ids| {
+                Box::pin(async move {
+                    match RecordingSummaries::usage_folds(&pool, &ids).await {
+                        Ok(folds) => Some(
+                            folds
+                                .into_iter()
+                                .map(|fold| {
+                                    let cost = fold_list_cost(fold.usage_fold.as_deref());
+                                    (fold.session_id, cost)
+                                })
+                                .collect(),
+                        ),
+                        Err(error) => {
+                            warn!("reading the cards' usage folds failed: {error:#}");
+                            None
+                        }
+                    }
+                })
+            },
+        )
+        .await
+        .flatten()
+}
+
+/// The watch cards' cost reads, coalesced ([`card_cost_of`]).
+static CARD_COSTS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<Option<ah_rest_api_contract::SessionListCost>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The list cost of a stored usage fold (its totals), as [`row_list_cost`].
+pub(crate) fn fold_list_cost(
+    usage_fold: Option<&str>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(usage_fold?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
+}
+
 /// The summaries the session list shows of the recordings of `session_ids`
 /// that have a listable row, read from their rows alone.
 pub(crate) async fn listed_summaries(
@@ -2144,6 +2405,16 @@ mod tests {
     #[test]
     fn the_stored_fold_state_shape_is_pinned_to_the_fold_version() {
         assert_eq!(FOLD_VERSION, 3, "bump together with the literal below");
+        // A bump states which older rows stay current: FOLD_COMPATIBLE_FROM
+        // stays when the bump changes only what a row keeps, and becomes the
+        // new FOLD_VERSION when it changes what the blocks folded mean (then
+        // the backfill folds every recording again, paced; an append never
+        // does).
+        assert_eq!(
+            (FOLD_VERSION, FOLD_COMPATIBLE_FROM),
+            (3, 2),
+            "a fold version bump states its compatible-from"
+        );
         let row = row_of("sess", &Fold::default(), &position(), 0);
         let state: serde_json::Value = serde_json::from_str(&row.fold_state).unwrap();
         let mut keys: Vec<_> = state.as_object().unwrap().keys().map(String::as_str).collect();
@@ -2428,6 +2699,72 @@ mod tests {
         );
     }
 
+    /// HHP-M6: a card's cost without a pooled read. The row's stored fold
+    /// gives the cost the whole history gives, and the roster's recording
+    /// summary of that row carries the same cost, so a card of a folded
+    /// session takes it from memory.
+    #[tokio::test]
+    async fn the_roster_recording_carries_the_rows_list_cost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let events = [
+            ah_rest_api_contract::SessionEvent::status(SessionStatus::Running, 1_000),
+            usage("req_a", "local-proxy", 1_000, 2),
+            usage("req_b", "transcript", 2_000, 3),
+        ];
+        for (index, event) in (0_u32..).zip(&events) {
+            registry.write_event("sess", event, index).expect("write event");
+        }
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        let cost = summary_list_cost(&events);
+        assert!(cost.is_some(), "a usage source");
+        assert_eq!(row_list_cost(&row), cost, "the row's stored fold");
+        let recording = crate::roster::RosterRecording::of_row(&row).expect("listable");
+        assert_eq!(recording.list_cost, cost, "the roster's recording summary");
+    }
+
+    /// HHP-M6, keeping the startup facts current: a fold installs the wait
+    /// row it wrote once its transaction committed, so a card of a session
+    /// that appended since the seed still answers from the facts.
+    #[tokio::test]
+    async fn a_fold_installs_its_wait_row_in_the_startup_facts() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let id = "sess-fold-facts";
+        crate::wait_state::take_startup_facts(
+            &state,
+            &[id.to_string()],
+            crate::wait_state::STARTUP_FACTS_WINDOW,
+        )
+        .await;
+        assert!(
+            matches!(crate::wait_state::startup_wait(&state, id), Some(None)),
+            "no row at the seed"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, id, 3);
+        maintainer.settle().await;
+        let installed = crate::wait_state::startup_wait(&state, id)
+            .flatten()
+            .expect("the fold's row is installed");
+        let stored = ah_local_db::SessionWaitStateStore::get_many(db.pool(), &[id.to_string()])
+            .await
+            .expect("read")
+            .pop()
+            .expect("the stored row");
+        assert_eq!(
+            (installed.needs_input, &installed.status, &installed.fold),
+            (stored.needs_input, &stored.status, &stored.fold),
+            "the row the fold stored"
+        );
+    }
+
     fn record(registry: &ahr_events::AhrEventWriterRegistry, session_id: &str, count: u32) {
         for index in 0..count {
             registry
@@ -2513,6 +2850,55 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// 25.2 staging (2026-11-27): a new FOLD_VERSION made every recording of a
+    /// production copy differ, and the backfill folded them all at once, two
+    /// decodes at a time back to back, starving the hub. It now folds them one
+    /// at a time, the most recently written first (the active sessions before
+    /// the history), paced. Three recordings written at different times are
+    /// folded newest first, each with no other fold queued or running, and
+    /// all get their rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backfill_folds_one_recording_at_a_time_newest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = ["oldest", "middle", "newest"];
+        {
+            let registry = ahr_events::AhrEventWriterRegistry::new(
+                tmp.path().to_path_buf(),
+                ah_core::EventStoragePolicy::AhrOnly,
+            );
+            for session_id in sessions {
+                record(&registry, session_id, 2);
+            }
+        }
+        let now = std::time::SystemTime::now();
+        for (hours, session_id) in [(3_u64, "oldest"), (2, "middle"), (1, "newest")] {
+            std::fs::File::options()
+                .write(true)
+                .open(ahr_events::events_ahr_path(tmp.path(), session_id))
+                .expect("open the recording")
+                .set_modified(now - Duration::from_secs(hours * 3600))
+                .expect("set its modification time");
+        }
+        let (db, maintainer, _registry) = maintained(tmp.path()).await;
+        maintainer.backfill().await.expect("backfill");
+        let folds = maintainer.backfill_folds.lock().unwrap().clone();
+        assert_eq!(
+            folds,
+            vec![
+                ("newest".to_string(), 0),
+                ("middle".to_string(), 0),
+                ("oldest".to_string(), 0)
+            ],
+            "newest first, one at a time"
+        );
+        for session_id in sessions {
+            assert!(
+                RecordingSummaries::get(db.pool(), session_id).await.expect("read").is_some(),
+                "{session_id}'s row"
+            );
+        }
     }
 
     /// HHP-M5 I10: the rows of the folds that finished decoding while the
@@ -2921,6 +3307,157 @@ mod tests {
             "a rewritten recording is read again from its start"
         );
     }
+    /// 25.3 (2026-11-30): FOLD_VERSION 2 -> 3 made every row stale, and each
+    /// live session's first append folded its whole recording again. A
+    /// version 2 row is current instead: unchanged, it is kept without a
+    /// block decoded; after an append, only the appended block is decoded,
+    /// and the row, written at this version, is the one a fold from the
+    /// start makes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_row_of_the_previous_fold_version_resumes_from_its_position() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        record(&registry, "sess", 3);
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let Folded::Row(current, _) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        // A version 2 row: its fold state also kept the wait.
+        let mut old = *current;
+        old.fold_version = 2;
+        let mut state: serde_json::Value = serde_json::from_str(&old.fold_state).unwrap();
+        state["wait"] = serde_json::json!({ "needs_input": false });
+        old.fold_state = state.to_string();
+
+        let before = folded_blocks(&path);
+        assert!(
+            matches!(
+                fold_recording(tmp.path(), "sess", Some(old.clone()), NO_WAIT_ROW),
+                Folded::Unchanged
+            ),
+            "an unchanged version 2 row is current"
+        );
+        assert_eq!(folded_blocks(&path), before, "nothing decoded");
+
+        record(&registry, "sess", 2);
+        let before = folded_blocks(&path);
+        let Folded::Row(resumed, _) = fold_recording(tmp.path(), "sess", Some(old), NO_WAIT_ROW)
+        else {
+            panic!("a row");
+        };
+        assert_eq!(resumed.fold_version, FOLD_VERSION);
+        // `record` writes each event as a block of its own.
+        assert_eq!(
+            folded_blocks(&path) - before,
+            2,
+            "only the two appended blocks are decoded"
+        );
+        let before = folded_blocks(&path);
+        let Folded::Row(full, _) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        assert_eq!(
+            folded_blocks(&path) - before,
+            5,
+            "a fold from the start decodes all five"
+        );
+        // The usage fold is compared by the usage tests; this fold resumes
+        // none (no ledger), as a fold from the start makes one.
+        let without_usage = |row: Box<RecordingSummaryRecord>| RecordingSummaryRecord {
+            usage_fold: None,
+            usage_window: None,
+            ..*row
+        };
+        assert_eq!(
+            without_usage(resumed),
+            without_usage(full),
+            "the row a fold from the start makes"
+        );
+    }
+
+    /// The backfill compares rows by the same rule: an unchanged version 2
+    /// row is current, so the backfill folds nothing (25.3's backfill queued
+    /// all of its 29,500 rows).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_backfill_leaves_an_unchanged_row_of_a_current_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        sqlx::query("UPDATE recording_summaries SET fold_version = 2 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row a version 2 row");
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let before = folded_blocks(&path);
+        maintainer.backfill().await.expect("backfill");
+        assert!(
+            maintainer.backfill_folds.lock().unwrap().is_empty(),
+            "nothing in to_fold"
+        );
+        assert_eq!(folded_blocks(&path), before, "nothing decoded");
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(row.fold_version, 2, "the row is kept as it is");
+    }
+
+    /// The guard for a later bump that changes what folded blocks mean: an
+    /// append over a row of a version no fold resumes from decodes nothing,
+    /// and the row is still listed as it is; the backfill then folds the
+    /// recording again from its start, paced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_never_folds_a_recording_again_from_its_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        sqlx::query("UPDATE recording_summaries SET fold_version = 1 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row's version one no fold resumes from");
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+
+        let before = folded_blocks(&path);
+        record(&registry, "sess", 1);
+        maintainer.settle().await;
+        assert_eq!(
+            folded_blocks(&path),
+            before,
+            "the append's fold decodes nothing"
+        );
+        let kept = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(kept.fold_version, 1, "the row is kept");
+        assert_eq!(kept.agent_event_count, 3);
+        assert!(listed_summary_of(&kept).is_some(), "and listed as it is");
+
+        maintainer.backfill().await.expect("backfill");
+        let refolded =
+            RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(refolded.fold_version, FOLD_VERSION);
+        assert_eq!(refolded.agent_event_count, 4, "folded from the start");
+        // `record` writes each event as a block of its own.
+        assert_eq!(
+            folded_blocks(&path) - before,
+            4,
+            "every block, by the backfill"
+        );
+    }
+
+    /// Under a quota of two CPUs or fewer (which `available_parallelism`
+    /// honours), one recording is decoded at a time.
+    #[test]
+    fn folds_are_one_at_a_time_on_two_cpus_or_fewer() {
+        assert_eq!(folds_at_once(Some(1)), 1);
+        assert_eq!(folds_at_once(Some(2)), 1);
+        assert_eq!(folds_at_once(Some(4)), FOLDS_AT_ONCE);
+        assert_eq!(folds_at_once(None), FOLDS_AT_ONCE);
+    }
+
     /// A row written with 16-byte windows resumes after an append without a
     /// fold from the start, and the next row it writes has the wide windows.
     #[tokio::test]

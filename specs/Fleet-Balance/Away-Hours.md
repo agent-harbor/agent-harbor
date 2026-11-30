@@ -111,7 +111,7 @@ S       = spare compute: Σ spare_sessions over the online executors, from
           their measured busy cores and memory (Balance-Model.md → Compute
           supply); the history sample's `spare_compute`
 W       = running_work: sessions working, not waiting on the operator
-C       = compute supply, sustainable sessions (running sessions + S)
+C       = compute supply, sustainable sessions (W + S)
 I_away  = inference supply that the operator's own hours do not need (below)
 
 P       = peak_sessions: the most sessions the fleet ran at once over the
@@ -455,18 +455,27 @@ The hub's balance evaluator raises it at a sample when all hold:
 2. The window is expected to last: quiet hours continue for at least
    `fleet.balance.away.min-remaining` (default `1h`), or `p_present` stays
    below `0.3` for that long.
-3. `U` (or `U_C` alone, for compute-only policies, see `spare.compute_sessions`)
-   has been at least `fleet.balance.away.min-spare-sessions` (default `1`)
-   for `fleet.balance.window` (default 30 minutes).
+3. The spare now, `S` and `max(0, I_away − W)` without the peak cap, has
+   been at least `fleet.balance.away.min-spare-sessions` (default `1`) on
+   both (or on `S` alone, for compute-only policies, see
+   `spare.compute_sessions`) for `fleet.balance.window` (default 30
+   minutes). The peak cap belongs to the evidence, which reports what went
+   unused; the condition asks what can run now, so a new fleet with no
+   history, or away work growing past an earlier peak, still meets it
+   (☐ Proposed 2026-11-30).
 
 It clears with a reason:
 
 | `clear_reason`      | When                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `operator_returned` | The verdict has not been `away` for `fleet.balance.away.return-confirm` (default `10m`) outside quiet hours. A response inside quiet hours does not end the window |
-| `capacity_used`     | `U` and `U_C` are both 0 for `fleet.balance.window`, with away work running                                                                                        |
-| `capacity_gone`     | The same with no away work running (executors went offline, quota ran out)                                                                                         |
+| `capacity_gone`     | The spare now is 0 for `fleet.balance.window`, with no away work running (executors went offline, quota ran out)                                                   |
 | `disabled`          | `fleet.balance.away.enabled` turned false                                                                                                                          |
+
+Away work that takes all the spare capacity does not clear the condition: using
+the capacity is what it is for, so it holds, and a level-triggered binding's
+campaign keeps running until the operator returns, the capacity is gone or the
+policy is disabled (☐ Proposed 2026-11-30).
 
 ### Rate limits
 
@@ -477,10 +486,15 @@ It clears with a reason:
 - **Updates** are published at most once per `fleet.balance.away.update-interval`
   (default `30m`), and only when the spare sessions changed by at least one
   or the perishable quota changed.
-- **Restarts.** After a clear for `capacity_used` or `capacity_gone`, the
+- **Restarts.** After a clear for `capacity_gone`, the
   condition may start again in the same window no sooner than
   `fleet.balance.away.restart-after` (default `1h`) and at most
   `fleet.balance.away.max-starts-per-window` (default `3`) times.
+- **Durable state.** The hub stores the condition's state (the open window's
+  id and start, its starts and last clear, and whether its morning report was
+  started) before it publishes the event that changes it. After a restart it
+  resumes an open window under the same id, publishes no new `started` for it,
+  and keeps its counts (☐ Proposed 2026-11-30).
 - **Never a page.** It reaches no person's routes. It wakes the fleet
   manager and feeds trigger bindings only.
 

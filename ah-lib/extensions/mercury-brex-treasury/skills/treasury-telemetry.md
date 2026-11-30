@@ -33,8 +33,16 @@ traces to its `source_id`.
 ## Report
 
 Reconcile Stripe payouts and other expected deposits against the bank
-transactions, then compute burn rate (net outflow over the trailing months)
-and runway (cash balances over burn) into `departments/finance/ledgers/`,
-stating the period and the balances used. Flag any large or unexpected
-debit with its transaction id. Anything that would move money is a request
-to a human, never a tool call.
+transactions, then compute burn rate and runway into
+`departments/finance/ledgers/`, stating the period and the balances used:
+
+- **Burn rate** is the average monthly net outflow over the last three full
+  calendar months (outflows minus inflows, per month, averaged). Leave out
+  transfers between the company's own Mercury and Brex accounts, and count
+  card spend once: the card transactions, not the card repayments from the bank.
+- **Runway** is the total cash balance divided by the monthly burn rate, in
+  months. When the burn rate is zero or negative, report "not burning" and no
+  runway figure.
+
+Flag any large or unexpected debit with its transaction id. Anything that
+would move money is a request to a human, never a tool call.

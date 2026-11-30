@@ -22,7 +22,8 @@
 //!    and the zero-context patch in one `git log -p`, the blinded patch ids
 //!    with the periodic merge detector's options
 //!    ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`]), the
-//!    `linguist-generated` / `linguist-vendored` attributes at the commit,
+//!    `linguist-generated` / `linguist-vendored` / `linguist-documentation`
+//!    attributes at the commit,
 //!    and the signing key of each commit's own signature header (`git log
 //!    --pretty=raw`, parsed by [`crate::identity`], never verified).
 //!    The rest are `backlog`; a commit whose blobs cannot be read is
@@ -60,8 +61,11 @@ use ah_local_db::{
 use ah_repository_fetcher::{GitFailure, GitFailureKind, MirrorReader, RepositoryFetcher};
 use tracing::{debug, warn};
 
-use crate::count::{AuthorPolicy, CommitFacts, CountedRemote, count, counted_date};
-use crate::file_types::{FILE_TYPE_MAP_VERSION, PathAttributes, file_type};
+use crate::count::{
+    AuthorPolicy, CommitFacts, CountedRemote, UnresolvedAuthor, count, counted_date,
+};
+use crate::file_types::{FILE_TYPE_MAP_VERSION, LINGUIST_ATTRIBUTES, PathAttributes, file_type};
+use crate::forge::ForgeImportSettings;
 use crate::hunks::parse_patch;
 use crate::identity::{FeatureKind, SigningKey, signature_headers, signing_key_of_signature};
 use crate::mailmap::Mailmap;
@@ -119,6 +123,8 @@ pub struct EngineSettings {
     /// The `authors` tables: the registry's configuration source (default
     /// none).
     pub authors: Vec<ConfiguredAuthor>,
+    /// The forge import's keys (VAM-M4; default off).
+    pub forge_import: ForgeImportSettings,
 }
 
 /// The default `max-series` (spec § "Cardinality").
@@ -142,6 +148,7 @@ impl Default for EngineSettings {
             include_authors: vec!["*".to_string()],
             exclude_authors: Vec::new(),
             authors: Vec::new(),
+            forge_import: ForgeImportSettings::default(),
         }
     }
 }
@@ -192,6 +199,7 @@ impl EngineSettings {
             include_authors: settings.include_authors.clone().unwrap_or(self.include_authors),
             exclude_authors: settings.exclude_authors.clone().unwrap_or(self.exclude_authors),
             authors: settings.authors.clone().unwrap_or(self.authors),
+            forge_import: self.forge_import.with_config(settings),
         }
     }
 
@@ -238,6 +246,8 @@ struct EngineState {
     walks: HashMap<RemoteKey, Walk>,
     /// Every remote of the model the last pass considered, counted or not.
     considered: HashSet<RemoteKey>,
+    /// The authors the last pass could not resolve (for the forge import).
+    unresolved: Vec<UnresolvedAuthor>,
 }
 
 /// The counting engine (module documentation).
@@ -400,6 +410,12 @@ impl Engine {
             },
             None => reader,
         })
+    }
+
+    /// The authors the last pass could not resolve, each with a sample
+    /// commit: what the forge import asks about.
+    pub async fn unresolved(&self) -> Vec<UnresolvedAuthor> {
+        self.state.lock().await.unresolved.clone()
     }
 
     /// The author registry as a pass builds it (module documentation, step
@@ -635,6 +651,7 @@ impl Engine {
         report.pending.insert("backlog".into(), backlog as u64);
         report.pending.insert("blob_unavailable".into(), unavailable);
         report.skipped.insert("future_date".into(), future.len() as u64);
+        state.unresolved = counts.unresolved.values().cloned().collect();
         report.remotes = statuses;
         cache.store_report(now_signed, &serde_json::to_value(&report)?).await?;
         Ok(report)
@@ -882,8 +899,8 @@ fn patch_ids_of(
     Ok(ids)
 }
 
-/// The `linguist-generated` and `linguist-vendored` attributes of `paths`
-/// in `commit`'s own tree (`git check-attr --source`,
+/// The `linguist-generated`, `linguist-vendored` and `linguist-documentation`
+/// attributes of `paths` in `commit`'s own tree (`git check-attr --source`,
 /// <https://git-scm.com/docs/git-check-attr>).
 fn attributes_of(
     reader: &MirrorReader,
@@ -893,25 +910,20 @@ fn attributes_of(
     let source = format!("--source={commit}");
     let mut attributes = HashMap::new();
     for chunk in paths.chunks(ATTRIBUTE_BATCH) {
-        let mut args: Vec<&str> = vec![
-            "check-attr",
-            "-z",
-            &source,
-            "linguist-generated",
-            "linguist-vendored",
-            "--",
-        ];
+        let mut args: Vec<&str> = vec!["check-attr", "-z", &source];
+        args.extend_from_slice(&LINGUIST_ATTRIBUTES);
+        args.push("--");
         args.extend(chunk.iter().map(String::as_str));
         let output = reader.bytes(&args)?;
         let text = String::from_utf8_lossy(&output);
         let fields: Vec<&str> = text.split('\0').collect();
-        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, two per path, in
-        // the order asked.
+        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, one per attribute
+        // per path, in the order asked.
         for (index, triple) in fields.chunks(3).enumerate() {
             let [_, attribute, info] = triple else {
                 continue;
             };
-            let Some(path) = chunk.get(index / 2) else {
+            let Some(path) = chunk.get(index / LINGUIST_ATTRIBUTES.len()) else {
                 continue;
             };
             let set = *info == "set" || *info == "true";
@@ -919,6 +931,7 @@ fn attributes_of(
             match *attribute {
                 "linguist-generated" => entry.generated |= set,
                 "linguist-vendored" => entry.vendored |= set,
+                "linguist-documentation" => entry.documentation |= set,
                 _ => {}
             }
         }

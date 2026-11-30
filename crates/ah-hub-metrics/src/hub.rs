@@ -75,12 +75,37 @@ pub struct HubMetrics {
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
+    /// Bounded reads of a session's history gap, and the events they read
+    /// (HHP-M6: a topic's catch-up from a cursor).
+    pub history_gap_reads_total: Family<Counter>,
+    pub history_gap_read_events_total: Family<Counter>,
+    /// How a store-numbered topic's catch-up read its gap (HHP-M6):
+    /// `ranged` (pages from the store's key), `unnumbered` (its recording
+    /// holds uploads the store did not number: history-only), `unknown`
+    /// (the whole history, once).
+    pub history_gap_sources_total: Family<Counter>,
+    /// The background catch-ups of drifted wait rows a watch card's read
+    /// saw (HHP-M6), the rows they wrote, and their time in milliseconds.
+    pub wait_state_catch_ups_total: Family<Counter>,
+    pub wait_state_catch_up_rows_total: Family<Counter>,
+    pub wait_state_catch_up_ms_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
     // Active-session topics (HHP-M4).
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
+    // The roster of active sessions (HHP-M3).
+    pub roster_seed_fallbacks_total: Family<Counter>,
+    // The startup facts' watcher (HHP-M3, `wait_facts_watch`).
+    pub wait_facts_dropped_total: Family<Counter>,
+    pub wait_facts_watched: Family<Gauge>,
+    pub wait_facts_watch_tick_seconds: Family<Histogram>,
+    // The ended-card cache (HHP-M3, `ended_cards`).
+    pub ended_cards_lookups_total: Family<Counter>,
+    pub ended_cards_dropped_total: Family<Counter>,
+    pub ended_cards_unchanged_writes_total: Family<Counter>,
+    pub ended_cards_entries: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -272,10 +297,102 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            roster_seed_fallbacks_total: Family::new(
+                "ah_hub_roster_seed_fallbacks_total",
+                "Reads that waited for the roster's startup seed and fell back to the store, by \
+                 reason (timeout: the seed outlasted the wait; failed: the seed ended unseeded).",
+                &["reason"],
+                Counter::default,
+            ),
+            wait_facts_dropped_total: Family::new(
+                "ah_hub_wait_facts_dropped_total",
+                "Startup wait facts dropped by their watcher, by reason (external_write: another \
+                 connection wrote the row; watcher_failed: the watcher stopped, every fact ended).",
+                &["reason"],
+                Counter::default,
+            ),
+            wait_facts_watched: Family::new(
+                "ah_hub_wait_facts_watched",
+                "Databases whose startup wait facts a watcher keeps (no time bound); 0: the facts \
+                 end at their window.",
+                &[],
+                Gauge::default,
+            ),
+            wait_facts_watch_tick_seconds: Family::new(
+                "ah_hub_wait_facts_watch_tick_seconds",
+                "Time of a startup-facts watcher tick that read the rows (data_version moved).",
+                &[],
+                || Histogram::new(WALK_BOUNDS),
+            ),
+            ended_cards_lookups_total: Family::new(
+                "ah_hub_ended_cards_lookups_total",
+                "Card-row reads asked of the ended-card cache, by result (hit: answered with no \
+                 read; miss: read from the database).",
+                &["result"],
+                Counter::default,
+            ),
+            ended_cards_dropped_total: Family::new(
+                "ah_hub_ended_cards_dropped_total",
+                "Ended cards dropped from the cache, by reason (the in-process writer that \
+                 changed the card: write_wait_row, write_summary, write_session_row, delete; \
+                 other_connection: the watcher saw the row change; evicted: the size bound; \
+                 watcher_failed: the watcher stopped).",
+                &["reason"],
+                Counter::default,
+            ),
+            ended_cards_unchanged_writes_total: Family::new(
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "In-process writes of a cached ended card's session that left the card as it \
+                 was (so it was kept), by writer (wait_row, summary, session_row).",
+                &["writer"],
+                Counter::default,
+            ),
+            ended_cards_entries: Family::new(
+                "ah_hub_ended_cards_entries",
+                "Ended cards the cache holds, over every database.",
+                &[],
+                Gauge::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
                 &[],
+                Counter::default,
+            ),
+            history_gap_reads_total: Family::new(
+                "ah_hub_history_gap_reads_total",
+                "Bounded reads of a session's history gap (a topic's catch-up from a cursor).",
+                &[],
+                Counter::default,
+            ),
+            history_gap_read_events_total: Family::new(
+                "ah_hub_history_gap_read_events_total",
+                "Events read by bounded history-gap reads.",
+                &[],
+                Counter::default,
+            ),
+            wait_state_catch_ups_total: Family::new(
+                "ah_hub_wait_state_catch_ups_total",
+                "Background catch-ups of drifted wait rows that watch cards' reads saw.",
+                &[],
+                Counter::default,
+            ),
+            wait_state_catch_up_rows_total: Family::new(
+                "ah_hub_wait_state_catch_up_rows_total",
+                "Wait rows the background catch-ups wrote.",
+                &[],
+                Counter::default,
+            ),
+            wait_state_catch_up_ms_total: Family::new(
+                "ah_hub_wait_state_catch_up_ms_total",
+                "Milliseconds the background catch-ups of wait rows took.",
+                &[],
+                Counter::default,
+            ),
+            history_gap_sources_total: Family::new(
+                "ah_hub_history_gap_sources_total",
+                "How store-numbered topics' catch-ups read their gaps (ranged, unnumbered, unknown).",
+                &["source"],
                 Counter::default,
             ),
             process_walks_total: Family::new(
@@ -324,11 +441,25 @@ impl HubMetrics {
             &self.job_duration_seconds,
             &self.history_loads_total,
             &self.history_load_events_total,
+            &self.history_gap_reads_total,
+            &self.history_gap_read_events_total,
+            &self.history_gap_sources_total,
+            &self.wait_state_catch_ups_total,
+            &self.wait_state_catch_up_rows_total,
+            &self.wait_state_catch_up_ms_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.roster_seed_fallbacks_total,
+            &self.wait_facts_dropped_total,
+            &self.wait_facts_watched,
+            &self.wait_facts_watch_tick_seconds,
+            &self.ended_cards_lookups_total,
+            &self.ended_cards_dropped_total,
+            &self.ended_cards_unchanged_writes_total,
+            &self.ended_cards_entries,
             &BuildInfo,
         ]
     }
@@ -359,7 +490,60 @@ impl Render for BuildInfo {
     }
 }
 
-static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(HubMetrics::new);
+/// The `reason` label values of `ah_hub_ended_cards_dropped_total`.
+const ENDED_CARD_DROP_REASONS: [&str; 7] = [
+    "write_wait_row",
+    "write_summary",
+    "write_session_row",
+    "delete",
+    "other_connection",
+    "evicted",
+    "watcher_failed",
+];
+
+static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(|| {
+    let metrics = HubMetrics::new();
+    metrics.export_zeros();
+    metrics
+});
+
+impl HubMetrics {
+    /// Make the series of the counters with no labels, at 0 (HHP-M6): a
+    /// counter's series appears on its first use, so a hub where nothing
+    /// used it yet showed none, and a dashboard could not tell "none" from
+    /// "not deployed".
+    fn export_zeros(&self) {
+        for family in [
+            &self.history_gap_reads_total,
+            &self.history_gap_read_events_total,
+            &self.wait_state_catch_ups_total,
+            &self.wait_state_catch_up_rows_total,
+            &self.wait_state_catch_up_ms_total,
+        ] {
+            family.with(&[]);
+        }
+        // HHP-M3: the roster's seed fallbacks, one series per reason.
+        for reason in ["timeout", "failed"] {
+            self.roster_seed_fallbacks_total.with(&[reason]);
+        }
+        // HHP-M3: the startup facts' watcher.
+        for reason in ["external_write", "watcher_failed"] {
+            self.wait_facts_dropped_total.with(&[reason]);
+        }
+        self.wait_facts_watched.with(&[]);
+        // HHP-M3: the ended-card cache.
+        for result in ["hit", "miss"] {
+            self.ended_cards_lookups_total.with(&[result]);
+        }
+        for reason in ENDED_CARD_DROP_REASONS {
+            self.ended_cards_dropped_total.with(&[reason]);
+        }
+        for writer in ["wait_row", "summary", "session_row"] {
+            self.ended_cards_unchanged_writes_total.with(&[writer]);
+        }
+        self.ended_cards_entries.with(&[]);
+    }
+}
 
 /// The process's metrics.
 pub fn hub() -> &'static HubMetrics {
@@ -430,6 +614,74 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HHP-M6: the counters with no labels are exported at 0 before their
+    /// first use.
+    #[test]
+    fn unused_label_less_counters_are_exported_at_zero() {
+        let metrics = HubMetrics::new();
+        metrics.export_zeros();
+        let text = metrics.render();
+        for name in [
+            "ah_hub_history_gap_reads_total",
+            "ah_hub_history_gap_read_events_total",
+            "ah_hub_wait_state_catch_ups_total",
+            "ah_hub_wait_state_catch_up_rows_total",
+            "ah_hub_wait_state_catch_up_ms_total",
+        ] {
+            assert!(
+                text.lines().any(|line| line == format!("{name} 0")),
+                "{name} at 0 in:\n{text}"
+            );
+        }
+        for reason in ["timeout", "failed"] {
+            let series = format!("ah_hub_roster_seed_fallbacks_total{{reason=\"{reason}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} in:\n{text}"
+            );
+        }
+        for reason in ["external_write", "watcher_failed"] {
+            let series = format!("ah_hub_wait_facts_dropped_total{{reason=\"{reason}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} in:\n{text}"
+            );
+        }
+        for (name, label, values) in [
+            (
+                "ah_hub_ended_cards_lookups_total",
+                "result",
+                &["hit", "miss"][..],
+            ),
+            (
+                "ah_hub_ended_cards_dropped_total",
+                "reason",
+                &ENDED_CARD_DROP_REASONS[..],
+            ),
+            (
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "writer",
+                &["wait_row", "summary", "session_row"][..],
+            ),
+        ] {
+            for value in values {
+                let series = format!("{name}{{{label}=\"{value}\"}} 0");
+                assert!(
+                    text.lines().any(|line| line == series),
+                    "{series} in:\n{text}"
+                );
+            }
+        }
+        assert!(
+            text.lines().any(|line| line == "ah_hub_ended_cards_entries 0"),
+            "the entries gauge at 0 in:\n{text}"
+        );
+        assert!(
+            text.lines().any(|line| line == "ah_hub_wait_facts_watched 0"),
+            "the watched gauge at 0 in:\n{text}"
+        );
+    }
 
     /// The `job` label values are a contract with the dashboards: renaming
     /// one breaks them, so the set is pinned here.

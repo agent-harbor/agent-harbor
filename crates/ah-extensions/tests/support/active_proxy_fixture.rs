@@ -16,7 +16,7 @@ pub fn manifest() -> ActiveProxyManifest {
     manifest
 }
 
-/// Add typed Active Proxy, UI and agent-native parts to an existing Extra.
+/// Add typed Active Proxy, UI and agent-native parts to an existing Extension.
 pub fn append_parts(root: &Path) -> Result<ActiveProxyManifest, Box<dyn std::error::Error>> {
     let outer = std::fs::read_to_string(root.join("extra.toml"))?;
     std::fs::write(

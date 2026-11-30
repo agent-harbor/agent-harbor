@@ -115,6 +115,15 @@ pub struct SpendPolicyConfig {
     pub subscription_window_max_percent: Option<u8>,
     /// Policy for models absent from the price table under a USD cap.
     pub unpriced_model_policy: Option<UnpricedModelPolicy>,
+    /// Seconds a session paused by budget keeps its idle agent process before
+    /// the process is retired (`[spend]` only; default 5400 in
+    /// `ah-org-context`; 0 retires it at once).
+    pub paused_process_retire_after_secs: Option<u64>,
+    /// Seconds a trip page of a workspace spend circuit breaker waits for an
+    /// acknowledgement before the next reachable person of the workspace's
+    /// `spend.approve` escalation chain is paged (`[spend]` only; default
+    /// 1800 in `ah-org-context`; 0 escalates at the escalator's next pass).
+    pub breaker_escalation_after_secs: Option<u64>,
     /// `[spend.departments.<dept>]` budgets, keyed by team slug.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub departments: BTreeMap<String, DepartmentBudgetConfig>,
@@ -217,6 +226,10 @@ pub struct SpendCeilings {
     pub subscription_accounting: Option<SubscriptionAccountingMode>,
     /// Policy for unpriced models under a USD cap (`[spend]` only).
     pub unpriced_model_policy: Option<UnpricedModelPolicy>,
+    /// The paused-process retirement grace, seconds (`[spend]` only).
+    pub paused_process_retire_after_secs: Option<u64>,
+    /// The trip page escalation timeout, seconds (`[spend]` only).
+    pub breaker_escalation_after_secs: Option<u64>,
 }
 
 /// Normalise one window's authored USD and token caps.
@@ -272,6 +285,8 @@ impl SpendPolicyConfig {
             )?,
             subscription_accounting: self.subscription_accounting,
             unpriced_model_policy: self.unpriced_model_policy,
+            paused_process_retire_after_secs: self.paused_process_retire_after_secs,
+            breaker_escalation_after_secs: self.breaker_escalation_after_secs,
         })
     }
 }
@@ -296,6 +311,8 @@ impl DepartmentBudgetConfig {
             subscription_window_max_percent: None,
             subscription_accounting: None,
             unpriced_model_policy: None,
+            paused_process_retire_after_secs: None,
+            breaker_escalation_after_secs: None,
         })
     }
 }
@@ -320,6 +337,8 @@ impl RoleBudgetConfig {
             subscription_window_max_percent: None,
             subscription_accounting: None,
             unpriced_model_policy: None,
+            paused_process_retire_after_secs: None,
+            breaker_escalation_after_secs: None,
         })
     }
 }

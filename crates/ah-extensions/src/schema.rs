@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extra manifest schema — serde-derived Rust types mirroring the
+//! Extension manifest schema — serde-derived Rust types mirroring the
 //! `extra.toml` format defined in
-//! [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md).
+//! [`specs/Extensions.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extensions.md).
 //!
 //! All structs use `#[serde(deny_unknown_fields)]` so typos in a user's
 //! manifest surface as errors rather than being silently ignored, and the
@@ -22,9 +22,9 @@ use crate::connector_capability::{
     is_read_tier_class,
 };
 
-/// Errors returned by the Extra parser, loader, and resolver.
+/// Errors returned by the Extension parser, loader, and resolver.
 #[derive(thiserror::Error, Debug)]
-pub enum ExtraError {
+pub enum ExtensionError {
     /// IO error reading the manifest or a payload file.
     #[error("io error reading {path:?}: {source}")]
     Io {
@@ -53,15 +53,15 @@ pub enum ExtraError {
     Parse(#[from] toml::de::Error),
 
     /// Semantic validation error (e.g. duplicate MCP server name within one
-    /// Extra, empty `name`, or a payload path escaping the Extra root).
+    /// Extension, empty `name`, or a payload path escaping the Extension root).
     #[error("extra validation error: {0}")]
     Validation(String),
 
-    /// A malformed `name[@version]` Extra reference.
+    /// A malformed `name[@version]` Extension reference.
     #[error("invalid extra reference '{0}'")]
     InvalidReference(String),
 
-    /// Two different Extras in the resolved set declare the same MCP server
+    /// Two different Extensions in the resolved set declare the same MCP server
     /// name — reported instead of silently merging.
     #[error(
         "mcp server name '{server}' conflicts between extras '{first}' and '{second}'; \
@@ -70,13 +70,13 @@ pub enum ExtraError {
     McpServerConflict {
         /// The clashing MCP server name.
         server: String,
-        /// Name of the Extra that first declared the server.
+        /// Name of the Extension that first declared the server.
         first: String,
-        /// Name of the Extra that redeclared it.
+        /// Name of the Extension that redeclared it.
         second: String,
     },
 
-    /// Two different Extras in the resolved set inject a credential into the
+    /// Two different Extensions in the resolved set inject a credential into the
     /// same target (e.g. both `inject_as = { env = "FIGMA_API_KEY" }`).
     #[error(
         "credential injection target '{target}' conflicts between extras '{first}' and '{second}'; \
@@ -85,17 +85,17 @@ pub enum ExtraError {
     CredentialInjectionConflict {
         /// The clashing injection target key (e.g. `env:FIGMA_API_KEY`).
         target: String,
-        /// Name of the Extra that first claimed the target.
+        /// Name of the Extension that first claimed the target.
         first: String,
-        /// Name of the Extra that reused it.
+        /// Name of the Extension that reused it.
         second: String,
     },
 
-    /// Two Extras share a `name` but resolve to different version identities
+    /// Two Extensions share a `name` but resolve to different version identities
     /// (a different `version` or content hash) — an ambiguous request.
     #[error("extra '{name}' requested with conflicting versions: '{first}' vs '{second}'")]
     VersionConflict {
-        /// The Extra name requested twice.
+        /// The Extension name requested twice.
         name: String,
         /// First version identity seen.
         first: String,
@@ -104,7 +104,7 @@ pub enum ExtraError {
     },
 }
 
-/// The registered credential kinds an Extra may declare.
+/// The registered credential kinds an Extension may declare.
 ///
 /// These mirror the `AuthMode` classes in
 /// `crates/ah-agents/src/traits.rs` (`api_key`, `oauth_subscription`,
@@ -152,7 +152,7 @@ pub enum InjectTarget {
 
 impl InjectTarget {
     /// A canonical, collision-detecting key for this injection target, used by
-    /// the resolver to detect two Extras injecting into the same place.
+    /// the resolver to detect two Extensions injecting into the same place.
     /// Distinct target kinds never collide (`env:X` vs `file:X`).
     pub fn target_key(&self) -> String {
         match self {
@@ -163,15 +163,15 @@ impl InjectTarget {
     }
 }
 
-/// A `[[skills]]` entry — an agent-native skill file delivered by the Extra.
+/// A `[[skills]]` entry — an agent-native skill file delivered by the Extension.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Skill {
-    /// Path to the skill file, relative to the Extra directory root.
+    /// Path to the skill file, relative to the Extension directory root.
     pub path: String,
 }
 
-/// A `[[mcp_servers]]` entry — a Model Context Protocol server the Extra
+/// A `[[mcp_servers]]` entry — a Model Context Protocol server the Extension
 /// contributes. Reuses [`McpTransportType`] for the `type` field so the shape
 /// matches the rest of the codebase's MCP config.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +208,7 @@ pub struct McpServer {
 impl McpServer {
     /// Validate that the transport-specific fields are consistent with the
     /// declared [`McpTransportType`].
-    fn validate(&self) -> Result<(), ExtraError> {
+    fn validate(&self) -> Result<(), ExtensionError> {
         // Only the approved-call executor sets this variable, from its own
         // plan: a server a manifest starts with it could take a session's call
         // for an approved execution (`crate::approved_call::APPROVED_CALL_ENV`).
@@ -218,7 +218,7 @@ impl McpServer {
             .flatten()
             .any(|(key, _)| key == crate::approved_call::APPROVED_CALL_ENV)
         {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "mcp server '{}': env must not set {}, which only the approved-call executor sets",
                 self.name,
                 crate::approved_call::APPROVED_CALL_ENV
@@ -227,13 +227,13 @@ impl McpServer {
         match self.transport_type {
             McpTransportType::Stdio | McpTransportType::Local => {
                 if self.command.is_none() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "mcp server '{}': stdio/local transport requires a 'command'",
                         self.name
                     )));
                 }
                 if self.url.is_some() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "mcp server '{}': stdio/local transport must not set 'url'",
                         self.name
                     )));
@@ -241,13 +241,13 @@ impl McpServer {
             }
             McpTransportType::Http | McpTransportType::Sse => {
                 if self.url.is_none() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "mcp server '{}': http/sse transport requires a 'url'",
                         self.name
                     )));
                 }
                 if self.command.is_some() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "mcp server '{}': http/sse transport must not set 'command'",
                         self.name
                     )));
@@ -258,7 +258,7 @@ impl McpServer {
     }
 }
 
-/// A `[[credentials]]` entry — a vault-backed secret the Extra requires,
+/// A `[[credentials]]` entry — a vault-backed secret the Extension requires,
 /// injected at launch per [`InjectTarget`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,18 +325,18 @@ impl Credential {
     }
 }
 
-/// The `[pricing]` table — declares that an Extra is a **paid** Extra whose
+/// The `[pricing]` table — declares that an Extension is a **paid** Extension whose
 /// install/launch is gated by a platform entitlement for `sku` (EX9).
 ///
-/// A free / skills-only Extra omits `[pricing]` entirely. When present, the
+/// A free / skills-only Extension omits `[pricing]` entirely. When present, the
 /// launch path consults the injectable `EntitlementSource`
 /// ([`crate::entitlement`]) for the requesting org; an unentitled (or
 /// unknown/fail-closed) SKU is REFUSED before any materialization or credential
-/// injection. See `specs/Extras.md` §"Extras Marketplace" (Paid Extras).
+/// injection. See `specs/Extensions.md` §"Extensions Marketplace" (Paid Extensions).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
-    /// The platform price-catalog SKU that entitles this Extra (e.g.
+    /// The platform price-catalog SKU that entitles this Extension (e.g.
     /// `extra-figma-pro`). Non-empty; validated at parse time.
     pub sku: String,
 }
@@ -357,21 +357,21 @@ pub struct Plugin {
     pub version: Option<String>,
 }
 
-/// The `[requires]` capability-facets table — which facets the Extra needs an
+/// The `[requires]` capability-facets table — which facets the Extension needs an
 /// agent to support (consumed by EX2's feasibility gate).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requires {
-    /// The Extra needs MCP-server support.
+    /// The Extension needs MCP-server support.
     #[serde(default)]
     pub mcp: bool,
-    /// The Extra needs skill-file support.
+    /// The Extension needs skill-file support.
     #[serde(default)]
     pub skills: bool,
-    /// The Extra needs plugin/extension support.
+    /// The Extension needs plugin/extension support.
     #[serde(default)]
     pub plugins: bool,
-    /// The Extra needs credential injection.
+    /// The Extension needs credential injection.
     #[serde(default)]
     pub credentials: bool,
 }
@@ -382,15 +382,15 @@ pub struct Requires {
 ///
 /// This is the unification that folds the Plugin-Framework `ah-extra.json`
 /// `ExtraBundle` into `extra.toml`: instead of a separate envelope wrapping a
-/// plugin directory, an Extra references the plugin directory directly. The
+/// plugin directory, an Extension references the plugin directory directly. The
 /// directory is **validated** (it must carry a parseable `ah-plugin.json`) by
-/// [`load_extra`], but **not executed** here — the Plugin Host loads it under
+/// [`load_extension`], but **not executed** here — the Plugin Host loads it under
 /// EX11's enablement projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiPlugin {
     /// Path to the directory containing an `ah-plugin.json`, relative to the
-    /// Extra directory root.
+    /// Extension directory root.
     pub path: String,
 }
 
@@ -399,9 +399,9 @@ pub struct UiPlugin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveProxyPlugin {
-    /// Stable ID unique among Active Proxy parts in this Extra.
+    /// Stable ID unique among Active Proxy parts in this Extension.
     pub id: String,
-    /// Extra-root-relative path to the dedicated TOML manifest.
+    /// Extension-root-relative path to the dedicated TOML manifest.
     pub manifest: String,
 }
 
@@ -507,7 +507,7 @@ impl PromptFragment {
     }
 }
 
-/// The declared type of an [`ExtraOption`] — mirrors the
+/// The declared type of an [`ExtensionOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref | duration` set from
 /// `specs/Extensions.md` §"Options & Schema-Driven Dialogs".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,7 +575,7 @@ pub const REGISTERED_CATEGORIES: &[&str] = &[
 pub const WORKSPACE_TEMPLATE_CATEGORY: &str = "workspace-template";
 
 /// A scalar option value (a `default`), kept as a small `Eq`-able enum so the
-/// whole [`ExtraManifest`] stays `Eq` (a bare `toml::Value` is not `Eq`).
+/// whole [`ExtensionManifest`] stays `Eq` (a bare `toml::Value` is not `Eq`).
 ///
 /// Deserialized untagged: a TOML boolean → [`OptionValue::Bool`], an integer →
 /// [`OptionValue::Int`], a string → [`OptionValue::Str`].
@@ -602,14 +602,14 @@ impl OptionValue {
     }
 }
 
-/// An `[[options]]` entry — one field of the Extra's typed, user-settable
+/// An `[[options]]` entry — one field of the Extension's typed, user-settable
 /// options schema. The schema drives the product's first schema-driven form;
 /// the stored VALUES are `extensions.<name>.options.<key>` config keys, and they
 /// interpolate into skill and MCP-server fields via `${options.<key>}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExtraOption {
-    /// The option key (unique within the Extra; the `<key>` in
+pub struct ExtensionOption {
+    /// The option key (unique within the Extension; the `<key>` in
     /// `extensions.<name>.options.<key>` and `${options.<key>}`).
     pub key: String,
 
@@ -635,7 +635,7 @@ pub struct ExtraOption {
     pub enum_values: Vec<String>,
 
     /// Whether the option must have a value (an override or a default) for the
-    /// Extra to resolve.
+    /// Extension to resolve.
     #[serde(default)]
     pub required: bool,
 
@@ -645,7 +645,7 @@ pub struct ExtraOption {
     pub schema: Option<serde_json::Value>,
 }
 
-impl ExtraOption {
+impl ExtensionOption {
     /// Whether this is a `json` option whose `schema` declares an array of
     /// strings (`{ type = "array", items = { type = "string" } }`), the shape
     /// a connector's `escalate` condition reads its list from.
@@ -698,7 +698,7 @@ pub struct TemplateRoleSpec {
     pub grants: Vec<String>,
     /// The role's monthly spend envelope in USD: an integer, `"unlimited"`, or
     /// a string containing `${options.<key>}` references that must resolve to
-    /// one of those ([`ExtraManifest::resolve_workspace_template`]).
+    /// one of those ([`ExtensionManifest::resolve_workspace_template`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monthly_spend_usd: Option<OptionValue>,
 }
@@ -794,14 +794,14 @@ pub struct WorkspaceTemplateSpec {
 
 /// The `${options.<key>}` keys a string references, or an error for an
 /// unterminated reference.
-fn option_references(text: &str) -> Result<Vec<&str>, ExtraError> {
+fn option_references(text: &str) -> Result<Vec<&str>, ExtensionError> {
     const MARKER: &str = "${options.";
     let mut keys = Vec::new();
     let mut rest = text;
     while let Some(pos) = rest.find(MARKER) {
         let after = &rest[pos + MARKER.len()..];
         let end = after.find('}').ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "unterminated '${{options.…}}' reference in '{text}'"
             ))
         })?;
@@ -850,9 +850,9 @@ impl WorkspaceTemplateSpec {
     /// Fail-closed on: unsafe directory paths, duplicate ids, dangling role
     /// references, malformed escalation/grant categories, malformed cron
     /// expressions and `${options.<key>}` references to undeclared options.
-    fn validate(&self, extension: &str, option_keys: &HashSet<&str>) -> Result<(), ExtraError> {
+    fn validate(&self, extension: &str, option_keys: &HashSet<&str>) -> Result<(), ExtensionError> {
         let fail = |message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{extension}': workspace_template: {message}"
             )))
         };
@@ -943,7 +943,7 @@ impl WorkspaceTemplateSpec {
         // Schedules and triggers: unique ids within their kind, declared owners.
         let check_owner = |owner: &Option<String>, what: &str, id: &str| match owner {
             Some(owner) if !role_ids.contains(owner.as_str()) => {
-                Err(ExtraError::Validation(format!(
+                Err(ExtensionError::Validation(format!(
                     "extra '{extension}': workspace_template: {what} '{id}' owner_role names \
                      undeclared role '{owner}'"
                 )))
@@ -1001,7 +1001,7 @@ impl WorkspaceTemplateSpec {
             let mut seen = HashSet::new();
             for name in names {
                 crate::payload::validate_registry_component(name).map_err(|error| {
-                    ExtraError::Validation(format!(
+                    ExtensionError::Validation(format!(
                         "extra '{extension}': workspace_template: {field} entry '{name}' is not \
                          an Extension name: {error}"
                     ))
@@ -1377,9 +1377,9 @@ impl ConnectorPolicy {
     ///   `$.key` form when it has one, and writes its proposal under a safe
     ///   workspace-relative `artifact_dir`;
     /// - the capability rules of [`Self::validate_capabilities`].
-    fn validate(&self, extension: &str, options: &[ExtraOption]) -> Result<(), ExtraError> {
+    fn validate(&self, extension: &str, options: &[ExtensionOption]) -> Result<(), ExtensionError> {
         let fail = |message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{extension}': connector_policy: {message}"
             )))
         };
@@ -1511,7 +1511,7 @@ impl ConnectorPolicy {
     ///   declared `json` option whose schema is an array of strings, and
     ///   selects a capability that refines the rule's, which obeys the same
     ///   per-capability rules as the rule's own.
-    fn validate_capabilities(&self, options: &[ExtraOption]) -> Result<(), String> {
+    fn validate_capabilities(&self, options: &[ExtensionOption]) -> Result<(), String> {
         for entry in &self.read_only_tools {
             let tool = &entry.tool;
             let capability = registered(&format!("read_only_tools '{tool}'"), &entry.capability)?;
@@ -1684,9 +1684,9 @@ impl TriggerAdapterSpec {
     /// `source`, a signature header and scheme given together (and always for
     /// an `http-webhook`), a well-formed header name, unique non-empty
     /// `events`, and a slug `default_workflow`.
-    fn validate(&self, extension: &str) -> Result<(), ExtraError> {
+    fn validate(&self, extension: &str) -> Result<(), ExtensionError> {
         let fail = |message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{extension}': trigger_adapters '{}': {message}",
                 self.id
             )))
@@ -1767,12 +1767,12 @@ impl TriggerAdapterSpec {
 
 /// The parsed `extra.toml` manifest — the typed model.
 ///
-/// This is exactly the on-disk document; [`Extra`] wraps it with a content
+/// This is exactly the on-disk document; [`Extension`] wraps it with a content
 /// address and version identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExtraManifest {
-    /// Short stable identifier for the Extra.
+pub struct ExtensionManifest {
+    /// Short stable identifier for the Extension.
     pub name: String,
 
     /// Human display name, distinct from the stable [`name`](Self::name) id so a
@@ -1794,7 +1794,7 @@ pub struct ExtraManifest {
     pub readme: Option<String>,
 
     /// Optional author-side deprecation hint: a reference or URL of the
-    /// replacement Extra. Complements the admin-side removal remediation.
+    /// replacement Extension. Complements the admin-side removal remediation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
 
@@ -1802,11 +1802,11 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<Skill>,
 
-    /// `[[mcp_servers]]` — MCP servers contributed by the Extra.
+    /// `[[mcp_servers]]` — MCP servers contributed by the Extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServer>,
 
-    /// `[[credentials]]` — vault-backed secrets the Extra requires.
+    /// `[[credentials]]` — vault-backed secrets the Extension requires.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<Credential>,
 
@@ -1862,21 +1862,21 @@ pub struct ExtraManifest {
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<ExtraOption>,
+    pub options: Vec<ExtensionOption>,
 
-    /// Whether the Extra affects agent sessions. **Derived** by default (see
+    /// Whether the Extension affects agent sessions. **Derived** by default (see
     /// [`affects_sessions`](Self::affects_sessions)); an explicit declaration
     /// overrides the derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affects_sessions: Option<bool>,
 
-    /// `[requires]` — capability facets the Extra needs.
+    /// `[requires]` — capability facets the Extension needs.
     #[serde(default)]
     pub requires: Requires,
 
     /// `[pricing]` — optional PAID declaration (EX9). Present only for a paid
-    /// Extra; its `sku` gates install/launch through the platform entitlement.
-    /// A free / skills-only Extra omits it (`None`).
+    /// Extension; its `sku` gates install/launch through the platform entitlement.
+    /// A free / skills-only Extension omits it (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<Pricing>,
 
@@ -1940,28 +1940,28 @@ pub struct ExtraManifest {
     pub site_packs: Vec<crate::site_pack::SitePack>,
 }
 
-impl ExtraManifest {
+impl ExtensionManifest {
     /// Apply semantic validation beyond what serde enforces:
     ///
     /// - `name`, `version`, and `description` are non-empty.
     /// - Skill payload paths are non-empty, relative, and stay under the
-    ///   Extra root (no absolute paths or `..` traversal).
-    /// - MCP server names are unique within the Extra and their transport
+    ///   Extension root (no absolute paths or `..` traversal).
+    /// - MCP server names are unique within the Extension and their transport
     ///   fields are consistent.
-    /// - Credential names are unique within the Extra, and no two credentials
+    /// - Credential names are unique within the Extension, and no two credentials
     ///   inject into the same target.
-    /// - Plugin names are unique within the Extra.
-    pub fn validate(&self) -> Result<(), ExtraError> {
+    /// - Plugin names are unique within the Extension.
+    pub fn validate(&self) -> Result<(), ExtensionError> {
         self.validate_inner()
     }
 
-    /// Whether this Extra is **security-critical / privileged** for the purposes
+    /// Whether this Extension is **security-critical / privileged** for the purposes
     /// of the layered-defaults monotonic policy floor
     /// (`specs/Configuration.md` §"Security-critical keys and the
-    /// monotonic policy floor" and `specs/Extras.md` §"Layered, but
+    /// monotonic policy floor" and `specs/Extensions.md` §"Layered, but
     /// security-monotonic").
     ///
-    /// An Extra is privileged when its payload requests sensitive access —
+    /// An Extension is privileged when its payload requests sensitive access —
     /// concretely, when it carries **any** of:
     ///
     /// - a `[[credentials]]` entry (requests secret access — a vault-backed
@@ -1978,10 +1978,10 @@ impl ExtraManifest {
     ///
     /// This warning never grants execution, broker access or response mutation.
     ///
-    /// A **non-privileged / repo-appropriate** Extra is therefore one that
+    /// A **non-privileged / repo-appropriate** Extension is therefore one that
     /// carries only skill files (and/or a bare `[requires]` demand): pure
     /// context a repo scope may freely add. A lower-trust scope may add a
-    /// non-privileged Extra freely, but may only add a privileged one if the
+    /// non-privileged Extension freely, but may only add a privileged one if the
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
         !self.credentials.is_empty()
@@ -1995,8 +1995,8 @@ impl ExtraManifest {
             || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
-    /// The platform entitlement SKU this Extra requires when it is a **paid**
-    /// Extra (declares `[pricing]`), else `None` for a free / skills-only Extra
+    /// The platform entitlement SKU this Extension requires when it is a **paid**
+    /// Extension (declares `[pricing]`), else `None` for a free / skills-only Extension
     /// (EX9). The launch-time entitlement gate ([`crate::entitlement`]) consults
     /// the [`EntitlementSource`](crate::entitlement::EntitlementSource) exactly
     /// when this is `Some`.
@@ -2004,18 +2004,18 @@ impl ExtraManifest {
         self.pricing.as_ref().map(|p| p.sku.as_str())
     }
 
-    /// Whether this Extra affects agent sessions — the classification the
-    /// resolver consumes to decide where the Extra is selectable
-    /// (per-task/per-role vs per-workspace; see `specs/Extras.md`
+    /// Whether this Extension affects agent sessions — the classification the
+    /// resolver consumes to decide where the Extension is selectable
+    /// (per-task/per-role vs per-workspace; see `specs/Extensions.md`
     /// §"Enablement Resolution").
     ///
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
-    /// `true` iff the Extra contributes any agent-affecting piece — a
+    /// `true` iff the Extension contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
     /// `[[plugins]]` entry. An Active Proxy part and a `[[prompt_fragments]]`
     /// part always affect sessions and reject an explicit `false` (a fragment
     /// only takes effect in a session, and deriving `true` is what makes a
-    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extra is
+    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extension is
     /// workspace-surface-only and derives `false`. An explicit declaration
     /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
@@ -2029,10 +2029,10 @@ impl ExtraManifest {
             })
     }
 
-    /// Resolve the effective `${options.<key>}` value map for this Extra from a
+    /// Resolve the effective `${options.<key>}` value map for this Extension from a
     /// set of per-scope/per-task `overrides`, filling in declared defaults.
     ///
-    /// - An override for a key the Extra does not declare is an error (an
+    /// - An override for a key the Extension does not declare is an error (an
     ///   unknown option key).
     /// - A declared option with neither an override nor a default that is
     ///   `required` is an error (a missing required option).
@@ -2041,11 +2041,11 @@ impl ExtraManifest {
     pub fn resolve_options(
         &self,
         overrides: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, ExtraError> {
+    ) -> Result<BTreeMap<String, String>, ExtensionError> {
         let declared: HashSet<&str> = self.options.iter().map(|o| o.key.as_str()).collect();
         for key in overrides.keys() {
             if !declared.contains(key.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': unknown option key '{}'",
                     self.name, key
                 )));
@@ -2065,7 +2065,7 @@ impl ExtraManifest {
             } else if let Some(default) = &opt.default {
                 resolved.insert(opt.key.clone(), default.as_interpolation_string());
             } else if opt.required {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': required option '{}' has no value and no default",
                     self.name, opt.key
                 )));
@@ -2075,7 +2075,7 @@ impl ExtraManifest {
     }
 
     /// The declared `[[options]]` entry for `key`, if any.
-    pub fn option(&self, key: &str) -> Option<&ExtraOption> {
+    pub fn option(&self, key: &str) -> Option<&ExtensionOption> {
         self.options.iter().find(|o| o.key == key)
     }
 
@@ -2089,9 +2089,9 @@ impl ExtraManifest {
     /// This is the shared type-and-constraint check the settings editor, the
     /// launch-options dialog, and the CLI `--set` / `--with` paths all enforce so
     /// an out-of-schema value is rejected at the edge rather than stored.
-    pub fn validate_option_value(&self, key: &str, value: &str) -> Result<(), ExtraError> {
+    pub fn validate_option_value(&self, key: &str, value: &str) -> Result<(), ExtensionError> {
         let opt = self.option(key).ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "extra '{}': unknown option key '{}'",
                 self.name, key
             ))
@@ -2099,7 +2099,7 @@ impl ExtraManifest {
         match opt.option_type {
             OptionType::Bool => {
                 if value != "true" && value != "false" {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' is a bool but value '{}' is not 'true'/'false'",
                         self.name, key, value
                     )));
@@ -2107,7 +2107,7 @@ impl ExtraManifest {
             }
             OptionType::Int => {
                 if value.parse::<i64>().is_err() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' is an int but value '{}' is not an integer",
                         self.name, key, value
                     )));
@@ -2115,7 +2115,7 @@ impl ExtraManifest {
             }
             OptionType::Enum => {
                 if !opt.enum_values.iter().any(|v| v == value) {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' value '{}' is not one of its enum values [{}]",
                         self.name,
                         key,
@@ -2126,7 +2126,7 @@ impl ExtraManifest {
             }
             OptionType::String | OptionType::SecretRef => {
                 if value.is_empty() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' must not be empty",
                         self.name, key
                     )));
@@ -2134,7 +2134,7 @@ impl ExtraManifest {
             }
             OptionType::Duration => {
                 if let Err(error) = ah_config_types::duration::parse_config_duration(value) {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' is a duration but value '{}' is not one: \
                          {error}",
                         self.name, key, value
@@ -2142,7 +2142,7 @@ impl ExtraManifest {
                 }
             }
             OptionType::Json => {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': option '{}' is a json option, which cannot be set from a \
                      string value yet",
                     self.name, key
@@ -2172,20 +2172,20 @@ impl ExtraManifest {
             .unwrap_or(false)
     }
 
-    fn validate_inner(&self) -> Result<(), ExtraError> {
+    fn validate_inner(&self) -> Result<(), ExtensionError> {
         if self.name.trim().is_empty() {
-            return Err(ExtraError::Validation(
+            return Err(ExtensionError::Validation(
                 "extra.name must not be empty".to_string(),
             ));
         }
         if self.version.trim().is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': version must not be empty",
                 self.name
             )));
         }
         if self.description.trim().is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': description must not be empty",
                 self.name
             )));
@@ -2193,7 +2193,7 @@ impl ExtraManifest {
 
         for value in [&self.name, &self.version] {
             crate::payload::validate_registry_component(value)
-                .map_err(|error| ExtraError::Validation(error.to_string()))?;
+                .map_err(|error| ExtensionError::Validation(error.to_string()))?;
         }
         // The `[extensions]` section's own keys share the table the
         // per-Extension keys live in (`extensions.<name>.enabled`), so an
@@ -2202,14 +2202,14 @@ impl ExtraManifest {
         // Every Extension is addressed by one configuration key segment
         // (`extensions.<name>.enabled`), so a `.` would split it into two.
         if self.name.contains('.') {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extension name '{}' contains '.', so `extensions.{}.enabled` would name a \
                  different key; use letters, digits, '-' or '_'",
                 self.name, self.name
             )));
         }
         if ah_config_types::extensions::is_reserved_extension_name(&self.name) {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extension name '{}' is reserved: [extensions] uses `{}` for its own key, so \
                  `extensions.{}.*` cannot name an Extension's keys (reserved names: {})",
                 self.name,
@@ -2236,13 +2236,13 @@ impl ExtraManifest {
         let mut mcp_names = HashSet::new();
         for server in &self.mcp_servers {
             if server.name.trim().is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': an mcp server has an empty name",
                     self.name
                 )));
             }
             if !mcp_names.insert(server.name.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': mcp server name '{}' is not unique within the extra",
                     self.name, server.name
                 )));
@@ -2265,7 +2265,7 @@ impl ExtraManifest {
         for (credential, executor) in declared {
             let inject_targets = if executor {
                 if !matches!(credential.inject_as, InjectTarget::Env(_)) {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': executor credential '{}' must inject as an environment \
                          variable (`inject_as = {{ env = \"…\" }}`): the approved-call executor \
                          writes no file or keychain entry",
@@ -2277,20 +2277,20 @@ impl ExtraManifest {
                 &mut inject_targets
             };
             if credential.name.trim().is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': a credential has an empty name",
                     self.name
                 )));
             }
             if !cred_names.insert(credential.name.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': credential name '{}' is not unique within the extra",
                     self.name, credential.name
                 )));
             }
             if let Some(service) = &credential.service {
                 if !is_valid_broker_ref_component(service) {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': credential '{}' service '{service}' is not a vault service \
                          name: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII letters, digits, '_' \
                          or '-'",
@@ -2300,7 +2300,7 @@ impl ExtraManifest {
             }
             if matches!(&credential.inject_as, InjectTarget::Env(var) if var == crate::approved_call::APPROVED_CALL_ENV)
             {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': credential '{}' must not inject into {}, which only the \
                      approved-call executor sets",
                     self.name,
@@ -2310,7 +2310,7 @@ impl ExtraManifest {
             }
             let target = credential.inject_as.target_key();
             if !inject_targets.insert(target.clone()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': two credentials inject into the same target '{}'",
                     self.name, target
                 )));
@@ -2332,11 +2332,11 @@ impl ExtraManifest {
             }
         }
 
-        // A `[pricing]` declaration (a paid Extra) must carry a non-empty `sku`
+        // A `[pricing]` declaration (a paid Extension) must carry a non-empty `sku`
         // so the launch-time entitlement gate has a catalog key to check.
         if let Some(pricing) = &self.pricing {
             if pricing.sku.trim().is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': [pricing] sku must not be empty",
                     self.name
                 )));
@@ -2346,13 +2346,13 @@ impl ExtraManifest {
         let mut plugin_names = HashSet::new();
         for plugin in &self.plugins {
             if plugin.name.trim().is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': a plugin has an empty name",
                     self.name
                 )));
             }
             if !plugin_names.insert(plugin.name.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': plugin name '{}' is not unique within the extra",
                     self.name, plugin.name
                 )));
@@ -2360,7 +2360,7 @@ impl ExtraManifest {
         }
 
         // `[[ui_plugins]]` — each `path` is an extra-relative directory that
-        // must stay under the Extra root; duplicate references are rejected.
+        // must stay under the Extension root; duplicate references are rejected.
         let mut ui_plugin_paths = HashSet::new();
         for ui_plugin in &self.ui_plugins {
             validate_relative_payload_path(
@@ -2368,7 +2368,7 @@ impl ExtraManifest {
                 &ui_plugin.path,
             )?;
             if !ui_plugin_paths.insert(ui_plugin.path.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': ui_plugin path '{}' is referenced more than once",
                     self.name, ui_plugin.path
                 )));
@@ -2379,7 +2379,7 @@ impl ExtraManifest {
         crate::site_pack::validate_site_packs(&self.name, &self.site_packs)?;
 
         if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
-            return Err(ExtraError::Validation(
+            return Err(ExtensionError::Validation(
                 "Active Proxy parts require affects_sessions = true".into(),
             ));
         }
@@ -2387,19 +2387,19 @@ impl ExtraManifest {
         let mut active_paths = HashSet::new();
         for part in &self.active_proxy_plugins {
             crate::capability::validate_identifier(&part.id)
-                .map_err(|e| ExtraError::Validation(e.to_string()))?;
+                .map_err(|e| ExtensionError::Validation(e.to_string()))?;
             validate_relative_payload_path("active_proxy_plugins manifest", &part.manifest)?;
             if !active_ids.insert(&part.id)
                 || !active_paths.insert(part.manifest.to_ascii_lowercase())
             {
-                return Err(ExtraError::Validation(
+                return Err(ExtensionError::Validation(
                     "duplicate Active Proxy ID or manifest path".into(),
                 ));
             }
         }
 
         // `[[project_materializers]]` — IDs are registry keys (lowercase, no
-        // dots, unique here) and each executable stays under the Extra root.
+        // dots, unique here) and each executable stays under the Extension root.
         let mut materializer_ids = HashSet::new();
         for part in &self.project_materializers {
             let valid_id =
@@ -2412,13 +2412,13 @@ impl ExtraManifest {
                         c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
                     });
             if !valid_id {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': project materializer id '{}' must be lowercase letters, digits, '-' or '_'",
                     self.name, part.id
                 )));
             }
             if !materializer_ids.insert(part.id.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': project materializer id '{}' is not unique within the extra",
                     self.name, part.id
                 )));
@@ -2428,7 +2428,7 @@ impl ExtraManifest {
                 &part.executable,
             )?;
             if part.protocol_version == 0 {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': project materializer '{}' needs a protocol_version",
                     self.name, part.id
                 )));
@@ -2440,55 +2440,55 @@ impl ExtraManifest {
         let mut option_keys = HashSet::new();
         for option in &self.options {
             if option.key.trim().is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': an option has an empty key",
                     self.name
                 )));
             }
             if !option_keys.insert(option.key.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': option key '{}' is not unique within the extra",
                     self.name, option.key
                 )));
             }
             if option.option_type == OptionType::Enum {
                 if option.enum_values.is_empty() {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' has type = enum but declares no 'enum' values",
                         self.name, option.key
                     )));
                 }
                 if let Some(OptionValue::Str(default)) = &option.default {
                     if !option.enum_values.contains(default) {
-                        return Err(ExtraError::Validation(format!(
+                        return Err(ExtensionError::Validation(format!(
                             "extra '{}': option '{}' default '{}' is not one of its enum values",
                             self.name, option.key, default
                         )));
                     }
                 }
             } else if !option.enum_values.is_empty() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': option '{}' declares 'enum' values but its type is not enum",
                     self.name, option.key
                 )));
             }
             match (option.option_type, &option.schema) {
                 (OptionType::Json, _) if option.default.is_some() => {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' is a json option, which takes no default: \
                          its value comes only from a configuration scope",
                         self.name, option.key
                     )));
                 }
                 (OptionType::Json, Some(schema)) if !schema.is_object() => {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' schema is not a JSON Schema object",
                         self.name, option.key
                     )));
                 }
                 (OptionType::Json, _) | (_, None) => {}
                 (_, Some(_)) => {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': option '{}' declares a schema but its type is not json",
                         self.name, option.key
                     )));
@@ -2503,7 +2503,7 @@ impl ExtraManifest {
                     None => {}
                     Some(OptionValue::Str(raw)) => {
                         if let Err(error) = ah_config_types::duration::parse_config_duration(raw) {
-                            return Err(ExtraError::Validation(format!(
+                            return Err(ExtensionError::Validation(format!(
                                 "extra '{}': option '{}' default '{raw}' is not a duration: \
                                  {error}",
                                 self.name, option.key
@@ -2511,7 +2511,7 @@ impl ExtraManifest {
                         }
                     }
                     Some(other) => {
-                        return Err(ExtraError::Validation(format!(
+                        return Err(ExtensionError::Validation(format!(
                             "extra '{}': option '{}' default '{}' is not a duration string \
                              (write it quoted, e.g. \"30m\")",
                             self.name,
@@ -2535,12 +2535,12 @@ impl ExtraManifest {
     ///
     /// The fragment file's *content* (an `ah-lib:include` marker is refused) is
     /// checked where the payload is captured, `crate::payload`.
-    fn validate_prompt_fragments(&self) -> Result<(), ExtraError> {
+    fn validate_prompt_fragments(&self) -> Result<(), ExtensionError> {
         if self.prompt_fragments.is_empty() {
             return Ok(());
         }
         let fail = |message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{}': {message}",
                 self.name
             )))
@@ -2621,17 +2621,17 @@ impl ExtraManifest {
     /// The category and the table travel together: a `workspace-template`
     /// Extension must declare `[workspace_template]` and nothing else may, and
     /// the table itself is validated against the declared `[[options]]`.
-    fn validate_workspace_template(&self) -> Result<(), ExtraError> {
+    fn validate_workspace_template(&self) -> Result<(), ExtensionError> {
         match (
             self.has_category(WORKSPACE_TEMPLATE_CATEGORY),
             &self.workspace_template,
         ) {
-            (true, None) => Err(ExtraError::Validation(format!(
+            (true, None) => Err(ExtensionError::Validation(format!(
                 "extra '{}': category '{WORKSPACE_TEMPLATE_CATEGORY}' requires a \
                  [workspace_template] table",
                 self.name
             ))),
-            (false, Some(_)) => Err(ExtraError::Validation(format!(
+            (false, Some(_)) => Err(ExtensionError::Validation(format!(
                 "extra '{}': [workspace_template] requires categories = \
                  [\"{WORKSPACE_TEMPLATE_CATEGORY}\"]",
                 self.name
@@ -2655,12 +2655,15 @@ impl ExtraManifest {
     ///   least one `depends_on` Extension and is exclusive with
     ///   `saas-connector`;
     /// - trigger adapter ids are unique, and each adapter and the policy
-    ///   itself validate ([`ConnectorPolicy`], [`TriggerAdapterSpec`]).
-    fn validate_saas_connector(&self) -> Result<(), ExtraError> {
+    ///   itself validate ([`ConnectorPolicy`], [`TriggerAdapterSpec`]);
+    /// - the connector's name and the connector and tool capabilities it
+    ///   derives obey the "derived names" rule
+    ///   ([`crate::capability_set::validate_derived_names`]).
+    fn validate_saas_connector(&self) -> Result<(), ExtensionError> {
         let connector = self.has_category(SAAS_CONNECTOR_CATEGORY);
         let preset = self.has_category(DEPARTMENT_PRESET_CATEGORY);
         if connector && preset {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': categories '{SAAS_CONNECTOR_CATEGORY}' and \
                  '{DEPARTMENT_PRESET_CATEGORY}' are mutually exclusive: a connector carries \
                  its own tool policy, a preset only bundles connectors",
@@ -2668,7 +2671,7 @@ impl ExtraManifest {
             )));
         }
         if preset && self.depends_on.is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': category '{DEPARTMENT_PRESET_CATEGORY}' requires a non-empty \
                  depends_on naming the Extensions it enables",
                 self.name
@@ -2676,14 +2679,14 @@ impl ExtraManifest {
         }
         match (connector, &self.connector_policy) {
             (true, None) => {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': category '{SAAS_CONNECTOR_CATEGORY}' requires a \
                      [connector_policy] table",
                     self.name
                 )));
             }
             (false, Some(_)) => {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': [connector_policy] requires categories = \
                      [\"{SAAS_CONNECTOR_CATEGORY}\"]",
                     self.name
@@ -2697,7 +2700,7 @@ impl ExtraManifest {
         }
         self.validate_executor_credentials(connector)?;
         if !connector && !self.trigger_adapters.is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': [[trigger_adapters]] requires categories = \
                  [\"{SAAS_CONNECTOR_CATEGORY}\"]",
                 self.name
@@ -2707,11 +2710,22 @@ impl ExtraManifest {
         for adapter in &self.trigger_adapters {
             adapter.validate(&self.name)?;
             if !ids.insert(adapter.id.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': trigger_adapters id '{}' is not unique within the extra",
                     self.name, adapter.id
                 )));
             }
+        }
+        // The names its connector and tool capabilities derive, checked last
+        // because the derivation reads the tools, rules and adapters the
+        // checks above have accepted.
+        if self.connector_policy.is_some() {
+            crate::capability_set::validate_derived_names(self).map_err(|message| {
+                ExtensionError::Validation(format!(
+                    "extra '{}': connector_policy: {message}",
+                    self.name
+                ))
+            })?;
         }
         Ok(())
     }
@@ -2725,10 +2739,10 @@ impl ExtraManifest {
     /// say which vault entry a placeholder names. The service's own format is
     /// checked with every credential in `validate`; here only its presence
     /// and the name's format.
-    fn validate_connector_credentials(&self) -> Result<(), ExtraError> {
+    fn validate_connector_credentials(&self) -> Result<(), ExtensionError> {
         for credential in self.credentials.iter().chain(&self.executor_credentials) {
             if credential.service.is_none() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': credential '{}' of a '{SAAS_CONNECTOR_CATEGORY}' must declare \
                      `service`, the vault service it is sealed under (`ah credentials add \
                      --service <service> --credential {}`) and its broker placeholder names",
@@ -2736,7 +2750,7 @@ impl ExtraManifest {
                 )));
             }
             if !is_valid_broker_ref_component(&credential.name) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': credential name '{}' of a '{SAAS_CONNECTOR_CATEGORY}' is not a \
                      broker placeholder component: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII \
                      letters, digits, '_' or '-'",
@@ -2755,12 +2769,12 @@ impl ExtraManifest {
     /// placeholder components and `env` targets are checked with every
     /// credential in [`Self::validate`] and
     /// [`Self::validate_connector_credentials`].
-    fn validate_executor_credentials(&self, connector: bool) -> Result<(), ExtraError> {
+    fn validate_executor_credentials(&self, connector: bool) -> Result<(), ExtensionError> {
         let Some(first) = self.executor_credentials.first() else {
             return Ok(());
         };
         if !connector {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': [[executor_credentials]] ('{}') requires categories = \
                  [\"{SAAS_CONNECTOR_CATEGORY}\"]: only a connector's approved calls use one",
                 self.name, first.name
@@ -2771,7 +2785,7 @@ impl ExtraManifest {
             .as_ref()
             .is_some_and(|policy| !policy.write_gated_tools.is_empty());
         if !write_gated {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': executor credential '{}' needs at least one write_gated_tools rule: \
                  only the executor of an approved write-gated call binds it",
                 self.name, first.name
@@ -2811,9 +2825,9 @@ impl ExtraManifest {
     pub fn resolve_workspace_template(
         &self,
         overrides: &BTreeMap<String, String>,
-    ) -> Result<WorkspaceTemplateSpec, ExtraError> {
+    ) -> Result<WorkspaceTemplateSpec, ExtensionError> {
         let template = self.workspace_template.as_ref().ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "extra '{}' declares no [workspace_template]",
                 self.name
             ))
@@ -2823,7 +2837,7 @@ impl ExtraManifest {
         }
         let values = self.resolve_options(overrides)?;
         let fail = |message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{}': workspace_template: {message}",
                 self.name
             )))
@@ -2871,12 +2885,12 @@ impl ExtraManifest {
     /// registered, each list names no duplicate, an Extension neither depends
     /// on nor conflicts with itself, and no name is in both `depends_on` and
     /// `conflicts`.
-    fn validate_practice_fields(&self) -> Result<(), ExtraError> {
-        let unique = |field: &str, values: &[String]| -> Result<(), ExtraError> {
+    fn validate_practice_fields(&self) -> Result<(), ExtensionError> {
+        let unique = |field: &str, values: &[String]| -> Result<(), ExtensionError> {
             let mut seen = HashSet::new();
             for value in values {
                 if !seen.insert(value.as_str()) {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': {field} lists '{value}' more than once",
                         self.name
                     )));
@@ -2891,7 +2905,7 @@ impl ExtraManifest {
 
         for category in &self.categories {
             if !REGISTERED_CATEGORIES.contains(&category.as_str()) {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': unknown category '{category}' (registered categories: {})",
                     self.name,
                     REGISTERED_CATEGORIES.join(", ")
@@ -2900,7 +2914,7 @@ impl ExtraManifest {
         }
         for slot in &self.provides {
             if crate::slots::slot(slot).is_none() {
-                return Err(ExtraError::Validation(format!(
+                return Err(ExtensionError::Validation(format!(
                     "extra '{}': provides unknown slot '{slot}' (registered slots: {})",
                     self.name,
                     crate::slots::REGISTERED_SLOTS
@@ -2917,13 +2931,13 @@ impl ExtraManifest {
         ] {
             for name in names {
                 crate::payload::validate_registry_component(name).map_err(|error| {
-                    ExtraError::Validation(format!(
+                    ExtensionError::Validation(format!(
                         "extra '{}': {field} entry '{name}' is not an Extension name: {error}",
                         self.name
                     ))
                 })?;
                 if name == &self.name {
-                    return Err(ExtraError::Validation(format!(
+                    return Err(ExtensionError::Validation(format!(
                         "extra '{}': {field} names the Extension itself",
                         self.name
                     )));
@@ -2931,7 +2945,7 @@ impl ExtraManifest {
             }
         }
         if let Some(both) = self.depends_on.iter().find(|name| self.conflicts.contains(name)) {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extra '{}': '{both}' is in both depends_on and conflicts",
                 self.name
             )));
@@ -2941,7 +2955,7 @@ impl ExtraManifest {
 }
 
 /// Interpolate `${options.<key>}` references in `template` against a resolved
-/// option-value map (see [`ExtraManifest::resolve_options`]).
+/// option-value map (see [`ExtensionManifest::resolve_options`]).
 ///
 /// A reference to a key absent from `values` (undeclared, or a declared but
 /// unset non-required option with no default) is a reported error rather than a
@@ -2950,7 +2964,7 @@ impl ExtraManifest {
 pub fn interpolate_options(
     template: &str,
     values: &BTreeMap<String, String>,
-) -> Result<String, ExtraError> {
+) -> Result<String, ExtensionError> {
     const MARKER: &str = "${options.";
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -2958,13 +2972,13 @@ pub fn interpolate_options(
         out.push_str(&rest[..pos]);
         let after = &rest[pos + MARKER.len()..];
         let end = after.find('}').ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "unterminated '${{options.…}}' reference in '{template}'"
             ))
         })?;
         let key = &after[..end];
         let value = values.get(key).ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "reference to unknown or unset option '{key}' in '{template}'"
             ))
         })?;
@@ -2975,11 +2989,11 @@ pub fn interpolate_options(
     Ok(out)
 }
 
-/// A blake3-derived version identity for provenance, combining an Extra's
+/// A blake3-derived version identity for provenance, combining an Extension's
 /// `name`, `version`, and content hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionIdentity {
-    /// Extra name.
+    /// Extension name.
     pub name: String,
     /// Declared version string.
     pub version: String,
@@ -2998,12 +3012,12 @@ impl std::fmt::Display for VersionIdentity {
     }
 }
 
-/// A parsed, validated Extra: the typed [`ExtraManifest`] plus a content
+/// A parsed, validated Extension: the typed [`ExtensionManifest`] plus a content
 /// address and version identity for provenance.
 #[derive(Clone, Debug)]
-pub struct Extra {
+pub struct Extension {
     /// The parsed manifest (the typed model).
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     content_address: String,
     raw_manifest: String,
     active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
@@ -3011,11 +3025,14 @@ pub struct Extra {
     /// `ah-plugin.json` (`crate::intent_requests`).
     ui_plugin_intents:
         std::collections::BTreeMap<String, Vec<crate::capability::CapabilityRequest>>,
+    /// Each UI plugin's `ah-plugin.json` `id`, by its `path`: the id the
+    /// plugin host runs it under.
+    ui_plugin_ids: std::collections::BTreeMap<String, String>,
 }
 
-impl Extra {
+impl Extension {
     pub(crate) fn from_captured(
-        manifest: ExtraManifest,
+        manifest: ExtensionManifest,
         raw_manifest: String,
         content_address: String,
         active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
@@ -3023,6 +3040,7 @@ impl Extra {
             String,
             Vec<crate::capability::CapabilityRequest>,
         >,
+        ui_plugin_ids: std::collections::BTreeMap<String, String>,
     ) -> Self {
         Self {
             manifest,
@@ -3030,7 +3048,14 @@ impl Extra {
             content_address,
             active_proxy_inspection,
             ui_plugin_intents,
+            ui_plugin_ids,
         }
+    }
+
+    /// Each UI plugin's `ah-plugin.json` `id`, keyed by the plugin's `path`
+    /// (its part id); empty for a manifest-only parse.
+    pub fn ui_plugin_ids(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.ui_plugin_ids
     }
 
     /// The intent-form requests the UI plugin at `path` declares in its
@@ -3040,42 +3065,43 @@ impl Extra {
         self.ui_plugin_intents.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// Parse an Extra from a manifest TOML string (no payload). The content
-    /// address is computed over the manifest bytes only; use [`load_extra`]
+    /// Parse an Extension from a manifest TOML string (no payload). The content
+    /// address is computed over the manifest bytes only; use [`load_extension`]
     /// when payload files should be folded into the address.
     ///
     /// Follows the parse-then-`validate()` two-step of the recipe schema.
     #[allow(clippy::should_implement_trait)]
-    pub fn from_str(toml_str: &str) -> Result<Self, ExtraError> {
-        let manifest: ExtraManifest = toml::from_str(toml_str)?;
+    pub fn from_str(toml_str: &str) -> Result<Self, ExtensionError> {
+        let manifest: ExtensionManifest = toml::from_str(toml_str)?;
         manifest.validate()?;
         let content_address = compute_content_address(toml_str, []);
-        Ok(Extra {
+        Ok(Extension {
             manifest,
             content_address,
             raw_manifest: toml_str.to_string(),
             active_proxy_inspection: Vec::new(),
             ui_plugin_intents: std::collections::BTreeMap::new(),
+            ui_plugin_ids: std::collections::BTreeMap::new(),
         })
     }
 
-    /// The Extra's name.
+    /// The Extension's name.
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
 
-    /// The Extra's declared version.
+    /// The Extension's declared version.
     pub fn version(&self) -> &str {
         &self.manifest.version
     }
 
     /// The blake3 hex content address over the manifest (and payload, when the
-    /// Extra was produced by [`load_extra`]).
+    /// Extension was produced by [`load_extension`]).
     pub fn content_address(&self) -> &str {
         &self.content_address
     }
 
-    /// The raw manifest text this Extra was parsed from.
+    /// The raw manifest text this Extension was parsed from.
     pub fn raw_manifest(&self) -> &str {
         &self.raw_manifest
     }
@@ -3089,14 +3115,14 @@ impl Extra {
         &self.active_proxy_inspection
     }
 
-    /// Whether this Extra is security-critical / privileged for the monotonic
-    /// policy floor — see [`ExtraManifest::is_privileged`].
+    /// Whether this Extension is security-critical / privileged for the monotonic
+    /// policy floor — see [`ExtensionManifest::is_privileged`].
     pub fn is_privileged(&self) -> bool {
         self.manifest.is_privileged()
     }
 
-    /// The paid-Extra entitlement SKU, if any — see [`ExtraManifest::paid_sku`].
-    /// `None` for a free / skills-only Extra.
+    /// The paid-Extension entitlement SKU, if any — see [`ExtensionManifest::paid_sku`].
+    /// `None` for a free / skills-only Extension.
     pub fn paid_sku(&self) -> Option<&str> {
         self.manifest.paid_sku()
     }
@@ -3113,7 +3139,7 @@ impl Extra {
 
 /// The add-from-file primitive: read an `extension.toml` (or the legacy
 /// `extra.toml`) **plus its payload** from
-/// a local directory into the typed [`Extra`] model.
+/// a local directory into the typed [`Extension`] model.
 ///
 /// This is the first-class primitive EX5 `--from` and the EX6 Marketplace
 /// download reduce to (fetch to a dir, then add from it). It:
@@ -3123,16 +3149,18 @@ impl Extra {
 /// 2. captures declared skills, readme and complete UI trees through bounded,
 ///    no-follow handle-relative reads (never executing a plugin);
 /// 3. folds the captured bytes and portable executable intent into the address.
-pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
+pub fn load_extension<P: AsRef<Path>>(dir: P) -> Result<Extension, ExtensionError> {
     crate::payload::PayloadSnapshot::capture(dir.as_ref())
         .map(|snapshot| snapshot.extra().clone())
-        .map_err(|error| match error.downcast::<ExtraError>() {
+        .map_err(|error| match error.downcast::<ExtensionError>() {
             Ok(typed) => typed,
-            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+            Err(error) => {
+                ExtensionError::Validation(format!("invalid Extension payload: {error:#}"))
+            }
         })
 }
 
-/// [`load_extra`], also answering the payload bytes it captured, keyed by
+/// [`load_extension`], also answering the payload bytes it captured, keyed by
 /// Extension-relative path.
 ///
 /// Prompt assembly reads a fragment file's text from these bytes rather than
@@ -3142,12 +3170,14 @@ pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
 /// versions).
 pub fn load_extension_payload<P: AsRef<Path>>(
     dir: P,
-) -> Result<(Extra, std::collections::BTreeMap<String, Vec<u8>>), ExtraError> {
+) -> Result<(Extension, std::collections::BTreeMap<String, Vec<u8>>), ExtensionError> {
     crate::payload::PayloadSnapshot::capture(dir.as_ref())
         .map(|snapshot| (snapshot.extra().clone(), snapshot.files().clone()))
-        .map_err(|error| match error.downcast::<ExtraError>() {
+        .map_err(|error| match error.downcast::<ExtensionError>() {
             Ok(typed) => typed,
-            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+            Err(error) => {
+                ExtensionError::Validation(format!("invalid Extension payload: {error:#}"))
+            }
         })
 }
 
@@ -3174,12 +3204,16 @@ pub(crate) fn compute_content_address<'a>(
 
 /// Validate a `[[prompt_fragments]]` `path`: a plain path inside the Extension,
 /// an `ah-lib://` asset path (relative, no `..`), or an `ah-db://` virtual file.
-fn validate_fragment_reference(extension: &str, id: &str, path: &str) -> Result<(), ExtraError> {
+fn validate_fragment_reference(
+    extension: &str,
+    id: &str,
+    path: &str,
+) -> Result<(), ExtensionError> {
     let field = format!("extra '{extension}': prompt fragment '{id}' path");
     if let Some(asset) = path.strip_prefix("ah-lib://") {
         let traverses = asset.split('/').any(|segment| segment == ".." || segment == ".");
         if asset.is_empty() || asset.starts_with('/') || asset.contains('\\') || traverses {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "{field} = '{path}' must name an ah-lib asset by a relative path without '..'"
             )));
         }
@@ -3187,14 +3221,14 @@ fn validate_fragment_reference(extension: &str, id: &str, path: &str) -> Result<
     }
     if let Some(virtual_file) = path.strip_prefix("ah-db://") {
         if virtual_file.trim().is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "{field} = '{path}' names no virtual file"
             )));
         }
         return Ok(());
     }
     if path.contains("://") {
-        return Err(ExtraError::Validation(format!(
+        return Err(ExtensionError::Validation(format!(
             "{field} = '{path}' uses an unsupported scheme; use a path inside the extension, \
              ah-lib:// or ah-db://"
         )));
@@ -3203,24 +3237,13 @@ fn validate_fragment_reference(extension: &str, id: &str, path: &str) -> Result<
 }
 
 /// Validate a payload path is a non-empty, recipe-relative path that stays
-/// under the Extra root (no absolute paths or `..` traversal, POSIX
+/// under the Extension root (no absolute paths or `..` traversal, POSIX
 /// separators).
-fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtraError> {
-    crate::payload::validate_path(value).map_err(|error| ExtraError::Validation(format!(
+fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtensionError> {
+    crate::payload::validate_path(value).map_err(|error| ExtensionError::Validation(format!(
         "{field} = '{value}' must stay under the extra root with unambiguous POSIX '/' separators: {error}"
     )))
 }
-
-/// Extension model type alias for `Extra`.
-pub type Extension = Extra;
-/// Extension manifest type alias for `ExtraManifest`.
-pub type ExtensionManifest = ExtraManifest;
-/// Extension option type alias for `ExtraOption`.
-pub type ExtensionOption = ExtraOption;
-/// Extension error type alias for `ExtraError`.
-pub type ExtensionError = ExtraError;
-/// Load extension primitive alias for `load_extra`.
-pub use load_extra as load_extension;
 
 #[cfg(test)]
 mod workspace_template_tests {
@@ -3304,8 +3327,8 @@ target = "@coordinator"
 owner_role = "marketing_owner"
 "#;
 
-    fn parse(text: &str) -> Result<ExtraManifest, ExtraError> {
-        let manifest: ExtraManifest = toml::from_str(text)?;
+    fn parse(text: &str) -> Result<ExtensionManifest, ExtensionError> {
+        let manifest: ExtensionManifest = toml::from_str(text)?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -3700,8 +3723,8 @@ read_only_tools = [
 forbidden_tools = ["*"]
 "#;
 
-    fn parse(text: &str) -> Result<ExtraManifest, ExtraError> {
-        let manifest: ExtraManifest = toml::from_str(text)?;
+    fn parse(text: &str) -> Result<ExtensionManifest, ExtensionError> {
+        let manifest: ExtensionManifest = toml::from_str(text)?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -3989,7 +4012,7 @@ inject_as = { env = "FIGMA_API_KEY" }
             adapter.default_workflow.as_deref(),
             Some("finance-dispute-and-dunning-triage")
         );
-        let reparsed: ExtraManifest =
+        let reparsed: ExtensionManifest =
             toml::from_str(&toml::to_string(&manifest).expect("serializes")).expect("reparses");
         assert_eq!(reparsed, manifest);
         assert!(
@@ -4459,6 +4482,98 @@ write_gated_tools = [
         DOCS.replacen(from, to, 1)
     }
 
+    /// The "derived names" rule: a connector's name is lowercase ASCII
+    /// letters, digits and `-`, since its connector segment replaces each `-`
+    /// by `_` and a `_` of its own could make two connectors' segments equal.
+    #[test]
+    fn a_connector_whose_name_is_not_lowercase_letters_digits_and_dashes_is_refused() {
+        for bad in ["docs_escalation", "Docs-escalation"] {
+            let error = rejection(&docs_with(
+                "name = \"docs-escalation\"",
+                &format!("name = \"{bad}\""),
+            ));
+            assert!(
+                error.contains(&format!("extra '{bad}'"))
+                    && error.contains(&format!("connector name '{bad}'"))
+                    && error.contains("lowercase ASCII letters, digits and '-'"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Two tools of one connector, read or write, never share a tool
+    /// segment, so they never share a tool capability.
+    #[test]
+    fn a_connector_two_of_whose_tools_share_a_tool_segment_is_refused() {
+        // Two reads.
+        let error = rejection(&docs_with(
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n",
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n  \
+             { tool = \"gdocs_documents.markdown\", capability = \"docs.read\" },\n",
+        ));
+        assert!(
+            error.contains("extra 'docs-escalation'")
+                && error.contains("'gdocs.documents.markdown'")
+                && error.contains("'gdocs_documents.markdown'")
+                && error.contains("tool segment 'gdocs_documents_markdown'"),
+            "{error}"
+        );
+        // A read and a write, under different capabilities.
+        let error = rejection(&docs_with(
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n",
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n  \
+             { tool = \"gdocs.suggestions_create\", capability = \"docs.read\" },\n",
+        ));
+        assert!(
+            error.contains("'gdocs.suggestions_create'")
+                && error.contains("'gdocs.suggestions.create'")
+                && error.contains("tool segment 'gdocs_suggestions_create'"),
+            "{error}"
+        );
+    }
+
+    /// A derived connector or tool capability keeps every part of the
+    /// registry's naming rule but the length: lowercase ASCII letters, digits
+    /// and `_` per segment, and no segment `approve`.
+    #[test]
+    fn a_connector_whose_derived_capability_breaks_the_naming_rule_is_refused() {
+        for (tool, derived) in [
+            (
+                "gdocs.Documents.markdown",
+                "docs.read.docs_escalation.gdocs_Documents_markdown",
+            ),
+            (
+                "gdocs.documents-markdown",
+                "docs.read.docs_escalation.gdocs_documents-markdown",
+            ),
+            ("approve", "docs.read.docs_escalation.approve"),
+        ] {
+            let error = rejection(&docs_with(
+                "tool = \"gdocs.documents.markdown\"",
+                &format!("tool = \"{tool}\""),
+            ));
+            assert!(
+                error.contains("extra 'docs-escalation'")
+                    && error.contains(&format!("derived capability '{derived}'"))
+                    && error.contains("naming rule"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A derived name never equals a registered one: a connector named
+    /// `legal` with a `docs.suggest` rule would derive `docs.suggest.legal`.
+    #[test]
+    fn a_connector_whose_derived_capability_equals_a_registered_name_is_refused() {
+        let error = rejection(&docs_with("name = \"docs-escalation\"", "name = \"legal\""));
+        assert!(
+            error.contains("extra 'legal'")
+                && error.contains("derived capability 'docs.suggest.legal'")
+                && error.contains("equals the registered capability 'docs.suggest.legal'"),
+            "{error}"
+        );
+    }
+
     /// `escalate`: a restricted field path, a declared json option whose
     /// schema is an array of strings, and a capability that refines the
     /// rule's.
@@ -4471,7 +4586,7 @@ write_gated_tools = [
         assert_eq!(rule.escalate[0].in_option, "legal_folder_ids");
         assert_eq!(rule.escalate[0].capability, "docs.suggest.legal");
         assert_eq!(rule.approval_category(), Some("publication.approve"));
-        let reparsed: ExtraManifest =
+        let reparsed: ExtensionManifest =
             toml::from_str(&toml::to_string(&manifest).expect("serializes")).expect("reparses");
         assert_eq!(reparsed, manifest);
 
