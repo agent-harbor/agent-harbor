@@ -2812,8 +2812,12 @@
 
 *** Deliverables
     - [ ] A permanent tombstone per deleted =ws_<ULID>= (organization, owning team) and a durable deletion record; registration refuses an ID held or ever held by another team and any tombstoned ID. Today =DELETE /api/v1/workspaces/{id}= (=crates/ah-rest-server/src/handlers/workspaces.rs=) removes the catalog row, the workspace-deleted event is in-process only, and =CatalogConflict::IdBoundElsewhere= checks live rows only.
+    - [ ] Path migration matches the row's owning team: =resolve= in =crates/ah-cli/src/workspace_migrate.rs= accepts a marker's identity for a path reference only when the catalog holds it in the row's organization and recorded team; a teamless row is reported unless one team could own it. Today path references are checked against the organization only (=in_org().find(uid)=), although tasks and sessions record =team_id=.
 
 *** Verification
+    - test_name: test_path_migration_refuses_another_teams_identity
+      description: Teams A and B share an organization; a task of team A records a path whose checkout marker now names B's enrolled workspace; =ah workspace migrate= leaves the task unmapped and reports it. Control: the same path whose marker names A's workspace maps.
+      status: pending
     - test_name: test_deleted_workspace_id_is_never_registered_again
       description: Team A's workspace is deleted without =--clean=; a copy carrying its marker is registered by team B of the same organization and then by team A; both are refused with the =enroll --new= hint, and A's tasks still name the deleted ID with no live row. After a server restart the workspace's scheduled automations stay retired. Control: a never-deleted provisional ID registers with its team.
       status: pending

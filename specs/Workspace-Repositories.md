@@ -118,9 +118,12 @@ not exist:
    without one is reported, because its path-derived ID changes when it moves. The
    identity is the one the checkout's `.ah-workspace` declares, which anyone who can
    write the checkout can set, so it counts only when this machine's catalog holds it,
-   in the reference's organization, with its enrollment in force (provisional or
-   enrolled); an identity the catalog does not hold, or whose enrollment was revoked,
-   is reported as unresolved.
+   in the reference's organization and, when the row records an owning team, that
+   team, with its enrollment in force (provisional or enrolled); an identity the
+   catalog does not hold, of another team, or whose enrollment was revoked, is
+   reported as unresolved. A row that records no owning team maps only when exactly
+   one team of its organization could own it; otherwise it is reported for review,
+   as step 3 does for names.
 3. ✓ Map free-form string workspace references (chat bindings, RBAC, delegated
    agents) by exact name match within the owning team, or by an exact `ws_` identity
    of the catalog; report every unmatched or ambiguous reference instead of creating
