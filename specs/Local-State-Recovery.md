@@ -104,7 +104,7 @@ else ever deletes one.
 
 ## The lineage reset
 
-Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6.
+Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ21.
 
 A store classified `retired`
 ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes)) is
@@ -158,6 +158,22 @@ database to `<name>_retired_<yyyymmddThhmmssZ>` (after terminating its other
 sessions, as the legacy path does) and creates a fresh one with the same
 owner, encoding and locale. Importing a retired PostgreSQL database is not in
 this initiative ([Database-Promotion-Gates.md § Open questions](Database-Promotion-Gates.md#open-questions)).
+
+A database of a production deployment is never reset (DBISO-AREQ21). Every
+hosted deployment declares its environment, `development` or `production`, in
+the `ah-migrate` one-shot's environment as `AH_DEPLOYMENT_ENVIRONMENT`. The
+variable is required and has no default: a missing or unknown value stops the
+migrator before it connects. The migrator records the declared value in the
+database (`ah_deployment_environment`, one row) on its first run against it,
+and a database recorded as `production` stays production: a run that declares
+`development` against it is refused. `ah-migrate run --phase full-current`
+refuses to retire a database, or to drop one of the pre-genesis chain, when
+the declared or the recorded environment is `production`. The refusal names
+the database, the genesis it found and the environment, changes nothing, and
+exits non-zero, so the serving release it gates does not start. No flag or
+variable overrides it. A production database reaches each new schema by
+forward migrations only
+([Database-Promotion-Gates.md § The flatten](Database-Promotion-Gates.md#the-flatten)).
 
 ## Repair
 
