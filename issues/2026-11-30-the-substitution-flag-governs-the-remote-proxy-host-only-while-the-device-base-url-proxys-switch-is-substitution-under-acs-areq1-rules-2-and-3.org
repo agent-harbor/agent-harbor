@@ -1,4 +1,4 @@
-#+TITLE: The `substitution` flag governs only the remote proxy host, while decision Q6 and P2 put the device's base-URL proxy switch under ACS-AREQ1 rules 2 and 3 and under `recorded`
+#+TITLE: The device's base-URL proxy switches credentials without reading the `substitution` flag, which governs it under ACS-AREQ1 rules 2 and 3
 
 * Issue
   :PROPERTIES:
@@ -6,7 +6,7 @@
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 34606cce7
   :area: specs/3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2), § Stop and resume (ACS-M3, proposed) P2, § Decisions Q6; crates/llm-api-proxy/src/proxy.rs (send_provider_request, the base-URL proxy's credential switch)
-  :kind: contradiction
+  :kind: divergence
   :severity: medium
   :source: spec-review campaign 2026-11 (deep-think review of the agent-fault-injection-and-credential-switching cluster, batch d002), checked 2026-11-30
   :END:
@@ -113,3 +113,15 @@
   request on account B (assert zero requests reach the fake provider with
   B's key, and the agent receives the provider's own answer); the control
   is the same run with =unrestricted=, which switches to B.
+
+* Update, 2026-11-30: the document half is resolved
+
+  =707f13bfd= changes § "Configuration flags (ACS-M2)": =substitution= now
+  governs "the remote proxy host and the device's base-URL proxy", with the
+  version the launch resolved on the device, and the sentence that excluded
+  row 10 is gone. What remains is the code: the flag is read only under
+  =crates/llm-api-proxy/src/remote/= (the =rg= above), so the device's
+  base-URL proxy (=crates/llm-api-proxy/src/proxy.rs=,
+  =send_provider_request=) still substitutes an alternate's key for an
+  unrecorded version under =recorded=. The record now tracks that
+  divergence; the title and =:kind:= changed with it.
