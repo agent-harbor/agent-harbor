@@ -1364,10 +1364,11 @@ an enrolled executor that the server asks over the enrollment control channel
 (`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
 launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
-events and the imported history is not recorded again. They are not yet steps
-of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, they do not run the preflight above, and a resumed session
-is a new session linked by `continues_from`. A native session imported into
+events and the imported history is not recorded again. A resumed session is a
+new session linked by `continues_from`, so the resume is a fork (§7.6) of the
+archived session: it is admitted and run by the `SessionContinuationOperation`
+coordinator, with the preflight above and the child's own obligation. An
+archived source has no live execution, so nothing is fenced. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
 
