@@ -254,3 +254,7 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1066: at a Partner's exit, Schelling Point honours the resold customers' remitted terms.
 - 2026-12-01 — Q-1067: a reload sends a tab manifest so every open tab is restored.
 - 2026-12-01 — Q-1068: a workflow run stuck on an input-only blocker fails; its budgets can be raised.
+- 2026-12-01 — Q-1069: hosted billing alone does not put a SKU in the 20% tier.
+- 2026-12-01 — Q-1070: a metered capability in a flat bundle declares its included quantity; overage at no less than Schedule A.
+- 2026-12-01 — Q-1071: the no-undercut floor is enforced against the current Schedule A, after an advance notice period to Partners (period proposed by the drafter); whether committed terms keep their price stays open for the spec owner.
+- 2026-12-01 — Q-1072: each content item's training regime follows the SKU that served it (per-item attribution); the Partner relays a white-labeled customer's opt-out.
