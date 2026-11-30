@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (spec amended at dfb3bd39fc, Proposed, awaiting the owner)
+  :status: open
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 0949f7841e (=agents=); spec last changed at d7a2ca4885
   :area: specs/Tenant-Data-Moves.md (Protocol, Verification, Tests)
@@ -113,3 +113,20 @@
   No milestone plans the implementation; FSA12 delivered only the spec
   draft. The new rule is built with the rest of the spec. This record
   closes when the owner accepts or reverts dfb3bd39fc.
+
+* Decision, 2026-11-30
+
+  The operator chose to keep both agent commits on Protocol step 7
+  (=dfb3bd39fc= and =5912521ce=) as written: the source recheck (generation, plaintext hash and =acknowledged_seq= per item; a changed item kept and reported; a =live-at-source= session never deleted) stands. This record no
+  longer waits on the owner; it tracks the implementation that TDM-AREQ4
+  (keep the source until the target holds every item) needs.
+
+* Gap plan
+
+  Nothing in =specs/Tenant-Data-Moves.md= is implemented yet (its
+  Implementation Status table: "Import, resume and verification ☐"), and no
+  milestone plans the move: FSA12 delivered only the specification. The
+  milestone that plans the move's =finish --delete-source= carries the
+  amended Protocol step 7 and its cases of test 4, and this record closes
+  when that test passes. No test is written now: there is no code path for
+  it to exercise.
