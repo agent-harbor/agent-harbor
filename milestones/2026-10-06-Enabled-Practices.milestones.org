@@ -697,10 +697,12 @@
     - [ ] Promotion reconciliation pass run by the agents-branch-workflow schedule with =Forbid= concurrency: it returns immediately when there is nothing to do, and otherwise ends once it has created, adopted or woken the promotion task; the promotion task holds its own wait state and is woken by forge check and review events and by every pass.
     - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
     - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
-    - [ ] Cut and publish =agents-to-dev-<YYYY-MM-DD>= at once from the observed =agents= tip with EP8's create-if-absent; adopt the winner of a race and report it; suffix =-2=, =-3= when a landed same-day branch holds the name. The cut is fixed.
+    - [ ] Claim the promotion first: one unfinished-promotion record per (organization, repository, source ref, destination ref) under a uniqueness constraint, holding the cut and the branch name; a losing contender adopts the winner, and a hand-started branch is adopted into a new claim.
+    - [ ] Only the claim's holder cuts and publishes =agents-to-dev-<YYYY-MM-DD>= at the recorded cut with EP8's create-if-absent; suffix =-2=, =-3= when a landed same-day branch holds the name, recording the name it got. The cut is fixed.
+    - [ ] Merge and branch deletion name the expected head; a ref whose tip differs from the recorded head is reported, never merged or deleted.
     - [ ] A stabilisation playbook (=ah-lib/workflows/agents-to-dev-stabilisation.md=) and an agentic loop that launches it through the supervisor path =implement.ts= uses, with the cut, branch and gates as variables, under a Manager. It carries the policy rules: stabilisation fixes only, never weaken a test, merge =agents= in only for a named needed fix, merge =dev= in before landing, never rebase or force-push.
     - [ ] Open the pull request into =dev= only once the local gates pass, never as a placeholder draft, with a body naming the cut and the platforms verified and not verified; reuse an open one.
-    - [ ] Persist intent and idempotency keys before each external write as durable task operations in GW1's store (=crates/ah-local-db/src/task_operations.rs=, unique per task, run scope and key), adding a forge-write effect kind since GW1 executes only session operations. Each promotion is one task, found by repository and promotion branch, whose operations share one run scope fixed for that promotion, so later fires adopt it; recover by lookup after interruption.
+    - [ ] Persist intent and idempotency keys before each external write as durable task operations in GW1's store (=crates/ah-local-db/src/task_operations.rs=, unique per task, run scope and key), adding a forge-write effect kind since GW1 executes only session operations. Each promotion is one task, found through its claim, whose operations share one run scope fixed for that promotion, so later fires adopt it; recover by lookup after interruption.
     - [ ] Merge into dev, back-merge into agents, verify containment, clean up, re-evaluate.
     - [ ] Report a pull request closed without merging as blocking; never reopen it, open another or delete its branch without direction.
     - [ ] Route PR-gated landing-branch designations (EP6) through the EP8 forge client's pull-request and merge-commit flow.
@@ -738,6 +740,12 @@
       status: pending
     - test_name: e2e_practices_promotion_pass_wakes_waiting_promotion
       description: The promotion waits on required checks; several passes run (including two fired at once and one skipped by =Forbid=) and the checks turn green with the check event dropped; the next pass wakes the promotion, which merges, and no second agent session or branch is created.
+      status: pending
+    - test_name: e2e_practices_promotion_claim_across_midnight
+      description: Two contenders on either side of UTC midnight both see no unlanded branch; exactly one claim succeeds, one branch is created, and the loser adopts it. Control: a single contender creates the branch.
+      status: pending
+    - test_name: e2e_practices_promotion_replaced_branch_not_merged
+      description: After verification the promotion branch is deleted and recreated at another tip on the fake forge; the merge and the cleanup refuse it and report the tip mismatch.
       status: pending
     - test_name: e2e_practices_promotion_non_product_owns_nothing
       description: Specification, infrastructure and fork repository classes materialise no promotion schedule.

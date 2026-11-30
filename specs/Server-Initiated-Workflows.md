@@ -116,12 +116,18 @@ follows the Metacraft
    pull request; never create another, and never delete, merge or rename them.
    If none exists, first finish a predecessor: when `agents` does not contain
    `dev`, complete step 5 for the landed predecessor before anything else. Then
-   create `agents-to-dev-<YYYY-MM-DD>` (UTC creation date) from the observed
-   `agents` tip and publish it at once, before any stabilization, with the
-   forge's create-only-if-absent ref operation. On a creation race, rediscover
-   and adopt the winner, and report the race. If the name is held by a landed
-   branch from earlier the same day that was never deleted, create with the
-   suffix `-2`, then `-3`, and so on.
+   claim the promotion: insert the one unfinished-promotion record allowed per
+   (organization, repository, source ref `agents`, destination ref `dev`),
+   under a uniqueness constraint, holding the observed `agents` tip as the cut
+   and the chosen branch name. A contender that loses the claim adopts the
+   winner's record instead. Only the claim's holder creates
+   `agents-to-dev-<YYYY-MM-DD>` (UTC date of the claim) at the recorded cut and
+   publishes it at once, before any stabilization, with the forge's
+   create-only-if-absent ref operation; if the name is held by a landed branch
+   from earlier the same day that was never deleted, it uses the suffix `-2`,
+   then `-3`, and so on, and records the name it got. A promotion branch found
+   on the forge with no claim (one started by hand) is adopted into a new claim
+   before any other step.
 2. Record the cut SHA and keep it fixed. Features that land on `agents` meanwhile
    belong to the next promotion; promotion commits are stabilization fixes only.
 3. Iterate local verification, review and fixes until the promotion gates pass,
@@ -137,21 +143,24 @@ follows the Metacraft
    placeholder, since the published branch is what concurrent runs find. Its body
    names the cut SHA and the platforms verified and not verified. Wait for
    required checks and approvals; repair failures and reverify. Merge only with a
-   merge commit on an up-to-date branch. A pull request closed without merging
+   merge commit on an up-to-date branch, naming the head SHA that was verified
+   as the merge's expected head. A pull request closed without merging
    does not discharge the promotion: it is reported, and neither reopened nor
    deleted without direction.
 5. Confirm the merge on the remote, merge `dev` back into the current `agents`
    (preserving features landed since the cut), verify containment, and delete the
-   landed promotion branch.
+   landed promotion branch only if its tip is still the merged head; then close
+   the claim. A ref whose tip differs from the recorded head is reported, never
+   merged or deleted.
 6. Re-evaluate. If `agents` still has commits `dev` lacks, the next fire starts
    the next cut. With finite incoming work and available gates the sequence
    reaches zero divergence; continuous feature arrival does not starve the current
    cut, because the cut is fixed.
 
-The workflow persists the cut SHA, branch, pull request, tested heads and
+The claim persists the cut SHA, branch, pull request, tested heads and
 back-merge and cleanup progress, so a restart resumes the same promotion. Each
-promotion is one durable task, found by repository and promotion branch, that
-every later fire adopts. Each external write is a
+promotion is one durable task, found through its claim, that every later pass
+adopts. Each external write is a
 [durable operation](Graph-Workflows.md#shared-operation-api) of that task, keyed
 by its effect within one run scope fixed for the promotion, so intent and
 idempotency key are recorded before the write; the operation store executes only
