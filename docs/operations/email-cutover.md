@@ -245,14 +245,14 @@ cancellation signal from `Server::stop_install` and exited within
 
 If the cutover surfaces a critical issue:
 
-1. **Stop the poll worker** by directly revoking the install row in
-   the DB:
-   ```sql
-   UPDATE chat_org_installs SET revoked_at = datetime('now') WHERE id = <install-id>;
-   ```
-   The supervisor's revoke handler stops the per-install worker; on
-   the next server restart the supervisor skips revoked rows so no
-   poll resumes.
+1. **Revoke the install** through the API, as in §4.5:
+   `DELETE /api/v1/chat/email/install/<install-id>`. The handler sets
+   `revoked_at` and stops the per-install poll worker; on the next
+   server restart the supervisor skips revoked rows so no poll
+   resumes. Do not set `revoked_at` in the database instead: nothing
+   signals the running worker, which keeps polling until the server
+   restarts. A revoked install sends nothing more
+   (`specs/External-Conversation-Routing.md` § Edge cases).
 2. **Reroute inbound** by updating the MTA's mailbox routing back to
    the previous destination (e.g. forwarding `agent@<ah-domain>` to
    a real human's inbox while you debug).
