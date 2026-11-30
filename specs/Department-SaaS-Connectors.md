@@ -3298,7 +3298,7 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   which then goes to a person (APR-AREQ9: not converted). _(A rule may instead
   state its amount in a vendor's minor units and currency; see
   [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
-  agent-proposed 2026-12-01, approval pending.)_
+  approved 2026-12-01 by ZK (DI6).)_
 - **`counterparties`, `sites` and `templates`** apply to no connector
   capability, because no rule identifies a counterparty, a site or a template
   the server could check.
@@ -3774,7 +3774,7 @@ write_gated_tools = [
 | `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
 | `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
 | `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
-| `amount`                       | Agent-proposed 2026-12-01, approval pending: `{ unit, currency?, currency_field?, minor_exponent? }`, the amount's unit and currency when they are not USD; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).                                                                                                                                                            |
+| `amount`                       | Approved 2026-12-01 by ZK (DI6): `{ unit, currency?, currency_field?, minor_exponent? }`, the amount's unit and currency when they are not USD; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).                                                                                                                                                                        |
 | `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
 | derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
 | `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -3988,6 +3988,51 @@ capability `proposals.policy-settlement` gets one of:
 
 An older client gets `proposal_queued`, and the call is settled all the same.
 
+**A call inside a gated executor's scope.** Drop-In Gated Executors (a section
+proposed 2026-12-01, approval pending) lets a broker forward a request that is
+inside an `allow` entry of the session's scope without a person. Such a call
+is the `unattended` effect above, with nothing added and nothing left out:
+
+- **A read is not a proposal.** A `read_only` call under `unattended` is
+  forwarded with the session's `[[credentials]]` and written to the call log.
+  Only a `write_gated` call (every write, and the QuickBooks and WordPress.com
+  reads) is a proposal settled by the policy (`decision.kind = policy`), run
+  with the `[[executor_credentials]]` only.
+- **The cancel window is the capability's.** It is the entry's
+  `cancelWindowSeconds`, or else the capability's default (APR-AREQ9: `0` for
+  `read` and `local`, `600` for a capability that changes or sends something
+  outside), and never below an organization cap's minimum. So an in-scope
+  write normally answers `proposal_scheduled` with `runs_at` (the gate's
+  pending exchange, collected by the re-sent request after the window), and
+  `proposal_executed` only with a window of `0` and a run within the claim's
+  lease.
+- **The policy is checked again when the window ends** (APR-AREQ10): the
+  capability is re-selected and the effect re-resolved before the executor
+  runs.
+- **The scope follows the policy.** A request is inside an `allow` entry only
+  when its tool capability resolves to `unattended` at that moment, by
+  § Capability sets (`exclude`, `admitted`), the organization cap, the limits
+  and the `escalate` conditions. A scope entry may be a fast check before
+  that resolution, never a decision in its place, and a tightening narrows a
+  running session's scope at once, as "When the store changes" says.
+
+_Approved 2026-12-01 by ZK (allow entry)._
+
+**Whether cancel windows are used.** The organization's capability policy has
+a setting `cancelWindows`, `"used"` (the default) or `"unused"`. With
+`"unused"`, a connector call that the policy or a session grant settles runs
+at once: every capability's default window and every entry's and grant's
+`cancelWindowSeconds` count as `0`, so the call answers `proposal_executed`
+when it runs within the lease, and it is audited but not announced in the
+inbox, as a window of `0` already is (APR-AREQ9). An organization cap entry
+that states a minimum cancel window keeps that window for its key, so an
+organization can turn windows off in general and keep one for, say, payments.
+The re-check before the executor runs (APR-AREQ10) still happens. The setting
+is the organization's alone: a workspace cannot turn windows off. _(The
+setting is the operator's ruling of 2026-12-01, approved with "allow entry";
+its name, its scope and the cap exception are agent-written, approval
+pending.)_
+
 **How the gateway learns the effects.**
 
 - At start, it reads its session's effective policy
@@ -4073,9 +4118,10 @@ uploaded.
 
 ### Amounts in minor units and other currencies
 
-> **Status:** agent-proposed 2026-12-01 for decision DI6 of
-> Drop-In Gated Executors (a section proposed 2026-12-01, approval pending). **approval: pending.**
-> Until it is approved, a call whose amount is not in USD is refused.
+> **Status:** proposed 2026-12-01 for decision DI6 of Drop-In Gated
+> Executors (a section proposed 2026-12-01, approval pending), with the
+> operator's addition of an optional currency conversion.
+> _Approved 2026-12-01 by ZK (DI6)._
 
 A vendor's own API, command-line tool and MCP server state money as an
 integer of the currency's minor unit with a currency code (a refund of
@@ -4134,9 +4180,24 @@ The situation each choice leaves:
 - **The workspace administrator** writes limits once per currency they want
   settled by the policy.
 - **The agent** sees no difference.
-- Converting at a market rate instead would let a limit settle an amount that
-  nobody priced when the limit was written, and would put a rate source in the
-  executor's trust base; APR-AREQ9 already refuses it.
+- Converting at a market rate would let a limit settle an amount that
+  nobody priced when the limit was written, and puts a rate source in what the
+  settlement trusts, so it is off unless the organization turns it on (below).
+
+**Optional conversion.** The organization's capability policy has a setting
+`currencyConversion`, off by default, so that items 4 and 5 hold as written
+unless it is turned on. Turned on, it names a **rate source** the server is
+configured with and a maximum rate age. Then a step whose currency differs
+from a limit's, a grant's, the organization cap's or an envelope's is
+converted into that currency at the source's rate when the server settles or
+routes it, and compared there; the period counter counts the converted
+amount. The settlement or routing record keeps the original amount and
+currency, the rate, the source and the rate's time. A rate the source does
+not give, or one older than the maximum age, converts nothing, and the step is
+treated as items 4 and 5 say. For connector capabilities this setting is the
+one exception to APR-AREQ9's "not converted". _(The setting is the operator's
+ruling of 2026-12-01, approved with DI6; its name, the maximum rate age and the
+record are agent-written, approval pending.)_
 
 ### Approval per scope
 
