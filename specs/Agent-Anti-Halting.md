@@ -2108,12 +2108,12 @@ own and returns at once (`HangAction::TriggerDiagnosis`); later checks relay the
 per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation steps and act on
 its verdict:
 
-- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`)
-  while `max_timeout_extensions` remain;
+- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`).
+  A progressing command is never concluded, however many extensions it has had (`AAH-AREQ3`):
+  once `max_timeout_extensions` are used, each later deadline runs the full ladder, and a
+  command the ladder finds progressing is extended again;
 - **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
-  conclusion (`HangAction::Kill`). Once the extensions are exhausted the engine is asked for
-  the full ladder regardless of progress, so a command that "progresses" forever is still
-  concluded, and its bundle says how many extensions it was granted;
+  conclusion (`HangAction::Kill`). The bundle says how many extensions the command was granted;
 - **process gone** — nothing is concluded (there is no stall; the command's end is on its
   way) and the deadline is re-armed for a full timeout;
 - **uninspectable** (another user's process, an unsupported platform, the engine thread
