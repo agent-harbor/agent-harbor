@@ -47,12 +47,11 @@ component URL.
 3. Paste the contents of `infra/slack/agent-harbor.manifest.json`.
    Before pasting, substitute the placeholders:
    - `${AH_PUBLIC_BASE_URL}` → the public base URL of the AH server (e.g. `https://app.agent-harbor.example.com`).
-   - `${INSTALL_SECRET}` → leave as-is for the manifest upload. Slack
-     will accept the literal placeholder; the per-install secret is
-     injected by the AH OAuth callback when the install row is
-     written. (Slack does NOT verify the path-suffix of the event
-     URL — it just POSTs to whatever URL is configured. We use the
-     `{secret}` segment as our own per-install routing token.)
+   The Events API and Interactivity request URLs are app-level: Slack
+   sends every workspace's events to the one URL the app configures,
+   and confirms it with a `url_verification` challenge before the
+   settings can be saved, before any workspace has installed the app
+   (Appendix A).
 4. Review the OAuth scopes against the manifest (16 bot scopes + 3 user
    scopes for Sign-in-with-Slack).
 5. Click **Create**.
@@ -259,19 +258,22 @@ TODO marker).
 
 ## Appendix A: Webhook URL conventions
 
-The Events API + Interactivity webhook URL embeds a per-install
-secret:
+A Slack app has one Events API request URL and one Interactivity
+request URL, shared by every workspace that installs it:
 
 ```
-${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook/${INSTALL_SECRET}
+${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook
 ```
 
-The `${INSTALL_SECRET}` portion is minted on OAuth install and
-persisted in `chat_org_installs.install_metadata.webhook_secret`.
-This is OUR routing token — Slack does not validate it. The
-canonical signature gate is `X-Slack-Signature` (HMAC-SHA256 over
-`v0:<ts>:<body>` with the install's `signing_secret`), enforced by
-the AH server BEFORE the dispatcher runs.
+The URL carries no per-install segment. The AH server first checks
+`X-Slack-Signature` (HMAC-SHA256 over `v0:<ts>:<body>` with the app's
+signing secret, timestamp within five minutes), then answers a
+`url_verification` challenge without consulting any install, and
+otherwise resolves the install from the payload's `enterprise_id` and
+`team_id` (for an interaction, the `team` and `enterprise` of the
+payload). A delivery for a workspace with no active install is
+acknowledged and dropped. No install's revocation affects another
+workspace's deliveries.
 
 ## Appendix B: Slash-command form fields
 
