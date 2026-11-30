@@ -2948,8 +2948,8 @@ Constraints this places on SDS3 and later work:
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
-`session_events`, `task_launch_params` and `channel_messages` hold transcripts,
-prompts and messages in plaintext. `daemon.sqlite` is encrypted the same way
+`daemon.sqlite` holds transcripts, prompts and messages in plaintext (the
+tables are listed in [Known Defects](#known-defects), item 5). It is encrypted the same way
 with a separate **daemon key**. The daemon key is always available to the
 daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
