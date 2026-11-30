@@ -99,7 +99,8 @@ wrapped command receives the selected guest through environment variables:
 ## Release and Quarantine
 
 The lock remains held until the wrapped command exits and lease finalization
-completes. On success, the active lease file is archived under:
+completes. The active lease file is then archived, with the wrapped command's
+exit status and a release state (`released`, `failed` or `quarantined`), under:
 
 ```text
 <state-dir>/lease-archive/
@@ -118,6 +119,14 @@ before releasing the lock. Later acquisitions skip that guest. This models a
 failed cleanup or failed restore path: the guest may still be dirty, so it must
 be operator-visible and unavailable until an operator repairs the resource and
 removes the quarantine record.
+
+Without `--quarantine-on-failure`, a non-zero exit archives the lease as
+`failed` and the guest is available again. That is correct only for a guest
+that the wrapped command cannot dirty, such as an immutable image run in a
+disposable container. A wrapped command that mutates or restores the guest
+itself passes `--quarantine-on-failure`. Either way the wrapped command's exit
+status is the cleanup contract: it exits non-zero when its workload or its
+cleanup failed, so a failed cleanup is never archived as `released`.
 
 Stale lease maintenance is intentionally not automatic stealing. A stale
 heartbeat can mean the helper crashed, but it can also mean the guest or cleanup

@@ -85,8 +85,12 @@ For each leased package family, the worker:
 7. Writes host-side evidence that the container no longer exists before the
    wrapped command exits and the lease helper archives the lease.
 
-Because the lease helper releases after the wrapped worker exits, cleanup is
-completed before the lease can be reused.
+The worker exits non-zero when the container still exists after step 6, as
+well as when a check fails, so the lease helper archives a failed cleanup as
+`failed`, never as `released`. The leased guest is an immutable image and every
+container is disposable and uniquely named, so a failed cleanup leaves a stray
+container but no dirty guest; the lease therefore does not use
+`--quarantine-on-failure` (see the lease design's "Release and Quarantine").
 
 ## Assertions And Evidence
 
