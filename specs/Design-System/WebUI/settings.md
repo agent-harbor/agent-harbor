@@ -248,10 +248,12 @@ implement [Voice-Channel.md → WebUI and desktop voice surfaces](../../Voice-Ch
 [Public-Telemetry-Badges → WebUI badge settings](../../Public-Telemetry-Badges.md#webui-badge-settings)
 and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors).
 
-- **SET-50 Tab bar.** Eight tabs: General, Voice, Keyboard Shortcuts, Agent
+- **SET-50 Tab bar.** Nine tabs: General, Voice, Calls
+  ([WebUI-PRD.md → WCALL-AREQ8](../../WebUI-PRD.md#wcall-areq8-calls-settings-statusproposed);
+  ☐ proposed, call-surfaces question 1), Keyboard Shortcuts, Agent
   Settings, Active Agents, Extensions, Telemetry, Public Badge, per SET-34. At
-  900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
-  padding: use 12 px padding or a scroller). The selected tab is also in the
+  900 px all nine fit or scroll without wrapping (eight needed ~900 px at 16 px
+  padding, so nine need 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
 - **SET-51 General.** Rows: Theme, Motion, Motion speed, Default IDE (VS
   Code / Cursor / Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control

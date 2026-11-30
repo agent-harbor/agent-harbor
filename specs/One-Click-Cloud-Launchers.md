@@ -911,7 +911,12 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     The disk is zonal, not regional (amended M3: the hub is one instance, and a regional disk
     needs a replica-zone pair and an instance in one of them; high availability is out of
     scope). Retention: the Terraform module sets `prevent_destroy` on the disk, so an Infrastructure
-    Manager or Terraform delete refuses until the disk is removed from state on purpose. (The
+    Manager or Terraform delete refuses while the disk's resource, with that rule, is in the
+    configuration. The rule lives only in the configuration: a plan made after the disk's resource
+    block, the module or the rule has been removed destroys the disk, and so does removing the disk
+    from state on purpose. The module therefore never renames or drops the disk resource, and the
+    guide tells operators to run `terraform plan` and confirm the disk is not destroyed before
+    applying a changed module. (The
     Deployment Manager behaviour that deleting a deployment deleted the disk, unless run with
     `--delete-policy=ABANDON`, goes with that template.)
   - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A

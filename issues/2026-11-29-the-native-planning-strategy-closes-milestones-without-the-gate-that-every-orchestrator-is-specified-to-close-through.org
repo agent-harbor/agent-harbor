@@ -128,6 +128,18 @@
   'Merge M2|User approved refresh-token' crates packages webui tests= prints
   nothing at =7243c538f=.
 
+  2026-11-30 (spec-review batch d026): a further reader found the SDK's own
+  append path to be a third writer: =appendMilestoneEntry= accepted
+  =milestone_completed= from a manager for a milestone the gate had not
+  closed, and both wrapper examples completed on the user's approval alone.
+  =specs/Task-Orchestration-SDK.md= § =appendMilestoneEntry= now accepts
+  =milestone_completed= only for a milestone the file records completed
+  (=409 milestone-not-completed= otherwise), and the examples record the
+  approval as a =supervisor_decision=; the server change is planned in
+  =milestones/ah-workflow-commands.milestones.org= M44. The decision below
+  is unaffected: it concerns the planning strategy, which writes the status
+  itself.
+
   Searched =issues/= at =7243c538f= and its history (=git log origin/agents
   -i -S= over =issues/= for =milestone announce=, =milestone complete=,
   =appendMilestoneEntry=, =milestone_completed=). The only hits are

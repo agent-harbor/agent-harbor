@@ -1,0 +1,77 @@
+#+TITLE: ah-postgresql never retires or bounds a replication slot, so a removed replica pins WAL without limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: nix/nixos-modules/ah-postgresql.nix, nix/nixos-modules/README.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s2, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =systemd.services.postgresql-replication-setup= creates one physical slot per
+  entry of =replication.replicas=, if it does not exist:
+
+  #+begin_example
+  SELECT pg_create_physical_replication_slot('${replica.name}')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM pg_replication_slots WHERE slot_name = '${replica.name}'
+  );
+  #+end_example
+
+  Nothing in the module drops a slot, and nothing sets
+  =max_slot_wal_keep_size=, so PostgreSQL's default (=-1=, unlimited) applies.
+  =replication.walKeepSize= maps to =wal_keep_size=, which does not cap what a
+  slot retains. A replica removed from the list, or one that stays down, keeps
+  its slot, and the slot pins WAL on the primary until the disk fills. The
+  only guard is the lag alerts (=maxLagBytes=, =maxLagSeconds=).
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "Streaming Replication" (commit =3b25aed50=,
+  this batch): "The list is the set of slots the module owns: the setup unit
+  creates the slot of every listed replica, records the names it created, and
+  drops each recorded slot whose replica has left the list. It never drops a
+  slot it did not create. A slot retains at most
+  =replication.maxSlotWalKeepSize= of WAL (=max_slot_wal_keep_size=, finite by
+  default) ..."
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (gap, medium; it pointed the record at the living module rather than at the dated M13 review report).
+
+  #+begin_example
+  $ git grep -n -e max_slot_wal_keep_size -e pg_drop_replication_slot -e pg_create_physical_replication_slot 1a3df2db9 -- nix/
+  1a3df2db9:nix/nixos-modules/ah-postgresql.nix:1160:            SELECT pg_create_physical_replication_slot('${replica.name}')
+  1a3df2db9:nix/nixos-modules/tests/ah-m0-hosted-cell-test.nix:191:            SELECT pg_create_physical_replication_slot('standby_slot');
+  1a3df2db9:nix/nixos-modules/tests/ah-m16-hosted-cell-test.nix:112:            SELECT pg_create_physical_replication_slot('standby_slot');
+  1a3df2db9:nix/nixos-modules/tests/ah-m8-faults-test.nix:110:            SELECT pg_create_physical_replication_slot('standby_slot');
+  $ git show 1a3df2db9:nix/nixos-modules/ah-postgresql.nix | sed -n 843p
+          wal_keep_size = if cfg.replication.enable then cfg.replication.walKeepSize else "1GB";
+  #+end_example
+
+  That a slot retains WAL regardless of =wal_keep_size=, unless
+  =max_slot_wal_keep_size= is set, is PostgreSQL's documented behaviour; not
+  observed against a server here. Reach as for the TLS record: opt-in path, no
+  deployment in the tree enables it.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =replication slot=, =max_slot_wal_keep_size=): no record. The =standby_slot= slots above belong to hosted-cell VM tests, not to the module.
+
+* Related
+
+  - =issues/2026-11-30-ah-postgresql-admits-replication-without-tls-because-its-replica-hba-rule-is-host-not-hostssl.org=.
+
+* Confirmation
+
+  The search above demonstrates the absence. The test the fix owes, in
+  =nix/nixos-modules/tests/ah-postgresql-replication-test.nix=: boot the primary
+  with replicas =a= and =b=, re-run the setup with only =a=, and assert that
+  =pg_replication_slots= no longer holds =b=, that a slot created by hand
+  (control) is still there, and that =SHOW max_slot_wal_keep_size= is the
+  configured finite value. Today the slot =b= survives and the setting is
+  =-1=. No test was committed: it is a NixOS VM test.

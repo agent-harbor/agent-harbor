@@ -1,0 +1,110 @@
+#+TITLE: An =ah ask= consultation is promised to its member only, and is also recorded in the team-visible coding session that ran it
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/Encrypted-Chat-History-Database.md (§5.2; ☐ Tenant-scoped history (FSA12), Visibility), specs/CLI/chat.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the chat-history-encrypted-store cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md= § "☐ Tenant-scoped history
+  (FSA12)", *Visibility*:
+
+  #+begin_quote
+  - *A member's chats* are visible to that member only. That covers
+    backfilled chats, =ah ask= consultations, the adapter sources'
+    conversations, and their sync state. Other members of the same
+    organization, its owners included, do not see them.
+  - *Coding sessions* are the tenant's recorded sessions (the FSA5 session
+    index). They are listed to the caller exactly as
+    =GET /api/v1/search/sessions= lists them: the caller's tenant, and the
+    caller's team where teams scope sessions
+  #+end_quote
+
+  The same document, § "5.2 Coupling with =IN_AGENT_SHELL=, =--private=,
+  and =.ahr= Recordings", item 1:
+
+  #+begin_quote
+  The consultation is already recorded as part of the enclosing session's =.ahr= archive (=specs/ah-agent-record.md=).
+  #+end_quote
+
+  and § "Implementation status": every recorded session "has one
+  coding-session entry here: its whole =events.ahr=, tool calls and bounded
+  tool output included".
+
+  So the question and answer of a consultation run inside a recorded
+  session are in a team-visible coding session's recording and index. A
+  teammate who is refused the member's chat row can still find them through
+  session search, an excerpt or replay. =--private= changes only whether
+  the provider keeps a thread, not this recording.
+
+* Expected
+
+  One visibility for the bytes of a consultation, whichever row or
+  recording holds them. Which one is the operator's choice (see * Decision
+  needed).
+
+* Evidence
+
+  Measured by a search over the document at agent-harbor =34606cce7=
+  (branch =agents=):
+
+  #+begin_example
+  $ grep -n -e 'visible to that member only' -e 'backfilled chats, `ah ask` consultations' \
+      -e 'The consultation is already recorded as part of the enclosing session' \
+      -e "caller's team where teams scope sessions" specs/Encrypted-Chat-History-Database.md
+  802:   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
+  3672:- **A member's chats** are visible to that member only. That covers
+  3673:  backfilled chats, `ah ask` consultations, the adapter sources'
+  3679:  caller's team where teams scope sessions
+  #+end_example
+
+  Reach: FSA12 is planned (☐). On a multi-tenant server the content routes
+  answer =501= until the PostgreSQL content store exists, and a
+  single-user server has one member. Nothing in use exposes one member's
+  consultation to another today. The contradiction decides what FSA12
+  builds.
+
+  An independent reader that saw only the claim and its citations upheld it
+  (contradiction, medium).
+
+  Searched =issues/= (=grep -il= for =consultation=, =FSA12=, =agent_ask=)
+  and its history (=git log origin/agents -i -S= over =issues/= for
+  =consultation= and =private consultation=). The FSA12 hits are tenant
+  moves, not visibility of consultations.
+
+* Related
+
+  - [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §4 (FSA5, the session index).
+
+* Confirmation
+
+  Confirmed by the comparison under * Evidence. When FSA12 is built, a
+  two-member test runs a consultation with a unique phrase inside Alice's
+  recorded session, and asserts Bob's view under the chosen rule across
+  chat lookup, session search, excerpts, event streaming and raw replay.
+
+* Decision needed
+
+  Who may read a consultation that runs inside a recorded coding session?
+
+  - *The member only (keep FSA12's promise).* The recording holds a
+    member-private segment, and the team-visible session holds only a
+    reference without content. The session index, excerpts and replay
+    leave the segment out for other members. This changes §5.2, the
+    recorder and the FSA5 index.
+  - *The session's audience.* A consultation run inside a coding session
+    is part of that session and visible to whoever may read the session.
+    FSA12's member-only bullet then covers consultations run outside a
+    recorded session. This changes only FSA12's Visibility list.
+
+  Proposed: the session's audience. The agent ran the consultation as part
+  of the session's work, so the session's readers need it to understand
+  that work, and it adds no new storage class. The documents do not settle
+  it: both statements are design of the same planned feature.

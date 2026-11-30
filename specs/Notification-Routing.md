@@ -56,10 +56,10 @@ WebUI-edited preferences are fully expressive.
 - Allow each [Delegated Agent](Delegated-Agent-Layer.md) to override the
   default user routing for its specific notifications (draft approvals,
   policy-violation alerts).
-- Support failover (if an SMS sink doesn't get an ack in 60s, escalate to
-  email; then to WebUI inbox) and fan-out (a route the user configures
-  with `AllMatching` delivers to several sinks simultaneously, with the
-  first ack retracting the siblings). Presence-aware delivery, Critical
+- Support failover (if an SMS sink's notification gets no response in 60s,
+  escalate to email; then to WebUI inbox) and fan-out (a route the user
+  configures with `AllMatching` delivers to several sinks simultaneously,
+  with the first response retracting the siblings). Presence-aware delivery, Critical
   included, reaches the user one target at a time in their reach order
   (§ Presence-Aware Resolution).
 
@@ -655,7 +655,12 @@ and `surface` (`webui`, `gui`, `tui`, `pwa`, `native`), its `front_end_id`
 (a front-end descriptor id, as
 [Front-End Surfaces](../milestones/2026-11-03-Front-End-Surfaces.milestones.org)
 FES-M0 defines it), whether the client is visible and focused, the time of its last user
-input, and, where the client can tell, whether the OS session is locked. A
+input, where the client can tell whether the OS session is locked, and, when
+the operator has turned it on for that device, its camera presence: the last
+time its camera saw a face (`face` mode) or recognised the operator
+(`operator` mode)
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports). A
 report holds for its lease (60 s); a client re-reports every 20 s and at once
 on any change.
 
@@ -668,7 +673,9 @@ The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
   known to be locked, and the device's most recent input is within
-  `idle_limit` (gaining focus counts as input);
+  `idle_limit`. Gaining focus counts as input, and so does camera presence:
+  its `seen_at` stands in for input. It never overrides a locked session and
+  never makes a hidden client visible;
 - **reachable by push:** the device has a live `push_subscriptions` row;
 - **away:** neither.
 
@@ -681,11 +688,15 @@ locally (the desktop app; a TUI, only when it is not running over SSH; the
 WebUI, only when the local daemon serves it), and they echo it in their
 reports as `os_session_id`. For those clients a `locked: true` background
 report makes the device away whatever they report, and the OS idle time
-bounds their `last_input_at`. A client that is not linked keeps its own
+bounds their `last_input_at`. ah-background's camera presence applies to the
+same linked clients. Like their own camera presence, it stands in for input
+and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
 sessions, where it can read 0), idle counts as unknown, never as active.
 
-_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2)._
+_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2).
+Camera presence (milestone A.13) approved 2026-11-30 by Zahary Karadjov
+(notif-routing question 6, revised)._
 
 ```rust
 pub trait PresenceTracker: Send + Sync {
@@ -871,8 +882,10 @@ retrieval command — never the response itself
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
 
-`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state;
-on a person-answered notification it needs the person's UI credential like
+`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
+It moves that delivery only: a notification with `expect_response=true` keeps
+waiting for its response, and its failover and its other deliveries go on.
+On a person-answered notification it needs the person's UI credential like
 `/respond` and `/reassign`, and is otherwise refused (`403`, audited as
 `person_answer_acknowledge_refused`). `manager_agent { session_id }` is excluded: the
 suggestion path records the _target_ session there, not a session that raised anything.
@@ -1336,8 +1349,11 @@ host's local SQLite file in that mode, by design: it is per-machine daemon state
 addressed by file path (as are the recorder's own database and the account-limits
 snapshot import), not part of the hub's shared state. No data flows from that
 queue into the inbox: the router writes the inbox when it publishes, and the
-agent-session sink writes the queue as one delivery of that notification. The
-hosted multi-tenant schema is unchanged and carries no notification table.
+agent-session sink writes the queue as one delivery of that notification.
+
+The hosted multi-tenant deployment carries no notification table, so it serves
+no notification routing: a hosted server mounts neither
+`/api/v1/notification-routes` nor `/api/v1/notifications`.
 
 ## Quiet Hours
 

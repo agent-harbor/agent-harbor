@@ -84,6 +84,7 @@ pub mod email_agent_threads;
 pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
+pub(crate) mod ended_cards;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
@@ -282,6 +283,8 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;

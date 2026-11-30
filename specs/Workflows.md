@@ -35,15 +35,18 @@ Under the new Rust CLI architecture, workflow commands will be handled by:
 
 Task descriptions may include lines beginning with `/` (e.g. `/front-end-task`). When `get-task` is executed, these lines are replaced with the output of matching programs or text files in the `.agents/workflows` folder.
 
+Only text the task's author wrote is processed this way. Text from any other source (a trigger payload, a forge issue or comment, a message or result from an agent) is carried into the task as literal data, marked as such through task creation, follow-ups and prompt rendering, and is never scanned for `/` commands or `@agents-setup` directives.
+
 ### Resolution Rules
 
 For a workflow command `/command`:
 
-1. **Repo Directory Scripts (with precedence)**: If no whitelisted executable is found in PATH, check for scripts in `.agents/workflows/` directory (when it exists). Scripts take precedence over text files.
-2. **Text File Fallback**: If no executable script is found in `.agents/workflows/`, look for a text file at `.agents/workflows/command.txt` and include its contents.
-3. **Configuration-based Whitelist**: Check if `command` is listed in the `extra_workflow_executables` configuration variable. If not listed, report an error.
-4. **PATH Verification**: If listed in the whitelist, verify that the executable exists in the system `PATH` and is executable. If not found in PATH, report an error.
-5. **Error Handling**: If no script/text file exists, the command is not whitelisted, or it's not found in PATH, report an error in diagnostics.
+1. **Name check**: `command` must be a single path component (no `/`, `\`, `.` or `..` component) and be listed in the `extra_workflow_executables` configuration variable; otherwise report an error.
+2. **Repo Directory Scripts (with precedence)**: check for a script at `.agents/workflows/command` (when the directory exists). Scripts take precedence over text files.
+3. **Text File Fallback**: if no script is found, look for `.agents/workflows/command.txt` and include its contents.
+4. **PATH**: if neither exists in `.agents/workflows/`, run the executable `command` found in the system `PATH`.
+5. **Containment**: a file found in step 2 or 3 is used only if the file actually opened, after resolving every symbolic link, lies inside `.agents/workflows/`.
+6. **Error Handling**: if nothing is found, report an error in diagnostics.
 
 ### Script Execution
 
@@ -280,32 +283,7 @@ fi
 
 ### Workflow Command Processing
 
-For each line in task text:
-
-```ruby
-if line.start_with?('/')
-  tokens = Shellwords.split(line[1..])  # Remove leading /
-  cmd = tokens.shift
-  script_path = ".agents/workflows/#{cmd}"
-  txt_path = ".agents/workflows/#{cmd}.txt"
-
-  if File.exist?(script_path)
-    # Execute script with arguments
-    stdout, stderr, status = execute_script(script_path, tokens)
-    # Process stdout lines for @agents-setup directives
-    # Add stderr to diagnostics if status != 0
-  elsif File.exist?(txt_path)
-    # Read and process text file lines
-    File.read(txt_path).each_line do |l|
-      handle_workflow_line(l.chomp, env_vars, diagnostics, output_lines)
-    end
-  else
-    diagnostics << "Unknown workflow command '/#{cmd}'"
-  end
-else
-  handle_workflow_line(line, env_vars, diagnostics, output_lines)
-end
-```
+For each author-written line of task text: a line starting with `/` is resolved by the [Resolution Rules](#resolution-rules); a script's stdout lines and a text file's lines are then processed for `@agents-setup` directives, and a script's stderr is added to the diagnostics when it exits non-zero. Any other line is processed for `@agents-setup` directives.
 
 ### Environment Directive Processing
 

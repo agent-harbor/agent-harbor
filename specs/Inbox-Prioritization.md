@@ -787,9 +787,9 @@ They all read the selector's order and move a shared **cursor**:
 - A **cursor** is server state per user: the item it is on and the items it visited.
   Next in inbox beside the WebUI bell (and Alt+[ back), in the session TUI's status line
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
-  and `ah inbox next` use the user's default cursor per client device, so the
-  terminal and the browser on one machine walk the inbox together; a tool that keeps
-  its own place names its own cursor.
+  and `ah inbox next` use the user's `default` cursor, one walk shared by all of the
+  user's devices and front-ends ([REST-Service/API.md → Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13));
+  a tool that keeps its own place names its own cursor.
 - A manager follows the items of its own campaign with
   `ah inbox watch --launched-by @<self>`, and is woken by
   `session.awaiting_input` on its notification channel

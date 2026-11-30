@@ -137,7 +137,8 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   Created, Last used, Expires, Status, actions; header per SET-30 (today
   `px-6` cells and `--text-muted` headers: tighten to SET-31 padding and
   `--text-secondary`); dates relative with absolute on hover; status per
-  SET-32 (Active / Expiring / Revoked as dot + word; today
+  SET-32 (Active / Expiring / Expired / Revoked as dot + word; an expired
+  key is dimmed like a revoked one (PORT-12) and keeps no Revoke; today
   `bg-green-900/30 text-green-400` pills fail in light).
 - **PORT-12 Revoked rows.** Dimmed via `--text-secondary` and a "Revoked"
   status, not a different row background that reads as selection.
@@ -148,7 +149,11 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   focus trapped and returned, Escape closes; title 18 px; labelled fields
   (Description optional, Expires in days with helper "Leave empty for a
   non-expiring key"); Cancel (secondary) and Create (primary, busy "Creating…")
-  right-aligned at 36 px.
+  right-aligned at 36 px. When Create fails with no answer from the server
+  (a network error or a timeout), the key may exist: the modal closes, the
+  table reloads, and the error banner (SET-8) says "The key may have been
+  created. Check the list and revoke any key you did not get." A key whose
+  creation answer was lost is never shown again; it is revoked from its row.
 - **PORT-15 Key-created modal.** The full key in a read-only mono field with a
   Copy button (SET-24), a warning banner (SET-8 warning) "Copy this key now.
   You won't be able to see it again.", and a Done button. Closing without

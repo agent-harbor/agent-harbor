@@ -606,9 +606,9 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
 - **Planning is separate from writing.** The command computes a
   `WorkspaceTemplatePlan` (the `.ah-workspace` action, every managed
   configuration key marked add / update / unchanged against the current
-  workspace file, the roles, escalation, schedules and triggers, the
-  directories and READMEs to create or keep, and the setup hints) and validates
-  all of it before the first write. `--dry-run` stops there; `--json` prints the
+  workspace file, or remove in a replacement, the roles, escalation, schedules
+  and triggers, the directories and READMEs to create or keep, and the setup
+  hints) and validates all of it before the first write. `--dry-run` stops there; `--json` prints the
   plan as `{ "dry_run", "plan", "applied" }`. A refused `--set`, an unknown
   template, a pinned key, a directory or a managed path (`.agents`,
   `.agents/workspace.toml`, `.ah-workspace`) that is a symlink leaving the
@@ -642,6 +642,20 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   untouched. A role with the template's `id` is updated field by field. A
   `[org.roles]` written as an inline array instead of `[[org.roles]]` tables is
   refused rather than rewritten.
+- **Replacing a template.** The workspace's template is the one
+  `workspace_template.name` records. Applying another one replaces it, and only
+  when the caller asks for that (`--replace`); otherwise the plan is refused and
+  names both templates. A replacement plans the recorded template too, from its
+  manifest and the options the workspace file stores for it
+  (`extensions.<old>.options.*`), and marks `remove` every
+  key, `[[org.roles]]` entry, spend envelope, escalation category, schedule and
+  trigger that template manages and the new one does not:
+  `extensions.<old>.*` and `question_automation.mode` included, and
+  `extensions.<practice>.*` of a practice only the old template enables. So no
+  autonomy, grant or automation of the old operating model survives under the
+  new template's name. Connectors requested with `--with` are the user's and
+  stay. A recorded template whose manifest no longer resolves cannot be planned,
+  so replacing it is refused.
 - **Unresolved practices are setup hints, not failures.** The template's
   practices are named by the template specification and some are not defined by
   [Enabled Practices](Enabled-Practices.md#the-standard-practice-set) yet. Writing

@@ -376,6 +376,8 @@ Hosts MUST authorize every adapter request against the session's install scope. 
 
 Per §3.5 O4, `state/save` for the same install MUST be ordered: a later `state/save` overwrites the earlier. The adapter SHOULD include a monotonic `epoch` to detect out-of-order persistence.
 
+A checkpoint covers the inbound events the adapter emitted before it. The adapter MUST emit every event a cursor passes before the `state/save` that stores that cursor, and the host MUST answer a `state/save` only after it has durably accepted every inbound event of that install it received before the save (by O1, all of those events). A crash on either side then never loses an event the saved cursor has passed; it can only replay events after the last saved cursor, which `delivery_id` deduplicates (§10.5).
+
 ### 5.7 tool/\* — agentic-tool invocation
 
 | Method        | Dir   | Kind  | Purpose                                                                                                                                                                                                |

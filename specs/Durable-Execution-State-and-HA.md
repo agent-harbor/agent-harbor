@@ -467,8 +467,8 @@ on. Until then the reconciler skips it quietly instead of polling an endpoint
 nobody configured and warning every pass on a host that runs no Nomad (issue
 [2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
 Terminal leases count because a terminal lease does not prove its resource is
-gone: a `creating` lease past its TTL is marked `failed` while a slow create
-can still bring the job up, and only the inventory finds it. What the gate
+gone: a provider can bring a job up after its create was settled `failed`,
+and only the inventory finds it. What the gate
 accepts is that a deployment whose lease store has never named `nomad-job`
 does not look for unknown jobs on a local agent it never configured; resources
 on it are found once any launch has used it, or once `NOMAD_ADDR` is set,
@@ -516,9 +516,14 @@ Then, per lease:
   resource with the lease's provider idempotency token (§4), then set
   `state=terminated` only after a later inventory confirms it is gone (I3).
 - **lease in `creating` past a TTL, no matching resource** → resolve via
-  the operations ledger (§4): if the create operation is `uncertain`, do
-  **not** issue a blind second create — let the next inventory adopt it by
-  tag; only `failed` operations release the lease for retry.
+  the operations ledger (§4). While the create operation is `uncertain` the
+  lease stays `creating` and no second create is issued for its session: the
+  next inventory adopts the resource by tag, or the provider's conclusive
+  answer (the operation's status, or a lookup by its idempotency token, §4)
+  settles the operation `failed`. Only a `failed` operation makes the lease
+  `failed` and releases it for retry. A resource that turns up later tagged
+  with a terminal lease is reaped under that lease (`desired=terminated`),
+  not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
   salvage window, §6) → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
@@ -543,7 +548,7 @@ temporarily-unreachable DB, or a deliberate recovery. So:
 1. record the unknown resource durably and verify deployment ownership;
 2. require it to persist across **≥2 successful inventory scans** and meet
    a **minimum age**;
-3. honor restore/migration markers (skip while set);
+3. skip while the restore barrier below is closed;
 4. **alert** an operator;
 5. delete only after the quarantine threshold elapses.
 
@@ -560,14 +565,29 @@ that are valid at the provider but absent from the restored DB — exactly the
 "unknown resource" the reaper would otherwise delete. The operational
 restore procedure is therefore a guarded runbook, not an automatic reap:
 
-1. bring up in **quarantine-only mode** — destructive reconciliation is
-   disabled;
+1. close the **restore barrier** — destructive reconciliation is disabled
+   cluster-wide (below);
 2. **inventory every provider account/region** before re-enabling deletion;
 3. compare each resource's **creation time against the restored DB
    horizon** (resources newer than the horizon are expected to be unknown);
 4. **reconstruct leases** wherever ownership can be proven from tags/handles;
 5. require **operator approval** for the remaining unknown set;
 6. resume normal reaping **only after** reconciliation completes.
+
+Quarantine-only is a durable, cluster-wide state, not a per-process
+setting, because replicas and workers restart independently during a
+restore. The barrier is one row in the restored database, written before
+any replica serves (the restore tooling writes it as part of the restore
+itself): `restore_id`, the restored horizon, per-account inventory
+progress, and a `deletion_enabled` generation. Every worker that would
+delete or stop a provider resource (the reaper, the unknown-resource
+quarantine, the operations worker for a destructive operation, the
+safety-action importer) reads the barrier in the same transaction as its
+claim and makes no destructive provider call while it is closed. Only the
+audited operator approval of step 5, recorded with the `restore_id` once
+steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
+replica that starts while it is closed runs quarantine-only whatever its
+local configuration says.
 
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.
@@ -1381,7 +1401,14 @@ Contract:
   atomically with the lease. A relay then performs the `put_if_generation` into the
   descriptor store and advances `descriptor_pending → committed`; the resource is
   only allowed to transition to `running` / be targeted by a stop once its
-  descriptor is `committed`. Because the store write is a generation CAS it is
+  descriptor is `committed`. An identity change of a lease that already runs
+  (an in-place rebuild or restore, a disk swap, an executor-id reissue) makes
+  its provider mutation only after the new generation's descriptor is
+  `committed`, so the store never holds a descriptor older than the substrate
+  it names: until the commit the old resource is the one the old descriptor
+  points at. A degraded stop whose descriptor carries a `descriptor_pending`
+  successor it cannot resolve (Postgres is down) makes no provider call.
+  Because the store write is a generation CAS it is
   idempotent, so a relay crash between the two steps is resolved by
   reconciliation re-driving the pending row — Postgres is the single transactional
   authority for the intent, and the descriptor store can never end up pointing at a
@@ -1414,13 +1441,15 @@ without a durable record):
    capability age** independent of the ≤5-min TTL — a `degraded_mint` is refused
    once the outage exceeds `max_degraded_mint_window` (a hosted-policy value), so
    an indefinitely-partitioned replica cannot keep minting; (ii) every degraded
-   capability **binds the tenant's `access_epoch`** (the membership/permission
-   revocation epoch, shared with the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
-   route-RBAC decision log): the mint stamps the highest `access_epoch` it can
-   prove (from the replica read or the signed JWT claim), and the safety
-   controller rejects a capability whose `access_epoch` is below the tenant's
-   current epoch on recovery — so a user removed from the org at epoch `e` cannot
-   wield a stop capability minted or replayed at `e+1`; (iii) it is
+   capability **binds the `access_epoch`** (the membership/permission
+   revocation epoch of the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
+   route-RBAC decision log, which owns its scope): the mint stamps the highest
+   `access_epoch` it can prove (from the replica read or the signed JWT claim),
+   and on recovery reconciliation flags every `degraded_mint` whose
+   `access_epoch` is below the current epoch for audit. The epoch does not stop
+   a revoked user during the outage, since the controller cannot read the
+   current epoch then; what bounds a revoked user's stop is
+   `max_degraded_mint_window`, the signed token's lifetime and (iii); (iii) it is
    **tenant-policy-gated** — an org may forbid JWT-only degraded minting entirely
    (fail-closed), trading the ≤5-min stop availability for stricter revocation.
    Because the capability grants only

@@ -147,8 +147,11 @@ In order; the first that applies wins:
    - each candidate's `concurrent_sessions` is its **live load**: the open
      capture sessions of every device bound to it and used within the last
      30 minutes, the session being opened excluded. Unnamed openings are
-     serialized from their selection to their issue, so concurrent openings
-     count each other and the cap holds under concurrency;
+     serialized from their selection to their issue, and every move of a
+     live session (a runtime switch's choice of alternate and its re-bind, a
+     lost-account move, an operator switch) takes the same turn, so
+     concurrent openings and moves count each other and neither the cap nor
+     the alternates' admission is overrun under concurrency;
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the

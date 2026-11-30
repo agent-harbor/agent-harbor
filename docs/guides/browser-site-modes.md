@@ -15,11 +15,11 @@ For how `ah browser` enforces it, see
 
 ## The three modes
 
-| Mode            | What an agent may do                                                                                                   |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `agent`         | Everything (the default for a site you do not list).                                                                   |
-| `read-only`     | Open pages, follow links, search with a `GET` form, fetch. No `POST` forms, no state-changing requests, no WebSockets. |
-| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                                             |
+| Mode            | What an agent may do                                                                                                                                                                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agent`         | Everything (the default for a site you do not list).                                                                                                                                                                                                         |
+| `read-only`     | Only requests with a safe method (`GET`, `HEAD`, `OPTIONS`): open pages, follow links, `GET` forms, fetch. No `POST` forms, no `POST`/`PUT`/`PATCH`/`DELETE` requests, no beacons, no WebSockets. A site that changes something on a `GET` is not protected. |
+| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                                                                                                                                                                                   |
 
 ## Setting them
 

@@ -8,7 +8,7 @@ The chat export system uses the **Maildir format** for managing chat downloads. 
 - **Parallel downloads** - Multiple workers can safely download concurrently
 - **Resume capability** - Interrupted downloads can be resumed
 - **Incremental sync** - Only download new chats
-- **Lock-free operation** - No locking needed for concurrent access
+- **Lock-free operation** - Ownership of a download is the claim file, not a lock
 
 ## Maildir References
 
@@ -21,7 +21,7 @@ The chat export system uses the **Maildir format** for managing chat downloads. 
 chat-exports/
 └── {service}/               # chatgpt, claude, gemini, grok, etc.
     ├── new/                 # Chats discovered but not yet downloaded
-    ├── tmp/                 # Chats currently being downloaded
+    ├── tmp/                 # Claims held by running workers, and their staged exports
     └── cur/                 # Chats fully downloaded
 ```
 
@@ -30,7 +30,7 @@ chat-exports/
 | Directory | Purpose     | Contains                               |
 | --------- | ----------- | -------------------------------------- |
 | `new/`    | Queue       | Metadata stubs for unddownloaded chats |
-| `tmp/`    | In-progress | Chats being actively downloaded        |
+| `tmp/`    | In-progress | Claims, each naming its owning worker  |
 | `cur/`    | Complete    | Full chat exports with all messages    |
 
 ## File Naming Convention
@@ -44,8 +44,15 @@ Following Maildir convention, files are named:
 **Example**: `1737798000000.a645b567-dde3-4c66-91ba-287e0d74fe2b.claude`
 
 - `timestamp`: Unix timestamp (ms) when chat was discovered
-- `chatid`: Sanitized chat ID (`:` and `/` replaced with `_`)
+- `chatid`: The provider's chat ID, percent-encoded so that `%`, `.`, `:` and `/` cannot
+  appear in it; decoding the field gives back the exact ID
 - `service`: Service name (chatgpt, claude, etc.)
+
+A chat's identity is `(service, chatid)`. The timestamp only orders the queue: every lookup
+(already downloaded, already queued, already claimed) matches on the decoded chat ID.
+
+A claimed file in `tmp/` carries its owner as a suffix, `{name},{host}-{pid}`, where
+`{name}` is the file's name in `new/`. Its staged export is `{name},{host}-{pid}.part`.
 
 ## Workflow
 
@@ -58,7 +65,7 @@ Following Maildir convention, files are named:
 1. Launches browser with authenticated profile
 2. Lists all chats from the service
 3. Creates metadata stub files in `new/` for each undiscovered chat
-4. Skips chats already in `cur/` or `new/`
+4. Skips chats already in `cur/`, `new/` or `tmp/`
 
 **Output**:
 
@@ -78,11 +85,15 @@ Following Maildir convention, files are named:
 
 **What it does**:
 
-1. Claims a chat from `new/` by atomically moving to `tmp/`
+1. Claims a chat by atomically renaming `new/{name}` to `tmp/{name},{host}-{pid}`. A worker
+   whose rename fails has lost the race and picks another chat
 2. Downloads chat messages
-3. Writes full export to file in `tmp/`
-4. Atomically moves from `tmp/` to `cur/`
-5. On error: Moves from `tmp/` back to `new/` for retry
+3. Writes the full export to its staged file, `tmp/{name},{host}-{pid}.part`, never to the
+   claim itself
+4. Atomically renames the staged file to `cur/{name}`, then deletes its claim. A worker
+   whose claim is gone when it reaches this step no longer owns the chat: it deletes its
+   staged file and publishes nothing
+5. On error: deletes its staged file and renames its claim back to `new/{name}` for retry
 
 **Output** (in `cur/`):
 
@@ -112,10 +123,10 @@ Following Maildir convention, files are named:
 
 ```
 Discovery:  (none) → new/
-Claim:      new/ → tmp/         (atomic rename)
-Complete:   tmp/ → cur/         (atomic rename)
-Fail:       tmp/ → new/         (atomic rename)
-Resume:     tmp/ → new/         (bulk move)
+Claim:      new/ → tmp/         (atomic rename, names the owner)
+Complete:   tmp/ → cur/         (atomic rename of the staged file, then the claim is deleted)
+Fail:       tmp/ → new/         (atomic rename of the claim by its owner)
+Resume:     tmp/ → new/         (only claims whose owner is no longer running)
 ```
 
 All state transitions use `fs.renameSync()`, which is atomic on the same filesystem.
@@ -148,7 +159,7 @@ npx ts-node scripts/chat-sync.ts download claude
 
 **Options**:
 
-- `--workers N` - Number of parallel workers (future)
+- `--workers N` - Number of parallel workers
 
 **Use cases**:
 
@@ -180,8 +191,10 @@ npx ts-node scripts/chat-sync.ts resume grok
 
 **What it does**:
 
-- Moves all files from `tmp/` → `new/`
-- Allows re-downloading failed chats
+- Moves back to `new/` each claim in `tmp/` whose owning process is no longer running on
+  this host, and deletes its staged file
+- Leaves alone a claim whose owner is alive, or whose owner is on another host, so `resume`
+  is safe to run while downloads are in progress
 
 **Use cases**:
 
@@ -213,7 +226,7 @@ Maildir statistics for claude:
 - Verify completion
 - Monitor queues
 
-## Parallel Downloads (Future)
+## Parallel Downloads
 
 The Maildir architecture supports parallel downloads:
 
@@ -230,11 +243,12 @@ npx ts-node scripts/chat-sync.ts download chatgpt --workers 1
 
 Each worker:
 
-1. Claims a chat from `new/` (atomic move to `tmp/`)
-2. Downloads independently
-3. No coordination or locking needed
+1. Claims a chat from `new/` (atomic rename to an owner-named file in `tmp/`)
+2. Downloads independently, staging its export in a file of its own
+3. Publishes only while it still holds its claim
 
-The atomic `rename()` operation prevents two workers from claiming the same chat.
+The atomic `rename()` operation prevents two workers from claiming the same chat, and the
+owner in the claim's name keeps `resume` from handing a live worker's chat to another one.
 
 ## Incremental Sync
 
@@ -268,8 +282,8 @@ If download fails (network error, timeout, etc.):
 
 If process crashes or is killed:
 
-- Chats remain in `tmp/`
-- Run `resume` command to move `tmp/` → `new/`
+- Its claims remain in `tmp/`
+- Run `resume` command to move the dead process's claims `tmp/` → `new/`
 - Then `download` to retry
 
 ### Partial Downloads
@@ -374,8 +388,8 @@ No locks needed because:
 
 - Each file is independent
 - `rename()` is atomic
-- Claiming = moving file (atomic)
-- No shared state to protect
+- Claiming = moving file (atomic), and the claim names its owner
+- Only the owner, or `resume` after the owner has exited, moves a claim
 
 This enables:
 

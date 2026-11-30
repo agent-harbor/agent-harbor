@@ -528,3 +528,37 @@ async def test_veto_a_stalled_verdict_holds_a_screen_update_until_the_end_stands
     assert sent[0]["sent"] > t["turn_confirmed"]
     said = [i for i in c.server_items if i[0] == "text" and i[1] == "system" and i[2].startswith("[screen update]")]
     assert len(said) == 1 and "app: iTerm2" in said[0][2]
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "issues/2026-11-30-a-late-veto-lets-the-user-hear-part-of-the-reply-the-voice-channel-spec-says-is-never-heard.org: "
+    "audio of a reply started at a provisional turn end plays as it arrives, so a verdict later than the "
+    "first audio is heard; the fix (Voice-Channel.md, Persistent Voice Call Contract, step 3: no reply "
+    "audio is played while its turn end may still be retracted) flips this test"))
+async def test_veto_after_the_first_audio_arrived_is_never_heard():
+    """Voice-Channel.md, Persistent Voice Call Contract, step 3: a retraction's
+    reply is not heard. The verdict is slower than the talker here: the first
+    reply's audio has arrived before Smart Turn says "not done". Nothing of
+    that reply may have been played."""
+    model = HeldModel([0.1, 0.9])
+    speech = [(5, 30), (100, 125)]
+    at = {}
+
+    async def veto_after_first_audio(c):
+        await until(lambda: any(r.get("first_audio_received") for r in replies(c)),
+                    "the first reply's audio arrived from the talker")
+        await asyncio.sleep(0.2)  # the verdict is 0.2 s later than the first audio
+        resp = replies(c)[0]
+        assert c.detector.provisional is not None, "vacuity: the turn end can still be retracted"
+        model.release[0].set()
+        await until(lambda: c.turns[1].get("retractions"), "the veto was applied")
+        at["id"] = resp["id"]
+
+    async def confirm(c):
+        model.release[1].set()
+
+    c, lines = await converse("veto", speech, 140, model, speed=1.0,
+                              at_frame={45: veto_after_first_audio, 130: confirm})
+    rec = c.turns[1]["retractions"][0]
+    assert c.player.played.get(at["id"], 0) == 0, "audio of the vetoed reply was played"
+    assert rec["heard_secs"] == 0.0

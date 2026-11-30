@@ -2870,18 +2870,14 @@ failed effect, not a performed one. Outcomes:
 | no answer           | -                  | recovered below, else `ambiguous`          |
 | `502`, `503`, `504` | -                  | recovered below, else `ambiguous`          |
 
-A lost answer is recovered only as the registration allows: re-sent under the same
-key to an `idempotent` receiver (at most three sends), or looked up through its
-`reconcile-url` and, if it did not happen, sent again; otherwise the effect is
+A lost answer is recovered by the shared effect path's rules
+([Graph-Workflows.md](Graph-Workflows.md#shared-operation-api), `integration`):
+re-sent under the same key to an `idempotent` receiver (at most three sends), or
+looked up through a `reconcile-url` whose `404` is final; otherwise the effect is
 `ambiguous` and **is not re-sent**, because that could do it twice. Approving an
 approved proposal again resumes only an unfinished effect (a send that never left,
 an ambiguous or a lapsed claim, which goes through the same recovery rules first);
 an **executed** proposal refuses the replay (`409`) and nothing is sent.
-
-A `502`, `503` or `504` answer is a gateway's or proxy's, and does not show
-whether the connector behind it acted (the request may have been forwarded
-before it gave up), so it is treated as a lost answer, never as a definite
-failure.
 
 **The stdio executor** (M7e; operator decision I, approved 2026-11-15 by
 operator, relayed by fm-mgr, and the write-scopes decision of 2026-11-19; this
