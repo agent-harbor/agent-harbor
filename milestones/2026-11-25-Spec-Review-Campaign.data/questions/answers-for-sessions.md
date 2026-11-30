@@ -1225,3 +1225,29 @@ read` and the chrome title `No known input required`." For `control-center-error
 
   Sources: re048/new:3, d061/Q3
   Origin: spec-review-run-deferred
+
+### Q-1055 — Add `panel` to the gate (2026-12-01)
+
+- Decision: the P3 layout gate also judges the `panel` size, the size these panels dock at.
+- Applies to: Inbox entry `re048/new:5` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1055.md`:
+  - **Recommendation.** (a): `panel` is the size these panels dock at. Drafted wording for §11.8:
+    "The layout gate judges every P3 story at `panel`, `laptop` and `sidebar`
+    (`ctf_layout_judge.sizesOf`)."
+
+### Q-975 (partial) — a missing source is loaded from disk only when its content hash matches (2026-12-01)
+
+- Decided (operator: "Content checksums, but what do you mean that source-level recorders cannot bundle sources? I think they do bundle them"): at capture, the recorder records a content hash (xxh3-128) per source path, as MCR's
+  `filemap.bin` already does. When a source is missing from the container, a local file at its path is loaded only
+  when its hash matches the recorded one, and it is never written into the container. This closes the case of a
+  recipient's own unrelated file (for example `~/.ssh/id_rsa`) being pulled into a foreign trace.
+- **Still open (do not act on it):** whether source-level recorders bundle their sources; the operator thinks they do,
+  and a fork is checking. Q-975 stays open for it.
+- Applies to: codetracer-specs `spec/Testing/UI-CTFS-Schema6-Source-Materialization.md` § Required behavior (the
+  import reads a local file only on a hash match, never copies it into the payload), the Schema-6 `paths.dat` (it gains
+  a per-path content hash), `MCR-Portable-Trace-Format.md:89` (the existing `content_hash` it follows), inbox d050 Q1.
+- Drafted wording (§ Required behavior, replacing the materialization sentence):
+
+  > A trace records a content hash (xxh3-128) for every source path at capture. When the container lacks a source,
+  > the viewer may read the file at its original path, and uses it only when its hash equals the recorded one; it
+  > never writes that file into the trace payload. A source with no match is shown as unavailable.

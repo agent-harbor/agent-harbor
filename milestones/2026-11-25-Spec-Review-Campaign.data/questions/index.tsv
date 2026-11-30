@@ -451,8 +451,8 @@ Q-1050	reprobuild-pm	inbox re047/new:2	Is guarded collection membership ever def
 Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	open	needs-operator	2026-12-01	
 Q-1053	agent-harbor	inbox re048/new:3	"Nothing waiting" claims while a fleet server is unreadable (d061 #5, d061 Q3)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	open	needs-operator		
-Q-1055	agent-harbor	inbox re048/new:5	Does the P3 layout gate judge the `panel` size (d061 #9, d061 Q5)	open	needs-operator		
+Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	open	needs-operator	2026-12-01	
+Q-1055	agent-harbor	inbox re048/new:5	Does the P3 layout gate judge the `panel` size (d061 #9, d061 Q5)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 sidebar line (d061 #12, d061 Q6)	open	needs-operator		
 Q-1057	agent-harbor	inbox re048/new:7	How long a typed sudo password may live (d061 #18, d061 Q7)	open	needs-operator		
 Q-1058	agent-harbor	inbox re048/new:8	Is DeepReview an offering (d061 #26, d061 Q8)	open	needs-operator		
