@@ -51,12 +51,15 @@ request, calibrated alongside `OPERATOR_RESPONSE_LATENCY` and `CONCURRENT_USER_S
 - The bias may differ per open request because it grows with elapsed time. Worked examples:
   _bias 0.1_ → defer the product call; steer the implementer onto plan items that are
   **independent** of the awaited answer and do **not** expand the dependent area; _bias 0.6_ →
-  if a recommendation already exists, act on it, otherwise research then decide; _bias 0.9_ →
+  if a recommendation that still holds exists, act on it, otherwise research then decide; _bias 0.9_ →
   decide and move on, aligned with the authoritative requirements.
 
 If you decide to act on a question and a recommendation already exists for it, **follow your
-own recommendation**. If you decide to act and none exists, perform the heavy web research
-described in the recommendation procedure before deciding.
+own recommendation** while it still holds: it answers the question and options as they stand
+and agrees with the current authoritative requirements and preferences (`specs/Manager-Agent.md`
+§Research-backed recommendations). A stale one counts as none. If you decide to act and none
+holds, perform the heavy web research described in the recommendation procedure before
+deciding.
 
 Deliver any message to a session through the session-delivery tool (it reaches the agent
 whether it is live or must be resumed). Record async feedback requests and product decisions
