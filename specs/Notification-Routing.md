@@ -655,7 +655,12 @@ and `surface` (`webui`, `gui`, `tui`, `pwa`, `native`), its `front_end_id`
 (a front-end descriptor id, as
 [Front-End Surfaces](../milestones/2026-11-03-Front-End-Surfaces.milestones.org)
 FES-M0 defines it), whether the client is visible and focused, the time of its last user
-input, and, where the client can tell, whether the OS session is locked. A
+input, where the client can tell whether the OS session is locked, and, when
+the operator has turned it on for that device, its camera presence: the last
+time its camera saw a face (`face` mode) or recognised the operator
+(`operator` mode)
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports). A
 report holds for its lease (60 s); a client re-reports every 20 s and at once
 on any change.
 
@@ -668,7 +673,9 @@ The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
   known to be locked, and the device's most recent input is within
-  `idle_limit` (gaining focus counts as input);
+  `idle_limit`. Gaining focus counts as input, and so does camera presence:
+  its `seen_at` stands in for input. It never overrides a locked session and
+  never makes a hidden client visible;
 - **reachable by push:** the device has a live `push_subscriptions` row;
 - **away:** neither.
 
@@ -681,11 +688,15 @@ locally (the desktop app; a TUI, only when it is not running over SSH; the
 WebUI, only when the local daemon serves it), and they echo it in their
 reports as `os_session_id`. For those clients a `locked: true` background
 report makes the device away whatever they report, and the OS idle time
-bounds their `last_input_at`. A client that is not linked keeps its own
+bounds their `last_input_at`. ah-background's camera presence applies to the
+same linked clients. Like their own camera presence, it stands in for input
+and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
 sessions, where it can read 0), idle counts as unknown, never as active.
 
-_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2)._
+_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2).
+Camera presence (milestone A.13) approved 2026-11-30 by Zahary Karadjov
+(notif-routing question 6, revised)._
 
 ```rust
 pub trait PresenceTracker: Send + Sync {
