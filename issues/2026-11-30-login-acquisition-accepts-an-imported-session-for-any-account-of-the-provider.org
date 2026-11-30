@@ -1,0 +1,66 @@
+#+TITLE: Login acquisition accepts an imported browser session for any account of the provider, so a work profile can be recovered with a personal session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: crates/ah-cli/src/login_acquisition/mod.rs, crates/ah-cli/src/login_acquisition/import.rs, specs/Agent-Browsers/Agent-Browser-Profiles.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  ~LoginAcquisitionOrchestrator::ensure_authenticated~ (=login_acquisition/mod.rs=)
+  returns success as soon as ~post_import_status.authenticated~ is true;
+  it carries ~post_import_status.username~ into the outcome and compares it
+  with nothing. ~SessionImporter::import_session~ (=import.rs=) imports from
+  the first surveyed profile with valid, unexpired cookies for the
+  provider, the default browser first (~sorted_profiles~). The profile's
+  =loginExpectations[].username= is not consulted. A managed work profile
+  whose session expired is therefore recovered from a personal session for
+  the same provider in another browser, and the next prompt goes to the
+  personal account.
+
+* Expected
+
+  =specs/Agent-Browsers/Agent-Browser-Profiles.md= § Login Acquisition
+  Workflow, steps 1 and 3 and "The expected account": only the profile's
+  expected account counts as authenticated; a candidate signed in as
+  another account is rolled back and skipped; a profile with no
+  expectation is bound to the account of its first verified login.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran. An independent reader upheld the finding as written. The
+  spec and the adapter guide were corrected in =0c1802e59= (branch
+  =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:crates/ah-cli/src/login_acquisition/mod.rs | sed -n 552,553p
+          let post_import_status = self.runtime.verify_login(service, &profile_path).await?;
+          if post_import_status.authenticated {
+  $ git grep -n "loginExpectations\|login_expectations" origin/agents -- crates/ah-cli/src/login_acquisition/ ; echo "exit=$?"
+  exit=1
+  #+end_example
+
+* Related
+
+  - =issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-browser-cannot-tell-a-signed-out-session.org=
+    (profiles created with no expectation).
+  - =issues/2026-10-21-browser-profiles-discover-reports-a-session-for-any-cookie-on-a-provider-domain.org=.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix drives ~ensure_authenticated~ with a fake runtime, in
+  =crates/ah-cli/src/login_acquisition/= tests: the managed profile
+  expects =work@example.com=; the survey offers one candidate signed in as
+  =personal@example.com= and one as =work@example.com=; assert the outcome
+  is the second candidate and the first import was rolled back. With only
+  the personal candidate, assert the operation fails and no prompt is
+  sent. Control: a profile with no expectation and one candidate succeeds
+  and records that candidate's account as its expectation.
