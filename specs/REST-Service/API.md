@@ -10113,6 +10113,40 @@ version are informational: no client reads the server's version to decide
 anything, and the server's view of client versions covers the daemons of
 registered sessions only.
 
+_Proposed amendment 2026-11-30 (issue
+`2026-11-29-builds-reporting-the-same-version-serve-different-api-routes-so-clients-cannot-tell-what-a-server-supports`):_
+
+- **The first capabilities: the routes builds of one version differ by.**
+  Builds that all report `0.6.16-dev` or `0.6.17-dev` were measured to differ
+  in these routes and fields. A client probed for them and read a `404` as
+  "not supported", which it cannot tell apart from "no such session" on a
+  route that names one. `api.capabilities` lists each one that the server
+  serves:
+
+  | Capability                  | The server serves                                                                                |
+  | --------------------------- | ------------------------------------------------------------------------------------------------ |
+  | `inbox.list`                | `GET /api/v1/inbox`                                                                              |
+  | `inbox.events`              | `GET /api/v1/inbox/events`, the inbox's change stream                                            |
+  | `inbox.cursors`             | the inbox's server-side cursors (Next and Prev)                                                  |
+  | `sessions.events.ids`       | an `id` on every frame of a session's event stream, live and in replay, and a resume after it    |
+  | `sessions.events.fleet`     | a connected server's session events, relayed by the daemon on `GET /api/v1/sessions/{id}/events` |
+  | `sessions.roster`           | the roster of active sessions                                                                    |
+  | `session-lifecycle.host`    | the `host` field on lifecycle frames                                                             |
+  | `session-lifecycle.display` | the display fields on lifecycle frames (`title`, `description`, `handle`, `branch`, `withheld`)  |
+  | `session-lifecycle.fleet`   | the daemon's federated fleet on its own lifecycle feed                                           |
+
+  A later change that adds an optional route or field to these areas adds
+  its capability to this table in the same change.
+
+- **A development build always names its revision.** `version` names a
+  development build's source revision even when the build embeds no Git
+  metadata, as a Nix build of a source tree without `.git` does. Such a
+  build is given the revision it was built from: the flake's `self.rev`, or
+  `self.dirtyShortRev` for a dirty tree. It reports
+  `0.6.17-dev+<revision>`. A build that cannot learn its revision reports
+  `0.6.17-dev+unknown`, never a bare `0.6.17-dev`. So two builds that
+  report the same `version` were built from the same revision.
+
 _Observed by:_ a client against a server without a capability does not call
 the routes behind it; `ah hubs origins <NAME>` lists every connected client
 with its build.
