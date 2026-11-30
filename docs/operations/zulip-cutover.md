@@ -50,13 +50,14 @@ Zulip identifies bots by an email address and a long-lived API key.
    **Organisation → Organisation settings**.
 2. Click **Add a new bot**.
 3. Pick the bot type that matches the chosen transport:
-   - **Generic bot** for the `webhook` transport (you will paste an
-     AH-issued webhook URL into Zulip's Generic webhook integration
-     below).
-   - **Generic bot** for the `event_queue` transport (the same bot
-     type — Zulip does not distinguish between transports at the bot
-     level; the EventQueue long-poll is performed by AH against the
-     bot's API key).
+   - **Outgoing webhook** bot for the `webhook` transport. Zulip sends
+     a request to the bot's **Endpoint URL** only for this bot type.
+     Choose the **Zulip** outgoing-webhook format. The endpoint is
+     the AH-issued URL of §4, which does not exist yet: enter the AH
+     server's base URL as a placeholder and replace it in §4.1.
+   - **Generic bot** for the `event_queue` transport. AH long-polls
+     the realm's event queue with the bot's API key; Zulip sends
+     nothing to AH.
 4. Choose a bot name (`Agent Harbor`) and email
    (`agent-harbor-bot@<realm>`). The email must match the realm
    domain. Optionally upload an avatar.
@@ -73,20 +74,17 @@ Zulip identifies bots by an email address and a long-lived API key.
 
 AH supports two inbound transports for Zulip:
 
-### 3.1 `webhook` (Zulip's Generic Webhook integration)
+### 3.1 `webhook` (Zulip's outgoing webhooks)
 
-Lowest operational footprint: Zulip POSTs every inbound message to
-AH. Requires the AH server to be reachable from Zulip's egress.
+Lowest operational footprint: Zulip POSTs to AH each message that
+triggers the Outgoing webhook bot: a message that @-mentions the bot
+in a stream it is subscribed to, and every private message to the
+bot. Other stream messages are not sent. Requires the AH server to be
+reachable from Zulip's egress.
 
-1. In the realm, open **Personal settings → Integrations → Generic**.
-2. Note the webhook URL Zulip generates — the URL embeds the bot's
-   API key, so anyone with the URL can impersonate the bot. Keep it
-   secret.
-3. Skip to §4 — the AH install handler will return a webhook URL
-   you paste into Zulip's outgoing-webhook configuration (the
-   Zulip-side step is mostly for inbound; the per-install
-   `webhook_secret` AH generates is the shared-secret AH checks on
-   every POST).
+The AH install handler (§4) returns the webhook URL that becomes the
+bot's endpoint. Its path carries the per-install `webhook_secret`,
+the shared secret AH checks on every POST, so keep the URL secret.
 
 ### 3.2 `event_queue` (recommended for production)
 
@@ -156,15 +154,13 @@ pick up the install on the next `start_all` (server boot) or when
 the new dedicated `spawn_for_install` admin endpoint is called
 (M3.x).
 
-### 4.1 (Webhook transport only) Configure Zulip's Generic webhook
+### 4.1 (Webhook transport only) Point the bot at AH
 
-1. In the realm, open the bot's settings page.
-2. Configure an **outgoing webhook** (a.k.a. Generic incoming
-   webhook) on each stream the bot answers in. Paste the webhook
-   URL the install handler returned in §4.
-3. Set the trigger to `mention` (so the bot only fires when
-   mentioned with `@**Agent Harbor**`) plus `private_message`
-   (so DMs reach the bot regardless of mentions). Save.
+1. In the realm's **Bots** tab, edit the Outgoing webhook bot of §2.
+2. Replace its **Endpoint URL** with the webhook URL the install
+   handler returned in §4, keep the **Zulip** format, and save.
+   The endpoint is per bot, not per stream: the bot's stream
+   subscriptions (§2 step 6) decide where a mention reaches AH.
 
 ### 4.2 (EventQueue transport only) Verify worker startup
 
@@ -245,8 +241,8 @@ Both transports can be flipped without re-creating the install:
    `event_queue`.
 2. Restart AH (or invoke the admin endpoint that calls
    `ZulipEventQueueSupervisor::spawn_for_install`).
-3. In Zulip, optionally disable the outgoing-webhook integration on
-   the bot's streams. The webhook handler will silently drop any
+3. In Zulip, optionally point the Outgoing webhook bot's endpoint
+   elsewhere. The webhook handler will silently drop any
    straggler POSTs (the install row still validates the secret, so
    nothing leaks).
 
@@ -257,9 +253,12 @@ Both transports can be flipped without re-creating the install:
 2. PATCH `install_metadata.transport` to `webhook`. Ensure a
    `webhook_secret` is present (the install handler generated one
    at create time; if missing, run a fresh install).
-3. In Zulip, configure the outgoing-webhook integration on the
-   bot's streams with the URL
-   `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`.
+3. In Zulip, set the Outgoing webhook bot's **Endpoint URL** to
+   `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`
+   (§4.1). A Generic bot cannot send outgoing webhooks: an install
+   created for `event_queue` with a Generic bot needs an Outgoing
+   webhook bot, and a fresh install with its key, to move to
+   `webhook`.
 4. Test by mentioning the bot — the inbound should reach the
    webhook handler and dispatch as before.
 
