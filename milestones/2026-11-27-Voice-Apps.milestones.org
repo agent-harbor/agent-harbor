@@ -223,21 +223,24 @@
 
 ** VA-P3: The trigger pipeline on fixtures
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VA-P1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] An endpoint agent (VAD, 30 s ring buffer in locked memory, spotter, excerpt) fed WAV streams; hub arbitration across two simulated endpoints (the desk and the living room); verifier; counter rows
+    - [X] An endpoint agent (VAD, 30 s ring buffer in locked memory, spotter, excerpt) fed WAV streams; hub arbitration across two simulated endpoints (the desk and the living room); verifier; counter rows
+      2026-11-30: PoC/voice-mode/voice-apps/p3/pipeline.py. The ring is mlock(2)ed; the spotter is pluggable, with C2 as the interim (no VA-P1 candidate is viable); arbitration follows Voice-Apps.md § Arbitration (1.5 s, the highest spotter score, then signal level), with the window opened when the first candidate reaches the hub, since another endpoint reports only once its VAD closes the segment; the verifier is p2_bench's.
 
 *** Verification
     - test_name: voice_apps_p3_buffer_never_on_disk
       description: Under a file-system monitor, no audio byte from the ring or the excerpt reaches disk on either side; a rejected excerpt leaves only its counter row
-      status: pending
+      status: passed
+      note: 2026-11-30, p3/test_p3.py test_buffer_never_on_disk, under strace(1); the first run caught real writes (ctypes.util.find_library runs the linker with temporary files), fixed before it passed
     - test_name: voice_apps_p3_arbitration
       description: The same utterance mixed into two streams 0-1.2 s apart yields one candidate and one session
-      status: pending
+      status: passed
+      note: 2026-11-30, p3/test_p3.py test_arbitration, at 0, 0.4, 0.8 and 1.2 s
 
 ** VA-P6: Household speaker gating
    :PROPERTIES:
