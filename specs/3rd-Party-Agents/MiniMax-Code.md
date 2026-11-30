@@ -377,13 +377,19 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 ```yaml
 # ah:credentials
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
-native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
+native_paths:
+  [
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth-state.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.lock',
+    '~/.minimax/config.yaml',
+  ]
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
 rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
-subscription_backed: true # both the OAuth login and the Token Plan key draw the plan's credits
+subscription_backed: true # the OAuth login and the Token Plan key draw the plan's credits; a BYOK provider bills its own account
 multi_executor: unknown
 ```
 
