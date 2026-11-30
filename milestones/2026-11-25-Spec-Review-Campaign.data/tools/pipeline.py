@@ -162,12 +162,15 @@ class Pipeline:
         slug = f"{kind[:2]}{dd.next_number(state) + 1:03d}"
         brief = BRIEFS / ("reconcile.md" if kind == "reconcile" else "apply-decisions.md")
         env = dict(os.environ, BRIEF=str(brief))
+        # Reserve the slug before launching: a restart between the launch and the record must not issue it
+        # again (a reused slug replaces the running session's host directory).
+        state.append([slug, kind, host, str(batch_dir), "running"])
+        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
         res = subprocess.run([str(HERE / "launch_filing.sh"), str(self.root), batch_dir.parent.name,
                               batch_dir.name, host, slug, "10"], env=env)
         if res.returncode != 0:
+            dd.write_state(self.jobs_path, [r for r in state if r[0] != slug], JOB_COLUMNS)
             return False
-        state.append([slug, kind, host, str(batch_dir), "running"])
-        dd.write_state(self.jobs_path, state, JOB_COLUMNS)
         return True
 
     def launch_work(self) -> None:
@@ -212,7 +215,7 @@ class Pipeline:
             root = Path(r["root"])
             if r["stage"] == "reviewing" and not alive(r.get("review_pid")):
                 n = len(list((root / "answers").glob("*.md")))
-                total = len((root / "names.txt").read_text().split())
+                total = len(set((root / "names.txt").read_text().split()))
                 if n < total:
                     r["note"] = f"review driver stopped with {n} of {total} answers"
                     continue
