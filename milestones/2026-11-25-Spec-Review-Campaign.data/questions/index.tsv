@@ -370,7 +370,7 @@ Q-971	agent-harbor	specs/Workspaces.md § Where enrollment state lives; issues/2
 Q-972	reprobuild-pm	spec/Test-Designs/Shm-Queue-Downstream-Lane.md § Known red	Does the nim-shm-queue downstream lane gate promotion while nim-shm-lease case B is undecided?	answered	needs-operator	2026-11-30	2026-11-30
 Q-973	reprobuild-pm	Research/Commercialization-Options/Commercialization-Roadmap.md §1, §5	What is the disposition of Options E, Q and R in the approved portfolio?	open	needs-operator		
 Q-974	reprobuild-pm	Commercialization-Roadmap.md §5(4); Deep-Dive-Option-R-…md §3	Is escrow part of Option R at launch, or a later upgrade?	open	needs-operator		
-Q-975	codetracer-pm	spec/Testing/UI-CTFS-Schema6-Source-Materialization.md Required behavior	May the source importer copy host files a trace names into the trace payload, and from where?	open	needs-operator	2026-11-30	
+Q-975	codetracer-pm	spec/Testing/UI-CTFS-Schema6-Source-Materialization.md Required behavior	May the source importer copy host files a trace names into the trace payload, and from where?	answered	needs-operator	2026-11-30	2026-12-01
 Q-976	codetracer-trace-format-spec	ctfs-keyed-families.md §1 G6, §5.3, §5.8.4	Does the live correlation index owe a worst-case insert bound (G6), or an expected one?	answered	needs-operator	2026-11-30	2026-11-30
 Q-977	codetracer-trace-format-spec	trace-events.md § Encoding Rules	How does a column refinement stay "not a step" when the encoding rule writes it as an AbsoluteStep?	answered	needs-operator	2026-11-30	2026-11-30
 Q-978	codetracer-trace-format-spec	ctfs-container.md §6 (writer liveness)	May a reader or co-writer take over a hosted writer whose process still exists but whose heartbeat is stale?	answered	needs-operator	2026-11-30	2026-11-30
@@ -384,7 +384,7 @@ Q-985	reprobuild-pm	spec/Home-Profile-Resource-Lifecycle.md § Resource Addresse
 Q-986	reprobuild-pm (RunQuota)	spec/RunQuota-Host-Configuration.md § The shared per-user daemon (POSIX)	Should an unprovisioned multi-user POSIX host warn about, or refuse, a second user's per-user RunQuota daemon?	open	needs-operator		
 Q-987	agent-harbor	specs/Browser-Automation/Browser-Command.md § Solving a captcha; specs/Configuration.md § [captcha-solver]	Whose is the captcha solver's monthly cap (daemon, user, organization), and what does an overcharge do?	answered	needs-operator	2026-11-30	2026-11-30
 Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs	Should the relaunch watchdog restart a supervisor that exits cleanly before the campaign is done, and is it on for `ah implement --loop agentic`?	answered	needs-operator	2026-12-01	2026-12-01
-Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	open	needs-operator	2026-12-01	
+Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	answered	needs-operator	2026-12-01	2026-12-01
 Q-990	codetracer-trace-format-spec + codetracer-pm	Trace-Filters.md §1, §2, §3	Do trace filters protect every channel of a trace, or only variable values?	open	needs-operator		
 Q-991	codetracer-pm	milestones/Value-Origin-Tracking.milestones.org; codetracer-wasm-recorder replay.go (spec §8)	Should WASM boundary replay support a host callback that re-enters the module?	open	needs-operator		
 Q-992	platform	contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3	Is the partner pricing floor absolute, or may a commission-funded promotion take the bundle below it?	answered	needs-operator	2026-11-30	2026-11-30
@@ -449,13 +449,13 @@ Q-1048	codetracer-trace-format-spec	inbox re045/new:3	`ct-print --json` cannot t
 Q-1049	codetracer-trace-format-spec	inbox re047/new:1	How do logical-context ids and OS thread ids share `ThreadSwitch`'s id space? (codetracer-trace-format-spec)	open	needs-operator		
 Q-1050	reprobuild-pm	inbox re047/new:2	Is guarded collection membership ever deferred past emission? (reprobuild-pm)	open	needs-operator		
 Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	open	needs-operator	2026-12-01	
+Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1053	agent-harbor	inbox re048/new:3	"Nothing waiting" claims while a fleet server is unreadable (d061 #5, d061 Q3)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	open	needs-operator	2026-12-01	
+Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1055	agent-harbor	inbox re048/new:5	Does the P3 layout gate judge the `panel` size (d061 #9, d061 Q5)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 sidebar line (d061 #12, d061 Q6)	open	needs-operator		
-Q-1057	agent-harbor	inbox re048/new:7	How long a typed sudo password may live (d061 #18, d061 Q7)	open	needs-operator		
-Q-1058	agent-harbor	inbox re048/new:8	Is DeepReview an offering (d061 #26, d061 Q8)	open	needs-operator		
+Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 sidebar line (d061 #12, d061 Q6)	dropped	superseded by Q-1054: the sidebar groups by branch		
+Q-1057	agent-harbor	inbox re048/new:7	How long a typed sudo password may live (d061 #18, d061 Q7)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1058	agent-harbor	inbox re048/new:8	Is DeepReview an offering (d061 #26, d061 Q8)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1059	agent-harbor	inbox re048/new:9	What the TPS plan's overheat flash looks like (d061 #27, d061 Q9)	open	needs-operator		
 Q-1060	agent-harbor	inbox re049/new:1	(d063 F19, usage-limits-and-telemetry, agent-harbor)	open	needs-operator		
 Q-1061	platform	inbox re049/new:2	(d064 F01, cov-platform-misc, platform)	open	needs-operator		
