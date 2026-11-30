@@ -2595,7 +2595,10 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
        (`<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`) so single directories never
        accumulate thousands of files over long-running workspace lifetimes, and use
        Org-mode with a required `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`,
-       `:REPOS:`, `:REFS:`) validated by `ah lint`.
+       `:REPOS:`, `:REFS:`) validated by `ah lint`. An entry never replaces another: when
+       its file name is taken (two entries with one slug in one second), the new entry
+       is created with a numeric suffix (`-2`, `-3`, …), and created exclusively, so a
+       concurrent writer gets the next suffix.
      - **Short and coalesced**: 2–6 lines of body text per entry (enforced by `ah lint`).
        One investigation or wake cycle produces at most 1–2 entries coalescing what
        happened and what was decided.

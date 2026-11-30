@@ -121,6 +121,8 @@ event/progress milestone, write at most 1–2 Org-mode entry files under the con
 Journal directory (`<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
 default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) before finishing
 (these files are structurally validated by `ah lint`):
+- **Never overwrite an entry**: create the file only if it does not exist; when the name is
+  taken, add `-2`, `-3`, … to the slug.
 - **Keep entries short and coalesced**: 2–6 lines of body text under the top-level `* <Title>`
   headline. Coalesce all findings and actions from one investigation into a single entry.
 - **Invite the reader to follow file paths and coordinates ("References Over Recollection")**:
