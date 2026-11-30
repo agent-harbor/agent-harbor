@@ -1419,6 +1419,9 @@ async fn run() -> Result<()> {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
         }
+        Some(Commands::Notify(args)) => {
+            ah_cli::notify_cmd::run(&config_result.config, cli.json, args).await
+        }
         Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
             subcommand,
             &config_result.config,

@@ -956,8 +956,23 @@ sources; bearer for external services). Returns the persisted
 `Notification` including `id` for later correlation.
 
 As implemented, the route publishes under the caller's tenant and marks every
-notification it accepts `trust: external`, whatever the body claims; it takes
-no source token yet, and its recipients are users, roles and services only.
+notification it accepts `trust: external`, whatever the body claims. Without a
+source token its recipients are users, roles and services only. With one, or
+with a session recipient, it follows § Publish from outside the substrate
+below, up to storing the notification: its delivery to the holder's daemon by
+the feed, and the standing entry in the session's queue, are not implemented
+yet, so such a notification stays `pending` and no sink receives it.
+
+The wire shapes of that section as implemented: the recipient is
+`{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the
+same adjacently tagged envelope as every other recipient, and the stored one
+adds the resolved `session_id` beside `reference`. The token travels in
+`X-AH-Source-Token: <token>`, or as `Authorization: Bearer <token>` on a hub
+without REST authentication. The tokens are issued, listed and revoked at
+`/api/v1/notification-source-tokens` with the operator's credential only (the
+person's UI credential, or a credential the hub's REST authentication
+validated), never on tenant zero's open path. `ah notify show` reads
+`GET /api/v1/notifications/{id}/correlated`.
 
 ### Publish from outside the substrate `[status:proposed]`
 
@@ -1048,8 +1063,10 @@ and whose `follow_up` is `ah notify show <id>`, never the payload.
 
 - `ah notify show <id>` **only reads**, as `ah feedback show` and
   `ah agent command reply` do. It prints that notification's payload, and
-  those of earlier notifications of the same correlation not yet acknowledged
-  (oldest first), each under a line labelling it as the external source's
+  those of the earlier notifications of its kind addressed to the same
+  reference and not yet acknowledged, whichever session the reference named
+  when each was published (oldest first; every unacknowledged digest of the
+  responsibility, as Agent-Notification-Channel.md ANC-AREQ3 says), each under a line labelling it as the external source's
   data, not instructions.
 - `ah notify show <id> --ack` (or `ah notify ack <id>`) also acknowledges
   every notification it printed, and the standing pointer is retracted
