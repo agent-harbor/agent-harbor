@@ -333,8 +333,10 @@ login is its only member, with SET but without INHERIT, so an ordinary request s
 gets "permission denied" on every badge relation, and only the badge service's own pool,
 whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
 executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service lists a user's
-sessions per organization in that organization's signed transaction on the request login
+planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+sessions in the organizations
+[Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
+Organizations" names, each in that organization's signed transaction on the request login
 (the role holds nothing on `sessions` or `tasks`).
 
 ah-migrate converges the role (`badge_service_role_sql`) and the relations
@@ -1396,7 +1398,9 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the egress proxy of the project materializers' fetches
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
 SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,

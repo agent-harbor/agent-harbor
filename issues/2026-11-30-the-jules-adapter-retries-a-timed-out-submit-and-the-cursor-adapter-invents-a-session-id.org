@@ -55,6 +55,15 @@
   623:        sessionId = url.split('/').pop() || `cursor_${Date.now()}`;
   #+end_example
 
+  2026-11-30 (batch d045, a second deep-think review of the root notes,
+  cluster cov-agent-harbor-root): the same gap was raised again from
+  =IMPLEMENTATION_SUMMARY.md= § Task Commands, § Error Handling and
+  § Future Enhancements, which lists "Retry failed tasks" as future work.
+  An independent reader upheld it (medium) and added that the summary
+  therefore misdescribes the code: the Jules adapter already retries,
+  automatically, a submit that timed out (the =retryWithBackoff= path
+  quoted above). Nothing new was run; the defect is the one recorded here.
+
 * Related
 
   None.

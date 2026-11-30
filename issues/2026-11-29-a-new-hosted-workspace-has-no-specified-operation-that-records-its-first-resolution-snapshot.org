@@ -148,3 +148,27 @@
     a named diagnostic and is not admitted without a closure.
   - Control: the same launch after a local =ah workspace materialize= has
     populated a shared preparer directory is admitted.
+
+* Addendum 2026-11-30: found again by a later review, still present at =c20527c5ac=
+
+  A later deep-think review of the same cluster (batch d047) reported this
+  gap again, as "enrollment has no complete hosted path from a fresh
+  catalog entry to a runnable workspace". Its trigger is a team that
+  enrolls from a laptop: the server holds the accepted commit but has no
+  snapshot. An independent reader checked it at =c20527c5ac= (branch
+  =agents=). It upheld the half about the first snapshot, which is this
+  record. Every passage quoted under =* Observed= is still there in
+  substance.
+
+  The review's second half was that a Reprobuild workspace previews and
+  sweeps on a server but its sessions are refused at preparation. That
+  half is planned work, not a new defect: WA3's follow-up deliverable
+  "contract preparation selects the workspace's materializer"
+  (=milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=,
+  WA3). =specs/Workspace-Repositories.md= § "Server-side preparation under
+  the admitted contract" now states that design: preparation uses the
+  materializer the workspace names, as admission does. The first-snapshot
+  operation stays unspecified. The review proposed a refresh job
+  authenticated with a trusted source locator, a readiness state the
+  operator can see, and a snapshot that the dispatching replica can read.
+  That matches this record's =* Expected=.
