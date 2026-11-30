@@ -87,6 +87,9 @@ CONFLICT = "conflict"
 RED = "red"
 GATE_TIMEOUT = "gate-timeout"
 UNPUBLISHED_PIN = "unpublished-pin"
+#: The snapshot adds a database migration whose version is not after the
+#: highest one the target already has (issue 2026-11-30, back-dated migration).
+MIGRATION_ORDER = "migration-order"
 R1 = "R1"
 R2 = "R2"
 R3 = "R3"
@@ -368,7 +371,8 @@ class Bounce:
         """The whole notice: what happened, the diagnostics, what to do, and the gate log."""
 
         head, advice = self._head_and_advice()
-        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+        detail = "" if self.reason == MIGRATION_ORDER else self.detail.strip()  # already the advice
+        return "\n".join(part for part in (head, detail, advice, f"Gate log: {self.log}" if self.log else "") if part)
 
     def summary(self) -> str:
         """The notice's one line (§5.1): what happened and what to do; :meth:`message` is in the file it names."""
@@ -388,6 +392,9 @@ class Bounce:
             RED: "Fix the failure on your branch and push again.",
             GATE_TIMEOUT: "The gate did not finish twice; check the log, then push again.",
             UNPUBLISHED_PIN: "Push the submodule commit your branch pins, then push your branch again.",
+            # The detail is one line that names the version to move past; the
+            # one-line notice must carry it, so it is the advice itself.
+            MIGRATION_ORDER: f"{self.detail.strip()} Then push again.",
         }.get(self.reason, "")
         return head, advice
 
@@ -962,6 +969,39 @@ _MANAGED_HOOK_MARKER = "# reprobuild hook dispatcher"
 #: A sibling checkout ``repro.nim`` imports by relative path and ``repro.lock`` does not pin.
 SIBLING_REPOS = ("reprobuild-llm-agent-packages",)
 
+#: agent-harbor's forward-only migrations, SQLite and PostgreSQL
+#: (docs/Database-Migrations.md, rules 2 and 3). The hub's runner refuses a
+#: pending version below an applied one as back-dated, so the queue refuses to
+#: land one (issue 2026-11-30, back-dated migration).
+AGENT_HARBOR_MIGRATION_DIRS = ("crates/ah-local-db/migrations", "crates/ah-local-db/migrations/postgres")
+#: A migration file directly in a migration directory: ``<version>_<name>[.up|.down].sql``.
+_MIGRATION_FILE = re.compile(r"([0-9]+)_[^/]*\.sql")
+
+
+def migration_dirs_for(repo: str, given: Sequence[str] | None) -> tuple[str, ...]:
+    """The migration directories an instance checks: those given (``''`` alone: none), else its repository's."""
+
+    if given is not None:
+        return tuple(d.strip("/") for d in given if d.strip("/"))
+    return AGENT_HARBOR_MIGRATION_DIRS if repo == REPO else ()
+
+
+def migration_versions(checkout: Path, rev: str, directory: str, timeout: float | None = None) -> dict[str, int]:
+    """The migration files directly in ``directory`` at ``rev`` (repository-relative path -> version)."""
+
+    listed = subprocess.run(
+        ["git", "ls-tree", "-z", "--name-only", rev, "--", f"{directory}/"],
+        cwd=checkout, capture_output=True, text=True, timeout=timeout, check=False,
+    )
+    if listed.returncode != 0:
+        raise LandQueueError(f"cannot list {directory} at {rev[:12]}: {listed.stderr.strip()}")
+    found: dict[str, int] = {}
+    for path in filter(None, listed.stdout.split("\0")):
+        match = _MIGRATION_FILE.fullmatch(path.rpartition("/")[2])
+        if match:
+            found[path] = int(match.group(1))
+    return found
+
 
 def push_setup_problems(checkout: Path) -> list[str]:
     """What a checkout lacks for its pushes to run the gate, one warning each; empty if nothing.
@@ -1248,6 +1288,11 @@ class Config:
     #: immediate retry fell inside the same outage.
     push_retry_delays: tuple[float, ...] = (30, 60, 120, 240)
     clock: Callable[[], float] = _now
+    #: Directories of forward-only database migrations, relative to the
+    #: checkout (``migration_dirs_for``). A snapshot that adds one whose version
+    #: is not after the highest the target already has in the same directory
+    #: bounces as ``migration-order`` before any gate runs. Empty: no check.
+    migration_dirs: tuple[str, ...] = ()
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
     #: ``run --no-hold`` turns it off for a repository whose hooks read no
@@ -1565,7 +1610,7 @@ class Queue:
                 self.state["handled"][reg.branch] = sha  # already in agents: nothing to land
                 continue
             cand = Candidate(reg.branch, sha, reg.session, first_seen, reg.manager)
-            problem = self.eligibility(reg, sha, base)
+            problem = self.eligibility(reg, sha, base) or self.migration_order(sha, base)
             if problem is not None:
                 reason, detail = problem
                 bounces.append(self._bounce(cand, reason, detail, base))
@@ -1673,6 +1718,38 @@ class Queue:
                 f"a first landing needs one under {self.c.max_staleness / 3600:.0f} h."
             )
         return None
+
+    def migration_order(self, sha: str, base: str) -> tuple[str, str] | None:
+        """(reason, detail) when ``sha`` adds a migration not after the newest one ``base`` has, else None.
+
+        A migration is added when its path is in the snapshot and not in the
+        base: one the branch got from the target, or one whose comments it
+        edited, is not new. Each directory is compared with itself, the way
+        each backend's runner sees only its own (docs/Database-Migrations.md
+        rule 3). The check is against the target the batch merges onto, which
+        a session's own pin test, run against its last fetch, cannot know.
+        """
+
+        late: dict[int, list[str]] = {}
+        newest_overall = 0
+        for directory in self.c.migration_dirs:
+            on_base = migration_versions(self.c.checkout, base, directory, self.c.git_timeout)
+            if not on_base:
+                continue
+            newest = max(on_base.values())
+            for path, version in migration_versions(self.c.checkout, sha, directory, self.c.git_timeout).items():
+                if path not in on_base and version <= newest:
+                    if directory not in late.setdefault(version, []):
+                        late[version].append(directory)
+                    newest_overall = max(newest_overall, newest)
+        if not late:
+            return None
+        found = "; ".join(f"{v} in {' and '.join(dirs)}" for v, dirs in sorted(late.items()))
+        return MIGRATION_ORDER, (
+            f"it adds a migration that is not after the newest on {self.c.target} ({newest_overall}): {found}. "
+            f"Back-dated, it is refused by every database that applied {newest_overall}, so rename the "
+            f"migration to a version after {newest_overall}, in each of its directories."
+        )
 
     # -- merge (§3.2) -----------------------------------------------------------
 
@@ -3160,6 +3237,10 @@ def build_parser() -> argparse.ArgumentParser:
                           "left unsubmitted in the composer (another host's only with --remote-notify; '' disables)")
     run.add_argument("--notify-check-delay", type=float, default=10,
                      help="seconds to wait after ah delivered a notice before reading the composer")
+    run.add_argument("--migration-dir", action="append", default=None,
+                     help="a directory of forward-only migrations; a candidate adding one not after the newest the "
+                          "target has there bounces (repeatable; default: agent-harbor's ah-local-db directories "
+                          "for --repo agent-harbor, none otherwise; '' alone: none)")
     run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
@@ -3246,6 +3327,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote_notify=args.remote_notify.split() if args.remote_notify else None,
                 notify_check=args.notify_check.split() if args.notify_check else None,
                 notify_check_delay=args.notify_check_delay,
+                migration_dirs=migration_dirs_for(args.repo, args.migration_dir),
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
