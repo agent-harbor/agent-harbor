@@ -2464,8 +2464,7 @@ dropped, as a future-dated reading is):
 | Condition (first that applies)                                                   | State                                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `requires_known = false`, or no row and no signal exists for the provider        | `not_gated`                                                                        |
-| An entitlement-class denial through the account for the need, newer than `as_of` | `not_entitled` (source `observed_denial`) until a reading with a later `as_of`     |
-| A request for the need served `2xx` through the account, newer than `as_of`      | `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
+| An observation through the account for the need newer than `as_of`: an entitlement-class denial, or a request served `2xx` at most $A$ old; the newer of the two decides | denial: `not_entitled` (source `observed_denial`) until a reading with a later `as_of`; `2xx`: `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
 | No fact, or `plan_label` unreadable                                              | `unknown` (`no_signal` or `unreadable`)                                            |
 | Label not in the catalog, or `Grant` is `unknown` for the need                   | `unknown` (`plan_unlisted` or `model_unlisted`)                                    |
 | age at most $A$, `Grant` is `granted` or `denied`                                | `entitled` or `not_entitled`                                                       |

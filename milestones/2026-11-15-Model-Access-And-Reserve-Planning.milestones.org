@@ -383,7 +383,7 @@
 *** Verification
     - test_name: test_entitlement_state_table_and_staleness
       file: crates/ah-capacity-planner/tests/entitlement_state.rs
-      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence.
+      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-432, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence, observed denial and 2xx evidence ordered by time.
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-50 (age from read_at), MUT-51 (boundary comparison), MUT-52, MUT-59, MUT-65, MUT-68 turn it red.
