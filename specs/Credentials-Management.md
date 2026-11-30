@@ -2464,8 +2464,7 @@ dropped, as a future-dated reading is):
 | Condition (first that applies)                                                   | State                                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `requires_known = false`, or no row and no signal exists for the provider        | `not_gated`                                                                        |
-| An entitlement-class denial through the account for the need, newer than `as_of` | `not_entitled` (source `observed_denial`) until a reading with a later `as_of`     |
-| A request for the need served `2xx` through the account, newer than `as_of`      | `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
+| An observation through the account for the need newer than `as_of`: an entitlement-class denial, or a request served `2xx` at most $A$ old; the newer of the two decides | denial: `not_entitled` (source `observed_denial`) until a reading with a later `as_of`; `2xx`: `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
 | No fact, or `plan_label` unreadable                                              | `unknown` (`no_signal` or `unreadable`)                                            |
 | Label not in the catalog, or `Grant` is `unknown` for the need                   | `unknown` (`plan_unlisted` or `model_unlisted`)                                    |
 | age at most $A$, `Grant` is `granted` or `denied`                                | `entitled` or `not_entitled`                                                       |
@@ -2609,8 +2608,12 @@ named (step 1, never switched, answered with `selection_warning`). A host that d
 the capability does not gate; `ah credentials status` says "entitlement gating not available on
 this proxy host", and a device that is not `entitlement_aware` is never stranded by an unreadable label: an
 interactive opening with only `unknown` candidates binds the best last-known one with a `selection_warning`, and
-it receives the existing `remote_proxy_no_account` with the
-explanation in its message only when a gating host has nothing but `not_entitled` accounts (`--account` is the way through). Named, affinity and hint
+when a gating host has nothing but `not_entitled` accounts it receives
+`409 remote_proxy_entitlement_unsatisfied` without the listing, with the explanation in its message
+(`--account` is the way through). That code is not `remote_proxy_no_account`, so
+`unserved-agents = "direct"` never turns it into a direct launch on the device's own login, and a
+device that does not know the code fails the launch with it
+([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md), "What never falls back"). Named, affinity and hint
 bindings (steps 1 to 3) are not gated by this stage but are explained as above.
 
 **Review-bench hook**
@@ -2665,7 +2668,9 @@ _Status:_ decided by the operator on 2026-11-14 (OD-28 to OD-35); the mechanisms
 Codex has **banked rate-limit resets**, and asked for them to be folded into this spec as
 proposed content. Nothing here is approved, no requirement text (`MAS-AREQ1`..`MAS-AREQ6`) is
 changed (a measure that would need to change is listed as a
-[proposed amendment](#mas-reset-amendments)), no milestone exists, and no live call has been made:
+[proposed amendment](#mas-reset-amendments)), MRP12 and MRP13 of
+[Model-Access-And-Reserve-Planning](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org)
+plan it, and no live call has been made:
 the code facts below were read from the source clone, the provider behavior they imply is
 unverified until the probes (Prometheus analyses; live provider calls stay [on hold](#mas-probes)) and the operator say otherwise. Every
 account, count and number in this section is an invented fixture.
@@ -4432,9 +4437,11 @@ at most 1 MiB); a host without one uses rungs 2 to 4. The opening request gains,
 the optional fields `launch_class` (`interactive` by default), `deferral_age_ms`, and `burn_hint`
 (`burn_p90`, `total_p90`, `model_version`), the numbers the device's own estimator computed from
 the task description, so that no description and no feature leaves the device toward the proxy.
-The proxy clamps a hint from below at one fifth of its own 0.9 burn for the stratum and ignores a
-hint with an unknown `model_version`, so a device cannot buy admission with a forged estimate beyond that bound; the
-live burn it observes replaces the hint after 30 minutes. Fail-open is per mechanism: a missing
+The proxy clamps each number of a hint from below at one fifth of its own 0.9 figure for the
+stratum (`burn_p90` at its burn, `total_p90` at its total), so the candidate's projected spend $E_c$
+is never below one fifth of the one the proxy computes itself, and ignores a hint with an unknown
+`model_version`; a device therefore cannot buy admission with a forged estimate beyond that bound.
+The live burn it observes replaces the hint after 30 minutes. Fail-open is per mechanism: a missing
 reading makes the gate `Unavailable` (the cap), a missing estimate rung 4, a missing plan the
 current `Auto` for holds, and none of the three affects the others.
 
@@ -5105,8 +5112,8 @@ identifier are recorded in the spec.
 #### Verification strategy
 
 The verification strategy is the separate document
-[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first,
-no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
+[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first;
+its tests are planned in [Model-Access-And-Reserve-Planning](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org)). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
 and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`, and in its [expiry-ordering section](Account-Selection-Test-Strategy.md#sel-expiry) from `MAS-AREQ7`,
 specifies the deterministic simulator, the oracle fixtures, the scenario catalog and the mutation
 gate, and maps every requirement, invariant and design element to the tests that prove it

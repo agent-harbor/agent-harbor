@@ -383,7 +383,7 @@
 *** Verification
     - test_name: test_entitlement_state_table_and_staleness
       file: crates/ah-capacity-planner/tests/entitlement_state.rs
-      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence.
+      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-432, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence, observed denial and 2xx evidence ordered by time.
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-50 (age from read_at), MUT-51 (boundary comparison), MUT-52, MUT-59, MUT-65, MUT-68 turn it red.
@@ -417,7 +417,10 @@
       opening gains the optional =model= field (OD-17), sent only to a proxy that
       advertises it; the =entitlement_aware= advertisement, =selection_excluded=,
       =remote_proxy_no_account= and =remote_proxy_entitlement_unsatisfied= (listing
-      only to an =entitlement_aware= device, which offers the choice, OD-25).
+      only to an =entitlement_aware= device, which offers the choice, OD-25; an
+      older device gets the same code without the listing, never
+      =remote_proxy_no_account=, so =unserved-agents = "direct"= cannot launch it
+      directly).
     - [ ] =ah credentials status= and the WebUI list, per account, the entitlement
       state, plan label, age of the reading and exclusion reason; metrics for
       exclusions by reason, =entitlement_lag=, stale and unknown states and plan
@@ -429,7 +432,7 @@
 *** Verification
     - test_name: test_entitlement_site_parity_and_proxy_protocol
       file: crates/llm-api-proxy/tests/remote_entitlement_protocol.rs
-      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields.
+      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields, and with only not_entitled accounts it gets remote_proxy_entitlement_unsatisfied, never remote_proxy_no_account, and a device configured unserved-agents = "direct" fails rather than launching directly.
       status: pending
       allowed_mocks: none (the real proxy selection over a recorded registry)
       falsifying_mutation: MUT-62 (different reason kinds at the sites) and MUT-64 (a bench weight makes a not_entitled account eligible) turn it red.
@@ -462,6 +465,12 @@
       experiment, not a decision about which model reads the words.
     - [ ] Hand the estimator's burn to EWS8's gate through the one entry point; any
       rung EWS8 used a stand-in for is replaced and named in this entry's notes.
+    - [ ] The opening's optional =burn_hint= (=burn_p90=, =total_p90=,
+      =model_version=) at the proxy host: each number clamped from below at one
+      fifth of the host's own 0.9 figure for the stratum, an unknown
+      =model_version= ignored, live burn replacing the hint after 30 minutes
+      (Credentials-Management.md § Placement, "Admission, horizon and pace at
+      both sites"; SC-AD-03, SEL-T-708, MUT-37).
 
 *** Verification
     - test_name: test_estimator_total_function_and_pinball
