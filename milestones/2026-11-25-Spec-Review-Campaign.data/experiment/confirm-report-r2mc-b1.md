@@ -1,0 +1,66 @@
+<!-- cspell:disable -->
+
+# Report r2mc-b1 (project metacraft-specs = metacraft-pm)
+
+Date 2026-11-29. Every record and spec change is on `metacraft-labs/metacraft-pm` (private), branch `latest`, by direct fast-forward push. The tip after my last push is `afdb75a`, and `git ls-remote` matches it. The clone has full history (`--filter=blob:none`, `is-shallow-repository` = false, 1956 commits). No hook ran, no `--no-verify` was used, no commit has a trailer, and nothing went to a public repository.
+
+STAGE A DONE · STAGE B DONE · STAGE C DONE · STAGE D DONE · STAGE E DONE · STAGE F DONE
+
+## Counts
+
+|                                                                                        | n   | findings                                                                                                 |
+| -------------------------------------------------------------------------------------- | --- | -------------------------------------------------------------------------------------------------------- |
+| Checked (independent checker, one fresh sub-agent per finding, own clone at `b754452`) | 10  | F0–F9                                                                                                    |
+| Held                                                                                   | 5   | F2, F3, F5, F6, F9                                                                                       |
+| Held in part                                                                           | 2   | F0, F1                                                                                                   |
+| Rejected                                                                               | 3   | F4, F7, F8 (reasons below)                                                                               |
+| Duplicates of existing records (evidence added)                                        | 6   | F0, F1 → billing tenant-authz; F2 → bridge; F3 → edge assertion; F5 → erasure key; F9 → open-ended terms |
+| Filed as provisional                                                                   | 1   | F6                                                                                                       |
+| Moved to open                                                                          | 1   | F6, `open (awaiting decision)`                                                                           |
+| Specs changed                                                                          | 1   | F8 (launch runbook)                                                                                      |
+| Plans filed                                                                            | 0   |                                                                                                          |
+| Waiting in the ledger                                                                  | 0   | `ledger-waiting.json` is `[]`                                                                            |
+
+**Precision** (held / checked): 5/10 = **0.50**. Counting held in part as well: 7/10 = 0.70. Only 1 of the 10 was new and real (F6). Six were rediscoveries of the 2026-11-28 round's records.
+
+## Per finding
+
+| F   | Severity (finder → checker)           | Verdict                                                            | Outcome                                                                                                                                                                                                                                                                                                                                                                                       | Commit               |
+| --- | ------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| F0  | CRITICAL → medium, gap                | holds in part                                                      | Duplicate of `2026-11-28-gateway-exposed-billing-routes-have-no-tenant-authorization-and-the-exit-condition-adds-none.md` (provisional). Two new points added: `/v1/billing/` also routes producer operations (`POST /api/v1/usage`; §5.5 withholds only admin and the Stripe webhook), and no normative text ties routing billing to the exit (API-M14: "configuration, not specification"). | `30e48cf`            |
+| F1  | CRITICAL → medium, design             | holds in part                                                      | Same record, same commit. Corrections applied: §7.4 and §7.6/F5 already place the decision on billing, the interim is not implemented, and billing is unrouted.                                                                                                                                                                                                                               | `30e48cf`            |
+| F2  | CRITICAL → medium, design             | holds                                                              | Duplicate of `2026-11-28-one-caller-can-create-an-active-cross-domain-bridge-with-two-invented-approvers.md` (open, measured). Added: `tests/test_security_and_lifecycle_invariants.sql` itself inserts an `active` bridge with two invented approvers, so the fix has to move that fixture.                                                                                                  | `501ced6`            |
+| F3  | CRITICAL → medium, design             | holds                                                              | Duplicate of `2026-11-28-the-gateway-threat-model-counts-an-edge-signed-assertion-as-no-trusted-edge-assertion.md` (provisional). Nothing new; the rediscovery is recorded.                                                                                                                                                                                                                   | `fa54aa9`            |
+| F4  | HIGH                                  | **does not hold**, `already specified: reviewer miss`              | §2.4: "a change of state is a superseding row that keeps what the old one said before the change". `change_policy_state` writes the retained-prefix remainder, and `test_entitlement.sql` asserts "before the suspension it still resolved its limit". No edit.                                                                                                                               | —                    |
+| F5  | HIGH → medium, gap                    | holds                                                              | Duplicate of `2026-11-28-back-office-erasure-destroys-the-subject-key-…` (provisional). Added that the evidence row's delete guard protects the row, not its key.                                                                                                                                                                                                                             | `d6c78fc`            |
+| F6  | HIGH → medium, contradiction          | holds                                                              | **New.** `2026-11-29-back-office-an-automated-entitlement-policy-write-has-no-grant-it-may-cite.md`. Filed provisional, then demonstrated by a comparison over the documents (the script and its output are in the record's Evidence) and moved to `open (awaiting decision)`, with a `## Decision needed` section offering three answers.                                                    | `dc3922f`, `b1b0a29` |
+| F7  | HIGH → low, divergence, below the bar | **does not hold** (planned), `already specified: reviewer miss`    | Gateway §6.3 specifies selection and §8.3 (☐) discloses that the bed does not read the selector. API-M4r plans the fix and `test_organization_selection_from_token_claims`, and API-M14 depends on API-M4r. The spec side is also covered by the open record `2026-11-28-the-gateway-has-no-refusal-for-an-organisation-…`. Not filed.                                                        | —                    |
+| F8  | HIGH → low, stale, below the bar      | **does not hold** as an issue, `already specified: spec lags code` | `partner-program-production.milestones.org` already says M14/M15 and the launch gate are replaced by metacraft-web's BackOffice-Production plan. The launch runbook still presented itself as the M14/M15 procedure. Spec edit below.                                                                                                                                                         | `afdb75a`            |
+| F9  | HIGH → high, contradiction            | holds                                                              | Duplicate of `2026-11-28-back-office-published-open-ended-terms-cannot-be-replaced.md` (open). Added two checks of the quorum trigger: check 6 pins `published_at = asserted_at`, and check 3 binds `valid_at` into the approval digest, so a closure also needs a fresh decision.                                                                                                            | `2bac8a8`            |
+
+Rejection reasons, in short: F4 describes behaviour the spec and code already have. F7 is planned (API-M4r, gating API-M14) and disclosed in the spec. F8 is real but stale text below the bar, which its owning plan has already superseded.
+
+## Spec commits and their gap records
+
+- `afdb75a` `infrastructure/partner-program-launch-runbook.md`: the status is now **Deprecated**, pointing to BOA-M18, plus a "Do not operate from this document" note in the form the finance runbook uses. I removed the overview sentence that called it the M14/M15 prerequisite. **Gap record:** the existing milestone **BOA-M18 "Durability, Staging Rehearsal, And The Partner-Conversation Gate"** in `metacraft-web/specs/Public/BackOffice-Production.milestones.org` (status planned; read read-only with `gh api` at `dev` and `agents`). It owns the staging rehearsal and the launch gate. No new plan was needed.
+
+No other spec was edited. F6 is `open` but its fix is the owner's choice. F2's and F9's records are open, but their fixes need SQL design (F2) or an owner decision (F9). I was not confident enough to edit any of them.
+
+## Proposed amendments (not made)
+
+1. **F6:** choose the authorization for automated policy writes (a pinned service principal per path, a provenance column beside the grant, or no automated writer). Then edit `schema.md` § The Cited Grant, the two triggers and the generated reference. Plan the change in BOA-M14b and the commercial-event projection.
+2. **F0/F1 (billing record):** add a route allow-list to `metacraft-api-gateway.md` §5.5 that keeps product-only routes such as `/api/v1/usage` unexposed. Make E-2b's exit "verify the assertion **and** bind the addressed customer to the principal's organization". Make routing `/v1/billing/` conditional on that exit.
+3. **F2 (bridge):** the UX doc's `approve_bridge_proposal(bridge_id, approver_uuid, target_digest)` and §7.1's `(p_bridge_id, p_approver_id, p_endpoint)` are the same rule stated twice, and they have drifted apart. Keep the signature in §7.1 only and point to it from the UX doc, after the owner decides how the database learns the authenticated approver.
+4. **F7:** add the default, ambiguous-default and alias-conflict cases to API-M4r's `test_organization_selection_from_token_claims` (a correction for the plan owner). The gateway §8.3 ☐ block that records what the bed lacks today belongs in the plan, not the spec.
+5. **F8:** `partner-program-test-matrix.md` still calls its billing-prototype layers "canonical". Mark it the way the runbook is now marked, or state that it is the inventory of scenarios to carry over. I did not judge whether BOA-M18 specifies a payout freeze that recovery workers also check (the finder's containment point), because I did not read metacraft-web beyond that plan's outline.
+
+## What only a live run or an operator decision can settle
+
+- F6, F9 and F2's remedy: owner decisions (the F6 record has a `## Decision needed`).
+- F0/F1/F3/F5 stay `provisional`. Each needs running software (billing's handlers through the gateway, a compromised-Edge test, or an erasure followed by decrypting the retained evidence). None was run: no PostgreSQL or billing was available on this host, and none was built.
+- Whether the payout-freeze/recovery-worker gap of F8 exists in the back-office production design (metacraft-web).
+- How to count the bound (friction note): the tracker had 11 + 8 provisional records across projects. I counted 5 for this project waiting for a test. After this batch it is still 5, because F6 is `open`.
+
+## Files
+
+`checks.json` (every verdict, with corrections and quotes), `ledger.md`, `ledger-waiting.json` (empty), `friction-notes-r2mc-b1.md` (9 notes). My clone is kept at `work/pm`. The checkers' clones were removed.
