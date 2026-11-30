@@ -1872,6 +1872,47 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
 - `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held. It is the only way to abandon a session: the inbox has no dismiss action. An optional JSON body `{ "reason": "..." }` (`DeleteSessionRequest`) names why; no body, an empty body, `{}`, `{ "reason": null }` and a blank reason (only whitespace) delete without a reason, and any other body is `400 Bad Request` with nothing deleted; a deleted session leaves every channel (the session list and detail, the inbox, session search and the chat history), a recording-only session included, and is not created again (a direct session's re-registration and recording upload answer `410 Gone`, below); a deleted sub-session's reason is published, as unverified text, to its parent as its `session.finished` when the deleting caller can see that parent (operator decision NI-OD6, 2026-11-10; [Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
+#### Interrupt the Current Turn
+
+_Proposed 2026-11-30 (Note 727; gap (a) of a client's session-driving gap
+analysis), awaiting approval._ A client that drives a session needs the
+"Esc to interrupt" of an agent's own terminal: stop the turn the agent is
+working on and keep the session. Today no route does this. `stop` and
+`DELETE` end the session. The ACP gateway's `session/cancel` stops the
+session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
+`acp_request` only writes a log line.
+
+- `POST /api/v1/sessions/{id}/interrupt` interrupts the agent's current
+  turn. The session stays. The agent returns to its prompt, as after
+  "Esc to interrupt", and the session waits for its next prompt (an
+  `awaiting_input` of kind `turn_ended`).
+  - **How.** The server sends the session's recorder `InterruptTurn` over
+    the recorder's control link (`specs/Auto-Daemonization.md`). The
+    recorder interrupts the agent the way the agent's own front-end does:
+    - for an agent it drives over ACP, the ACP `session/cancel`
+      notification for the agent's session;
+    - for an agent in a terminal, the agent's interrupt keys from its
+      registry entry (`Escape` for Claude Code and Codex). An agent with
+      no interrupt keys in the registry is not interrupted, and the route
+      says so.
+  - **A direct session** is interrupted by its origin, as a prompt to it
+    is delivered: down the origin's reverse stream, request kind
+    `interrupt`.
+  - **Answer.** `200` with
+    `{"sessionId", "accepted", "reason"?, "message"?}`. `accepted: true`
+    means the recorder took the interrupt, not that the agent stopped. The
+    agent's return to its prompt shows on the session's event stream. When
+    nothing took the interrupt, `accepted` is `false` with a `reason`:
+    - `not_running`: the session has no turn under way;
+    - `no_recorder`: no recorder of the session is connected;
+    - `not_interruptible`: the agent has no known way to be interrupted.
+  - **Permissions and consent.** The same as `POST
+/api/v1/sessions/{id}/prompt`: the caller must be able to prompt the
+    session. A Manager's credential needs the session's consent to
+    `continue`.
+  - The route is in the published contract's session-driving routes
+    (§ Health and Version).
+
 #### Pause / Resume
 
 - `POST /api/v1/sessions/{id}/pause`
