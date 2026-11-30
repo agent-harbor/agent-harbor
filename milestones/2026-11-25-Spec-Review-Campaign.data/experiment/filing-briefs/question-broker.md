@@ -60,7 +60,11 @@ Keep `questions/index.tsv` (id, project, spec or record, one-line question, stat
 `questions/Q-NNN.md`: the question, where it comes from (the finding and record, quoted), the options with
 consequences, the recommendation with the drafted spec wording for it (so a yes lets a confirmation session
 apply it unchanged), the fork's evidence, and the answer in the operator's own words with its date. Merge
-duplicates: a decision raised by several findings is one question listing all of them. Drop a question the
+duplicates: a decision raised by several findings is one question listing all of them. **Keep the sources:** end
+each Q file with a line `Sources: <id>, <id>, ...` naming every inbox entry it merges, written as `<slug>/<entry id>`
+(the inbox file `re055-new.md` entry `new:1` is `re055/new:1`; `d083-codetracer.md` entry `Q1` is `d083/Q1`). The
+pipeline links a blocked finding to its question through these ids, so a merged entry without its source id leaves its
+findings blocked for ever. Drop a question the
 specs or `decisions.md` already settle, and say which text does.
 
 ## After an answer
