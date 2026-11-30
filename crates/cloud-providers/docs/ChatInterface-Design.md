@@ -250,7 +250,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_extended_thinking"))
     }
 
-    /// Start a deep research session
+    /// Start a deep research session.
+    ///
+    /// When the service stops for the user to review its research plan, the
+    /// stream yields `ResearchPlanCreated { awaiting_approval: true, .. }`.
+    /// With `options.plan_approval == PlanApproval::Auto` (the default) the
+    /// adapter then accepts the plan as shown and research continues. With
+    /// `PlanApproval::Caller` the stream yields nothing more until the caller
+    /// answers through `respond_to_research_plan`; dropping the stream or
+    /// calling `stop_generation` abandons the research, and nothing ever
+    /// starts it without an accept.
     async fn start_deep_research(
         &self,
         page: &Page,
@@ -262,6 +271,36 @@ pub trait ChatInterface: ChatCapabilities {
         }
         Err(ChatError::NotImplemented("start_deep_research"))
     }
+
+    /// Answer a research plan that is awaiting approval: start it as shown, or
+    /// ask the service to revise it (the stream then yields a new
+    /// `ResearchPlanCreated`)
+    async fn respond_to_research_plan(
+        &self,
+        page: &Page,
+        decision: ResearchPlanDecision,
+    ) -> Result<(), ChatError> {
+        if !self.supports(ChatFeature::DeepResearch) {
+            return Err(ChatError::FeatureNotSupported(ChatFeature::DeepResearch));
+        }
+        Err(ChatError::NotImplemented("respond_to_research_plan"))
+    }
+}
+
+/// Who answers a research plan that awaits approval
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlanApproval {
+    /// The adapter accepts the plan as shown
+    #[default]
+    Auto,
+    /// The caller answers through `respond_to_research_plan`
+    Caller,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResearchPlanDecision {
+    Accept,
+    Revise { instructions: String },
 }
 
 /// Selector with fallback options
@@ -518,10 +557,12 @@ pub enum ChatStreamEvent {
 
     // === Research Events (Deep Research) ===
 
-    /// Research plan created
+    /// Research plan created. `awaiting_approval` is true when the service
+    /// will not start research until the plan is accepted
     ResearchPlanCreated {
         steps: Vec<ResearchStep>,
         estimated_duration: Option<Duration>,
+        awaiting_approval: bool,
     },
 
     /// Research step progress
