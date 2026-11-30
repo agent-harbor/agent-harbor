@@ -371,7 +371,11 @@ sh migrate.sh overlap --db "$COPY" --provider grok --email "$EMAIL" --listing "$
 ```
 
 `overlap` prints how many of the selected sessions' conversations the
-listing names, and how many it does not. A provider lists only its account's
+listing names, and how many it does not. It reads one profile's listing,
+every line of which ended `ok`, and refuses a file that holds several
+profiles' listings of the provider or a listing that ended in any other
+state: a listing of the wrong account, or an incomplete one, is no
+evidence. `list` reports `error` when any page of the listing fails. A provider lists only its account's
 own conversations (§4.1), so every selected conversation listed by the
 account a profile reports now means the sessions belong to that account,
 whatever email they were stored under. None listed means another account,
@@ -825,7 +829,8 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
         for (const arch of ['', '&is_archived=true']) {
           for (let off = 0, n = 0; n < 60; n++) {
             const p = await get('/backend-api/conversations?offset=' + off + '&limit=100&order=updated' + arch, h);
-            const items = (p && p.items) || []; if (!items.length) break;
+            if (!p) return { state: 'error' };
+            const items = p.items || []; if (!items.length) break;
             items.forEach(i => i && i.id && ids.add(i.id)); off += items.length;
             if (typeof p.total === 'number' && off >= p.total) break;
           }
@@ -874,6 +879,11 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
 
 overlap) # D5: how many of the selected sessions' conversations the listing names.
   need DB PROVIDER EMAIL LISTING
+  # One account's complete listing, or no evidence: one profile, every line ok.
+  n=$(jq -r --arg prov "$PROVIDER" 'select(.provider == $prov) | .profile' "$LISTING" | sort -u | wc -l | tr -d ' ')
+  [ "$n" = 1 ] || die "$LISTING holds $n profiles' listings of $PROVIDER: list one profile per file"
+  bad=$(jq -r --arg prov "$PROVIDER" 'select(.provider == $prov and .state != "ok") | .state' "$LISTING" | head -n 1)
+  [ -z "$bad" ] || die "$LISTING holds a listing of $PROVIDER that ended $bad: an incomplete listing is no evidence"
   { echo "CREATE TEMP TABLE l (cid TEXT PRIMARY KEY) WITHOUT ROWID;"
     jq -r --arg prov "$PROVIDER" --arg q "'" 'select(.provider == $prov and .state == "ok") | .ids[]
       | select(test("^[A-Za-z0-9_-]+$")) | "INSERT OR IGNORE INTO l VALUES (" + $q + . + $q + ");"' "$LISTING"
