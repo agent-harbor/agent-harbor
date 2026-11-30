@@ -2148,10 +2148,14 @@ records are written into the same recording, between them.
   record and the one recording's content, so they are accepted after the fence,
   as step 5 needs (the old runner's last events are why the final manifest
   carries a sequence). What the epoch fences is what the daemon decides: the
-  profile change above. A runner's frames carry no epoch (a registration names
-  the session, not a generation), so a terminal status from a replaced runner
-  while its successor lives is not rejected by epoch; recorded as an open
-  issue (`issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org`).
+  profile change above, and the session's end. A runner's registration
+  (`RegisterSession`, `RegisterRunner`, `RegisterRecorderControl`) names its
+  `runner_generation` as well as the session, and the daemon stamps the
+  connection with the epoch of that generation. Once a successor is adopted,
+  a terminal status (or `ExitStatus`) on a connection below the current epoch
+  is refused: the replaced runner's exit is not the session's. Until a
+  successor is adopted, the replaced runner's exit stays the session's exit
+  (a stop after the fence ends the session).
 - **An abort after the fence withdraws it.** `UpgradePrepared { aborted }`
   while a fence is open (the failures of step 3's amendment: the runner
   releases the fence and stays) closes the fence: the source was never stopped,
