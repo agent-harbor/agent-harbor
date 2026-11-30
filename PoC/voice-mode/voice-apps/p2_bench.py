@@ -45,6 +45,7 @@ LLM_MODEL = os.environ.get("VA_P2_LLM_MODEL", "local-default")
 TURBO = "deepdml/faster-whisper-large-v3-turbo-ct2"
 TIMEOUT_S = 10
 CONDITIONS = ("clean", "snr10", "snr5")
+MAX_ERROR_STREAK = 3
 
 REJECT = re.compile(r"пансион(а|ът)? (в|на) [а-я]")
 ACCEPT = re.compile(r"(започваме|почваме|хайде да играем|да играем) .{0,20}(играта на )?пансион")
@@ -164,7 +165,17 @@ def cmd_verify(a) -> int:
         print("\n".join(problems))
         return 1
     t = json.loads(a.transcripts.read_text())
-    rows = [{**r, "source": t["source"], "mode": a.mode, **verdict(a.mode, r["text"])} for r in t["rows"]]
+    rows, streak = [], 0
+    for r in t["rows"]:
+        row = {**r, "source": t["source"], "mode": a.mode, **verdict(a.mode, r["text"])}
+        # A failed call is a `not` verdict (Voice-Apps.md § The verifier), but a run of them means the
+        # model server is down, not that it judged: stop without writing, so no outage is scored.
+        streak = streak + 1 if row.get("error") else 0
+        if streak >= MAX_ERROR_STREAK:
+            print(f"STOPPED: {streak} agent calls in a row failed ({row['error']}); the server at {LLM_URL} "
+                  f"looks down. Nothing was written.")
+            return 2
+        rows.append(row)
     out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}.json"
     out.write_text(json.dumps({"schema": "voice-apps.va-p2.verdicts.v1", "p2_commit": a.p2_commit,
                                "llm_url": LLM_URL, "llm_model": LLM_MODEL, "rows": rows},
