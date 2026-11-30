@@ -16,8 +16,9 @@ person approves it. Ask for exactly what the task needs, in as few calls as
 you can, and say in your reply which approvals you are waiting on.
 
 Every tool takes `realm_id`, the QuickBooks company id. Use the one the
-workspace's books configuration or the task names, or ask the operator;
-never guess one.
+entity's books configuration names (accounting-operations, "Authority and
+boundaries"); when it names none, or a task names a different company, ask
+the operator. Never guess one.
 
 ## Acquire
 
