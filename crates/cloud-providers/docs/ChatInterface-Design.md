@@ -541,8 +541,14 @@ pub enum ChatStreamEvent {
 
     // === Response Content Events ===
 
-    /// Main response text delta
+    /// Main response text delta: text appended after everything emitted so far
     TextDelta {
+        content: String,
+    },
+
+    /// The whole response text so far, replacing everything emitted before
+    /// (the page re-rendered text that was already emitted)
+    TextReplace {
         content: String,
     },
 
@@ -865,43 +871,54 @@ async fn deep_research(
 
 ## DOM Observation Strategy
 
-For streaming observation, implementations should use MutationObserver:
+For streaming observation, implementations use a MutationObserver on the one
+response element that belongs to this submission, and emit text by comparing
+that element's whole text with what has already been emitted:
+
+- **Which element.** Before submitting, the adapter records the response
+  containers already on the page. The response element is the first
+  `response_selector` match that was not among them. Observation starts on it,
+  not on the first match of the selector in the document.
+- **What is emitted.** After each batch of mutations the observer reads the
+  element's whole text (`innerText`, so added element subtrees count). When it
+  extends the emitted text, the new suffix is a `TextDelta`. When it does not
+  (the page re-rendered earlier text), the whole text is a `TextReplace`. A
+  batch that changes nothing emits nothing.
+- **The check at the end.** When the response is complete, the adapter extracts
+  the final message the way `enumerate_messages` does. If it differs from the
+  emitted text, the adapter emits a `TextReplace` with the extracted text before
+  `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
+  (or since `Started`) therefore always yields the final response.
 
 ```rust
-/// Observe DOM mutations for streaming content
+/// Observe one response element and emit text deltas
 async fn observe_streaming(
     page: &Page,
-    container_selector: &str,
+    response_selector: &str,
+    existing_responses: usize,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
     let js = format!(r#"
-        const container = document.querySelector('{}');
-        const observer = new MutationObserver((mutations) => {{
-            for (const mutation of mutations) {{
-                if (mutation.type === 'childList') {{
-                    // Handle new nodes
-                    for (const node of mutation.addedNodes) {{
-                        if (node.nodeType === Node.TEXT_NODE) {{
-                            window.__streamCallback({{ type: 'text', content: node.textContent }});
-                        }}
-                    }}
-                }} else if (mutation.type === 'characterData') {{
-                    // Handle text changes
-                    window.__streamCallback({{ type: 'text', content: mutation.target.textContent }});
-                }}
+        const target = document.querySelectorAll('{}')[{}];
+        let emitted = '';
+        const flush = () => {{
+            const text = target.innerText;
+            if (text === emitted) return;
+            if (text.startsWith(emitted)) {{
+                window.__streamCallback({{ type: 'text_delta', content: text.slice(emitted.length) }});
+            }} else {{
+                window.__streamCallback({{ type: 'text_replace', content: text }});
             }}
-        }});
-
-        observer.observe(container, {{
-            childList: true,
-            subtree: true,
-            characterData: true
-        }});
-
+            emitted = text;
+        }};
+        const observer = new MutationObserver(flush);
+        observer.observe(target, {{ childList: true, subtree: true, characterData: true }});
+        flush();
         return observer;
-    "#, container_selector);
+    "#, response_selector, existing_responses);
 
-    // Execute and set up callback channel
+    // Wait for the element at index `existing_responses`, execute, and
+    // forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```

@@ -425,7 +425,7 @@ async fn test_chatgpt_submit_prompt() {
 
 1. Set up DOM mutation observer
 2. Submit prompt
-3. Yield `ChatStreamEvent::TextDelta` for each text mutation
+3. Yield `TextDelta` and `TextReplace` events as [ChatInterface-Design.md § DOM Observation Strategy](ChatInterface-Design.md#dom-observation-strategy) describes
 4. Yield `ChatStreamEvent::Completed` when stop button disappears
 
 **Test**: `test_chatgpt_streaming`
@@ -451,7 +451,7 @@ async fn test_chatgpt_streaming() {
     // - Received Started event
     // - Received multiple TextDelta events
     // - Received Completed event
-    // - TextDeltas concatenate to valid response
+    // - TextDeltas since the last TextReplace concatenate to the final response
 
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Started { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Completed { .. })));
