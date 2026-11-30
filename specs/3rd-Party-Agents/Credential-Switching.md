@@ -373,15 +373,17 @@ cloaking = "off"                   # off (default) | on
 cloaking-risk-acknowledged = false # must be true for cloaking = "on" to take effect
 ```
 
-- **`substitution`** (remote proxy host; review rows 1, 7, 8).
-  `unrestricted` is today's behaviour (Q4). With `recorded`, the proxy
+- **`substitution`** (the remote proxy host and the device's base-URL
+  proxy; review rows 1, 7, 8 and the switch of row 10, Q6).
+  `unrestricted` is today's behaviour (Q4). With `recorded`, a proxy
   substitutes only for an agent version whose row in
   `agent-credential-switching/strategy.toml` records an
   `intervention` (`kind = "source-study"` for an open-source agent,
   `"blessing"` for a closed-source one, with `record`, the path of the study
-  or of the captured requests and their review, Q5). The version is the one
-  the session's credential shim reported; a session without a shim has no
-  known version and counts as unrecorded. Where substitution is not
+  or of the captured requests and their review, Q5). On the remote proxy
+  host the version is the one the session's credential shim reported; on
+  the device it is the version the launch resolved. A session with no known
+  version counts as unrecorded. Where substitution is not
   allowed, a switch is not made by substitution: the pending request gets
   the provider's own answer, and the session keeps its account until rule 4
   (stop and resume, ACS-M3) can move it. The shim reports the version only
@@ -483,9 +485,7 @@ acknowledgement, and both cloaking keys are honoured from trusted layers
 only (`crates/llm-api-proxy/tests/local_base_url_interventions.rs`,
 `crates/ah-cli/tests/acs_m2_base_url_cloaking.rs`). Rows 2, 6, 11 and 12
 get no flag (see the review's § What ACS-M2 puts behind flags). The
-base-URL proxy's own credential switch (row 10, column S) is not under
-`substitution`, which governs the remote proxy host only. The default of
-`substitution` flips to `recorded` with ACS-M3 (Q7).
+default of `substitution` flips to `recorded` with ACS-M3 (Q7).
 
 ## Stop and resume (ACS-M3, proposed)
 
