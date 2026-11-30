@@ -140,7 +140,8 @@ forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
 | `ah_vcs_activity_last_pass_timestamp_seconds` | none                                              | Unix time of the last computation                                              |
 
 `window` is `7d`, `30d` or `90d`. A rebased, cherry-picked or forked copy of a
-change is counted once, so every change is in exactly one series per window.
+change is counted once by each daemon, so every change is in exactly one
+series per window.
 `added + edited` and `removed + edited` are what `git diff --numstat` reports:
 an `edited` line is one replaced in place.
 
@@ -184,8 +185,8 @@ These are gauges, not counters: `rate()` and `increase()` do not apply. The
 Two machines that mirror the same repository export the same values (or one
 exports a lower bound, when it is a fetch behind), each under its own
 `instance`. `max without (instance, job)` removes the duplicates, and a `sum`
-over any label of the result is a total, among daemons that name authors
-alike
+over any label of the result is a total, among daemons that mirror the same
+remotes and name authors alike
 ([VCS-Activity-Metrics.md § Grafana recipes](../../specs/VCS-Activity-Metrics.md#grafana)).
 The rules in
 [`vcs-activity/recording-rules.yaml`](vcs-activity/recording-rules.yaml) do
