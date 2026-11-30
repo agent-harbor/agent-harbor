@@ -837,7 +837,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
 - **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`tenant_id`) stays
+  org-level), never an isolation boundary — the organization (`org_id`) stays
   the RLS key. Do not conflate a Team with an Organization.
 
 **Active Team**
