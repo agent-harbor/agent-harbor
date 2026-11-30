@@ -16,6 +16,7 @@ is a macOS-arm64 dependency), the tests that count tokens are skipped and say wh
 
 import json
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,18 @@ def test_the_count_is_faster_whispers_for_the_registered_prompts(count):
 
 
 def test_a_vocabulary_file_that_is_not_the_pinned_one_is_refused(tmp_path, monkeypatch):
+    bad = tmp_path / "multilingual.tiktoken"
+    bad.write_text("IQ== 0\n")
+    monkeypatch.setenv(whisper_tokens.VOCAB_ENV, str(bad))
+    with pytest.raises(whisper_tokens.Unavailable, match="sha256"):
+        whisper_tokens.counter()
+
+
+def test_a_wrong_vocabulary_is_refused_for_its_hash_even_without_tiktoken(tmp_path, monkeypatch):
+    # nixos-ci-bare-002's conductor venv has no tiktoken. The pin check needs none, so the
+    # refusal must name the hash there too, not the missing package. A None entry in
+    # sys.modules makes `import tiktoken` raise ImportError, as on such a host.
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
     bad = tmp_path / "multilingual.tiktoken"
     bad.write_text("IQ== 0\n")
     monkeypatch.setenv(whisper_tokens.VOCAB_ENV, str(bad))
