@@ -89,13 +89,21 @@ the server.
 
 The `agents-branch-workflow` practice, for a repository whose
 `repository-class` is `product`, owns a schedule that runs this workflow every
-`promotion-check-interval` with the `Forbid` concurrency policy. The workflow
-returns immediately unless:
+`promotion-check-interval` with the `Forbid` concurrency policy. A fire is a
+short reconciliation pass, not the promotion: it ends as soon as it has
+created, adopted or woken the promotion, so `Forbid` only keeps two passes from
+overlapping and never skips a fire that would find a waiting promotion ready.
+The pass returns immediately unless:
 
 ```text
 commits reachable from origin/agents but not origin/dev > 0
 OR an unfinished promotion, back-merge or cleanup exists
 ```
+
+The promotion is a durable task of its own with its own wait state (required
+checks, approvals, a stabilization gate). The forge's check and review events
+wake it, and so does every pass, so a lost event delays it by at most one
+interval. A duplicate or missed fire is harmless.
 
 It uses remote refs after a fetch, never a workstation's local branches, and
 follows the Metacraft

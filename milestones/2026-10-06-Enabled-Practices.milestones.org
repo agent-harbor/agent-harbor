@@ -694,7 +694,7 @@
 
 *** Deliverables
     - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=, and every class but =product= denies =agents= (EP3's =landing-branch= default, which a class that has not set the option must not land on).
-    - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
+    - [ ] Promotion reconciliation pass run by the agents-branch-workflow schedule with =Forbid= concurrency: it returns immediately when there is nothing to do, and otherwise ends once it has created, adopted or woken the promotion task; the promotion task holds its own wait state and is woken by forge check and review events and by every pass.
     - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
     - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
     - [ ] Cut and publish =agents-to-dev-<YYYY-MM-DD>= at once from the observed =agents= tip with EP8's create-if-absent; adopt the winner of a race and report it; suffix =-2=, =-3= when a landed same-day branch holds the name. The cut is fixed.
@@ -735,6 +735,9 @@
       status: pending
     - test_name: e2e_practices_promotion_waits_without_relaunch
       description: Pending required checks keep the promotion waiting across fires without launching new agent sessions.
+      status: pending
+    - test_name: e2e_practices_promotion_pass_wakes_waiting_promotion
+      description: The promotion waits on required checks; several passes run (including two fired at once and one skipped by =Forbid=) and the checks turn green with the check event dropped; the next pass wakes the promotion, which merges, and no second agent session or branch is created.
       status: pending
     - test_name: e2e_practices_promotion_non_product_owns_nothing
       description: Specification, infrastructure and fork repository classes materialise no promotion schedule.
