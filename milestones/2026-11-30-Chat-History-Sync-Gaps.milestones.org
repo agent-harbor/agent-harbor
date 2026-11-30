@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Chat History Sync Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings the chat-history store into line with what its specs state; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: gaps between the chat-history sync and store specs and the code (CHG-M1).
+  :current_milestone: CHG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the chat-history backfill and bundle import meet what their specs state, where the two are apart.
+  :related_specs: [[file:../specs/Chat-History-Sync-State.md][Chat-History-Sync-State.md]], [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** CHG-M1: A body read or an import never replaces a newer stored state
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The transaction that stores a successful read checks that the sync row's =remote_updated_at= and its linked body are still the ones the read started from, and writes nothing otherwise ([[file:../specs/Chat-History-Sync-State.md][Chat-History-Sync-State.md]] § 5.5 Body fetch).
+    - [ ] The import's upsert decides each entry again inside its write transaction (kept-captured, unchanged, older), not only in the plan made before any write ([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] § Moving history between devices, Import).
+
+*** Verification
+    - test_name: a_late_read_does_not_replace_a_body_a_newer_read_stored
+      description: Two reads of one conversation run in two processes; the one started at remote_updated_at 10 completes after the one started at 11 stored its body; the stored body and fetched_remote_updated_at stay at 11. Control: a single read stores its body.
+      status: pending
+    - test_name: an_import_planned_before_a_backfill_write_redecides_the_entry
+      description: An import plans an update from a page-scraped entry; a backfill stores a captured body for the same session before the import writes; the import reports kept-captured and the captured body stays. Control: with no intervening write the entry is updated.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-local-db/src/chat_history/sync.rs - the read outcome transaction.
+    - crates/ah-local-db/src/chat_history.rs - =upsert_in=, the import's write.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; both fail on today's code, which writes the read outcome unconditionally and does not re-check older or kept-captured in import mode.

@@ -915,8 +915,11 @@ and would put every read of the batch at risk.) Each read:
 - on success writes the `chat_sessions` row **linked by the sync row**
   (§6.4), and sets `fetched` (or `empty` with zero turns),
   `fetched_remote_updated_at` (invariant 3), `fetched_at`,
-  `fetched_turn_count`, `attempts = 0`, in one transaction. A page-scraped
-  body sets `stale` instead (§4.3);
+  `fetched_turn_count`, `attempts = 0`, in one transaction. The
+  transaction first checks that the row's `remote_updated_at` and its
+  linked body are still the ones the read started from; when another read
+  or an import changed either since, it writes nothing and the newer state
+  stands. A page-scraped body sets `stale` instead (§4.3);
 - on a final status (404 under every context, 403 without a preceding
   429, another 4xx, a body that does not parse, a Gemini read that only
   the page could answer) increments `attempts`, records the error and sets
