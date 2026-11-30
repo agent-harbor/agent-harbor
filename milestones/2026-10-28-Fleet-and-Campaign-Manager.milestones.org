@@ -1533,6 +1533,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
+   /Superseded in part (=specs/Fleet-Capacity.md= § Signal 1: Host Room, revised 2026-11-09): host room is a per-executor verdict (=full=, =room=, =ok=, =unknown=) from CPU headroom, pressure, memory fraction and free disk, with no session cap, and placement orders candidates by verdict. The aggregate =can_start_more_work= flag, its hysteresis band (free slots >= 2), the =[fleet.capacity]= keys and the slot-based placement filter below predate that and must not be built; the cited sections =§Fleet Capacity Aggregation= and =§Hysteresis= no longer exist. Re-plan the Deliverables and Verification against Fleet-Capacity.md § Signal 1, § Delivery, § Surfaces and § Configuration before starting./
+
    Implement host resource capacity and usage telemetry across both the executor enrollment heartbeat protocol (`ah-executor-control-proto`) and the access-point control channel (`ah-connectivity`), expose fleet-wide capacity aggregation (`GET /api/v1/fleet/capacity` and `ah fleet capacity`) with anti-thrashing hysteresis and sleeping-workstation handling, enforce placement pressure thresholds, and wake `@fleet-manager` on `CapacityAlert` (`FM-AREQ3`, `FM-AREQ6`).
 
 *** Spec Changes
