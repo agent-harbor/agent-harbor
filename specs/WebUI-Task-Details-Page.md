@@ -1555,7 +1555,7 @@ that every feed uses.
 
 ### TDP-AREQ26: Next shows the question's form first, and the top bar pairs the Manager with the agent it asks for
 
-☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built. Review: ux-home.
+☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built.
 The operator: "what I see on my screen immediately after clicking the next in inbox button is
 the special HTML form prepared for the particular question (the one that shows when I expand
 the feedback-request or question item)", and "draw in a special way the attached manager next
