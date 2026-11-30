@@ -75,11 +75,12 @@ operator's words and the dropped styles are Appendix A.
     in Solar Dark, Solar Light and Daylight, 0.074..0.078 in Nocturne, Fjord
     and Onyx (their text spans a shorter lightness range). Each operator is
     also paired with initials (FST-5).
-- **FST-4** Other operators' colour index = a stable hash (FNV-1a 32-bit)
-  of the operator's identity (account id; the display name only when no id
-  exists) modulo 4 (round 3; was 8); a second operator in the same session that hashes to a
-  taken index takes the next free one (FEED-4). Same operator, same colour
-  on every page and in both themes.
+- **FST-4** Other operators' colour index (the promise is FEED-4's) = a
+  stable hash (FNV-1a 32-bit) of the operator's identity (account id; the
+  display name only when no id exists) modulo 4, so the first four
+  operators of a session draw from the four hues of `operator-0..3`; an
+  operator that hashes to a taken index takes the next free one of the
+  eight `operator-0..7`.
 - **FST-5** Colour is never the only author cue (FEED-1, WCAG 1.4.1): every
   style pairs the hue with a **shape** — the mark (provider glyph for
   models, initials for humans, "You" for `self`) — and with its own

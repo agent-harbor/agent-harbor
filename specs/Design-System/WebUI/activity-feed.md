@@ -112,14 +112,17 @@ The feed has five author roles. Every row belongs to exactly one.
   the waiting amber, the warning orange or the running blue
   (`--status-active`) of
   [Design-System.md → Status](../Design-System.md#status).
-- **FEED-4** **Other operators** each get a distinct, stable colour derived
-  from a hash of their identity (account id, not display name), from a
-  palette of at least 8 hues that excludes the `self`, agent, sub-agent and
-  status hues. The same operator has the same colour on every page, in both
+- **FEED-4** **Other operators** each get a colour of the operator palette
+  (eight colours: four hues at two lightnesses, activity-feed-gui.md FST-3),
+  which excludes the `self`, agent, sub-agent and status hues. The colour is
+  derived from the operator's identity (account id, not display name; the
+  rule is FST-4), so the operator has it on every page of a session, in both
   themes (the theme picks the shade), and across reloads. Two operators in
-  one session never share a colour while the palette has unused hues
-  (collision: the second takes the next free hue). The colour is paired with
-  the operator's name or initials (FEED-1).
+  one session never share a colour while the palette has unused colours: the
+  one who appears later in the session takes the next free colour, so in a
+  session where its colour is taken an operator shows another colour than
+  elsewhere. The colour is paired with the operator's name or initials
+  (FEED-1).
 - **FEED-5** `self` is distinguishable from every other operator at a
   glance by more than hue (for example "You" as the label, or a different
   alignment or rail side), so a screenshot of a three-person session shows
