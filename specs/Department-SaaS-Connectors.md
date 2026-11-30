@@ -792,15 +792,16 @@ and the server writing no file, with these differences and additions:
 > of the three legal and knowledge connectors and the clause diff; ✓ the
 > `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
 > § Manifest Validation Rules); ✓ Notion's write-gated mode, executor
-> credential and two write functions (M6 S1, built test-first ahead of the
-> approval of their text); ☐ the write-gated mode, executor credentials and
-> write functions of the other five write tools that waited on decision O
-> ("Write tools" below: agent-proposed, `approval: pending`, M6 Spec
-> Changes; they follow
+> credential and two write functions (M6 S1); ☐ the write-gated mode,
+> executor credentials and write functions of the other five write tools
+> that waited on decision O ("Write tools" below, _Approved 2026-12-01
+> by ZK (M6 write-tools text)._ They follow
 > [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
-> itself pending, and are not built); ☐ `gdocs.suggestions.create`, which
-> has no request to send and stays in no tier until the operator answers
-> "What `gdocs.suggestions.create` sends" below; ☐ webhook and polling
+> approved 2026-11-28, and are not built); ☐ `gdocs.suggestions.create`,
+> which stays in no tier until the operator's answer (build both a
+> comment carrying the proposed text and a direct edit under a new
+> `docs.edit` capability) is specified, "What `gdocs.suggestions.create`
+> sends" below; ☐ webhook and polling
 > triggers (decisions L, N).
 
 `ah-mcp-connector` serves the Extensions `google-workspace-docs`
@@ -820,7 +821,7 @@ server writing no file, with these differences and additions:
   the tools that wait on decision O as forbidden rather than leave them
   unclassified. Having no write tier, neither is refused at launch by
   operator decision C.
-- **The write-gated mode** _(M6, agent-proposed, `approval: pending`)_.
+- **The write-gated mode** (M6, _Approved 2026-12-01 by ZK (M6 write-tools text)._).
   Each of the three manifests declares the option `access_mode`
   (`type = "enum"`, `enum = ["read-only", "write-gated"]`,
   `default = "write-gated"`, label "Connector access policy mode"), exactly
@@ -920,7 +921,7 @@ server writing no file, with these differences and additions:
 
 #### Write tools
 
-> **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
+> **Status (M6, _Approved 2026-12-01 by ZK (M6 write-tools text)._ M6 Spec Changes):**
 > ✓ the two Notion tools, their rules and `notion-write-token` (M6 S1,
 > built test-first ahead of approval, at the coordinating manager's
 > direction); ☐ the Google Workspace, PandaDoc and DocuSign tools, not
@@ -967,8 +968,8 @@ entry matches when any id in the chain is a legal folder, the capability
 section's rule for an array field, so a document anywhere under a legal
 folder gets `docs.suggest.legal`. This is the operator's answer to the
 capability section's open question 6, nested legal folders: an ancestor
-walk (operator, 2026-11-27 (relayed by fm-mgr); the text below is
-agent-proposed, `approval: pending`). A call without `folder_ids` names no
+walk (operator, 2026-11-27 (relayed by fm-mgr); the text below was
+agent-proposed, _Approved 2026-12-01 by ZK (M6 gdocs ancestor walk)._). A call without `folder_ids` names no
 chain, so the entry matches and the call is under `docs.suggest.legal`. The
 capability section's own edit for that answer (approved 2026-11-28 by
 operator, relayed by fm-mgr) makes `folder_ids` optional and bounds it at
@@ -1316,7 +1317,8 @@ session ones: `ah credentials` has no PandaDoc or Notion sign-in (M6's
 Outstanding Tasks). With these four entries the three connectors join the
 list of § The executor's write credential.
 
-**What `gdocs.suggestions.create` sends (open operator question; M6's
+**What `gdocs.suggestions.create` sends (answered: build both (a) and
+(b), _Approved 2026-12-01 by ZK (gdocs.suggestions.create)._ M6's
 Outstanding Tasks).** The catalog's Google Docs write is "Propose
 tracked-change replies/suggestions". The Google Docs API reads suggestions
 (`suggestionsViewMode`,
@@ -1352,7 +1354,18 @@ until a person acts, which is what "propose" means in the catalog. It needs
 no new capability or scope. It renames nothing the capability section
 already lists.
 
-Until the question is answered, `gdocs.suggestions.create` stays as built:
+The operator's answer is to build both
+(a) and (b): "the agent should be able to do both. It is up to the
+operators to decide what is acceptable or desired in a certain situation.
+The agent should be aware of what is expected from it through the prompt
+that the system gives to it." Each is governed by capability policy, (b)
+under a new `docs.edit` capability, and the system prompt tells the agent
+which is expected (_Approved 2026-12-01 by ZK
+(gdocs.suggestions.create)._). `docs.edit` needs an entry in
+[Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls);
+the tools' text here follows it in a later M6 slice.
+
+Until both are specified and built, `gdocs.suggestions.create` stays as built:
 in no manifest tier (the gateway refuses it as unclassified, before any
 policy is consulted), listed by no handler in any mode (a call is
 `-32602`), and sent by no function. It is not put into the write tier
