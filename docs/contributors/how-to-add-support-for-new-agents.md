@@ -1097,15 +1097,13 @@ Agent Harbor can run third-party agents with a **synthetic HOME directory** inst
 
 ## Why Synthetic HOME?
 
-1. **Security Isolation**: Prevents agents from accessing or modifying sensitive files in the user's actual home directory (SSH keys, browser data, personal documents, etc.).
+1. **Configuration Isolation**: The agent reads and writes its configuration and state under the synthetic HOME, not in the user's actual home directory. This is separation, not confinement: changing `HOME` removes no filesystem permission, and the process can still open the real home (SSH keys, browser data, personal documents) by absolute path. Keeping an agent out of those files is the job of the sandbox ([Sandbox-Profiles.md](../../specs/Sandbox-Profiles.md)), which a launch combines with the synthetic HOME when isolation is required.
 
 2. **Reproducible Sessions**: Each agent invocation gets a clean, controlled environment that can be exported/imported for debugging and collaboration.
 
 3. **Credential Management**: Agent Harbor can precisely control which credentials and configuration files are available to each agent, preventing credential leakage between different tools.
 
-4. **Sandboxing**: Limits the attack surface by containing agent file system access to a controlled directory tree.
-
-5. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
+4. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
 
 ## Implementation Requirements
 
