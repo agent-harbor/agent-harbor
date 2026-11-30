@@ -481,7 +481,11 @@ What the holder runs for one action, in order:
 4. Read the file; compute its version; parse it by the action's format.
 5. Decide by UIA-AREQ3; on a refusal, record it and answer.
 6. Produce the edit; verify that only the target's lines differ; write
-   atomically; for a catalog, rebuild the index (UIA-AREQ6).
+   atomically; for a catalog, rebuild the index (UIA-AREQ6). A `noop`
+   on a feature file (step 5: the file already holds the value, as after a
+   retry of an action whose holder stopped between its write and its
+   rebuild) rebuilds the index too when the index is older than the
+   feature file.
 7. Record the outcome under the key; start the lost-update watch.
 8. Release the lock; answer.
 9. Debounce, then publish `operator.edited` (UIA-AREQ7).
@@ -529,7 +533,9 @@ TargetMissing }`), and the "only the target's lines changed" check.
    map keyed by (canonical root, path); the `.ah/locks/<sha256>.lock` advisory
    `flock`; the quiet period; atomic write (temp, `fsync`, rename, directory
    `fsync`, mode kept, cap-std confinement, no links); the index rebuild
-   through the `ah feature-catalog rebuild-index` code; idempotency records
+   through the `ah feature-catalog rebuild-index` code, after an edit and
+   after a `noop` that finds the index older than the feature file;
+   idempotency records
    (24 h, keyed by session, principal and key; the body's hash for
    `idempotency_key_reused`); the lost-update watch (10 min, notify-based
    with a 10 s re-parse of each watched target, resumed from the action
