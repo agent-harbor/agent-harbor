@@ -313,26 +313,47 @@ build-and-upload-repos:
 
 ## Key Rotation
 
-GPG keys should be rotated periodically for security. Here's the rotation procedure:
+An installed APT client trusts exactly the keys in its local `signed-by`
+keyring (`/etc/apt/keyrings/agent-harbor.gpg`), which the installer wrote once.
+Changing `gpg-key.asc` on the repository host does not change that keyring, and
+`scripts/build-apt-repo.sh` regenerates `gpg-key.asc` from the signing key on
+every build. A rotation is therefore a change of what clients trust, and it
+differs by whether the old key can still be trusted.
 
-### When to Rotate
+### Planned Rotation
 
-- The key is compromised (immediate rotation required)
-- The key is approaching expiration (if set)
-- Security policy requires periodic rotation (e.g., every 2 years)
+For expiry or a periodic rotation (for example every 2 years), while the old
+key is still sound:
 
-### Rotation Procedure
+1. **Generate the new key** following Step 1 and publish its fingerprint
+   (Step 3) next to the current one.
+2. **Sign with both keys.** Releases sign the repository metadata with the old
+   and the new key, and `gpg-key.asc` carries both public keys. A client that
+   trusts either key accepts the release.
+3. **Bring every installed client to trust the new key** while releases are
+   still signed by the old one, over the channel the old key already
+   authenticates.
+4. **Sign with the new key only** once that has had time to reach installed
+   clients, and drop the old key from `gpg-key.asc` and the published
+   fingerprints.
 
-1. **Generate a new key** following Step 1
-2. **Update GitHub Secrets** with the new key
-3. **Publish both keys** in the repositories during transition:
-   ```bash
-   # Combine old and new public keys
-   cat old-gpg-key.asc new-gpg-key.asc > gpg-key.asc
-   ```
-4. **Sign packages with the new key** for new releases
-5. **Communicate the change** to users with the new fingerprint
-6. **Remove the old key** after a transition period (e.g., 6 months)
+### Compromise
+
+When the private key may be known to anyone else, nothing signed by it can be
+trusted, including a new key delivered through the repository:
+
+1. **Stop publishing.** Pause the release workflow and remove the key from
+   GitHub Secrets.
+2. **Revoke the key.** Publish its revocation certificate and remove its
+   fingerprint from the documentation and the installers.
+3. **Generate a new key** following Step 1, publish its fingerprint (Step 3),
+   and re-sign the current repository metadata and packages with it alone. No
+   overlap period: the old key is never used again.
+4. **Tell users to re-bootstrap**: re-run the installer, or repeat the
+   fingerprint comparison of Step 4 and replace
+   `/etc/apt/keyrings/agent-harbor.gpg` and the imported RPM key by hand.
+   Installed clients keep refusing new releases until they do, which is
+   intended.
 
 ## Troubleshooting
 
