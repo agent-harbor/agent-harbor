@@ -622,6 +622,17 @@
       that gives the confined process a PID namespace and a private =/proc=.
     - [ ] Every refusal and fallback path surfaces the gate's refusal id to the
       user; no path runs a third-party grant session natively without a witness.
+    - [ ] Launch-time credential-broker hand-off (approved 2026-11-29 by operator
+      (relayed by fm-mgr)): every third-party-grant session's launch, connectors or
+      not, passes a credential broker to that session's LLM proxy through
+      =llm_api_proxy::credential_broker::resolve_credential_broker=, which today is
+      reached only inside =llm-api-proxy raw-tls-mitm-launch=. The launcher hands the
+      broker's handshake directory to the proxy it starts for the session; the
+      relay is used only with the =IsolatedBrokerWitness= that call produces, and a
+      =BrokerGateRefusal= refuses the launch with its id before the agent starts.
+      Department-SaaS-Connectors M8 (lift condition 2, slice I) depends on it.
+      Spec first: the hand-off is written into =specs/Sandbox-Profiles.md=
+      § Named, versioned confinement profiles before the code that implements it.
 
 *** Verification
     - test_name: e2e_third_party_grant_session_runs_confined
@@ -636,6 +647,12 @@
       description: Any [sandbox-conformance] key set at the team, workspace, repo or user scope is a validation error naming the key and layer; the same keys at system or org scope build the expected GrantRouterPolicy. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
       status: pending
       falsifying_mutation: Accepting accepted-suites at workspace scope turns the test red.
+    - test_name: e2e_third_party_grant_session_proxy_uses_the_handed_off_broker
+      description: (Approved 2026-11-29 by operator (relayed by fm-mgr).) A third-party grant session launched through ah, with no connector configured, starts its LLM proxy with the credential broker the launcher handed off. A request from inside the confinement reaches the upstream through the broker relay, and the agent process never holds the credential (its environment, argv and readable files contain no secret bytes). A missing or same-uid broker handshake refuses the launch with the BrokerGateRefusal id, and the agent never starts. (Planned location: crates/ah-cli/tests/third_party_grant_routing.rs.)
+      status: pending
+      vacuity_guard: The upstream stub owned by the test records the brokered credential on the request, so the relay really carried it.
+      negative_control: A trusted-local session launched without a broker keeps the pre-M18 path (no relay), unchanged.
+      falsifying_mutation: Having the launcher skip the hand-off (the proxy starts with no broker) turns the grant row red with broker_colocated_with_agent.
     - test_name: e2e_confined_process_cannot_read_same_uid_proc
       file: crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs
       description: With the launcher-owned PID namespace, /proc/<pid> of a same-uid host process is not visible inside the confinement.
