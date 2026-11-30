@@ -88,13 +88,16 @@ Add `--json` for the same information as one JSON object.
 ## What is re-armed
 
 AntiGravity can run work on a schedule. A **recurring schedule** (a
-`schedule` call with a cron expression) that was still running is re-armed
-in Claude Code. `ah` writes a re-arm prompt that asks Claude Code to create
-the job again with `CronCreate`, with the same cron expression and prompt.
-The prompt also notes that Claude Code's recurring jobs expire after 7 days.
+`schedule` call with a cron expression) that was still running is handed to
+Claude Code to re-create: `ah` writes a re-arm prompt that asks Claude Code to
+create the job again with `CronCreate`, with the same cron expression and
+prompt. The prompt also notes that Claude Code's recurring jobs expire after
+7 days.
 
 The prompt is appended to the printed resume command, so it runs as your
-first message in the resumed session. `--rearm-prompt-file <path>` also
+first message in the resumed session. `ah` does not see whether the job was
+created: check it in the session, and run the resume command with the prompt
+only once, since each run asks for the jobs again. `--rearm-prompt-file <path>` also
 writes it to a file. It is never put into the session file, and `ah` never
 writes Claude Code's `scheduled_tasks.json`.
 
