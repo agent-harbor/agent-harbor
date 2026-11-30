@@ -46,9 +46,11 @@ class Edit(unittest.TestCase):
             fs.seed(rows, "r1", {"c": [{"title": "T", "severity": "HIGH"}, {"title": "U", "severity": "LOW"}]}, set())
             fs.ingest(rows, [{"cluster": "c", "title": "T", "state": "awaiting-decision", "ref": "Q-1"},
                              {"cluster": "c", "title": "U", "state": "awaiting-decision", "ref": "Q-9"}], ["r1"])
+            (q / "Q-1.md").write_text("answer\nSources: re5/new:1")
+            fs.ingest(rows, [{"cluster": "c", "title": "U", "state": "awaiting-decision", "ref": "re5/new:1"}], ["r1"])
             d = m.write_edit(t / "out", "p", [{"id": "Q-1", "project": "p"}], q, rows, ["r1"])
             cand = json.loads((d / "candidates.json").read_text())
-            self.assertEqual([f["title"] for f in cand["file_first"]], ["t"])
+            self.assertEqual([f["title"] for f in cand["file_first"]], ["t", "u"])
             self.assertTrue((d / "decisions" / "Q-1.md").is_file())
 
 

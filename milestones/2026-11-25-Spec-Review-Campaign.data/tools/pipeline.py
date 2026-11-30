@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,19 @@ def save_rounds(path: Path, rounds: list[dict]) -> None:
                                   for r in rounds])
 
 
+def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
+    """An `awaiting-decision` ref that is not a global question id (``Q-123``) is local to its session
+    (``new:1``, ``Q1``): prefix it with the session slug so two sessions' ids never collide."""
+    out = []
+    for r in resolutions:
+        r = dict(r)
+        ref = str(r.get("ref", ""))
+        if r.get("state") == "awaiting-decision" and ref and not re.fullmatch(r"Q-\d+", ref) and "/" not in ref:
+            r["ref"] = f"{slug}/{ref}"
+        out.append(r)
+    return out
+
+
 def select_next(ready: dict[str, dict], changed: set[str], min_clusters: int, idle: bool) -> list[str]:
     """Names of the bundles for the next review: ready and changed. Fewer than `min_clusters` wait,
     unless `idle` (nothing else is in flight, so waiting would stall the loop)."""
@@ -122,7 +136,8 @@ class Pipeline:
         lost = 0
         for p in files:
             try:
-                lost += len(fs.ingest(rows, json.loads(p.read_text(encoding="utf-8")), self.order()))
+                lost += len(fs.ingest(rows, qualify_refs(json.loads(p.read_text(encoding="utf-8")), p.parent.name),
+                                      self.order()))
             except (ValueError, KeyError, TypeError):
                 lost += 1
         fs.save(self.ledger, rows)
