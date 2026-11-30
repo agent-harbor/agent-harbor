@@ -1456,8 +1456,8 @@
     - [ ] Bounded degraded `CostControlCapability` mint under a confirmed primary
       outage: falls back to a read-replica membership join or cryptographically
       verifiable OIDC/JWT claims, but is refused past `max_degraded_mint_window`,
-      binds the tenant's `access_epoch` (rejected on recovery if below the
-      current epoch), and is tenant-policy-gated (an org may forbid JWT-only
+      binds the `access_epoch` (a mint below the current epoch is flagged for
+      audit on recovery; spec §4 item 1 (ii)), and is tenant-policy-gated (an org may forbid JWT-only
       minting, fail-closed); grants ONLY `executor.stop`/`executor.terminate`.
 
 *** Verification
@@ -1471,7 +1471,7 @@
       description: a descriptor signed just before a key rotation still verifies against the bounded key ring, and rotation does not invalidate a live resource's descriptor.
       status: pending
     - test_name: degraded_mint_bounded_by_window_and_access_epoch
-      description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch so a user removed at epoch e is denied at e+1 on recovery; JWT-only minting is refused for a fail-closed tenant policy.
+      description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch, and on recovery a mint whose access_epoch is below the current epoch is flagged for audit; JWT-only minting is refused for a fail-closed tenant policy.
       status: pending
     - test_name: safety_descriptor_is_scoped_to_its_organization
       description: two organizations' executors with the same executor id each hold their own descriptor; a stop under organization A's capability loads only A's descriptor, and a stop whose capability org_id differs from the descriptor's is refused before any provider call. Control: a single organization's stop proceeds.

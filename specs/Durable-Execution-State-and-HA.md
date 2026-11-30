@@ -1421,13 +1421,15 @@ without a durable record):
    capability age** independent of the ≤5-min TTL — a `degraded_mint` is refused
    once the outage exceeds `max_degraded_mint_window` (a hosted-policy value), so
    an indefinitely-partitioned replica cannot keep minting; (ii) every degraded
-   capability **binds the tenant's `access_epoch`** (the membership/permission
-   revocation epoch, shared with the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
-   route-RBAC decision log): the mint stamps the highest `access_epoch` it can
-   prove (from the replica read or the signed JWT claim), and the safety
-   controller rejects a capability whose `access_epoch` is below the tenant's
-   current epoch on recovery — so a user removed from the org at epoch `e` cannot
-   wield a stop capability minted or replayed at `e+1`; (iii) it is
+   capability **binds the `access_epoch`** (the membership/permission
+   revocation epoch of the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
+   route-RBAC decision log, which owns its scope): the mint stamps the highest
+   `access_epoch` it can prove (from the replica read or the signed JWT claim),
+   and on recovery reconciliation flags every `degraded_mint` whose
+   `access_epoch` is below the current epoch for audit. The epoch does not stop
+   a revoked user during the outage, since the controller cannot read the
+   current epoch then; what bounds a revoked user's stop is
+   `max_degraded_mint_window`, the signed token's lifetime and (iii); (iii) it is
    **tenant-policy-gated** — an org may forbid JWT-only degraded minting entirely
    (fail-closed), trading the ≤5-min stop availability for stricter revocation.
    Because the capability grants only
