@@ -1,3 +1,7 @@
+<!-- cspell:ignore SAVEPOINT deepreview -->
+
+<!-- cspell:words omnibox -->
+
 <!-- cspell:ignore desribed -->
 
 <!-- cspell:words capchas granual -->
@@ -7,6 +11,15 @@
 # Answers for sessions
 
 Entries a confirmation session can act on, written by the question broker. The manager launches follow-up sessions from this file.
+
+## Standing rules (apply to every follow-up session)
+
+- **The live codetracer.com site outranks the marketing and website specs** (operator, 2026-12-01, Q-1058:
+  "Add offering, but you have to be careful with these specs because the codetracer.com web-site is already implemented and the online version was vetted more than the specs that you are reviewing and fixing now. This should be recorded somewhere. I don't want to reset the specs to match what have been implemented, because it's still a work in progress. I guess we'll end up taking the best of all worlds (but still more likely to be closer to the web-site as it's implemented right now on codetracer.com)"). The live site is more vetted than codetracer-pm's marketing and website specs (`Marketing/Offering-Map.md`,
+  `Website-IA.md`, `Marketing/Home-Copy.md`, `Rollout-Roadmap.md`, the pricing specs). A session that edits those
+  specs compares the text with the live site and leans toward the site; it does not reset the specs to the
+  implementation, which is still a work in progress. Every difference it finds is recorded (in the spec's open
+  questions or an issue), not silently resolved in either direction.
 
 ## Handed over (for the manager to relay to the owning campaign; not asked)
 
@@ -1225,3 +1238,108 @@ read` and the chrome title `No known input required`." For `control-center-error
 
   Sources: re048/new:3, d061/Q3
   Origin: spec-review-run-deferred
+
+### Q-1055 — Add `panel` to the gate (2026-12-01)
+
+- Decision: the P3 layout gate also judges the `panel` size, the size these panels dock at.
+- Applies to: Inbox entry `re048/new:5` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1055.md`:
+  - **Recommendation.** (a): `panel` is the size these panels dock at. Drafted wording for §11.8:
+    "The layout gate judges every P3 story at `panel`, `laptop` and `sidebar`
+    (`ctf_layout_judge.sizesOf`)."
+
+### Q-975 (partial) — a missing source is loaded from disk only when its content hash matches (2026-12-01)
+
+- Decided (operator: "Content checksums, but what do you mean that source-level recorders cannot bundle sources? I think they do bundle them"): at capture, the recorder records a content hash (xxh3-128) per source path, as MCR's
+  `filemap.bin` already does. When a source is missing from the container, a local file at its path is loaded only
+  when its hash matches the recorded one, and it is never written into the container. This closes the case of a
+  recipient's own unrelated file (for example `~/.ssh/id_rsa`) being pulled into a foreign trace.
+- **Still open (do not act on it):** whether source-level recorders bundle their sources; the operator thinks they do,
+  and a fork is checking. Q-975 stays open for it.
+- Applies to: codetracer-specs `spec/Testing/UI-CTFS-Schema6-Source-Materialization.md` § Required behavior (the
+  import reads a local file only on a hash match, never copies it into the payload), the Schema-6 `paths.dat` (it gains
+  a per-path content hash), `MCR-Portable-Trace-Format.md:89` (the existing `content_hash` it follows), inbox d050 Q1.
+- Drafted wording (§ Required behavior, replacing the materialization sentence):
+
+  > A trace records a content hash (xxh3-128) for every source path at capture. When the container lacks a source,
+  > the viewer may read the file at its original path, and uses it only when its hash equals the recorded one; it
+  > never writes that file into the trace payload. A source with no match is shown as unavailable.
+
+### Q-1052 — every host scrolls the control center tab like the web (2026-12-01)
+
+- Decision: the GPUI window and the terminal control-center tab scroll and draw the whole launch form, as the web
+  (Electron) tab does, for the near-identical UX across surfaces the operator expects. The fold to a summary line,
+  the held overview and the layout judge's two accepted differences for them are retired.
+- Applies to: codetracer-pm `design/agent-harbor-front-end/brief.md:1636-1669` (the one-column fold) and `:946`
+  (terminal lists already scroll), `p2c-omnibox-and-control-center-study.md` D75 (`:109`) and D84 (reversed; its
+  notes 297 and 302), the layout judge's allowances, the GPUI control center (a scroll container) and the TUI tab
+  (a scrolling region), inbox re048 new:2 and d061 Q2.
+- Drafted wording (`brief.md`, replacing the fold rule at lines 1636-1638):
+
+  > The control center tab scrolls on every host. In one column the launch form is drawn in full under the launch
+  > column, and the waiting list and the initiatives follow it below; the tab scrolls to reach them, by keys and
+  > mouse wheel in the terminal, as its other lists do. No host folds the form to a summary line.
+
+### Q-1054 — a session's branch decides its grouping (2026-12-01)
+
+- Decision (the operator's words): "A session always works in a particular workspace and a particular branch. The
+  session's branch decides. We've moved the sidebar UI to showing "Active branches" for precisely this reason."
+- Applies to: codetracer-pm `design/agent-harbor-front-end/brief.md` § "The sessions as tabs, initiatives and
+  initiative progress (CTF-P2)", `captures/CTF-P1c/review-5b/findings.md` D1, `initiatives_vm.nim`. They follow
+  agent-harbor WHOME-AREQ2 and `specs/Design-System/WebUI/left-sidebar.md` (LSB-6, LSB-23): the sidebar groups
+  sessions under Active Branches (workspace plus branch), and the Initiatives membership rule (`planId` against
+  `sessionIds`) is retired. The codetracer-pm front-end design has not followed the 2026-11-19 Agent Harbor change
+  (9194c5e773); the session brings it in line.
+
+### Q-975 — content checksums guard loading missing sources (2026-12-01)
+
+- Decision: a hash per source path is recorded at capture; replay loads a missing source from a local file only when
+  its content matches; nothing loaded for replay is written into the container. Completion before upload is governed
+  by codetracer-pm `spec/CLI/ct-mcr/export.md` (with `record.md` and `MCR-Portable-Trace-Format.md`).
+- Applies to: codetracer-pm `spec/Testing/UI-CTFS-Schema6-Source-Materialization.md` § Required behavior (its
+  "materialize those actual bytes into the trace payload" sentence is wrong under this decision and is replaced),
+  schema-6 recorders (add the per-source hash), and `spec/CLI/ct/record.md:556`, whose source-level row lags the
+  recorders (JS copies every recorded source into `files/`, Ruby copies the entry program; see Q-975.md).
+- Drafted wording (§ Required behavior):
+
+  > A source the trace does not carry is read from its original path only when the file's content hash equals the
+  > hash the recorder stored for that path; otherwise it is shown as unavailable. A source read this way serves the
+  > replay only and is never written into the trace container.
+
+### Q-989 — imports insert row by row; refused rows are skipped and counted (2026-12-01)
+
+- Decision: the recommended option, after the operator's example and overhead questions. One transaction per import;
+  rows inserted one by one; each refused row skipped and counted, so a failed child row never holds back its parent
+  table's rows; foreign keys checked immediately; the original database kept in quarantine.
+- Applies to: `questions/inbox/d057.md` Q3 (specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Evidence for the session: SQLite backs out only the failing statement under ABORT
+  (<https://www.sqlite.org/lang_conflict.html>); a deferred foreign-key violation fails the whole transaction at COMMIT
+  (<https://www.sqlite.org/foreignkeys.html#fk_deferred>); measured on m4, row-by-row costs the same as a batch insert
+  (0.09 s per 100,000 rows) while a SAVEPOINT per row costs 2.6× (`Q-989.md`).
+- Drafted wording (after the "Parents first" bullet, replacing option 2's draft):
+
+  > **Per-row import.** An import runs in one transaction and inserts each table's rows one by one, parents first. A
+  > row the target refuses (a constraint, a type, a missing parent) is skipped and counted in the import report by
+  > table and reason; it never rolls back other rows. Foreign keys are checked as each row is inserted, never
+  > deferred to COMMIT. The source database is kept unchanged in quarantine.
+
+### Q-1057 — a typed sudo password is cleared when sent (2026-12-01)
+
+- Decision: a typed sudo password is held only until the action it was typed for has been sent, then cleared.
+- Applies to: Inbox entry `re048/new:7` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q7`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1057.md`:
+  - **Recommendation.** (a). Drafted D18 wording: "A sudo password is held only until the action
+    that carries it is sent, and is cleared then, and when the page is left, reset or disposed; a
+    failed action asks for it again. It is never recorded, logged or kept after that."
+
+### Q-1058 — DeepReview becomes offering C8, following codetracer.com (2026-12-01)
+
+- Decision (operator, verbatim in `Q-1058.md` and in § Standing rules): DeepReview is added as offering C8 with its
+  page, pricing, gates and rollout phase. Its wording follows how codetracer.com presents DeepReview today where the
+  site covers it; where the live site and the specs differ, the difference is recorded (§ Standing rules).
+- Applies to: codetracer-pm `Marketing/Offering-Map.md` §3 (C1-C7 gain C8), `Website-IA.md` (its page),
+  `Rollout-Roadmap.md` (its phase), the pricing spec, `Marketing/Home-Copy.md` (the bullet stays, aligned with the
+  site), the record
+  `issues/2026-11-30-the-home-page-sells-deepreview-while-the-offering-map-site-map-and-rollout-name-no-deepreview-offering.md`,
+  inbox re048 new:8 and d061 Q8. The session first reads codetracer.com's DeepReview text and records how it differs
+  from the specs. The rejected draft ("DeepReview _(coming)_") is not applied.

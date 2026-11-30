@@ -146,7 +146,10 @@ class Pipeline:
                                                                              self.hostfiles]
         build_ledger.refresh(self.ledger, [Path(r["root"]) for r in rs], [r["name"] for r in rs], deferred, checks)
         rows = fs.load(self.ledger)
-        files = sorted((p for c in checks for p in c.glob("*/resolutions.json")), key=lambda p: p.stat().st_mtime)
+        # the broker may also write `questions/resolutions-*.json` (same format) to settle findings itself, e.g.
+        # findings whose quoted text no longer exists at the head of the owning branch
+        files = sorted([p for c in checks for p in c.glob("*/resolutions.json")]
+                       + list(self.questions.glob("resolutions-*.json")), key=lambda p: p.stat().st_mtime)
         lost = 0
         for p in files:
             try:
