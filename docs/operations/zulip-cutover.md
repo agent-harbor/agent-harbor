@@ -100,7 +100,15 @@ requests. The cursor (`queue_id` + `last_event_id`) is persisted in
 `chat_org_installs.install_metadata.event_queue_id` /
 `event_queue_last_event_id` so a restart resumes without re-registering.
 On `BAD_EVENT_QUEUE_ID` (Zulip expires idle queues after ~10
-minutes) the worker re-registers transparently and continues. A
+minutes) the worker registers a new queue and then catches up: it
+fetches the messages after the last message id it processed
+(`GET /api/v1/messages?anchor=<last-message-id>&num_before=0&num_after=<n>`,
+repeated until it reaches the new queue's first event) and dispatches
+them before the queue's events. Every message is deduplicated by its
+id in `chat_webhook_deliveries`, as webhook deliveries are, so a
+message seen by both paths is dispatched once. The last processed
+message id is persisted with the cursor, so a restart after a long
+downtime catches up the same way. A
 global semaphore (`ServerConfig::zulip_max_concurrent_polls`,
 default 50) caps in-flight `/events` calls.
 
@@ -242,25 +250,26 @@ Both transports can be flipped without re-creating the install:
 2. Restart AH (or invoke the admin endpoint that calls
    `ZulipEventQueueSupervisor::spawn_for_install`).
 3. In Zulip, optionally point the Outgoing webhook bot's endpoint
-   elsewhere. The webhook handler will silently drop any
-   straggler POSTs (the install row still validates the secret, so
-   nothing leaks).
+   elsewhere. Until then the webhook handler keeps dispatching
+   straggler POSTs; a message that also arrives through the queue is
+   dispatched once (deduplicated by message id).
 
 ### 7.2 EventQueue → Webhook
 
-1. Stop the EventQueue worker (`stop_install(id)` on the
-   supervisor, or restart AH after the PATCH).
-2. PATCH `install_metadata.transport` to `webhook`. Ensure a
+1. PATCH `install_metadata.transport` to `webhook`. Ensure a
    `webhook_secret` is present (the install handler generated one
    at create time; if missing, run a fresh install).
-3. In Zulip, set the Outgoing webhook bot's **Endpoint URL** to
+2. In Zulip, set the Outgoing webhook bot's **Endpoint URL** to
    `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`
    (§4.1). A Generic bot cannot send outgoing webhooks: an install
    created for `event_queue` with a Generic bot needs an Outgoing
    webhook bot, and a fresh install with its key, to move to
    `webhook`.
-4. Test by mentioning the bot — the inbound should reach the
+3. Test by mentioning the bot — the inbound should reach the
    webhook handler and dispatch as before.
+4. Only then stop the EventQueue worker (`stop_install(id)` on the
+   supervisor, or restart AH). While both run, each message is
+   dispatched once (deduplicated by message id).
 
 In both directions the dispatcher path is identical: the
 EventQueue worker and the webhook handler both produce
