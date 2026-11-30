@@ -467,8 +467,8 @@ on. Until then the reconciler skips it quietly instead of polling an endpoint
 nobody configured and warning every pass on a host that runs no Nomad (issue
 [2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
 Terminal leases count because a terminal lease does not prove its resource is
-gone: a `creating` lease past its TTL is marked `failed` while a slow create
-can still bring the job up, and only the inventory finds it. What the gate
+gone: a provider can bring a job up after its create was settled `failed`,
+and only the inventory finds it. What the gate
 accepts is that a deployment whose lease store has never named `nomad-job`
 does not look for unknown jobs on a local agent it never configured; resources
 on it are found once any launch has used it, or once `NOMAD_ADDR` is set,
@@ -516,9 +516,14 @@ Then, per lease:
   resource with the lease's provider idempotency token (§4), then set
   `state=terminated` only after a later inventory confirms it is gone (I3).
 - **lease in `creating` past a TTL, no matching resource** → resolve via
-  the operations ledger (§4): if the create operation is `uncertain`, do
-  **not** issue a blind second create — let the next inventory adopt it by
-  tag; only `failed` operations release the lease for retry.
+  the operations ledger (§4). While the create operation is `uncertain` the
+  lease stays `creating` and no second create is issued for its session: the
+  next inventory adopts the resource by tag, or the provider's conclusive
+  answer (the operation's status, or a lookup by its idempotency token, §4)
+  settles the operation `failed`. Only a `failed` operation makes the lease
+  `failed` and releases it for retry. A resource that turns up later tagged
+  with a terminal lease is reaped under that lease (`desired=terminated`),
+  not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
   salvage window, §6) → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
