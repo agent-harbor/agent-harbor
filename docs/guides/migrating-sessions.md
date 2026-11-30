@@ -36,8 +36,10 @@ Each of these resolves to the same conversation:
 - `…/brain/<id>/.system_generated/logs/transcript_full.jsonl` or
   `transcript.jsonl`.
 
-`ah` always reads `transcript_full.jsonl` when it exists. `transcript.jsonl`
-cuts long fields short, so falling back to it prints a lossy-input warning.
+`ah` reads the most complete copy: `transcript_full.jsonl`, else the
+conversation store (`conversations/<id>.db`, then `.pb`), else
+`transcript.jsonl`. `transcript.jsonl` cuts long fields short, so falling back
+to it prints a lossy-input warning.
 Pass `--require-full` to make that fallback an error instead.
 
 If the ID is not found, or is found in more than one data root, the error
@@ -45,8 +47,9 @@ lists the roots it searched or the matches it found.
 
 ## What `migrate` does
 
-1. **Resolves the source** as described above. A SQLite database or other
-   non-transcript input is refused before it is parsed.
+1. **Resolves the source** as described above. A file given as a transcript
+   that is not one (another program's SQLite file, or a first line that is not
+   a JSON object) is refused before it is parsed.
 2. **Takes the session ID and the working directory from the source.** The
    ID is the conversation's own UUID. The working directory is the workspace
    recorded in the conversation database. `ah` never uses the directory you
