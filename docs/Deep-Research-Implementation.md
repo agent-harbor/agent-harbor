@@ -138,14 +138,11 @@ class ResearchExtractor {
 }
 ```
 
-**Version Tracking**:
-
-- Detects duplicate titles in same chat
-- Increments version number
-- Adds version metadata to markdown:
-  ```markdown
-  <!-- Version: 2 | Generated: 2026-02-03T... -->
-  ```
+**Numbering**: the sync numbers a chat's research documents by their order
+among its messages and writes them again on every sync, so a resync replaces
+`research-001.md` rather than adding a version. `checkExistingVersion` and
+`saveResearchDocumentVersioned` (title-based versions) are not used by the
+sync.
 
 **Cross-Referencing**:
 
@@ -285,7 +282,7 @@ Examples:
 
 - `research-001.md` - First research doc (markdown)
 - `research-001.pdf` - First research doc (PDF export)
-- `research-002.md` - Second research doc or updated version
+- `research-002.md` - Second research doc in the chat
 
 ## Code Quality
 
