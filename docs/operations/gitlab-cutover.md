@@ -488,12 +488,27 @@ included, so a hook registered before 2026-11-18 delivers nothing.
 **Operator step on upgrade:** re-register every existing GitLab hook to
 the per-install URL, with the webhook rescue (`POST
 /api/v1/chat/gitlab/webhook-rescue/<install_id>`, Section 8) or by
-storing the Group Access Token again. The canonical signature
-gate is the `webhook-signature` header (HMAC-SHA256 over the raw body
-with the install's `signing_secret`), enforced by the AH server
-BEFORE the dispatcher runs. Legacy `X-Gitlab-Token` shared-secret
-auth is also supported per-install via `install_metadata.
-signature_scheme = "legacy"`.
+storing the Group Access Token again.
+
+Every delivery is authenticated BEFORE the dispatcher runs, by the
+scheme recorded in `install_metadata.signature_scheme` when the server
+registered the hook, and by that scheme only:
+
+- **`signed`** (GitLab 19.1 and later): the server registers the hook
+  with a signing token (`whsec_<base64 key>`, kept as the install's
+  `signing_secret`). GitLab's `webhook-signature` header carries one or
+  more space-separated `v1,<base64 signature>` values, each an
+  HMAC-SHA256, under the base64-decoded key, of
+  `<webhook-id>.<webhook-timestamp>.<raw body>` from the `webhook-id`
+  and `webhook-timestamp` headers. A delivery is accepted when any
+  listed signature matches (compared in constant time) and the
+  timestamp is within five minutes of the server's clock.
+- **`legacy`** (an instance without signing tokens): the hook is
+  registered with a secret token, and the `X-Gitlab-Token` header must
+  equal it (constant-time comparison).
+
+A delivery that does not satisfy its install's scheme is refused, and
+an install's scheme never falls back to the other.
 
 ## Appendix C: Acceptance criteria summary
 
