@@ -202,9 +202,11 @@ fallback to configure. A non-match is not a per-agent property — see corner ca
   path helpers, …); those correctly **do not match** and run local. That is the
   entire point of the allowlist. The only failure mode to worry about is a matching
   **bug** — the declared tool command failing to match its own `tool_use` entry.
-  That fails **safe** (command runs local → no remote side effect → the cell's
-  remote-FS / no-local-leak assertion fails) and is caught by the real-agent
-  integration cells, never mis-routing an unrelated exec. No per-agent "unmatchable"
+  The command then runs local, and on a session whose tools belong on another
+  machine its side effect lands on the launcher's host instead: a miss is not
+  safe, it is wrong-host execution. The real-agent integration cells catch such a
+  bug through their remote-FS / no-local-leak assertions, after the fact; a miss
+  never mis-routes an unrelated exec to the remote. No per-agent "unmatchable"
   concept exists.
 - **Top-level vs transitive.** One tool command may fork a process tree
   (`npm test` → node → workers). Only the top-level exec matching the entry is the
