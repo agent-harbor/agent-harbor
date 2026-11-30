@@ -339,9 +339,18 @@ include or omit a leading `RRULE:` prefix.
 - `INTERVAL` (integer, default 1).
 - `BYDAY` (e.g. `MO,TU,WE,TH,FR` or `1MO` for "first Monday").
 - `BYHOUR`, `BYMINUTE`, `BYMONTH`, `BYMONTHDAY`.
-- `UNTIL` (inclusive end) or `COUNT` (number of fires). Once the
-  rule is exhausted, `next_fire_at` becomes `NULL` and the task stops
-  firing; its `status` is unchanged.
+- `UNTIL` (inclusive end) or `COUNT` (number of occurrences). Once
+  the rule is exhausted, `next_fire_at` becomes `NULL` and the task
+  stops firing; its `status` is unchanged.
+- **Anchor.** A rule carries no `DTSTART`. Its anchor is the task's
+  `created_at` rounded up to the next whole minute, and an edit of
+  `schedule` keeps it. `COUNT` and `INTERVAL` count from the anchor,
+  and time-of-day fields the rule leaves unset are taken from it, read
+  in `timezone`. `COUNT` counts the rule's occurrences, not runs: an
+  occurrence skipped by the concurrency or misfire policy, or passed
+  while the task is held, uses one up like a fire. What remains of a
+  rule follows from the rule, its anchor and the time, never from run
+  history.
 - `BYSECOND` is **rejected**.
 
 ### Timezone semantics
@@ -1190,10 +1199,13 @@ operator-facing property.
 
 ### Timezone + jitter
 
-10. A cron schedule `0 9 * * *` with timezone `Europe/Berlin` fires
-    at 09:00 Berlin local time across DST transitions: spring-forward
-    fires at 10:00 (first valid wall-clock match after the gap);
-    fall-back fires once at the first 09:00 match.
+10. A time inside a spring-forward gap fires once, at the first valid
+    wall-clock time after the gap (`30 2 * * *` in `Europe/Berlin` on
+    2026-03-29 fires at 01:00Z); a time repeated at fall-back fires
+    once, at its first instant (`30 1 * * *` in `America/New_York` on
+    2026-11-01 fires at 05:30Z); a time outside both keeps its wall
+    clock (`0 9 * * *` in `Europe/Berlin` fires at 07:00Z on
+    2026-03-29 and at 08:00Z on 2026-10-25).
 11. `jitter_secs` produces a deterministic offset per
     (task_id, base-time) pair; same seed → same offset.
 
