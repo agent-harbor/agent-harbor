@@ -472,6 +472,13 @@ records):
 
 - Points are cumulative from the exporter's start; a counter is a monotonic OTLP
   `Sum`, a gauge an OTLP `Gauge`, a histogram an explicit-bucket OTLP `Histogram`.
+- Every exporter is one cumulative writer and its resource names it uniquely:
+  `service.instance.id` is the daemon's device id for the daemon, and for a
+  recorder the session id and its execution epoch, so two recorders of one role,
+  model and campaign, on one host or not, never publish the same series, and a
+  restart is a new writer whose points start again from its own start time. A
+  fleet total is the sum over writers; no session attribute is added to the
+  metrics' own dimensions for this.
 - `ah.prevented_halts.count` counts the episodes `PreventedHaltsDerivation` counts —
   each dedup key of the [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)
   Counted-Events table once, through the same `first_sighting` rule the Analytics

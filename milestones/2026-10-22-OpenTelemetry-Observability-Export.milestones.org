@@ -1343,3 +1343,19 @@
     - test_name: test_relaunched_session_exports_distinct_span_ids_in_one_trace
       description: A task with two root launches and one session relaunched after a daemon restart; the collector receives one trace per campaign key, the relaunch's =ah.session= and turn-1 =ah.turn= span ids differ from the first execution's, and every session span carries =ah.task_id= equal to the spend ledger rows' =campaign_id=. Control: two sessions launched once each have distinct span ids already.
       status: pending
+
+** M10: Each recorder is a distinct cumulative writer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   =specs/OpenTelemetry-Observability-Export.md= § OpenTelemetry Metrics: a recorder's resource carries =service.instance.id= = session id and execution epoch. Today only the daemon's resource carries =service.instance.id= (the device id); a recorder's pipeline (=crates/ah-recorder/src/telemetry.rs=, =ah_otel::ExportPipeline=) sets none, so two concurrent recorders of one role, model and campaign export identical series of =ah.llm.cost.usd= and =gen_ai.client.token.usage=.
+
+*** Deliverables
+    - [ ] The recorder's export pipeline sets =service.instance.id= from the session id and execution epoch it is launched with.
+
+*** Verification
+    - test_name: test_two_same_role_recorders_export_distinct_cumulative_series
+      description: Two reviewer recorders of one campaign and model export cost counters of 3 and 5 USD to a real OpenTelemetry Collector with a Prometheus exporter; one is relaunched and adds nothing; the collector shows two writers before the relaunch and three after, and the sum over writers is exactly 8. Control: a single recorder's series is unchanged.
+      status: pending
