@@ -97,8 +97,9 @@ and the resume-on-refresh gap without tearing the surface down.
 
 `POST /api/v1/login-requests/{id}/surface/heartbeat`
 
-- Owner-checked (the request's authenticated tenant, same rule as the
-  `/novnc/{id}/` proxy).
+- Owner-checked, by the request-owner predicate of
+  [Interactive-Login-Requests.md § Per-request ownership and lifetime](Interactive-Login-Requests.md#per-request-ownership-and-lifetime)
+  (the same check as the `/novnc/{id}/` proxy).
 - Stamps `last_seen`; re-provisions the surface if the request is `pending` and
   no live surface exists.
 - `204 No Content` on success; `404` if the request is unknown to the caller;

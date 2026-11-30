@@ -286,10 +286,18 @@ its `DisplaySession`/window handle, its `wayvnc`/`noVNC` endpoint, its
 same provider across tenants) never collide.
 
 **Per-request authorization.** Only the request `owner` — via their
-authenticated WebUI session — may drive the login surface. The loopback binding
-and the same-origin WebUI `/novnc/` proxy are retained, but scoped to the
-request: the proxy path embeds/enforces the request id, and access is checked
-against the request `owner`. A surface is never globally reachable.
+authenticated WebUI session — may drive the login surface. The `owner` is a
+person: the user, within the request's organization, on whose behalf the
+requesting session runs, fixed when the request is created. Every route that
+reads or drives the request checks the same predicate (the caller's
+organization and user both equal the request's): listing, metadata, the
+surface heartbeat, the `/novnc/` proxy and its WebSocket upgrade, input,
+cancel and complete. Another member of the same organization is refused like
+another organization, and an open viewer socket closes when the predicate
+stops holding. The loopback binding and the same-origin WebUI `/novnc/` proxy
+are retained, but scoped to the request: the proxy path embeds/enforces the
+request id, and access is checked against the request `owner`. A surface is
+never globally reachable.
 
 ### Completion detection
 
@@ -384,7 +392,8 @@ event is the first-class signal the card keys off, correlated to the
   browser is the viewport, reached through the request-scoped same-origin
   `/novnc/` proxy; the requester may be a headless executor with no display.
 - Per-request authorization (decision 4) scopes each surface to its `owner`, so
-  one tenant's login surface is never reachable by another. The registry key is
+  a login surface is reachable neither by another tenant nor by another member
+  of the same tenant. The registry key is
   the request id; the proxy enforces the owner check.
 - Because the record is a top-level durable resource, it participates in the
   same tenant scoping as feedback requests (tenant-scoped stores), and survives

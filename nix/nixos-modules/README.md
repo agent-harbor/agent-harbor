@@ -361,9 +361,14 @@ Create a secrets file at `/etc/secrets/agent-harbor.env` (encrypted with sops):
 ```bash
 AH_JWT_SECRET=your-secret-key-here
 AH_API_KEY=your-api-key-here
-# Optional: Override database URL with credentials
-AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 ```
+
+The secrets file does not name the database: the server reads it from
+`settings.databaseUrl` alone, and that value is also what decides the
+default `deploymentMode`. The generated configuration lives in the
+world-readable Nix store, so `settings.databaseUrl` carries no password:
+connect over the Unix socket with peer authentication, as the example
+above does.
 
 ## Configuration Options
 
@@ -408,6 +413,15 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 | `backup.schedule.differential` | string | "Mon-Sat 02:00"         | Differential backup schedule   |
 | `backup.schedule.incremental`  | string | "_-_-\* 02,08,14,20:00" | Incremental backup schedule    |
 
+With `backup.encryption.enable` (the default), the repository is
+encrypted with the passphrase in `backup.encryption.passphraseFile`.
+Every pgBackRest process that reads or writes the repository receives
+it: the stanza, full, differential and incremental units, and the
+`archive-push` that PostgreSQL's `archive_command` runs inside
+`postgresql.service`, so archived WAL is encrypted like the backups and
+point-in-time recovery reaches past the last backup. A restore needs
+the same passphrase; keep a copy outside the host.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description              |
@@ -435,11 +449,19 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 
 | Option                                        | Type   | Default | Description                 |
 | --------------------------------------------- | ------ | ------- | --------------------------- |
-| `settings.execution.allowedWorkspacePrefixes` | list   | []      | Allowed workspace paths     |
+| `settings.execution.allowedWorkspacePrefixes` | list   | []      | Allowed workspace paths (1) |
 | `settings.execution.defaultAgent`             | string | null    | Default agent name          |
 | `settings.execution.defaultModel`             | string | null    | Default model name          |
 | `settings.execution.sandboxEnabled`           | bool   | true    | Enable sandbox execution    |
 | `settings.execution.fsSnapshotsEnabled`       | bool   | true    | Enable filesystem snapshots |
+
+(1) A service-wide bound on where the server may create or open a
+workspace, against accidental damage to the host. It names no tenant,
+so it does not separate one tenant's workspaces from another's: every
+tenant may name any path under any prefix. Tenants that must not reach
+each other's workspaces run on their own executors, and the server
+never opens its own filesystem for them
+([Hosted-Tenant-Isolation.md](../../specs/Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
 ### ACP Gateway Settings
 

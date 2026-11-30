@@ -74,7 +74,7 @@ Serves: CRED-AREQ4.
 2. **Initiation & Correlation:** Right before Agent Harbor submits a login or token-mint request
    that triggers an email challenge, it opens a pending login (`LoginMailboxes::open`) recording
    an initiation timestamp, a short validity window, the expected authenticated sender domain
-   allowlist, and subject/shape expectations. Pending logins live in the server database, so the
+   allowlist, and the subject hint of its sender profile, if the profile has one. Pending logins live in the server database, so the
    replica that receives the mail sees a login another replica opened (Communication-Channels.md
    §"Inbound email: agent mailboxes", "Shared login state").
 3. **Receipt & Verification:** Forwarded mail arrives through the provider-neutral inbound message
@@ -2288,8 +2288,14 @@ controls:
   an attacker's link.
 - **Initiation correlation:** A forwarded link or code is consumed **only** when it correlates to an
   open `PendingLinkRequest` that Agent Harbor itself initiated within the active time window.
-  Unsolicited login emails — even from a genuine provider domain — are rejected as `Uncorrelated`,
-  defeating attacker-initiated login-fixation attacks.
+  Unsolicited login emails — even from a genuine provider domain — are rejected as `Uncorrelated`
+  when no login of the mailbox is open, defeating attacker-initiated login-fixation attacks. Inside
+  an open login's window, correlation proves the mailbox, the authenticated sender, the window and
+  the subject hint where the profile has one, not which attempt the provider mailed: a genuine
+  mail for the same account that another sign-in triggered, or the late mail of a login this one
+  superseded, is consumed by the open login. Its link or code then fails at the provider for the
+  waiting browser, and the run ends with that failure for a person to retry; it is never retried
+  automatically with another mail.
 - **Single-use and short TTL:** Each `PendingLinkRequest` is consumed at most once and expires
   after a short window (default 5 minutes); replayed messages are rejected. Correlation is scoped to
   the account the inbound address belongs to, so one account's mail cannot consume another
