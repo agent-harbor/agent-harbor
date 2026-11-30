@@ -131,8 +131,10 @@ alternative.
 ### Attestation
 
 Until an executor's attestation has been verified, it receives no session, no
-credential and no workspace. Who verifies depends on the trust level of the hub
-it came through ([Hub-Trust.md](../Hub-Trust.md)):
+credential and no workspace; a managed executor without a TEE (macOS) is
+endorsed as [Hub-Trust.md → Executors without a TEE](../Hub-Trust.md#executors-without-a-tee)
+says. Who verifies depends on the trust level of the hub it came through
+([Hub-Trust.md](../Hub-Trust.md)):
 
 - Under a **trusted** hub (typically self-hosted), the hub verifies.
 - Under an **untrusted** hub (the commercial Agent Harbor hub always is), one of
