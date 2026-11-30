@@ -478,3 +478,317 @@ fn an_empty_journal_part_is_all_start() {
     assert_eq!(seed.start(), seed.text);
     assert_eq!(seed.journal_items().count(), 0);
 }
+
+// --- Scoped seeds (`FM-AREQ23`; § The seed, "Scoped seeds") ---------------
+//
+// No mocks: every scope classifies entries with the shipped `ah-lib` entry
+// schema, resolved through the real `ah-lib-loader` and evaluated by oq.
+
+/// A journal entry the shipped schema accepts, with `drawer` as the drawer's
+/// lines before `:REFS:`. `name` is in its file name, heading and body, so a
+/// test can look for it in a seed.
+fn scoped_entry(n: usize, name: &str, drawer: &str) -> JournalItem {
+    JournalItem::Entry(file(
+        &format!(".ah/manager-journal/2026/11/2026-11-27T00-00-{n:02}Z-{name}.org"),
+        &format!(
+            "* {name} entry\n:PROPERTIES:\n{drawer}\n:REFS: specs/Manager-Agent.md#fm-areq23\n:END:\n\
+             The {name} entry's first line, at agent-harbor@0123456.\n\
+             The {name} entry's second line.\n"
+        ),
+    ))
+}
+
+fn fleet_entry(n: usize, name: &str) -> JournalItem {
+    scoped_entry(n, name, ":SCOPE: fleet")
+}
+
+fn campaign_entry(n: usize, campaign: &str) -> JournalItem {
+    scoped_entry(
+        n,
+        &format!("campaign-{campaign}"),
+        &format!(":SCOPE: campaign\n:CAMPAIGN: {campaign}"),
+    )
+}
+
+fn repo_entry(n: usize, repo: &str) -> JournalItem {
+    scoped_entry(
+        n,
+        &format!("repo-{repo}"),
+        &format!(":SCOPE: repo\n:REPOS: {repo}"),
+    )
+}
+
+/// The focused scope of campaign `plan_slug` governing `repos`, with the
+/// shipped entry schema.
+fn focused(plan_slug: &str, repos: &[&str]) -> SeedScope {
+    SeedScope::Focused(
+        FocusedScope::new(plan_slug, repos.iter().copied(), &AhLib::embedded())
+            .expect("the shipped entry schema resolves and compiles"),
+    )
+}
+
+fn scoped(source: &SeedSource, scope: &SeedScope) -> Seed {
+    build_scoped_seed(source, JournalWindow::default(), scope).expect("the scope classifies")
+}
+
+/// The journal entries `seed`'s journal part renders, by heading.
+fn rendered_entries(seed: &Seed) -> Vec<&str> {
+    seed.journal_items()
+        .filter_map(|item| item.strip_prefix("## .ah/manager-journal/"))
+        .map(|rest| rest.split('\n').next().unwrap_or(rest))
+        .collect()
+}
+
+/// Fleet, campaign `auth`, campaign `billing`, an index edit, then repo
+/// entries for `api`, `webui` and `api-gateway`.
+fn mixed_journal() -> Vec<JournalItem> {
+    vec![
+        fleet_entry(1, "fleet"),
+        campaign_entry(2, "auth"),
+        campaign_entry(3, "billing"),
+        delta(
+            DeltaKind::WorkspaceIndex,
+            ".ah/workspace-index.md",
+            "+index edit",
+            Some("index v2"),
+        ),
+        repo_entry(4, "api"),
+        repo_entry(5, "webui"),
+        repo_entry(6, "api-gateway"),
+    ]
+}
+
+#[test]
+fn a_scoped_seed_holds_its_campaign_its_repos_and_fleet_entries() {
+    let source = source(mixed_journal());
+    let seed = scoped(&source, &focused("auth", &["api"]));
+    // Each admitted entry is there whole, in journal order, with the delta.
+    assert_in_order(
+        &seed.text,
+        &[
+            "# Manager journal\n\n",
+            "## .ah/manager-journal/2026/11/2026-11-27T00-00-01Z-fleet.org\n\n* fleet entry\n",
+            "The fleet entry's second line.\n",
+            "## .ah/manager-journal/2026/11/2026-11-27T00-00-02Z-campaign-auth.org\n\n",
+            ":CAMPAIGN: auth\n",
+            "The campaign-auth entry's second line.\n",
+            "## [WORKSPACE-INDEX-DELTA] .ah/workspace-index.md\n\n+index edit\n",
+            "## .ah/manager-journal/2026/11/2026-11-27T00-00-04Z-repo-api.org\n\n",
+            ":REPOS: api\n",
+            "The repo-api entry's second line.\n",
+        ],
+    );
+    // Vacuity guard: exactly the three admitted entries are rendered.
+    assert_eq!(
+        rendered_entries(&seed),
+        [
+            "2026/11/2026-11-27T00-00-01Z-fleet.org",
+            "2026/11/2026-11-27T00-00-02Z-campaign-auth.org",
+            "2026/11/2026-11-27T00-00-04Z-repo-api.org",
+        ],
+    );
+    assert_eq!(
+        seed.journal_items().count(),
+        4,
+        "three entries and the delta"
+    );
+    // Negative control: another campaign, an ungoverned repository, and a
+    // repository whose name only starts with a governed one's.
+    for absent in ["billing", "webui", "api-gateway"] {
+        assert!(
+            !seed.text.contains(absent),
+            "{absent} is in:\n{}",
+            seed.text
+        );
+    }
+}
+
+#[test]
+fn the_fleet_scope_holds_every_entry() {
+    let source = source(mixed_journal());
+    let fleet = scoped(&source, &SeedScope::Fleet);
+    assert_eq!(fleet, build_seed(&source, JournalWindow::default()));
+    assert!(
+        matches!(SeedScope::default(), SeedScope::Fleet),
+        "a caller with no scope gets the fleet scope"
+    );
+    // Vacuity guard: the journal's six entries are all in it.
+    assert_eq!(rendered_entries(&fleet).len(), 6, "{}", fleet.text);
+}
+
+#[test]
+fn spawns_of_one_scope_share_a_prefix() {
+    let scope = focused("auth", &["api"]);
+    let mut journal = mixed_journal();
+    // The whole mixed journal fills the window, so the other campaign's entry
+    // takes the unscoped journal past it; the focused journal, with its own
+    // entry below, stays well inside.
+    let window = window(
+        bytes_to_tokens(journal.iter().map(item_bytes).sum()),
+        bytes_to_tokens(item_bytes(&journal[0])),
+    );
+    let scoped = |source: &SeedSource| {
+        build_scoped_seed(source, window, &scope).expect("the scope classifies")
+    };
+    let before = scoped(&source(journal.clone()));
+
+    journal.push(campaign_entry(7, "billing"));
+    let other = scoped(&source(journal.clone()));
+    assert_eq!(
+        other.text, before.text,
+        "another campaign's entry moved the focused seed"
+    );
+
+    journal.push(campaign_entry(8, "auth"));
+    let own = scoped(&source(journal));
+    assert_eq!(
+        own.plan.restarts, 0,
+        "the focused journal stays in the window"
+    );
+    assert!(
+        own.text.starts_with(&other.text),
+        "the focused seed after its own entry does not start with the one before"
+    );
+    // Vacuity guard: its own entry does change the seed.
+    assert!(own.text.len() > other.text.len());
+    assert!(own.text.contains("2026-11-27T00-00-08Z-campaign-auth.org"));
+}
+
+/// An entry with no `:SCOPE:`, which the journal schema refuses.
+fn refused_entry(n: usize) -> JournalItem {
+    JournalItem::Entry(file(
+        &format!(".ah/manager-journal/2026/11/2026-11-27T00-00-{n:02}Z-refused.org"),
+        "* refused entry\n:PROPERTIES:\n:CAMPAIGN: auth\n:REPOS: api\n\
+         :REFS: specs/Manager-Agent.md#fm-areq23\n:END:\n\
+         The refused entry's first line.\nThe refused entry's second line.\n",
+    ))
+}
+
+/// Spec Changes record 1 of the FM2 plan (approved by the operator
+/// 2026-11-27; `specs/Manager-Agent.md` § The seed, "What a focused scope
+/// admits"): "An entry whose drawer fails the journal schema is kept in every
+/// scoped seed", so a scope filter never hides an entry it cannot read.
+#[test]
+fn an_entry_the_schema_refuses_is_kept_in_every_scope() {
+    let refused = refused_entry(9);
+    let JournalItem::Entry(refused_file) = &refused else {
+        unreachable!("an entry");
+    };
+    // Vacuity guard: the shipped schema does refuse it.
+    let schema = manager_journal::load_schema(
+        &AhLib::embedded()
+            .load_path(manager_journal::SCHEMA_ASSET)
+            .expect("the shipped schema resolves"),
+    )
+    .expect("compiles");
+    let verdict =
+        manager_journal::validate_journal_entry(&refused_file.text, &schema).expect("evaluates");
+    assert_eq!(verdict.entry, None, "{:?}", verdict.validation.diagnostics);
+
+    let source = source(vec![
+        campaign_entry(1, "auth"),
+        refused,
+        campaign_entry(2, "billing"),
+    ]);
+    // `billing` governs no repository and its drawer names neither: only the
+    // schema-refused rule keeps the entry there.
+    for scope in [
+        focused("auth", &["api"]),
+        focused("billing", &[]),
+        SeedScope::Fleet,
+    ] {
+        let seed = scoped(&source, &scope);
+        assert!(
+            rendered_entries(&seed).contains(&"2026/11/2026-11-27T00-00-09Z-refused.org"),
+            "a scope dropped the refused entry:\n{}",
+            seed.text
+        );
+        assert!(seed.text.contains("The refused entry's second line.\n"));
+    }
+    // Negative control: the scope still filters the entries it can read.
+    let auth = scoped(&source, &focused("auth", &["api"]));
+    assert!(auth.text.contains("campaign-auth"), "{}", auth.text);
+    assert!(!auth.text.contains("campaign-billing"), "{}", auth.text);
+}
+
+/// § The seed, "What a focused scope admits" (Spec Changes record 1,
+/// approved 2026-11-27): "the rolling restart's window counts the scoped
+/// journal part, so another scope's entries never restart a scope's prefix".
+#[test]
+fn another_scopes_entries_never_restart_a_focused_prefix() {
+    let scope = focused("auth", &["api"]);
+    let mut journal = vec![fleet_entry(1, "fleet"), campaign_entry(2, "auth")];
+    let per = item_bytes(&campaign_entry(10, "billing"));
+    // Room for the two entries and about four more, nowhere near fourteen.
+    let window = window(
+        bytes_to_tokens(journal.iter().map(item_bytes).sum::<usize>() + 4 * per),
+        bytes_to_tokens(2 * per),
+    );
+    let build = |journal: &[JournalItem]| {
+        build_scoped_seed(&source(journal.to_vec()), window, &scope).expect("the scope classifies")
+    };
+    let before = build(&journal);
+    assert_eq!(before.plan.restarts, 0);
+
+    for n in 10..22 {
+        journal.push(campaign_entry(n, "billing"));
+        let seed = build(&journal);
+        assert_eq!(
+            seed.text, before.text,
+            "billing entry {n} moved the auth seed"
+        );
+        assert_eq!(seed.plan, before.plan, "billing entry {n} moved the plan");
+    }
+    // Vacuity guard: the unscoped journal did cross the window.
+    assert!(
+        plan_journal(&journal, window).restarts > 0,
+        "the billing entries never crossed the window"
+    );
+
+    // Its own entries past the window do restart it.
+    let mut previous = before;
+    let mut restarted = false;
+    for n in 30..40 {
+        journal.push(campaign_entry(n, "auth"));
+        let seed = build(&journal);
+        if seed.plan.restarts > previous.plan.restarts {
+            assert!(
+                !seed.text.starts_with(&previous.text),
+                "a restart kept the old prefix"
+            );
+            restarted = true;
+            break;
+        }
+        assert!(seed.text.starts_with(&previous.text) && seed.text.len() > previous.text.len());
+        previous = seed;
+    }
+    assert!(restarted, "the auth entries never restarted the auth seed");
+}
+
+/// A schema that cannot be evaluated is a configuration fault: a focused
+/// scope reports it rather than admitting or dropping the entry
+/// ([`manager_journal::validate_journal_entry`]). The fleet scope does not
+/// classify, so it builds the seed.
+#[test]
+fn a_schema_that_cannot_be_evaluated_fails_a_focused_seed() {
+    let overlay = tempfile::tempdir().expect("overlay directory");
+    std::fs::create_dir(overlay.path().join("specs")).expect("overlay specs dir");
+    std::fs::write(
+        overlay.path().join(manager_journal::SCHEMA_ASSET),
+        "version = 1\n[[rules]]\nid = \"broken\"\nassert = \"empty\"\nmessage = \"x\"\n",
+    )
+    .expect("write overlay");
+    let ah_lib = AhLib::new(None, Some(overlay.path().to_path_buf()));
+    let scope = SeedScope::Focused(
+        FocusedScope::new("auth", ["api"], &ah_lib)
+            .expect("compiles: the fault shows at evaluation"),
+    );
+    let source = source(vec![campaign_entry(1, "auth")]);
+    let error = build_scoped_seed(&source, JournalWindow::default(), &scope)
+        .expect_err("an unevaluable schema fails the seed");
+    assert!(
+        matches!(&error, SeedScopeError::SchemaEvaluation { path, .. } if path.ends_with("campaign-auth.org")),
+        "{error:?}"
+    );
+    assert!(build_scoped_seed(&source, JournalWindow::default(), &SeedScope::Fleet).is_ok());
+}

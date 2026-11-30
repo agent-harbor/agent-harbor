@@ -124,6 +124,19 @@ pub struct VoiceBackendDefinition {
     pub service: Option<String>,
     pub browser_profile: Option<String>,
     pub virtual_audio: Option<String>,
+    /// A self-hosted server's base URL (`kind = "openai-audio-http"`).
+    pub url: Option<String>,
+    /// The environment variable holding the server's bearer key.
+    pub api_key_env: Option<String>,
+    /// The file holding the server's bearer key.
+    pub api_key_file: Option<PathBuf>,
+    /// The languages a server backend serves; overrides discovery
+    /// (Inference-Node.md IN-AREQ5).
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// The voice names a server TTS backend offers; overrides discovery.
+    #[serde(default)]
+    pub voice_names: Vec<String>,
 }
 
 impl VoiceConfig {
@@ -212,7 +225,14 @@ fn validate_backend(
     definitions: &[VoiceBackendDefinition],
     is_supported: fn(&str) -> bool,
 ) -> std::result::Result<(), VoiceConfigError> {
-    if !is_supported(backend_id) {
+    // A self-hosted server backend has a user-chosen id; its `kind` is what
+    // makes it supported (Voice-Backend-System.md § Self-Hosted Server Backends).
+    let server_kind = definitions.iter().any(|definition| {
+        definition.id == backend_id
+            && definition.kind.as_deref() == Some(crate::OPENAI_AUDIO_HTTP_KIND)
+            && role != VoiceBackendRole::Vad
+    });
+    if !server_kind && !is_supported(backend_id) {
         return Err(VoiceConfigError::UnsupportedBackendId {
             role: role.as_str(),
             backend_id: backend_id.to_string(),

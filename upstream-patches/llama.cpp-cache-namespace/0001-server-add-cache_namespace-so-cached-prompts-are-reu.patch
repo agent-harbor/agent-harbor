@@ -1,0 +1,356 @@
+From 64ad451eb601424d1a601a938b15ae4b8b6cb5dd Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@agent-harbor.com>
+Date: Sun, 29 Nov 2026 14:30:03 +0200
+Subject: [PATCH] server : add cache_namespace so cached prompts are reused per
+ namespace
+
+A server shared by several tenants reuses cached state across all of
+them: a slot's previous prompt (cache_prompt), and the host-memory
+prompt cache (--cache-ram). One tenant's request can then reuse another
+tenant's prefix, and the reuse is visible in `timings.cache_n`,
+`usage.prompt_tokens_details.cached_tokens` and the time to first
+token, which tells a tenant whether someone else sent that prefix.
+
+Add an optional per-request `cache_namespace` string. Cached state is
+reused only by requests with the same namespace; requests without one
+share the default (empty) namespace, so nothing changes for them.
+
+The namespace follows the prompt like its lora config does:
+- server_prompt carries `cache_ns`, which follows the state to the prompt
+  cache and back;
+- the prompt cache skips states of another namespace (find_better) and
+  does not merge or drop states across namespaces (alloc);
+- the scheduler does not pick a slot by prompt similarity when its state
+  belongs to another namespace;
+- a slot launched for another namespace starts with no prompt, so not
+  even its common prefix is reused.
+
+Slot files do not store the namespace yet, as they do not store the
+lora config.
+
+Tests: tools/server/tests/unit/test_cache_namespace.py. Three of its four
+tests fail without this change; the fourth (same-namespace reuse) passes
+either way.
+
+Signed-off-by: Zahary Karadjov <zahary@agent-harbor.com>
+---
+ tools/server/server-context.cpp               | 15 ++-
+ tools/server/server-schema.cpp                |  6 ++
+ tools/server/server-slot-sched.cpp            | 32 +++++--
+ tools/server/server-slot-sched.h              | 11 ++-
+ tools/server/server-task.h                    |  1 +
+ .../server/tests/unit/test_cache_namespace.py | 96 +++++++++++++++++++
+ 6 files changed, 144 insertions(+), 17 deletions(-)
+ create mode 100644 tools/server/tests/unit/test_cache_namespace.py
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a9040260c..49ee18a2c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -381,8 +381,8 @@ struct server_slot {
+         return true;
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ns_new, ctx_tgt, ctx_dft, id);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+         }
+@@ -1857,7 +1857,7 @@ private:
+ 
+         const auto lora = get_task_lora(task);
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.cache_namespace)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -1867,7 +1867,7 @@ private:
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.cache_namespace)) {
+                     slot.prompt_clear();
+                 }
+             }
+@@ -1943,6 +1943,13 @@ private:
+         }
+         slot.lora = task_loras;
+ 
++        // a state processed for another cache namespace is never reused, not even its common prefix
++        if (slot.prompt.cache_ns != task.params.cache_namespace) {
++            SLT_TRC(slot, "%s", "clearing cache for another cache namespace\n");
++            slot.prompt.clear();
++        }
++        slot.prompt.cache_ns = task.params.cache_namespace;
++
+         // if using alora, make sure it's only a single one requested and active
+         size_t alora_invocation_start = task.tokens.size();
+         if (lora_all_alora(slot.lora)) {
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index ccae2458b..5677d9896 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -33,6 +33,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     add((new field_bool("cache_prompt", params.cache_prompt))
+         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
+ 
++    add((new field_str("cache_namespace"))
++        ->set_desc("Cached state (the slot's prompt, the prompt cache) is reused only by requests with the same namespace; a server shared by several tenants sets one per tenant so that no request reuses, or can detect, another tenant's prompt")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            ctx.params.cache_namespace = data.at("cache_namespace").get<std::string>();
++        }));
++
+     add((new field_bool("return_tokens", params.return_tokens))
+         ->set_desc("Return the raw generated token ids in the `tokens` field"));
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 526a144c3..af35c64db 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -86,7 +86,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && it->prompt.cache_ns == prompt.cache_ns) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return nullptr;
+         }
+@@ -111,7 +111,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end();) {
+         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && it->prompt.cache_ns == prompt.cache_ns) {
+             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+ 
+             it = states.erase(it);
+@@ -154,6 +154,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+             /*.tokens      =*/ prompt.tokens.clone(),
+             /*.checkpoints =*/ prompt.checkpoints,
+             /*.lora        =*/ prompt.lora,
++            /*.cache_ns    =*/ prompt.cache_ns,
+         },
+         /*.data   =*/ {
+             /*.main =*/ std::move(state_data_tgt),
+@@ -164,9 +165,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     return &states.back();
+ }
+ 
+-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new, int & lcp) const {
++    // a prompt made with another lora config or for another cache namespace is cleared before the new one starts, so it counts as empty
++    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new) || prompt.cache_ns != ns_new;
+ 
+     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -184,6 +185,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+             continue;
+         }
+ 
++        if (it->prompt.cache_ns != ns_new) {
++            SRV_TRC("   - prompt with length %7zu, skipping, other cache namespace\n", it->prompt.tokens.size());
++            continue;
++        }
++
+         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+ 
+         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
+@@ -212,16 +218,16 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new) const {
+     int lcp = 0;
+ 
+-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
++    return find_better(prompt, tokens_new, lora_new, ns_new, lcp) != states.cend();
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+     int lcp_best = 0;
+ 
+-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
++    const auto it_found = find_better(prompt, tokens_new, lora_new, ns_new, lcp_best);
+ 
+     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+     const auto it_best = states.erase(it_found, it_found);
+@@ -396,6 +402,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+                 continue;
+             }
+ 
++            // the task would clear this slot too, its state belongs to another cache namespace
++            if (slot.prompt->cache_ns != task.params.cache_namespace) {
++                SLT_TRC(slot, "%s", " - skipping, other cache namespace\n");
++                continue;
++            }
++
+             // fraction of the Longest Common Prefix length with respect to the input prompt length
+             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+             const float f_sim_cur = float(lcp_len) / task.tokens.size();
+@@ -451,7 +463,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
++    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, task.params.cache_namespace);
+ 
+     return { ret->id, update_cache };
+ }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index f1be0fe2f..020495d6a 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -28,6 +28,10 @@ struct server_prompt {
+     // TODO: slot files do not store it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // the cache namespace the tokens were processed for, it follows the state to the prompt cache and back
++    // a state is reused only by a task with the same namespace
++    std::string cache_ns;
++
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
+@@ -100,12 +104,13 @@ struct server_prompt_cache {
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
++    // ns_new: the cache namespace of the new prompt, the states of other namespaces are skipped
++    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new, int & lcp) const;
+ 
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, const std::string & ns_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+ 
+     void update();
+ };
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 234cd36e1..40936ff11 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -78,6 +78,7 @@ struct task_params {
+     bool stream          = false;
+     bool include_usage   = false;
+     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
++    std::string cache_namespace; // reuse only state processed for the same namespace ("" is the default one)
+     bool return_tokens   = false;
+     bool return_progress = false;
+ 
+diff --git a/tools/server/tests/unit/test_cache_namespace.py b/tools/server/tests/unit/test_cache_namespace.py
+new file mode 100644
+index 000000000..e55f36279
+--- /dev/null
++++ b/tools/server/tests/unit/test_cache_namespace.py
+@@ -0,0 +1,96 @@
++import pytest
++from utils import *
++
++# `cache_namespace`: cached state (a slot's prompt, the prompt cache in host
++# RAM) is reused only by requests with the same namespace. One slot, so every
++# request lands in the same slot and goes through the prompt cache.
++
++server = ServerPreset.tinyllama2()
++
++
++@pytest.fixture(autouse=True)
++def create_server():
++    global server
++    server = ServerPreset.tinyllama2()
++    server.n_slots = 1
++    server.n_predict = 4
++    server.temperature = 0.0
++    server.cache_ram = 100
++
++
++LONG_PROMPT = (
++    "Once upon a time in a land far away, there lived a brave knight "
++    "who traveled across mountains and rivers to find the legendary "
++    "golden sword hidden deep within the enchanted forest of whispers. "
++    "He met many creatures along the way including dragons and fairies "
++    "and wizards who helped him on his noble quest to save the kingdom."
++)
++
++OTHER_PROMPT = "The quick brown fox jumps over the lazy dog, again and again."
++
++
++def complete(prompt, namespace=None):
++    data = {"prompt": prompt, "cache_prompt": True}
++    if namespace is not None:
++        data["cache_namespace"] = namespace
++    res = server.make_request("POST", "/completion", data=data)
++    assert res.status_code == 200
++    return res.body["timings"]
++
++
++def test_same_namespace_reuses_the_prefix():
++    global server
++    server.start()
++    first = complete(LONG_PROMPT, "tenant-a")
++    again = complete(LONG_PROMPT, "tenant-a")
++    assert again["cache_n"] > 0
++    assert again["prompt_n"] < first["prompt_n"]
++
++
++def test_another_namespace_reuses_nothing():
++    global server
++    server.start()
++    first = complete(LONG_PROMPT, "tenant-a")
++    other = complete(LONG_PROMPT, "tenant-b")
++    assert other["cache_n"] == 0
++    assert other["prompt_n"] == first["prompt_n"]
++
++
++def common_prefix_len(a, b):
++    ta = server.make_request("POST", "/tokenize", data={"content": a, "add_special": True}).body["tokens"]
++    tb = server.make_request("POST", "/tokenize", data={"content": b, "add_special": True}).body["tokens"]
++    n = 0
++    while n < min(len(ta), len(tb)) and ta[n] == tb[n]:
++        n += 1
++    return n
++
++
++def test_the_prompt_cache_keeps_namespaces_apart():
++    global server
++    server.start()
++    first = complete(LONG_PROMPT, "tenant-a")
++    # tenant-b takes the slot: tenant-a's state moves to the prompt cache
++    complete(OTHER_PROMPT, "tenant-b")
++    # tenant-b asks for tenant-a's prompt: nothing of tenant-a's is restored,
++    # only what tenant-b's own previous prompt shares with it (the BOS token)
++    other = complete(LONG_PROMPT, "tenant-b")
++    own_prefix = common_prefix_len(OTHER_PROMPT, LONG_PROMPT)
++    assert other["cache_n"] == own_prefix
++    assert other["prompt_n"] == first["prompt_n"] - own_prefix
++    # tenant-a gets its own state back from the prompt cache
++    complete(OTHER_PROMPT, "tenant-c")
++    own = complete(LONG_PROMPT, "tenant-a")
++    assert own["cache_n"] > 0
++    assert own["prompt_n"] < first["prompt_n"]
++
++
++def test_no_namespace_behaves_as_before():
++    global server
++    server.start()
++    first = complete(LONG_PROMPT)
++    again = complete(LONG_PROMPT)
++    assert again["cache_n"] > 0
++    assert again["prompt_n"] < first["prompt_n"]
++    # the default namespace is the empty one: a named namespace does not share it
++    named = complete(LONG_PROMPT, "tenant-a")
++    assert named["cache_n"] == 0
+-- 
+2.54.0
+

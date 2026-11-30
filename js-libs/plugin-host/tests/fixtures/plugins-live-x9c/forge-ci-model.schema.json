@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-harbor.dev/schemas/forge-ci-model-v1.json",
-  "title": "forge.provider@1 / ci.provider@1 normalized model",
+  "title": "forge.provider@1 / ci.provider@1 normalized model (forge.provider 1.1 adds refs, comparisons and pull request checks)",
   "$defs": {
     "UserRef": {
       "type": "object",
@@ -81,6 +81,75 @@
         "reviewer": { "$ref": "#/$defs/UserRef" },
         "decision": { "$ref": "#/$defs/ReviewDecision" },
         "submittedAt": { "type": "string" }
+      }
+    },
+    "ForgeCapabilities": {
+      "description": "forge.provider capabilities; history, refs, compare and prChecks are the 1.1 flags (absent history means true, absent refs/compare/prChecks false).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["reviews", "reviewRequests", "events", "mergedBy", "lineStats"],
+      "properties": {
+        "reviews": { "type": "boolean" },
+        "reviewRequests": { "type": "boolean" },
+        "events": { "type": "boolean" },
+        "mergedBy": { "type": "boolean" },
+        "lineStats": { "type": "boolean" },
+        "history": { "type": "boolean" },
+        "refs": { "type": "boolean" },
+        "compare": { "type": "boolean" },
+        "prChecks": { "type": "boolean" }
+      }
+    },
+    "BranchTip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha"],
+      "properties": {
+        "name": { "type": "string" },
+        "sha": { "type": "string" },
+        "committedAt": { "type": "string" }
+      }
+    },
+    "Branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha"],
+      "properties": {
+        "name": { "type": "string" },
+        "sha": { "type": "string" },
+        "committedAt": { "type": "string" },
+        "aheadBy": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "RefComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aheadBy", "behindBy"],
+      "properties": {
+        "aheadBy": { "type": "integer", "minimum": 0 },
+        "behindBy": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CheckState": { "enum": ["success", "failure", "error", "pending", "expected"] },
+    "PullRequestHead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "url", "state", "headRef"],
+      "properties": {
+        "number": { "type": "integer" },
+        "url": { "type": "string" },
+        "state": { "$ref": "#/$defs/PrState" },
+        "headRef": { "type": "string" },
+        "mergedAt": { "type": "string" },
+        "head": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checks"],
+          "properties": {
+            "committedAt": { "type": "string" },
+            "checks": { "anyOf": [{ "$ref": "#/$defs/CheckState" }, { "type": "null" }] }
+          }
+        }
       }
     },
     "CiConclusion": {

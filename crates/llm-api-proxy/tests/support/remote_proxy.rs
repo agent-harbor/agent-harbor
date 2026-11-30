@@ -616,6 +616,29 @@ impl ProxySetup {
             .expect("write account credentials");
     }
 
+    /// Record `plan_tier` as the plan of `agent`'s account `name` in the proxy
+    /// host's registry (its `telemetry.plan_tier`, as a verification records
+    /// it). The account must exist.
+    pub async fn set_plan_tier(
+        &self,
+        agent: ah_credentials::AgentSoftware,
+        name: &str,
+        plan_tier: &str,
+    ) {
+        let config = self.credentials_config();
+        let mut registry =
+            ah_credentials::storage::load_registry(&config).await.expect("load registry");
+        let account = registry
+            .accounts
+            .iter_mut()
+            .find(|account| account.agent == agent && account.name == name)
+            .expect("the account is in the registry");
+        account.telemetry.plan_tier = Some(plan_tier.to_string());
+        ah_credentials::storage::save_registry(&config, &registry)
+            .await
+            .expect("save registry");
+    }
+
     /// Remove an account from the proxy host's registry the way `ah
     /// credentials remove` does for an account the vault does not hold
     /// (`remove_account` in `crates/ah-cli/src/credentials/commands.rs`):

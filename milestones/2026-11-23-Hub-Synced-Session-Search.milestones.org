@@ -1,0 +1,198 @@
+#+TITLE: Hub-Synced Session Search Milestones
+
+* Document
+:PROPERTIES:
+:current_milestone: HSS1
+:manager: session-search-mgr
+:last_updated: 2026-11-23
+:executive_summary: Operator request 2026-11-17: every agent session and chat from every device is indexed on the hub and searchable from any device: in the WebUI (search box in the storybook position of the dashboard and task-details pages) and in a CLI with sophisticated query operators for humans and agents. Scope decided: OSS hub (tenant zero, macbook-2012) first; commercial tenants later.
+:END:
+
+Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on m4):
+
+| Host            | Queue                  | Notes                                                              |
+|-----------------+------------------------+--------------------------------------------------------------------|
+| gpu-server-002  | HSS2 HSS3 HSS4 HSS5    | platform-neutral Rust and WebUI; same host as the FSA driver       |
+| m4              | HSS1 HSS6              | rollout, macOS stores, browser-automation chats; verifies on a Mac |
+| high-mem-server | HSS7                   | acceptance runbook against the live hub                            |
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: One searchable archive on the hub. New sessions index automatically by default. ChatGPT-style chats are synced on demand. The WebUI and the CLI search the same index with the same query language.
+:related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
+:END:
+
+The governing requirements are HSS-AREQ1 to HSS-AREQ6 in
+[[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
+decisions below are recorded there.
+
+** What already exists (FSA, not redone here)
+- Hub-side index and =GET /api/v1/search/sessions= (FSA5, completed).
+- =ah session import --upload= and the hourly import (FSA6, FSA8). The hourly
+  import is enabled on every host by dotfiles =config/session-import.json=
+  (operator 2026-11-17, home-pc included).
+- FSA13 (import writes never block the hub) and FSA12 (tenant-scoped chat
+  history) belong to the FSA campaign. HSS1 waits on FSA13 being deployed.
+- =ah search --sessions= takes free text, =--agent=, =--server=, =--format=.
+  It has no query operators.
+
+** Operator decisions (to be recorded in the governing spec as authoritative)
+1. Scope: OSS hub first, commercial tenants later. Per-tenant database and
+   AgentHarborOS confidential-VM work stays under FSA12.
+2. Every new session is indexed automatically. This is the Agent Harbor
+   default and also a fleet setting.
+3. Chats from ChatGPT and similar services are synced by an on-demand
+   operation. Recover the old HMS chat store if possible; otherwise re-import.
+4. Chats Agent Harbor creates through its own browser automation are indexed
+   on the hub when created, with no separate sync step.
+5. The WebUI search box sits where the storybook designs of the dashboard and
+   task-details pages put it, and uses the =?= completion practice of
+   WHOME-AREQ9 (operator 2026-11-18/19).
+
+* Milestones
+
+** HSS1: Hub deployed with FSA13 and the whole fleet's history uploaded
+:PROPERTIES:
+:status: pending
+:depends_on: FSA13 in the dotfiles =agent-harbor= pin
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] Pin carries FSA13 (=cafcc2e7c7=); macbook-2012 switched to it.
+- [ ] m4's import retried: the 2,909 refused sessions upload, no
+  =database is locked= errors.
+- [ ] Staggered rollout of the enabled import: small batches, home-pc last,
+  hub load and database growth checked between batches; eli-pc via
+  =home-switch.ps1=.
+- [ ] Per-host count of local sessions against hub-held sessions.
+*** Verification
+- test_name: hub session count per host
+  description: After every host's first import, =ah search --sessions --format json= lists sessions from each host and none of the uploads were refused.
+  status: pending
+
+** HSS2: Extend the shared filter language for session search
+:PROPERTIES:
+:status: pending
+:depends_on: FSA5
+:complexity: large
+:END:
+Starting point: the shared filter language of
+Encrypted-Chat-History-Database.md (2026-11-19 amendment), already spoken by
+the History search box: =key:value= terms, the sigils =#=, =@= and =!=, =-=
+negation, =?= opening the menu of keys, =?key:= as an alias of =key:=. One
+grammar for CLI and WebUI; this milestone extends it, it does not fork it.
+*** Deliverables
+- [ ] Read the amendment's current key set and sigil meanings; list the gaps
+  for session search.
+- [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
+  =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
+  browser), =has:=; time keys =after:=, =before:=, =since:= with relative
+  forms (=7d=). Keys already in the language keep their meaning.
+- [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
+  (=pg_trgm=-backed) where the language lacks them.
+- [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
+  compiled to WASM for completion, or a served key catalogue); the key
+  catalogue also feeds the =?= menu so help and completion cannot drift.
+- [ ] Bad queries return an error naming the operator and position.
+*** Verification
+- test_name: query operator matrix against a seeded index
+  description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
+  status: pending
+
+** HSS3: CLI for humans and agents
+:PROPERTIES:
+:status: pending
+:depends_on: HSS2
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] =ah search --sessions= accepts the HSS2 language (=?key:= accepted as =key:=); =--agent= and the
+  other flags become shorthands for operators.
+- [ ] Machine-readable output: =--format json|jsonl= with stable fields, exit
+  codes that distinguish no hits from an error, =--count=, =--ids-only=.
+- [ ] =ah session show <id> --around <query>= and a resume hand-off that
+  prints the command to continue the hit (FSA7).
+- [ ] =ah search --help-query= prints the grammar with examples; a
+  skill-style one-page guide so agents use it correctly.
+*** Verification
+- test_name: ah search --sessions operators end to end
+  description: Human table output and JSON output both honour every HSS2 operator against a test hub.
+  status: pending
+
+** HSS4: WebUI search box with the ? completion practice
+:PROPERTIES:
+:status: pending
+:depends_on: HSS2
+:complexity: large
+:END:
+Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
+*** Deliverables
+- [ ] Search box on the dashboard and on task details at the position drawn
+  in the storybook (the sidebar filter box).
+- [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
+  from the HSS2 catalogue; choosing one inserts =key:= without the question
+  mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
+- [ ] After =key:=, the menu completes values (hosts, agents, repos, sources
+  known to the hub).
+- [ ] Placeholder ends with "Type ? for help"; the box shares the one
+  background token of the other filter boxes and has the same vertical
+  position as the right sidebar's (RS-AREQ19).
+- [ ] Results: hit list with excerpts, source and host badges, a link to the
+  session and its recording.
+- [ ] Storybook stories: empty, ? menu open, value completion, loading,
+  results, error, no hits; light and dark.
+*** Verification
+- test_name: WebUI session search e2e (Playwright)
+  description: On both pages, typing ? opens the key menu; picking agent: then a value filters the seeded hits; ?host:x equals host:x; placeholder ends with "Type ? for help"; the two filter boxes' top edges are equal.
+  status: pending
+
+** HSS5: Indexing by default
+:PROPERTIES:
+:status: pending
+:depends_on: FSA8
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] Agent Harbor default: a session is indexed on the hub when it
+  finalizes, with live sessions indexed incrementally, without any setting.
+- [ ] An opt-out per host and per repository, and a setting that states
+  what leaves the machine.
+- [ ] Fleet setting in dotfiles reads that default instead of carrying its own
+  switch, so =config/session-import.json= only configures the native
+  import.
+*** Verification
+- test_name: a new session appears in search without any import step
+  description: Start a session on a fresh host, finish it, find it by a phrase from its prompt within a minute.
+  status: pending
+
+** HSS6: On-demand chat sync and browser-automation chats
+:PROPERTIES:
+:status: pending
+:depends_on: FSA12
+:complexity: large
+:END:
+*** Deliverables
+- [ ] Investigate the old HMS chat store (key-storage failure through Secret
+  Service): recover it, or record why it cannot be and re-import instead.
+- [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
+  operation that imports exported or scraped chats into the hub index, safe
+  to re-run (no duplicates).
+- [ ] Chats Agent Harbor creates through its own browser automation are
+  indexed on the hub at creation.
+- [ ] Source labels so the search can restrict to =source:chat=.
+*** Verification
+- test_name: chat sync idempotence
+  description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
+  status: pending
+
+** HSS7: Acceptance runbook on the hub
+:PROPERTIES:
+:status: pending
+:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] From a second device, find a session that ran on another host, by CLI
+  and by WebUI, with the same hits.
+- [ ] Runbook in =docs/= of agent-harbor and a note in dotfiles
+  =docs/agent-harbor-deployment.md=.

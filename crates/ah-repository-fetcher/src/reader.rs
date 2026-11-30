@@ -130,7 +130,8 @@ impl RepositoryState {
 /// attributes of paths; with `--source=<tree-ish>` (Git 2.40 or later) it
 /// reads the `.gitattributes` files of that commit's tree instead of a work
 /// tree, which a bare mirror has none of. VCS activity metrics read
-/// `linguist-generated` and `linguist-vendored` with it
+/// `linguist-generated`, `linguist-vendored` and `linguist-documentation`
+/// with it
 /// (`specs/VCS-Activity-Metrics.md` § "Generated, vendored and lock files").
 const READ_ONLY_COMMANDS: &[&str] = &[
     "cat-file",

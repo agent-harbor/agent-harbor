@@ -29,6 +29,23 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
   },
 });
 
+// Notification Routing A.10a: the OS lock state and idle time for the WebUI's
+// client attention report. Read-only and narrow by design (the
+// Agent-Harbor-GUI owner's condition N3): powerMonitor itself is never
+// exposed. `onChange` returns its unsubscribe function.
+contextBridge.exposeInMainWorld('agentHarborAttention', {
+  current: (): Promise<{ locked: boolean | null; idleSecs: number | null }> =>
+    ipcRenderer.invoke('attention:current'),
+  onChange: (listener: (state: { locked: boolean | null; idleSecs: number | null }) => void) => {
+    const forward = (_event: unknown, state: { locked: boolean | null; idleSecs: number | null }) =>
+      listener({ locked: state?.locked ?? null, idleSecs: state?.idleSecs ?? null });
+    ipcRenderer.on('attention:changed', forward);
+    return () => {
+      ipcRenderer.removeListener('attention:changed', forward);
+    };
+  },
+});
+
 // Expose Electron APIs for onboarding wizard (M30)
 contextBridge.exposeInMainWorld('electron', {
   wizardGetState: () => ipcRenderer.invoke('wizard:get-state'),
