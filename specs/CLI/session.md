@@ -2373,7 +2373,7 @@ third-party agent started for itself, as leaves marked `observed`:
   be prompted or stopped; `--json` gives them `"kind": "observed"`.
 
 The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
 
 #### Branching / Forking Agent-Native Sessions
 
