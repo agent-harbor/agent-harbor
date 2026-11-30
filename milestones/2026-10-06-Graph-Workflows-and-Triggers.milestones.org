@@ -205,10 +205,14 @@
     - [ ] Let practice Extensions declare trigger bindings alongside their schedules; reconcile them through the Enabled-Practices EP5 ownership model.
     - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
     - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
+    - [ ] Address each trigger delivery to (organization, binding revision, source event, run, subscription) after checking the publisher's authority; a wait consumes only deliveries addressed to its run and subscription; each fan-out subscription has its own delivery record and outcome (consumed, cancelled, expired, replayed, buffer full).
 
 *** Verification
     - test_name: e2e_gw_trigger_modes_and_integration_bridges
       description: Local real integration endpoints verify vendor-shaped payloads, outbound effects, unknown custom conditions, replay, revision pinning, and distinct trigger modes.
+      status: pending
+    - test_name: e2e_gw_trigger_delivery_reaches_only_its_run
+      description: Two runs of one task wait on =ci.finished= with correlation =main=; a delivery addressed to the newer run is consumed by it while the older run keeps waiting; a second subscriber of the same event gets its own delivery and outcome. Control: one run waiting alone consumes its delivery.
       status: pending
     - test_name: e2e_gw_practice_graph_promotion_adapter
       description: Real Git remotes verify a push-triggered binding wakes the Enabled-Practices EP9 promotion workflow, which recovers and reaches zero divergence without a campaign per push.
