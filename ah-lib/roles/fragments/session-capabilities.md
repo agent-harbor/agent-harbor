@@ -25,10 +25,12 @@ reader a failed command and the trust in the rest of the page.
 
 You are running inside an Agent Harbor session, which gives you several things
 an ordinary agent does not have. Isolation here is copy-on-write and costs tens
-of kilobytes, so none of these is expensive.
+of kilobytes; what a fork costs is the agent run it starts.
 
 - **A defect that is not your task goes to a fork, not to your context.** On
-  finding one, do not fix it inline and do not merely write it down. Run
+  finding one, do not fix it inline and do not merely write it down. First
+  search `issues/` for it: if it is already recorded or a fix is under way, add
+  your evidence to that record instead of forking. Otherwise run
   `ah agent command fork --message "<the fix to make>"`. That marks your current
   position, forks the session from it with your message injected, and prints the
   child's session id. The fork inherits your context, so it already understands

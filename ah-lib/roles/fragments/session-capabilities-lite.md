@@ -10,7 +10,8 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
 
 ## Capabilities You Have As A Session
 
-- **Fork instead of spending your context.** For an unrelated defect or a risky
+- **Fork instead of spending your context.** For an unrelated defect not already
+  in `issues/` (else add your evidence there), or a risky
   change: `ah agent command fork --message "<the fix>"` (inherits your context;
   copy-on-write). `ah session branch` cannot reach your session from here.
 - **Ask a peer, local or remote.**
