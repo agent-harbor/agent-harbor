@@ -518,6 +518,19 @@ role, team_id, org_id)`:
        circuit breaker immediately so the session transitions to `PausedByBudget`
        as soon as the current tool turn settles, before the next LLM request.
 
+   **Attempts with unknown usage.** Before forwarding a turn, the proxy records a
+   pending entry for its `request_id`. The entry carries an estimate made from the
+   request: its input, counted locally and priced at the input rate, plus its
+   `max_tokens` (the model's output limit when the request names none) priced at
+   the output rate. Settlement with the final usage replaces the estimate. A turn
+   that ends without one (the stream breaks or is abandoned, the upstream fails
+   after generating, the proxy stops) keeps the estimate as its cost, marked
+   `usage_unknown`, and that cost counts against every cap. A proxy that starts
+   settles the pending entries it left as `usage_unknown`. The entry's states are
+   `usage_state` in [§ Database Tables](#database-tables-cratesah-local-db).
+   ☐ Not built: today a turn without usage writes nothing
+   ([issue](../issues/2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org)).
+
 ### Boundary 2: `ah-manager-agent` and Task Orchestration SDK Dispatch Gate
 
 The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
@@ -1810,8 +1823,8 @@ floor (`ah_tenant_isolation` on `org_id`) with no serving authority
 (class U, `UNSERVED_TENANT_TABLES`; [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)).
 The milestone that first serves them on the hosted plane designs their grants.
 
-1. **`spend_ledger_entries`** (append-only per-turn fact table, with rollups in
-   `spend_window_rollups`):
+1. **`spend_ledger_entries`** (per-turn fact table, with rollups in
+   `spend_window_rollups`; a row changes only while it is `pending`):
    - `entry_id TEXT PRIMARY KEY` (a time-ordered UUIDv7)
    - `org_id TEXT NOT NULL`
    - `team_id TEXT NULL`
@@ -1825,10 +1838,19 @@ The milestone that first serves them on the hosted plane designs their grants.
      `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
    - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
    - `recorded_at_ms BIGINT NOT NULL`
+   - `usage_state TEXT NOT NULL` (`settled` | `pending` | `usage_unknown`)
    - `UNIQUE (session_id, request_id)` for idempotent replay. The insert is
      `ON CONFLICT (session_id, request_id) DO NOTHING`, and the rollups are
      updated only when it wrote a row, so a replayed turn changes nothing,
      whatever its other values.
+   - **Pending entries.** The proxy's pre-send entry (§"Boundary 1", item 3,
+     "Attempts with unknown usage") is inserted as `pending` with the
+     estimate's tokens and cost, and adds them to the rollups like any turn.
+     Settlement turns that row `settled`: it replaces the tokens and cost with
+     the final usage and moves every rollup row by the difference, in one
+     transaction. A turn that ends without usage turns it `usage_unknown` and
+     changes nothing else. Only a `pending` row is settled or marked, so a
+     replayed settlement changes nothing.
    - `team_id` holds the team's key, the department scope's id (the key that
      `[spend.departments.<key>]` names).
 2. **`spend_window_rollups`** (materialized fast-lookup counters updated in the same
