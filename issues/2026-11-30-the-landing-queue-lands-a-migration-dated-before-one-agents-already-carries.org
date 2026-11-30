@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-30
   :observed_in: agent-harbor =agents=, merges ed6681815a and a19f9e27a7 by the landing queue on nixos-ci-bare-004; reported by agent-upgrades
   :area: =scripts/land_queue.py= (what the queue checks before it gates), =crates/ah-local-db/migrations/=
@@ -41,15 +41,35 @@
   same directory. It bounces that candidate with the remedy: rename the
   migration to a version after that maximum.
 
+* Resolution
+
+  =scripts/land_queue.py= checks every candidate when it collects it, after
+  R1-R3 and before any merge or gate. The tests are in
+  =scripts/test_land_queue.py=, in the section "migration order".
+
+  - For each migration directory, an *added* migration is one whose path is
+    in the snapshot but not in the base. A migration the branch got by
+    merging =agents=, or one whose comments it edited (rule 1), is not new.
+  - An added migration whose version is not greater than the highest version
+    the base has in the same directory makes the candidate bounce as
+    =migration-order=. A directory the base has no migrations in accepts
+    any version.
+  - The bounce is one line, and that line says what to do: "rename the
+    migration to a version after <max>, in each of its directories". It also
+    names the back-dated versions and their directories.
+  - The directories are a per-instance setting (=--migration-dir=,
+    repeatable). Their default is
+    =crates/ah-local-db/migrations= and its =postgres/= subdirectory for
+    =--repo agent-harbor=, and none for any other repository. So
+    codetracer's and reprobuild's instances are unchanged.
+
 * Next steps
 
-  - Add the check to =land_queue.py=, test-first. Compare each migration the
-    candidate adds (a file in a configured migration directory that the base
-    does not have) with the highest version in that directory on the base.
-    A violation is bounced as =migration-order=, before any gate runs.
-  - Make the directories a per-instance setting. Default them to the two
-    =ah-local-db= directories only for agent-harbor's instance, so other
-    instances (codetracer, reprobuild) are unchanged.
-  - =20261128000300= itself is already on =agents=. Repairing it (rename it,
-    or add it to =BACK_DATED_ALLOWANCE= with the operator's approval, as
-    rule 2 did for =20261107000500=) is the hub owner's call, not the queue's.
+  - =20261128000300= itself is already on =agents=. Repairing it is the hub
+    owner's call, not the queue's: rename it, or add it to
+    =BACK_DATED_ALLOWANCE= with the operator's approval, as rule 2 did for
+    =20261107000500=.
+  - The check compares against the base each round. Two candidates in one
+    batch that each add a migration above the base land together, and the
+    runner applies pending migrations in version order, so their relative
+    order does not matter.
