@@ -278,7 +278,9 @@ Serves: RTX-AREQ1, RTX-AREQ4.
 Serves: RTX-AREQ1, RTX-AREQ3.
 
 With `reuse: "certified"` (the default), a test that a backend can prove passed
-on that platform at that tree (a Reprobuild test certificate) is reported
+on that platform at that tree (a Reprobuild test certificate, signed and bound
+to its inputs as `reprobuild-specs/Test-Certificates.md` defines; the backend
+verifies it before it reports reuse) is reported
 `passed` with `reused: true` and the certificate's reference, and is not run. A
 recorded request never reuses: a certificate has no trace. `reuse: "never"`
 always runs.
