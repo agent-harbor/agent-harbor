@@ -654,6 +654,15 @@ threads-required = "num-test-threads"
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
+# SIE3's evaluation of the local embedding model (Semantic-Index SI-AREQ5)
+# embeds every chunk of the repository's specs before it scores anything:
+# 13 to 15 minutes in a release build on two ONNX Runtime threads, longer in
+# the test profile. It is `#[ignore]`d and run explicitly. 60 minutes bound
+# it without killing a healthy run.
+[[profile.default.overrides]]
+filter = 'package(=ah-semantic-index) & test(=sie3_hybrid_search_beats_keyword_baseline_on_natural_language)'
+slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
+
 # RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
 # queue read in that minute), then checks a delivery within 100 ms: it runs
 # about 65 s, past the default 2 × 30 s.

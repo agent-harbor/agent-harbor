@@ -685,6 +685,16 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     exports only to an endpoint a trusted layer configured (see
     [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
     operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `[semantic-index] embedding-endpoint`, `embedding-api-key-env` and
+    `embedding-api-key-file` — the endpoint receives the repository's document
+    text and the key names which of the user's secrets is sent with it, so they
+    are honoured only from trusted scopes, the rule `breakage-reports.endpoint`
+    follows: a repository's value is ignored and reported. Every other key of
+    the section is an ordinary preference: a repository may choose its model
+    or turn embeddings off, and it reaches only an endpoint a trusted layer
+    configured (see [`[semantic-index]`](#semantic-index-section)). This is
+    SI-AREQ6 of [Semantic-Index.md](Semantic-Index.md), approved by the
+    operator on 2026-11-26.
   - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
     trust level decides who may vouch for executors that receive the user's
     credentials, so only the user and org scopes are read, a lower scope may
@@ -3815,6 +3825,37 @@ reporting off with `enabled = false` and
 force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
+
+### `[semantic-index]` Section
+
+The Semantic Index and its embedding provider (`SemanticIndexConfig`,
+`crates/ah-config-types/src/semantic_index.rs`; `deny_unknown_fields`). The
+behaviour is
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
+
+| Key                                     | Type    | Purpose                                                                  | Default                 |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------ | ----------------------- |
+| `semantic-index.backend`                | string  | The index backend; only `sqlite` is implemented                          | `sqlite`                |
+| `semantic-index.db-path`                | string  | The index database, relative to the repository root                      | `.ah/semantic-index.db` |
+| `semantic-index.embedding-provider`     | string  | `local`, `openai-compatible` or `none`                                   | `local`                 |
+| `semantic-index.embedding-model`        | string  | The local model, or the model an endpoint is asked for                   | `all-MiniLM-L6-v2`      |
+| `semantic-index.embedding-dim`          | integer | The endpoint model's vector dimension (required with an endpoint)        | the local model's       |
+| `semantic-index.embedding-endpoint`     | string  | OpenAI-compatible API base URL; `https://`, or `http://` to loopback     | none                    |
+| `semantic-index.embedding-api-key-env`  | string  | Environment variable holding the endpoint's bearer token                 | none                    |
+| `semantic-index.embedding-api-key-file` | string  | File holding the endpoint's bearer token (`~` expanded); wins over `env` | none                    |
+| `semantic-index.bm25-weight`            | number  | Weight of keyword ranking in hybrid fusion                               | `0.5`                   |
+| `semantic-index.vector-weight`          | number  | Weight of vector ranking in hybrid fusion                                | `0.5`                   |
+| `semantic-index.max-results`            | integer | Results `ah search` returns without `--limit`                            | `10`                    |
+| `semantic-index.chunk-size`             | integer | Words per chunk                                                          | `512`                   |
+| `semantic-index.chunk-overlap`          | integer | Words repeated between the windows of a long section                     | `64`                    |
+
+`embedding-endpoint` and the two key references are **security-critical**
+`TrustedScopesOnly` keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)).
+`ah search` resolves the section from the layers of its repository, and the
+daemon from the host's own layers. The generic loader does not apply the
+floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
+the section's only reader.
 
 ### `[telemetry]` Section
 

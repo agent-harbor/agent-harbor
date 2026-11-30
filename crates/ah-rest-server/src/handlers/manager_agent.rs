@@ -163,12 +163,14 @@ pub fn load_memory_files(workspace_path: &Path) -> Vec<(String, String)> {
 
 /// Query the workspace's semantic index for documents relevant to the task.
 ///
-/// Opens `.ah/semantic-index.db` if it exists and runs a hybrid search.
+/// Opens `.ah/semantic-index.db` if it exists and runs a hybrid search with
+/// `embedding`, the daemon's configured provider (`None` ranks by keywords).
 /// Returns an empty vec if no index exists or on any error.
 pub async fn query_semantic_index(
     workspace_path: &str,
     task_prompt: &str,
     limit: usize,
+    embedding: Option<ah_semantic_index::EmbeddingSettings>,
 ) -> Vec<RankedResult> {
     let db_path = Path::new(workspace_path).join(".ah").join("semantic-index.db");
 
@@ -188,10 +190,16 @@ pub async fn query_semantic_index(
         db_path,
         query: Some(task_prompt.to_owned()),
         options,
+        embedding,
     })
     .await
     {
         Ok(answer) => {
+            // The Manager's context is assembled without a person watching,
+            // so a fallback to keywords is logged where an operator looks.
+            if let Some(reason) = &answer.keyword_only {
+                warn!(%reason, "semantic search for the manager prompt");
+            }
             debug!(
                 hits = answer.results.len(),
                 query = %task_prompt.chars().take(80).collect::<String>(),
