@@ -29,7 +29,7 @@ If visual refinement is necessary:
 3. Pass the screenshot to a **Visual Design Reviewer sub-agent**.
 4. The reviewer critiques geometry, alignment, legibility at 16px, and contrast.
 5. The generator model implements the fixes in the SVG coordinates and CSS.
-6. Repeat until the reviewer scores the design 10/10.
+6. Repeat until the stop conditions of `guides/Visual-Design-Iteration.md` § "When to Stop Iterating" are met.
 
 _Note: If the Playwright server hangs or is unavailable in the environment, fallback to static structural validation (checking XML validity, CSS balance, and numerical geometry limits in the code)._
 

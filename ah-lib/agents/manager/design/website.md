@@ -13,7 +13,7 @@ You are orchestrating a website design process. The developer has requested a we
    - You (or a specialized visual review subagent) must visually inspect these screenshots.
    - Evaluate layout, typography, contrast, alignment, and spacing.
    - Provide concrete feedback and critique to the implementation agents to refine their CSS.
-   - Manage the state of this process and iterate until the design achieves a flawless rating (10/10) before presenting it to the developer.
+   - Manage the state of this process and iterate until the stop conditions of `ah-lib/guides/Visual-Design-Iteration.md` § "When to Stop Iterating" are met, then present the concepts to the developer with the reviewer's remaining notes.
 4. **Final Delivery via WebUI**: Deliver the final web prototypes to the developer using the Agent Harbor Feedback Subsystem.
    - Prepare a `contentDir` containing the final `index.html`, `style.css`, and any asset files for the different concepts (e.g., in `previews/concept-a/`, `previews/concept-b/`).
    - Use the feedback API (e.g., `feedback.ask` with `type: 'options'`) where each option is a distinct design concept.

@@ -10,7 +10,7 @@ You are orchestrating a logo design process. The developer has requested a logo 
    - Have the implementation agents use headless browsers to take screenshots of their logo renderings.
    - You (or a specialized subagent) must visually review these screenshots, evaluating them for layout, typography, contrast, and alignment.
    - Provide constructive critiques back to the implementation agents to refine their CSS/SVG.
-   - Iterate this process until the design achieves a 10/10 rating before presenting it.
+   - Iterate until the stop conditions of `ah-lib/guides/Visual-Design-Iteration.md` § "When to Stop Iterating" are met, then present the concepts with the reviewer's remaining notes.
 4. **Final Delivery via WebUI**: Deliver the final design prototypes to the developer using the Agent Harbor Feedback Subsystem.
    - Prepare a `contentDir` containing the HTML/SVG files for the different concepts (e.g., in `previews/concept-a/`, `previews/concept-b/`).
    - Use the feedback API (e.g., `feedback.ask` with `type: 'options'`) where each option is a distinct logo concept.
