@@ -126,3 +126,24 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code, which runs bare =npx tsx=.
+
+** WBG-M6: An unattributed message is not shown as the viewer's
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+
+*** Verification
+    - test_name: an_unattributed_message_in_a_shared_session_is_not_the_viewers
+      description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which treats an empty =user_name= as the viewer.

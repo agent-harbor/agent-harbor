@@ -33,11 +33,14 @@ operator's words and the dropped styles are Appendix A.
 
 - **FST-1** Five author roles, as in FEED-1..9: `self` (the viewer),
   `operator` (another human), `agent`, `subagent`, `system`. Each row has
-  exactly one; the prototype derives it from the event (`user_input` with no
-  `userName` or the viewer's own id → `self`; with another `userName` /
-  identity → `operator`; sub-agent rows and their members → `subagent`;
-  technical, hidden, orchestration, starting point → `system`; everything
-  else → `agent`).
+  exactly one, derived from the event: a `user_input` whose author account
+  id is the viewer's → `self`; one with another account id → `operator`;
+  one with no account id → `self` only while the session has no other human
+  participant, otherwise `operator`, named by its `userName`, or
+  "Unknown" with the initials `?` when it has none (a display name alone
+  never makes a row `self`); sub-agent rows and their members →
+  `subagent`; technical, hidden, orchestration, starting point → `system`;
+  everything else → `agent`.
 - **FST-2** Author colour tokens, defined once for every theme
   (`--author-self`, `--author-agent`, `--author-subagent`,
   `--author-system`, `--author-operator-0..7`; `tokens.css`), in OKLCH: an
