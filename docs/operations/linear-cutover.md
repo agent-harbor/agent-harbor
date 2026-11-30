@@ -393,10 +393,10 @@ To diagnose persistent 80 %+ usage:
 Linear's OAuth access tokens are long-lived (typically multi-week)
 but should be refreshed proactively before any documented expiry.
 The AH server's `refresh_oauth_token_with_persistence` helper (in
-`crates/ah-rest-server/src/linear_inbound.rs`) coalesces concurrent
-refresh attempts via a per-install Mutex (mirrors the GitLab M3
-refresh pattern) so two parallel webhook dispatches don't both
-consume any single-use refresh token. On a 401 from
+`crates/ah-rest-server/src/linear_inbound.rs`) serializes refresh per
+install across every server replica, as `gitlab-cutover.md` §9
+describes, so two parallel dispatches never both spend a refresh
+token. On a 401 from
 `/oauth/token` the helper:
 
 1. Surfaces `LinearError::Api { message: ... }`.

@@ -394,9 +394,23 @@ remediation. M4 will lift this restriction.
 
 GitLab OAuth access tokens live ~2 h; refresh tokens are rotated on
 every refresh (a single-use chain). The AH server's
-`refresh_oauth_token_with_persistence` helper coalesces concurrent
-refresh attempts (per-install Mutex) so two parallel webhook
-dispatches don't both consume the single-use refresh token. On a 401
+`refresh_oauth_token_with_persistence` helper serializes refresh per
+install across every server replica, not only within one process,
+because hosted replicas share the install row:
+
+- It refreshes inside a database transaction that holds the install
+  row's lock (`SELECT ... FOR UPDATE` on PostgreSQL; the single writer
+  on SQLite) and re-reads the tokens under it. When the stored refresh
+  token is no longer the one the caller saw, another replica has
+  already rotated it, and the caller uses the stored access token
+  without calling the provider.
+- It writes the rotated pair only where the stored refresh token is
+  still the one it spent (compare-and-swap), in the same transaction.
+- When the provider answered but the write fails, the spent refresh
+  token cannot be used again: the install is marked `needs_reauth` as
+  below.
+
+The same rule holds for Linear (`linear-cutover.md` §8). On a 401
 from `/oauth/token` the helper:
 
 1. Translates the response to `GitLabError::NeedsReauth`.
