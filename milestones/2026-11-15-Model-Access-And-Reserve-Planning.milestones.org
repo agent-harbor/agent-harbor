@@ -543,6 +543,9 @@
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
       load-fallback bindings are not held back (MAS-INV5, MAS-INV6 as amended).
+      The holder test compares the slot's own expected draw with the free
+      discretionary quota, net of the remaining draw of the sessions bound to
+      the account (Integration rule 2, SC-FT-23).
     - [ ] =[credentials.capacity-planner] mode= enforces at once (OD-16) and
       =ah credentials reserve [--model M] [--release M] [--hold ACCOUNT:UNITS --until T]=.
 

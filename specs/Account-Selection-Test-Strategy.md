@@ -552,6 +552,7 @@ marked with a worked-scenario number (`W3`) are computed by hand in
 | SC-FT-20 | A new tenant with no history                                                                              | Rungs 3 and 4; no plan; cap or default-burn gate                                                                                                                 | U, S   | L09, L14      |
 | SC-FT-21 | One provider account is registered in two organizations; organization B burns 40 000 u of its window      | Organization A sees only the movement of `used_percent` as background drain $\delta$; no identity, count or session of B reaches A; each plans on its own inputs | U, M   | S08, S01      |
 | SC-FT-22 | A blocked request holds the reservation of the account with the earliest eta, and that account is removed | The reservation is dropped and re-targeted at the next event; nothing waits on the removed account; its live sessions continue                                   | U, S   | L17, L18, L03 |
+| SC-FT-23 | An account with 100 weekly units and a hold of 80, a median draw of 10, and a discretionary candidate whose `total_p90` is 90 while another account has room | The candidate's own draw decides: free discretionary quota 20 is below 90, so the account is a holder for it and it binds on the other account; a live session's remaining draw on the account also lowers the free quota | U, S | S11 |
 
 ### F4. Workload (`SC-WL`)
 

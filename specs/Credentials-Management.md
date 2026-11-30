@@ -4283,10 +4283,14 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
    is excluded only while another candidate remains; otherwise the exclusion is ignored (audit
    `model_access_unknown`) so that a stale denial can never leave a launch with no account.
    `unknown` and `granted` are never excluded.
-2. _Reserve protection_: a slot is _expected to draw_ $d$ units (the median draw of a session of
-   that agent over 30 days, in $u_M$). For a slot that is not $M$-pinned, an account is a
-   **holder** when its discretionary quota $c_a - h_a$ is below $d$; it re-enters the ordinary pool
-   only when $c_a - h_a \ge 1.5\,d$ (a hysteresis band against flapping). A holder is a
+2. _Reserve protection_: a slot is _expected to draw_ $d$ units in $u_M$: its own `total_p90` from
+   the [estimator](#mas-burn) when the estimator answers, else the median draw of a session
+   of that agent over 30 days. An account's **free discretionary quota** is
+   $c_a - h_a - \sum_i \max(0, S_i - s_i)$, its discretionary quota less the expected remaining
+   draw of the sessions already bound to it (their 0.9 totals less what they have spent, as in
+   [admission](#mas-admission)). For a slot that is not $M$-pinned, an account is a **holder**
+   when its free discretionary quota is below $d$; it re-enters the ordinary pool only when that
+   quota is at least $1.5\,d$ (a hysteresis band against flapping). A holder is a
    **last-resort** candidate: ranked below every non-holder candidate, whatever the scores. An
    account with a hold but enough discretionary quota is an ordinary candidate scored on the
    discretionary view (rule 4). When only holders remain, the best-scoring holder is drawn anyway
@@ -4335,10 +4339,10 @@ then on.
 selection, local `select_assignments`, and a runtime switch's choice of target. A session already
 bound to a holder (RAR-AREQ6 affinity record, `associated_account`, a named `--account`) keeps
 running, and its draw is ordinary consumption of the account; the plan accounts for it in the next
-run. A long bound session can therefore drain a hold below the floor between runs. The next run
-re-places the floor on the remaining pool accounts, raises `reserve_underfunded` when it cannot,
-and never evicts a session; the effect is bounded by the in-flight margin $m$ per run, not
-silently absorbed. At the proxy, step 5 (load fallback) ignores holds, as it ignores the other soft
+run. Rule 2 counts what those sessions are still expected to draw, so a new discretionary slot does not
+bind where their remaining draw would reach the hold. A bound session that outruns its 0.9 total
+can still drain a hold below the floor between runs; the next run re-places the floor on the
+remaining pool accounts, raises `reserve_underfunded` when it cannot, and never evicts a session. At the proxy, step 5 (load fallback) ignores holds, as it ignores the other soft
 terms, and keeps its reason. The wait-out rule (RAR-AREQ8) is unchanged: it compares the reset time to $N$ minutes and
 keeps the associated account. When it decides to _switch_, the alternates are ranked by rules 1 to 4
 above, so a switching non-pinned session avoids holders.
