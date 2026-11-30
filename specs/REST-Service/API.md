@@ -840,6 +840,40 @@ serves (on its own listener), with the WebUI's page. The server serves no
 - `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
 - `GET /api/v1/version` → build/version metadata for clients and diagnostics. It needs no authentication and no tenant, in every deployment mode, so a client can ask any hub it knows the address of. The answer is `200` with `{"version": "<string>", "build_info": {"pkg_version", "git_sha", "git_branch", "git_dirty", "git_describe", "build_profile", "build_timestamp", "is_release"}}`: `version` is the server build's version as `ah --version` prints it, without the parenthesised build details (`0.6.17`, or `0.6.17-dev+a1b2c3d.main` for a development build), `pkg_version` the Cargo package version, and the `git_*` fields `null` (`git_dirty` `false`) when the build embeds no Git metadata. The session viewer's version popup shows `version` ([Session-Viewer-Status-Bar.md § Version popup](../Session-Viewer-Status-Bar.md#version-popup)).
 - `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
+
+  _Proposed amendment 2026-11-30 (Note 727; gap (c) of a client's
+  session-driving gap analysis): the published contract describes routes,
+  not only types._ Until now the published contract,
+  `public-repo/api/openapi.json`, carried 934 schemas and `"paths": {}`. A
+  client generated from it, or one checking which routes exist, found none.
+  From now on:
+  - The contract crate's document (`ah_rest_api_contract::openapi_schema()`,
+    which the published file is dumped from) declares the routes a client
+    drives a session with, each with its method, parameters, request and
+    response types and status codes:
+    - `POST /api/v1/tasks`
+    - `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}`
+    - `GET /api/v1/sessions/{id}/events` (SSE) and
+      `GET /api/v1/sessions/{id}/events/history`
+    - `POST /api/v1/sessions/{id}/prompt`
+    - `POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    - `POST /api/v1/sessions/{id}/stop`
+    - `GET /api/v1/session-lifecycle/events` (SSE)
+    - `GET /api/v1/inbox`
+
+    The input, permission-answer and interrupt routes join the list once
+    their contract types exist (gaps (b) and (a)).
+
+  - The routes are described in the contract crate, beside their types, so
+    the published file stays the Apache-2.0 contract and is generated
+    without building the server. `GET /api/v1/openapi.json` serves the
+    server's own document with the contract's routes merged in.
+  - Every `$ref` in the published document names a schema it defines.
+  - A test of the server checks that each path and method the contract
+    publishes is mounted, so the document never promises a route the
+    server does not serve. A route added to the contract without a handler
+    fails that test.
+
 - `GET /docs/` → Swagger UI for the generated schema.
 
 #### Platform Capabilities
