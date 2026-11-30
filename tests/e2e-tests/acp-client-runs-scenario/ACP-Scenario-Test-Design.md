@@ -777,7 +777,9 @@ let results = run_matrix_test(&agents, &scenario_path, |agent, path| async move 
     run_agent_scenario_test(agent, path).await
 }).await;
 
-assert!(results.has_passes() || results.all_skipped());
+// A failed cell fails the test; an all-skipped matrix (no agent binary installed) passes.
+anyhow::ensure!(!results.has_failures(), "matrix failed: {}", results.summary());
+assert!(results.has_passes() || results.skipped.len() == agents.len());
 ```
 
 ### Harness Matrix (`harness_matrix.rs`)
