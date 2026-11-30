@@ -188,6 +188,26 @@ pub struct SnapshotEventAssociation {
 }
 ```
 
+### Fork points
+
+A moment is offered as a fork point only where a filesystem snapshot and a
+complete conversation boundary describe the same work:
+
+- a snapshot was taken at it: an event whose snapshot the policy skipped
+  ([§ FilteredSnapshotPolicy](#filteredsnapshotpolicy)) is not a fork point;
+- every tool call in the conversation prefix has its result, and no tool
+  call of the session was running between the event and the snapshot, so
+  every write in the snapshot has its record in the prefix and every
+  recorded result has its write;
+- the agent's own boundary rule holds where it has one: complete tool-call
+  and result pairs at a prompt boundary for grok
+  ([Grok-Build.md § Surgical trim feasibility](Grok-Build.md#surgical-trim-feasibility-session-forking)),
+  a completed turn for Muse
+  ([Muse.md § Checkpointing](Muse.md#checkpointing-point-in-time-restore-of-chat--filesystem)).
+
+A moment that is not a fork point is shown as unavailable, and a fork
+request at it is refused; the forker never moves it to a nearby moment.
+
 ## Event Collection Strategies
 
 ### LLM API Proxy Collection
@@ -520,7 +540,7 @@ runs in this order:
 1. Refuse an agent the mechanism does not cover. In place, Codex forks
    natively, and goose and OpenCode keep every session in one database that
    the fork would share with the parent.
-2. Validate the fork point against the timeline.
+2. Refuse a moment that is not a [fork point](#fork-points).
 3. Allocate the fork's identity first: a new session id, and the fork's own
    working directory (a branch of the snapshot, or the parent's directory
    for an in-place fork). Everything the writer emits names the fork, never

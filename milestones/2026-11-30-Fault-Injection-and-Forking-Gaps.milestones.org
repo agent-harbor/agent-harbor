@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: per-transport hold limits, pre-replay recheck, cleanup that keeps resumable sessions, contained fault runs.
+  :executive_summary: Planned: five gaps between the fault-injection, forking and agent-home specs and the code (AFG-M1 to AFG-M5).
   :current_milestone: AFG-M1
   :END:
 
@@ -109,3 +109,24 @@
 
 *** Outstanding Tasks
     - [ ] Measure first whether a resumed Codex uses =session_meta.instructions=; the deliverables depend on it.
+
+** AFG-M5: Only paired snapshot and conversation boundaries are fork points
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =SessionForker::validate_fork_request= (=crates/ah-core/src/session_forker.rs=) refuses an index that is not a fork point: no snapshot at it, a tool call in the prefix without its result, a tool call of the session running between the event and its snapshot, or the agent's own boundary rule broken ([[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] § Fork points). Today it checks only that a writer exists and the index is in range.
+    - [ ] The timeline views that offer fork moments mark the others unavailable.
+
+*** Verification
+    - test_name: a_fork_between_parallel_tool_writes_is_refused
+      description: Tools X and Y run in parallel and write different files; barriers make Y's write reach disk before X's snapshot while Y's result arrives after it. A fork at X's event is refused. Control: a fork after both results, with a snapshot taken after both writes, resumes with both files and both results.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - =validate_fork_request=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which accepts any index in range.
