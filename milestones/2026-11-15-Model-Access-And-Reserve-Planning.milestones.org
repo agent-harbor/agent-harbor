@@ -383,7 +383,7 @@
 *** Verification
     - test_name: test_entitlement_state_table_and_staleness
       file: crates/ah-capacity-planner/tests/entitlement_state.rs
-      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence.
+      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-432, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence, observed denial and 2xx evidence ordered by time.
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-50 (age from read_at), MUT-51 (boundary comparison), MUT-52, MUT-59, MUT-65, MUT-68 turn it red.
@@ -417,7 +417,10 @@
       opening gains the optional =model= field (OD-17), sent only to a proxy that
       advertises it; the =entitlement_aware= advertisement, =selection_excluded=,
       =remote_proxy_no_account= and =remote_proxy_entitlement_unsatisfied= (listing
-      only to an =entitlement_aware= device, which offers the choice, OD-25).
+      only to an =entitlement_aware= device, which offers the choice, OD-25; an
+      older device gets the same code without the listing, never
+      =remote_proxy_no_account=, so =unserved-agents = "direct"= cannot launch it
+      directly).
     - [ ] =ah credentials status= and the WebUI list, per account, the entitlement
       state, plan label, age of the reading and exclusion reason; metrics for
       exclusions by reason, =entitlement_lag=, stale and unknown states and plan
@@ -429,7 +432,7 @@
 *** Verification
     - test_name: test_entitlement_site_parity_and_proxy_protocol
       file: crates/llm-api-proxy/tests/remote_entitlement_protocol.rs
-      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields.
+      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields, and with only not_entitled accounts it gets remote_proxy_entitlement_unsatisfied, never remote_proxy_no_account, and a device configured unserved-agents = "direct" fails rather than launching directly.
       status: pending
       allowed_mocks: none (the real proxy selection over a recorded registry)
       falsifying_mutation: MUT-62 (different reason kinds at the sites) and MUT-64 (a bench weight makes a not_entitled account eligible) turn it red.
@@ -462,6 +465,12 @@
       experiment, not a decision about which model reads the words.
     - [ ] Hand the estimator's burn to EWS8's gate through the one entry point; any
       rung EWS8 used a stand-in for is replaced and named in this entry's notes.
+    - [ ] The opening's optional =burn_hint= (=burn_p90=, =total_p90=,
+      =model_version=) at the proxy host: each number clamped from below at one
+      fifth of the host's own 0.9 figure for the stratum, an unknown
+      =model_version= ignored, live burn replacing the hint after 30 minutes
+      (Credentials-Management.md § Placement, "Admission, horizon and pace at
+      both sites"; SC-AD-03, SEL-T-708, MUT-37).
 
 *** Verification
     - test_name: test_estimator_total_function_and_pinball
@@ -534,13 +543,16 @@
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
       load-fallback bindings are not held back (MAS-INV5, MAS-INV6 as amended).
+      The holder test compares the slot's own expected draw with the free
+      discretionary quota, net of the remaining draw of the sessions bound to
+      the account (Integration rule 2, SC-FT-23).
     - [ ] =[credentials.capacity-planner] mode= enforces at once (OD-16) and
       =ah credentials reserve [--model M] [--release M] [--hold ACCOUNT:UNITS --until T]=.
 
 *** Verification
     - test_name: test_reserve_worked_example_floor_and_hold
       file: crates/ah-capacity-planner/tests/reserve.rs
-      description: SEL-T-401..SEL-T-407, SEL-T-410, SEL-T-411, SEL-T-413: the worked example to the unit (210, 70, hold 210 on a1), monotone floor, zero hold at the last checkpoint, rolling window none, shared-window cap, infeasible flagged, the five release rules, stale-plan grace, q* at 0.9, 0.964, 0.978 and the 0.99 cap.
+      description: SEL-T-401..SEL-T-407, SEL-T-410, SEL-T-411, SEL-T-413: the worked example to the unit (251, 137, hold 251 on a1; level q_K = 0.95 for two checkpoints), monotone floor, zero hold at the last checkpoint, rolling window none, shared-window cap, infeasible flagged, the five release rules, stale-plan grace, q* at 0.9, 0.964, 0.978 and the 0.99 cap.
       status: pending
       allowed_mocks: none (pure functions)
       falsifying_mutation: MUT-19, MUT-21, MUT-27, MUT-28, MUT-30, MUT-31 turn it red.

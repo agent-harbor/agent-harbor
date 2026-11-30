@@ -271,11 +271,17 @@ attention-model classifier (ambient buffering vs. invoke-on-mention).
   Network flakes, credential rotation, and rate limits will eat the
   CI budget. The only acceptable real-network test is the manual
   production cutover step in the milestone's runbook.
-- **Re-implementing the platform's signature scheme in the test.**
-  Use the adapter's own `verify_signature` method to _generate_ the
-  test fixture's signature (one-line helper), then POST the resulting
-  signed body. This guarantees test fixtures stay in lock-step with
-  the real verification path.
+- **Re-implementing the platform's signature scheme in the test, or
+  checking the adapter only against itself.** The adapter's signing
+  helper (`compute_signature`) is pinned by known-answer tests: fixed
+  vectors from the platform's documentation, or captured real deliveries,
+  each with its exact signed bytes, secret and expected signature. The
+  production verifier accepts those and rejects the same delivery with a
+  modified body, a wrong secret and, where the platform defines one, a
+  stale timestamp. Once pinned, the helper signs the other fixtures (a
+  one-line helper), then the test POSTs the resulting signed body. A
+  helper that only agrees with its own verifier would pass while real
+  deliveries fail.
 - **Per-test ad-hoc wiremock setup.** Build per-platform helpers in a
   `<platform>_mock_helpers.rs` module under
   `crates/ah-rest-server/tests/`. The Telegram-Chat M0-M5 tests are

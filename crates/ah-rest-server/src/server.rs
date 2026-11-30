@@ -617,40 +617,48 @@ impl Server {
             );
         }
 
-        // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
-        // pass, then one per `workspace_feed_sweep_interval`: the tracked
-        // branches of every enrolled workspace's repositories, from the
-        // catalog and each workspace's membership, are fetched and their
-        // updates recorded in the workspace log. It runs on the background
-        // login, whose hosted authority on the catalog and the feed tables
-        // ah-migrate converges and the real-hosted boot verifies
-        // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
-        // without a project materializer directory has nothing it could plan
-        // and does not start it.
+        // RSF-M1/M2: the repository state fetcher's scheduler
+        // (`specs/Repository-State-Fetcher.md`). On a server with a state
+        // directory it fetches the remotes of the workspaces this server
+        // knows into mirrors of its own, never the user's checkouts; on a
+        // single-tenant server session finalization nudges it, and a
+        // multi-tenant server runs it in its `NetworkOnly` mode with
+        // per-tenant credentials (`crate::repository_fetcher`). Its rounds
+        // are not daemon activity.
         // NSP3: named starting-point maintenance runs a pass after every
-        // sweep, reading the heads the sweep recorded; started below, beside
-        // the tracked-branch maintenance worker, when it is configured.
+        // pass of the workspace feed's producer, reading the heads it
+        // recorded; started below, beside the tracked-branch maintenance
+        // worker, when it is configured.
         let feed_swept = std::sync::Arc::new(tokio::sync::Notify::new());
-        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
-            &state,
-            Some(std::sync::Arc::clone(&feed_swept)),
-        ) {
-            dependency_tasks.push(
-                task_names::WORKSPACE_FEED_COMMIT_SWEEP,
-                sweep.abort_handle(),
-            );
-        }
-
-        // RSF-M1: the repository state fetcher's scheduler
-        // (`specs/Repository-State-Fetcher.md`). On a single-tenant server
-        // with a state directory it fetches the remotes of the workspaces
-        // this server knows into mirrors of its own, never the user's
-        // checkouts, and session finalization nudges it
-        // (`crate::repository_fetcher`). Its rounds are not daemon activity.
         if let Some((fetcher, service)) =
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Enabled-Practices EP17, RSF-M2: the workspace feed's commit
+            // producer, a consumer of the fetcher. A startup pass, then one
+            // whenever the fetcher reports a change to an enrolled
+            // workspace's repository and one per `repository-fetcher.interval`:
+            // the tracked branches of every enrolled workspace's
+            // repositories, from the catalog and each workspace's
+            // membership, are compared with the fetcher's model and their
+            // updates recorded in the workspace log. It runs no Git network
+            // command of its own. It runs on the background login, whose
+            // hosted authority on the catalog and the feed tables ah-migrate
+            // converges and the real-hosted boot verifies
+            // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
+            // without a project materializer directory has nothing it could
+            // plan and does not start it; it removes the producer's retired
+            // `workspace-feed/` cache when it does.
+            if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
+                &state,
+                &service,
+                Some(std::sync::Arc::clone(&feed_swept)),
+            ) {
+                dependency_tasks.push(
+                    task_names::WORKSPACE_FEED_COMMIT_SWEEP,
+                    sweep.abort_handle(),
+                );
+            }
             // Badge milestone M6: the periodic merge detector, a consumer of
             // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
             // "Periodic detection"; `crate::badge_periodic_merge`).
@@ -2863,6 +2871,16 @@ impl Server {
             .route(
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
+            )
+            // Session-Handles.md SH-AREQ9/SH-AREQ10: responsibility bindings.
+            .route(
+                "/responsibilities",
+                get(handlers::responsibilities::list_responsibilities),
+            )
+            .route(
+                "/responsibilities/:label",
+                put(handlers::responsibilities::bind_responsibility)
+                    .delete(handlers::responsibilities::unbind_responsibility),
             )
             // The composers' completion and prompt history (API.md § Composer
             // Autocomplete, § Prompt History).
@@ -6200,12 +6218,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep, which starts whenever
-    /// the server has a project materializer directory (both callers give it
-    /// one of their own, so the sweep never reads this user's), and the
-    /// repository state fetcher, which starts on a single-tenant server with
-    /// a state directory (that same directory, for an in-memory database),
-    /// with the badge periodic merge detector as its consumer.
+    /// `names`, plus the repository state fetcher, which starts on a server
+    /// with a state directory (the project materializer directory, for an
+    /// in-memory database), with its consumers: the workspace feed's commit
+    /// producer, which starts whenever the server has a project materializer
+    /// directory (both callers give it one of their own, so it never reads
+    /// this user's), and the badge periodic merge detector.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);

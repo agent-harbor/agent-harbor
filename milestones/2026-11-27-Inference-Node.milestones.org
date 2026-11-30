@@ -230,7 +230,7 @@
       compared with the recorded baselines; then =voice-containers.service=
       and the old containers are removed.
 
-** IN7: gpu-server-001's :8080 runs on the node, unchanged for its users
+** IN7: gpu-server-001's :8080 runs on the node, once its users send the key
    :PROPERTIES:
    :status: planned
    :depends_on: IN6
@@ -239,6 +239,17 @@
    :END:
 
 *** Deliverables
+    The operator chose on 2026-11-30 (Q43, question 17, option (a)): the
+    clients send the key first, then the cut-over, so IN-AREQ9 holds on :8080
+    too.
+    - [ ] The key: one per node (Q34 (a)), agenix on gpu-server-001 and
+          dev-credentials copies on the client hosts.
+    - [ ] A read-only census of :8080's direct callers, from the fleet's
+          configs and =llm-api-proxy='s logs.
+    - [ ] =llm-api-proxy='s backend entry for gpu-server-001 sends the key
+          (an infra change by its owner, proposed by this milestone).
+    - [ ] Each direct caller moves to =llm-api-proxy= or reads the key; the
+          cut-over waits until all of them send it.
     - [ ] Infra PR: the same GGUF (pinned by the sha256 of the file on disk),
           alias =local-default=, 256K x 8, ub/b 512, q8 K/V, layer split 1,1,
           the same llama.cpp build; =mcl.llm-serve= disabled on 001.
@@ -247,7 +258,8 @@
 *** Verification
     - =/props= shows the same model path, alias, context and slots as before;
       the GGUF's sha256 equals the catalog's; =llm-api-proxy= lists the backend
-      healthy; the recorded downtime is about one minute.
+      healthy; a request without the key gets 401, and every caller in the
+      census gets 200; the recorded downtime is about one minute.
 
 ** IN8: gpu-server-001 soaked for 48 hours, mcl.llm-serve retired on 001
    :PROPERTIES:
@@ -311,9 +323,15 @@
           node, with a 4-bit safetensors build of the fleet's Qwen3.6 pinned
           in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
           2026-11-29, Q29, text approved in question 14).
-    - [ ] The licence check for vLLM's and SGLang's CUDA kernels, brought to
+    - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
           the operator as for Q24, before any image with them is pushed
-          publicly.
+          publicly: question 15; Q36 (b) approved by Zahary Karadjov,
+          2026-11-29 (the toolchain is fetched on first start).
+    - [ ] The first-start toolchain fetch for public vLLM and SGLang images
+          (Q36 (b)): nvcc, CCCL, Triton's NVIDIA tools and MathDx fetched
+          from PyPI, hash-pinned, only after an explicit licence-acceptance
+          flag, and kept in the volume; a closure test proving the image
+          holds none of them, and a refusal test without the flag.
     - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
           sharing, hybrid checkpoint sharing) as prepared bundles under
           =upstream-patches/llama.cpp-*/=, carried in the node's build.

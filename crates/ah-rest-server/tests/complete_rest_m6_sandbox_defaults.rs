@@ -276,6 +276,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         notification_resolver: None,
         notification_webpush: None,
         notification_screens: Default::default(),
+        notification_screen_hub: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),

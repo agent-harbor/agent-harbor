@@ -54,8 +54,9 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
-    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, configured_manager,
+    configured_semantic_index_embedding, handle_acp_connection, load_daemon_rendezvous_url,
+    resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
@@ -2034,6 +2035,49 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls_dir.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
+                 --rest-allow-plain-http when TLS ends in front of the hub"
+            );
+        }
+
+        // M7: the first-start init of a hub without a first-boot unit (the
+        // container image): certificates for an empty `--rest-tls-dir` and the
+        // pinned bootstrap token. After the refusals above (a refused start
+        // leaves no state behind) and before the certificate directory is
+        // opened and anything listens. A failure stops the start. Idempotent,
+        // so the appliance's own run (its first-boot unit runs `Before=` the
+        // hub) changes nothing. The outcome is logged without any secret.
+        match crate::server::first_start::run_from_env(rest_tls_dir.as_deref(), rest_host)
+            .context("first-start init of the hub (AH_HUB_STATE_DIR)")?
+        {
+            crate::server::first_start::FirstStart::NotAHub => {}
+            crate::server::first_start::FirstStart::Claimed => {
+                info!("first-start init: the hub is claimed, nothing changed");
+            }
+            crate::server::first_start::FirstStart::Initialised {
+                certificates_created,
+                outcome,
+            } => info!(
+                certificates_created,
+                token = match outcome {
+                    crate::server::bootstrap_token::Outcome::Initialised { .. } =>
+                        "a new bootstrap token was minted",
+                    _ => "the pending bootstrap token was left unchanged",
+                },
+                "first-start init done"
+            ),
+        }
+
         // M7: HTTPS from the certificate directory. Opened before anything
         // binds so a missing file, a key of the wrong owner or mode, or a key
         // that does not match refuses the start with the reason.
@@ -2045,20 +2089,6 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )),
             None => None,
         };
-        // M7: a hub that serves the bootstrap redemption sends the token and
-        // the owner key it mints over this listener; off loopback that must
-        // not be clear text unless the operator says so.
-        if rest_tls.is_none()
-            && !rest_host.is_loopback()
-            && bootstrap_state.is_some()
-            && !rest_allow_plain_http
-        {
-            bail!(
-                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
-                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
-                 --rest-allow-plain-http when TLS ends in front of the hub"
-            );
-        }
 
         // The listener an in-place exec passed (the same port, never closed
         // in between), else a fresh bind.
@@ -2316,6 +2346,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_executor: manager.executor,

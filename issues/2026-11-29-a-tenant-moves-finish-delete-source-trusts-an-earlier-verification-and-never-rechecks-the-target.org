@@ -1,0 +1,124 @@
+#+TITLE: A tenant move's =finish --delete-source= trusts an earlier verification and never rechecks that the target still holds the items
+
+* Issue
+  :PROPERTIES:
+  :status: open (spec amended at 5912521ce, Proposed, awaiting the owner)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e154
+  :area: specs/Tenant-Data-Moves.md (Protocol, Verification, Tests)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-specs-s1, external deep-think review, checked 2026-11-29 (batch r4ap1)
+  :END:
+
+* Observed
+
+  =specs/Tenant-Data-Moves.md= defines "verified" as the result of a
+  =verify= run. § "Verification": "**`ah tenant move verify <move_id>`**
+  asks the target, over the authenticated channel, for the move's
+  per-item states and hashes" and "A move is **verified** when every item
+  is present with an equal hash."
+
+  Deletion of the source is then offered on that earlier result, and
+  rechecks only the source. § "Protocol", step 7: "Deleting the moved
+  items from the source is a separate, explicit act (=ah tenant move
+  finish --delete-source=), and only a verified move offers it. The
+  source deletes item by item. In the transaction that deletes an item,
+  it rechecks the item against the manifest: the same recording
+  generation, the same plaintext hash and, for a recording, the exported
+  =acknowledged_seq=."
+
+  Nothing says how long a verification stays valid, that =finish= asks
+  the target again, or what an unreachable target means at that point.
+  An item the target loses between =verify= and =finish= (a retention
+  sweep, a restore of an older backup, a defect) still has its source
+  copy deleted: the source item is unchanged, so its recheck passes.
+  This is against TDM-AREQ4: "The source keeps its data until a
+  verification shows that the target holds every moved item intact, and
+  a person confirms the deletion."
+
+* Expected
+
+  TDM-AREQ4 (quoted above): the verification that permits deletion shows
+  the target's state at the time of the deletion.
+
+* Evidence
+
+  Measured by a search over the document at 8b3c12e154 (branch =agents=,
+  the review's snapshot):
+
+  #+begin_example
+  $ git show 8b3c12e154:specs/Tenant-Data-Moves.md | grep -n -E 'only a verified move|is \*\*verified\*\* when|asks the target|rechecks the item against the manifest|refused\. In a verified move'
+  459:   (`ah tenant move finish --delete-source`), and only a verified move
+  461:   deletes an item, it rechecks the item against the manifest: the same
+  506:- **`ah tenant move verify <move_id>`** asks the target, over the
+  516:- A move is **verified** when every item is present with an equal hash.
+  601:   refused. In a verified move, a recording that gained a frame after the
+  $ git show 8b3c12e154:specs/Tenant-Data-Moves.md | grep -n -i -E 'expire|invalidat|re-?verif|again|target (still|no longer)|unreachable' | cut -c1-80
+  125:Running the same move again, or resuming an interrupted one, never
+  164:  is a one-way, explicit copy. It can be run again (TDM-AREQ3), and a
+  195:| Sync state            | The selected members' rows of the backfill and syn
+  414:  segment is checked against the signed header before it is stored, and
+  461:   deletes an item, it rechecks the item against the manifest: the same
+  647:  `4d8413fa` (2026-10-21), and read again at `8ec8983a` (2026-11-15) for
+  #+end_example
+
+  The only target contact is =verify= (506). The second search finds no
+  expiry, invalidation, second verification or rule for an unreachable
+  target; its hits are about repeat runs, the archive and the
+  document's provenance. The only recheck at deletion (461) reads the
+  source.
+
+  An independent checker (a fresh sub-agent given only the claim and the
+  document) found the passages and upheld the claim in part: kind gap,
+  severity medium, since nothing in the spec is implemented. It removed
+  the reviewer's scenario of a destination user editing or deleting an
+  imported item after the move: that is the new owner acting on data
+  that has moved, not a loss. The harmful case is a loss on the target
+  that nobody intended, between =verify= and =finish=. It also removed
+  the reviewer's proposed verification certificate and destination
+  snapshot, as one design among several.
+
+  Searched before filing: every version of every file that ever existed
+  under =issues/= on =agents= (2902 paths) and in agent-harbor-pm (278)
+  for "Tenant-Data-Moves" and "tenant move". The one hit is the record
+  of the source-side gap (see Related), which is a different defect
+  amended at dfb3bd39fc.
+
+* Suggested direction
+
+  Applied in 5912521ce: =finish --delete-source= first verifies the move
+  again and deletes nothing unless the target answers and the move is
+  verified at that moment. Another option, a per-item target check in
+  the deleting transaction, needs a call to the target per item and was
+  not chosen.
+
+* Related
+
+  - [[file:2026-11-29-a-tenant-move-can-delete-source-data-written-after-its-export.org]]
+    (the source-side half of the same step).
+  - =milestones/2026-10-21-Fleet-Session-Archive.milestones.org= FSA12
+    (delivered the spec; no milestone plans the implementation).
+
+* Confirmation
+
+  Shown by the search under Evidence; no program implements tenant moves
+  (=git grep -n -i -E 'delete-source|tenant_move' -- crates= finds
+  nothing). Once the move is built, test 4 of § "Tests (planned)" as
+  amended is its regression test: a verified move whose item is removed
+  from the target after =verify=, and a move whose target is unreachable,
+  each make =finish --delete-source= delete nothing; control: the same
+  move with the target intact deletes every unchanged source item.
+
+* 2026-11-29: specification amended, remaining gap
+
+  5912521ce amends § "Protocol" step 7 and test 4 as described under
+  Suggested direction, and the status note marks the target recheck
+  Proposed alongside the source recheck. An agent wrote it after the
+  operator's approval of 2026-11-24.
+
+  Remaining gap: the implementation. Nothing in the spec is built (its
+  Implementation Status table: "Import, resume and verification ☐"), and
+  no milestone plans it: FSA12 delivered only the spec draft. When the
+  move is planned, its milestone carries the amended step 7 and test 4.
+  This record closes when the owner accepts or reverts 5912521ce.

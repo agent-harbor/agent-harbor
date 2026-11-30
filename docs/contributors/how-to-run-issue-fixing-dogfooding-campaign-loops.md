@@ -661,7 +661,10 @@ layer or record a concrete blocked item with the failing command and evidence.
 The campaign is complete when:
 
 - `.ah/backlog.md` has no open test-fixing items.
-- `just test-rust` is green.
+- `just test-rust` is green, and its full-suite report
+  (`just test-results --profile default`) shows that the tests it is meant to
+  cover executed: none was skipped by `skip_in_ci!` or a missing prerequisite
+  in an environment that could run it.
 - Required WebUI, Electron, benchmark, lint, and `prek` targets from
   `how-to-run-all-test-suites-to-fix-issues.md` are green.
 - No new skips were introduced.

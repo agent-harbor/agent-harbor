@@ -102,16 +102,23 @@ linked by the shim, the ACP client, and the proxy. It owns three things:
 1. **Entry model.**
    ```
    struct AllowlistEntry {
+       // The tool action the entry authorizes: its identity.
+       tool_use_id: String,    // the provider's tool_use id (the ACP tool-call id where the
+                               // provider's is not visible)
        // The canonical command signature to match an intercepted exec against.
        command: String,        // the declared shell command (normalized)
-       // Optional disambiguators (used by matching / GC, not required):
+       // Optional disambiguator (used by matching, not required):
        cwd: Option<PathBuf>,
-       tool_use_id: Option<String>,
        expires_at: Instant,    // bounded lifetime (see GC)
    }
    ```
-2. **Management.** `insert(entry)` (idempotent by signature), `take_match(&Rendered)
+2. **Management.** `insert(entry)` (idempotent by `tool_use_id`), `take_match(&Rendered)
 -> Option<AllowlistEntry>` (match **and consume**), `gc(now)` (drop expired).
+   An insert naming a pending entry's id corroborates that entry and adds none; one
+   naming an id already consumed is refused, because the set remembers each consumed
+   id until its entry's `expires_at`; distinct ids are distinct entries even when
+   their signatures are equal. The signature is what an exec is matched against,
+   never the entry's identity.
    The set is normally size 0–1 (one pending tool command) and never grows
    unbounded because of consume-on-match + GC.
 3. **Matching algorithm.** Render an intercepted exec (`argv` after the shim's
@@ -177,7 +184,7 @@ the agent's exec).
 | Native TUI (any agent) | proxy `tool_use` in the model response                                                                             |
 | ACP                    | `session/update` / `tool_call` / `request_permission` frames (existing), AND the proxy `tool_use` as corroboration |
 
-Sources coexist because `insert` is idempotent by signature. The proxy source is
+Sources coexist because `insert` is idempotent by `tool_use_id`. The proxy source is
 the universal one; ACP frames corroborate where present (and remain the source
 for any agent whose provider traffic is not proxied).
 
@@ -195,9 +202,11 @@ fallback to configure. A non-match is not a per-agent property — see corner ca
   path helpers, …); those correctly **do not match** and run local. That is the
   entire point of the allowlist. The only failure mode to worry about is a matching
   **bug** — the declared tool command failing to match its own `tool_use` entry.
-  That fails **safe** (command runs local → no remote side effect → the cell's
-  remote-FS / no-local-leak assertion fails) and is caught by the real-agent
-  integration cells, never mis-routing an unrelated exec. No per-agent "unmatchable"
+  The command then runs local, and on a session whose tools belong on another
+  machine its side effect lands on the launcher's host instead: a miss is not
+  safe, it is wrong-host execution. The real-agent integration cells catch such a
+  bug through their remote-FS / no-local-leak assertions, after the fact; a miss
+  never mis-routes an unrelated exec to the remote. No per-agent "unmatchable"
   concept exists.
 - **Top-level vs transitive.** One tool command may fork a process tree
   (`npm test` → node → workers). Only the top-level exec matching the entry is the
@@ -205,7 +214,8 @@ fallback to configure. A non-match is not a per-agent property — see corner ca
   top-level/transitive snapshot rule; the module keys the decision on the entry
   match, not on every descendant exec.
 - **Parallel / multiple tool_uses in one response.** Insert all of them; each is
-  independently consumed on match.
+  its own entry and is independently consumed on match, so two calls of the same
+  command route two execs.
 - **The agent never runs the tool** (changed its mind, or the tool is in-process).
   Entries carry a bounded `expires_at`; `gc` drops unmatched entries after a short
   window so the set cannot grow.
