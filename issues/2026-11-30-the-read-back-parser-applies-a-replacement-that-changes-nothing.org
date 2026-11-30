@@ -1,0 +1,87 @@
+#+TITLE: The read-back parser applies a replacement that changes nothing, and the next read-back does not say what changed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 10dffdf26
+  :area: PoC/voice-mode/readback/answers.py (=parse=, =replacement=, =apply=), specs/Voice-Read-Back.md § Answering a Read-Back
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the voice-mode prototype clusters, batch d041), checked 2026-11-30
+  :END:
+
+* Observed
+
+  In VUC-R3's spoken run
+  (=PoC/voice-mode/readback/results/2026-11-22-m1-mini-r3-spoken.md=,
+  "Misparsed"), the STT heard "LedgerReader" as "LedgerWriter", and the
+  parser returned "It's LedgerWriter" as a =Replace= of =LedgerWriter= by
+  =LedgerWriter=; it heard "Qdrant" as "ptrent" and returned a =Replace= by
+  =ptrent=. Neither is a =NoMatch=, so the VUC-R4 fallback never sees them,
+  and VUC-R4's "wrong commit" counts only a non-OK answer taken as OK. After
+  a replacement, =apply()= keeps the read-back's =understood= sentence
+  unchanged, and with =spoken = "always"= only that sentence is spoken
+  (=specs/Voice-Read-Back.md= § What Is Read Back), so a spoken-only user
+  hears nothing of what the answer changed before saying OK.
+
+  New strict expected-failure tests in
+  =PoC/voice-mode/readback/tests/test_answers.py=, run with =--runxfail=:
+
+  #+begin_example
+  E   AssertionError: a no-op replacement was taken as an answer
+  E    +  where True = isinstance(Replace(kind='replace', target='LedgerWriter', start=26, end=38, replacement='LedgerWriter', form='its'), ...
+  E   AssertionError: a no-op replacement was taken as an answer
+  E    +  where True = isinstance(Replace(kind='replace', target='LedgerWriter', start=26, end=38, replacement='LedgerWriter', form='change'), ...
+  E   AssertionError: the spoken sentence does not name the change
+  E   assert 'Qdrant' in ''
+  #+end_example
+
+* Expected
+
+  =specs/Voice-Read-Back.md= § "Answering a Read-Back" (Proposed, commit
+  =2b0eba30d=): "A replacement whose new words are the words it replaces
+  changes nothing: it is asked about once, as an answer that does not apply,
+  never taken as a change. When an answer does change the text, the next
+  read-back's =understood= sentence names the change ("LedgerReader instead
+  of LedgerWriter"), so a misheard replacement is heard, not only shown,
+  before the OK." The section already says "Doubt never commits".
+
+* Evidence
+
+  #+begin_example
+  $ cd PoC/voice-mode/readback/tests && pytest -p no:cacheprovider . -q
+  355 passed, 4 skipped, 4 xfailed in 9.50s
+  #+end_example
+
+  (pytest 9.0.3 from nixpkgs; the module needs only the standard library.)
+  The four xfails are the three no-op cases
+  (=test_a_replacement_that_changes_nothing_is_asked_about=: "It's
+  LedgerWriter.", "Change LedgerWriter to LedgerWriter.", "not sqlite-vec,
+  sqlite-vec") and =test_the_next_read_back_names_the_change=.
+
+  An independent reader (a sub-agent given only the claim and its
+  citations) upheld the core of the claim after corrections: the STT, not
+  the parser, misheard; on a screen surface the changed text is shown before
+  OK. Searched =issues/= at =10dffdf26= for =read-back=, =readback=,
+  =answers.py=: related records only (below).
+
+* Suggested direction
+
+  In =replacement()= and the "it's Y" branch, return the ask (=Ambiguous=)
+  when the replacement equals the target after =alnum_key=; in =apply()=,
+  derive the next =understood= sentence from the change. A wider binding
+  of the OK to the read-back revision it answers is not proposed here.
+
+* Related
+
+  - [[file:../specs/Voice-Read-Back.md][Voice-Read-Back.md]] § Answering a Read-Back, § What Is Read Back.
+  - =issues/2026-11-26-the-read-back-answer-parser-gives-a-re-anchored-item-the-source-voice-which-the-anchor-record-does-not-allow.org=
+    (same parser, different defect).
+  - VUC-R5 in =milestones/2026-11-21-Voice-Use-Cases.milestones.org=
+    (re-runs R1-R4 on the operator's speech).
+
+* Confirmation
+
+  Demonstrated by the tests above; the fix flips them (each strict marker
+  then reports an unexpected pass, and the markers are removed).
