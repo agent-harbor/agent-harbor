@@ -486,6 +486,14 @@ What the holder runs for one action, in order:
 8. Release the lock; answer.
 9. Debounce, then publish `operator.edited` (UIA-AREQ7).
 
+**The lost-update watch** (UIA-AREQ5) does not trust change notifications
+alone. Besides re-parsing the target on each notified change, it re-parses
+every watched target every 10 s, so a file system whose notifications can be
+lost (a network or FUSE mount, a container bind mount) still records an
+`overwritten` within the window. The watch is kept with the action's record:
+a holder that restarts resumes the watch of every action applied less than
+10 minutes earlier and re-parses its target at once.
+
 ## WebUI
 
 - **The action service** (`components/changes-sidebar/ui-actions.ts`):
@@ -523,8 +531,9 @@ TargetMissing }`), and the "only the target's lines changed" check.
    `fsync`, mode kept, cap-std confinement, no links); the index rebuild
    through the `ah feature-catalog rebuild-index` code; idempotency records
    (24 h, keyed by session, principal and key; the body's hash for
-   `idempotency_key_reused`); the lost-update watch (10 min, notify-based,
-   re-parse on change, record `overwritten`).
+   `idempotency_key_reused`); the lost-update watch (10 min, notify-based
+   with a 10 s re-parse of each watched target, resumed from the action
+   records after a restart, record `overwritten`; § The holder).
 3. **Notification:** register `operator.edited` in the agent channel's class
    3 allowlist (`ah-notification-routing`, the sink's admitted kinds); the
    per-file (per-catalog-directory) 2 s debounce and the burst record;
