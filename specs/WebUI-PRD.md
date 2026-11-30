@@ -578,6 +578,13 @@ conversations/tasks".
   task's page) and "Conversation started", "Task started" or "Task
   scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
   the server's reason when it failed.
+  A message's destination and options are fixed when it is sent: **Retry**
+  resends the row's own message with the Send to choice, agent, repository,
+  branch, account, server and schedule it was sent with, whatever the dialog
+  holds by then, and under the same `Idempotency-Key` as its first attempt
+  ([REST-Service/API.md](REST-Service/API.md)), so a first attempt that
+  reached the server but whose answer was lost starts nothing twice
+  (☐ Proposed 2026-11-30).
   Each row has a dismiss button; **Clear started** removes the rows of the
   messages that started. The list is a polite live region. It lives as long
   as the page (leaving the page drops it); a failed message is never lost
