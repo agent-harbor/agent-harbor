@@ -1435,7 +1435,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     answered revoked, expired or unknown, or the expiry passed) is written
     at once, before the refusal is answered, so a rejected token is never
     in the file a later start loads. A write that fails is logged at `warn`
-    and tried again with the next change. A crash can lose at most the
+    and tried again with the next change, except that a removal that cannot
+    be written deletes the file instead (an unlink needs no free space): a
+    later start then loads no last good answers rather than one the proxy
+    knows to be revoked, and the next write that succeeds recreates the
+    file from memory. A crash can lose at most the
     additions of the last 5 seconds; each lost token is asked about again
     at its next use, and is refused `503` only if the server is also
     unreachable then.
