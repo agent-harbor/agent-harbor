@@ -142,6 +142,8 @@ pub mod vault_enrollments;
 pub mod vault_objects;
 pub mod vm_sessions;
 pub mod voice;
+pub mod voice_engine_calls;
+pub mod voice_rings;
 pub mod watch;
 pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the

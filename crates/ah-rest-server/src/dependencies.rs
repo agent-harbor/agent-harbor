@@ -6077,6 +6077,7 @@ impl DefaultServerDependencies {
             db,
             background_db,
             badge_service_pool,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys,
             session_index: Default::default(),

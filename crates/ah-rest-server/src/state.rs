@@ -2552,6 +2552,11 @@ pub struct AppState {
     /// Bounded store for persistent voice-call bridge sessions.
     pub voice_calls: Arc<VoiceCallStore>,
 
+    /// The ringing call requests and urgent calls, the first response that
+    /// ends each (`crate::voice_rings`), and the bridge to the call engine
+    /// that runs the answered ones (`crate::voice_engine`).
+    pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
+
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
 
