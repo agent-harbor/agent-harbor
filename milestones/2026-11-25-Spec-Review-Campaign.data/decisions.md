@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack -->
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap -->
 
 # Decisions
 
@@ -168,3 +168,11 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-947: an unrecorded macOS counter read hard-fails in replay (MCR §8).
 - 2026-11-30 — Q-960: RunQuota observation sends use a bounded queue of whole frames, dropping and counting on overflow.
 - 2026-11-30 — Q-964: the task page activity feed keeps an in-session search.
+- 2026-11-30 — Q-938: a ReproOS image names a credential file read at activation (NixOS `hashedPasswordFile` model); no password hash enters a build or generation.
+- 2026-11-30 — Q-936a: when teams use different remotes for one repository, each team resolves the lock identity through its own url-prefix map, and the gate checks one remote per team.
+- 2026-11-30 — Q-936b: a push to a remote the team metadata does not describe is not gated for sibling publication (a notice, never a refusal).
+- 2026-11-30 — Q-971: a 403 suspends the enrolled workspace file's trust on that machine until the server serves the caller again.
+- 2026-11-30 — Q-979: the shipped `filemap.bin` layout is version 2; the CKF-3 layout is version 3.
+- 2026-11-30 — Q-946: the recorded program is cooperative; integrity against a hostile program is not an in-process recorder property.
+- 2026-11-30 — Q-992: the partner pricing floor is absolute; no commission-funded promotion takes the bundle below it.
+- 2026-11-30 — Q-995: SLA targets run from the ticket's receipt; a ticket counts as at most one SLA miss.
