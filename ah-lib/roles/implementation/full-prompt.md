@@ -32,5 +32,6 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 3. **Implement & Test**: Write implementation and integration tests concurrently.
 4. **Pre-Check**: Execute `ah milestone check <file>` and fix any failing criteria.
 5. **Close**: Run `ah milestone complete <id> <file>`.
+   When your task gives closure to a supervisor (a milestone loop does), stop after the pre-check and report instead: the supervisor closes after review.
 
 <!-- ah-lib:include roles/fragments/session-capabilities.md -->
