@@ -43,6 +43,19 @@
   estimate, marked =usage_unknown=. A proxy that starts settles the pending
   entries it left as =usage_unknown=.
 
+* Evidence
+
+  Demonstrated by reading =settle= at =7b258f0388= (the lines quoted under
+  =* Observed=), and =admit= in the same file, the gate's only call before
+  the send, which reads the ledger and writes nothing. Nothing was run.
+
+* Related
+
+  =specs/Spend-Circuit-Breakers.md= § "Boundary 1" and § "Database Tables";
+  milestone M3 of
+  =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= (the
+  proxies' turn gate and settlement).
+
 * Decision
 
   Operator, 2026-11-30 (question Q-940, option (a)): "Estimate from request".
