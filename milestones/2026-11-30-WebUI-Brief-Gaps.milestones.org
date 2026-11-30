@@ -192,3 +192,26 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's VM, which has no account-mismatch state.
+
+** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =createLeaderboardPageVM= (=webui/app/src/pages/leaderboard/leaderboard-page-vm.ts=) has distinct loading, error, empty and ready states: a failed read shows the error banner with Retry and keeps an earlier read's rows marked stale, and never falls back to the empty "No battles yet" ([[file:../specs/Design-System/WebUI/arena-leaderboard.md][arena-leaderboard.md]] ARENA-28, ARENA-29).
+    - [ ] Sortable column headers with =aria-sort=, ELO descending by default, ties in rank order (ARENA-22); the task-type filter for coding and the Research category (ARENA-20, ARENA-21).
+    - [ ] The stories the brief's section 9 waits on: =pages-leaderboard--loading=, =--error=, =--sorted-by-win-rate=, =--research-leaderboard=.
+
+*** Verification
+    - test_name: a_failed_leaderboard_read_is_an_error_not_an_empty_board
+      description: Services whose =readLeaderboard= rejects on the first read; the VM is in its error state with Retry and does not expose the empty state. A later read that rejects after a successful one keeps the earlier rows, marked stale. Control: a read that resolves with no ratings is the empty state.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/leaderboard/leaderboard-page-vm.ts - =current=, which falls back to =data.latest ?? EMPTY=.
+    - webui/app/src/pages/leaderboard/live-services.ts - =readLeaderboard= (empty until the server serves the arena routes; WBG-M1's battle API).
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM.
