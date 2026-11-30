@@ -954,10 +954,10 @@ lower it, as for the other read-budget keys, and `policy_floor` enforces that.
 or `locked` still requires a grant and still prompts. The user chose that
 configuration (SDS-AREQ8), and the operator's decision concerns the default.
 
-**Unmasking is unchanged.** Revealing one masked value still needs a step-up
-and its own small budget ([§ Display is disclosure](#display-is-disclosure)).
-The operator's decision covers the navigation screen. Whether it should cover
-reveals too is in § Open questions.
+**Unmasking is unchanged.** Lifting masking still needs a step-up grant
+([§ Display is disclosure](#display-is-disclosure)). The operator's decision
+covers the navigation screen. Whether it should cover lifting masking too is in
+§ Open questions.
 
 **Audit.** Every first-party read records the kind `first-party-ui` on the
 policy decision log entry, with the same fields as other reads, so the audit
@@ -977,7 +977,7 @@ step-up was the control against same-user software.
   because the cookie is refused on same-site and cross-site requests. A
   REST credential and agent sessions keep their budgets and never step up. A
   third-party UI credential keeps the step-up. Masking and audit apply to
-  every kind. Per-item reveals keep their step-up.
+  every kind. Lifting masking keeps its step-up.
 - _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
   anything the app displays can be read from the screen. The first-party
   ceiling is what bounds a full extraction through the app, and it is slower
@@ -991,7 +991,7 @@ step-up was the control against same-user software.
 2. Scripted REST clients with an API key: the spec says they never step up, so
    a scripted loop meets `429` at its budget and there is no step-up point.
    Should a REST credential ever step up?
-3. Should per-item reveals keep the step-up, as proposed, or follow the
+3. Should lifting masking keep the step-up, as proposed, or follow the
    navigation decision?
 
 ### Masking
