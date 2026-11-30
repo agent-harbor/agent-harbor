@@ -44,8 +44,14 @@ A surface is **demand-driven and heartbeat-kept**:
    (`{registry}/login-heartbeat-{id}`), owner-checked against the request.
 3. **Respawn on view.** If a heartbeat arrives for a `pending` request whose
    surface is no longer live (reaped while idle, or died), the heartbeat
-   re-provisions it. Combined with resume-on-refresh, re-opening a parked login
-   seamlessly brings its surface back.
+   re-provisions it. A spawn and the request's terminal transition are
+   serialized per request: the spawn holds the request's surface lock, which
+   `complete` / `withdraw` / `expire` also take before their reap, and it
+   re-reads the request under that lock, so no surface is started for a request
+   that is no longer `pending`. A respawned surface is a fresh browser on the
+   same profile: the provider session and cookies the profile kept carry over,
+   while a challenge that was half-way through in the reaped window starts
+   again, and the surface panel says so.
 4. **Idle reap.** A daemon background sweep (every ~15 s) reaps any surface whose
    `now − last_seen > grace` (default **90 s**, `AH_LOGIN_SURFACE_IDLE_GRACE_MS`)
    by stopping the login-session's process tree (Unix: SIGINT → its own clean

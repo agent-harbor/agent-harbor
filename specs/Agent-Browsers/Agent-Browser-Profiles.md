@@ -385,7 +385,8 @@ sequence re-runs on demand whenever a session later expires.
 > Steps 5–6 (surfacing a login window and waiting for the user) are defined
 > normatively there: the interactive fallback is raised as a durable
 > **`LoginRequest`** that appears in the user's Inbox, the browser surface is
-> **owned by the request** (alive exactly as long as the request is open, no
+> **owned by the request** (never outliving it, spawned on view and reaped when
+> idle per [Login-Surface-Lifecycle.md](../Login-Surface-Lifecycle.md), no
 > `AH_LOGIN_TIMEOUT_SECS`), the surface registry is **per-request** (replacing
 > the single global `ah-remote-view-state.json`), and completion auto-detected by
 > `verifyLogin` resumes the durably-parked requester. The fast path (steps 1–4)

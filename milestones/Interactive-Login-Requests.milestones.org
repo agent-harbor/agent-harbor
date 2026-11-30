@@ -234,6 +234,28 @@
       status: passing
       file: crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs
 
+** M7: Surface spawn, completion delivery and reaping hold across races and restarts
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M6
+   :END:
+
+   The request bounds its surface (spec decision 3; =specs/Login-Surface-Lifecycle.md=
+   § Model). Today =post_login_surface_heartbeat= in
+   =crates/ah-rest-server/src/handlers/login.rs= reads the record, then probes
+   liveness and spawns with nothing tying the spawn to the request's terminal
+   transition.
+
+*** Deliverables
+    - [ ] A heartbeat's respawn holds the request's surface lock and re-reads the request under it; =complete=, =withdraw= and =expire= take the same lock before their reap, so no surface starts for a request that is no longer =pending=
+    - [ ] The surface panel says that a challenge which was half-way through in a reaped window starts again
+
+*** Verification
+    - test_name: heartbeat_respawn_racing_withdraw_starts_no_surface
+      description: A heartbeat for a reaped surface and a withdraw of the same request are released together (a barrier in the spawn seam); whichever order they take the lock in, no login-session process exists for the withdrawn request afterwards. Control: a heartbeat alone respawns the surface of a pending request.
+      status: pending
+
 * References
   - [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.
   - [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]] — the =Session::deliver= park/resume seam reused for the requester wait.
