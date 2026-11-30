@@ -342,7 +342,10 @@ The three SC9 wiring gaps that landed in this change:
 - `InVmLocalServices::get_session_diff` was a stub that returned
   `not_implemented`; it now shells out to `git -C <cwd> diff HEAD`
   against the working directory `execute_agent` recorded for the
-  session, summarizes the unified diff into `files_changed`,
+  session, through a temporary intent-to-add index so that untracked
+  files (not ignored ones) are included. It is the live worktree against
+  `HEAD` at the time of the request, not a snapshot taken when the agent
+  exited. It summarizes the unified diff into `files_changed`,
   `lines_added`, `lines_removed`, and returns the full diff text in
   the `SessionDiffPayload`.
 - The REST handler already had the executor-routing path in place; it
