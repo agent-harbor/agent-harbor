@@ -1061,7 +1061,13 @@ hidden, so the parking directory is not the only place excluded code exists:
 
 **Git metadata.** Selected repositories keep their alternates into the clones
 cache; that cache stays readable so Git works inside the session. This exposes
-other branches of repositories the session may already see, which is accepted. In
+other branches of repositories the session may already see, which is accepted.
+Under `selection_isolation = "enforced"` every object database a selected
+repository can read, through any chain of alternates, holds only objects of
+repositories the session may see: a cache bare that also holds objects of an
+excluded repository (one shared by several repositories, such as a fork network)
+is never an alternate of the view, and the repository is cloned self-contained
+instead. In
 the legacy `.repo/` layout, the selected repositories' `.repo/projects/<name>.git`
 directories stay readable; others are hidden on hosted executors. A self-contained
 repository (a `.git` directory without alternates, as the plain Git materializer
@@ -1153,8 +1159,6 @@ marked ✓ are covered by passing tests (WA1, WA2), the rest are planned.
 
 - Should `selection_isolation = "enforced"` be offered on developer machines that
   run delegated sessions, whose Linux sandbox already hides `/home` and the cache?
-- Does an executor's per-tenant clones cache need per-workspace partitioning when a
-  tenant mixes public and private repositories in one cache bare?
 - What is the retention policy for prepared baselines, and is it per workspace or
   per executor?
 

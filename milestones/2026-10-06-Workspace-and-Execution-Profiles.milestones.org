@@ -2759,3 +2759,20 @@
 
 *** Spec Changes
     None beyond WA3m.Linux's entries, which cover every guest OS.
+
+** WA9: Prepared views and materializer snapshots hold only what the workspace authorized
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3b WA3e
+   :complexity: medium
+   :END:
+
+   [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Project materializer protocol" and § "Full workspace starting points and session subsets". Each deliverable below names the rule it implements and what the code does today.
+
+*** Deliverables
+    - [ ] Git metadata: under enforced selection isolation no alternate chain of a selected repository reaches a cache bare holding an excluded repository's objects; such a repository is cloned self-contained. Today =crates/ah-session-subset= checks the alternates' location (inside the tenant's clones cache) but not what the reached object database holds.
+
+*** Verification
+    - test_name: test_enforced_view_reads_no_excluded_object_through_an_alternate
+      description: A cache bare holds objects of a selected public repository and an excluded private one; the enforced view clones the selected repository self-contained, and =git cat-file -p <excluded blob id>= inside the view fails. Control: a cache bare holding only the selected repository's objects stays an alternate.
+      status: pending
