@@ -78,11 +78,13 @@ own.
    - `app:mentionable` — Linear's agent-app guard; without this, the
      bot does not appear in the @-mention dropdown.
    - `app:assignable` — required so the bot can be assigned to issues.
-   - **`actor=app`** — Linear's switch that flips the OAuth grant
-     from acting-as-the-installer to acting-as-the-app (Agent
-     Harbor's identity). **This scope CANNOT be added to an existing
-     install** — Linear's API rejects the install if `actor=app` is
-     missing from the initial OAuth scope list.
+
+   These six are the scopes. The install also asks Linear to act as
+   the app: **`actor=app`** is a separate parameter of the authorize
+   request, not a scope ("The actor is not a permission; request
+   permissions using scope", Linear's OAuth documentation). It makes
+   the grant act as Agent Harbor's identity instead of the installer's,
+   and it cannot be added to an existing install.
 8. Click **Save application**.
 9. On the resulting application page, copy:
    - **Client ID** → `linear_oauth_client_id`.
@@ -93,17 +95,10 @@ own.
      minted by AH on install and persisted to
      `chat_org_installs.install_metadata.signing_secret`.
 
-The `actor=app` scope is the most failure-prone check. Verify the
-install handler's pre-flight by running:
-
-```sh
-curl -s https://<ah-instance>/api/v1/chat/linear/install?tenant_id=test&scope_test=read,write
-# → 400 with body "scope_test: missing required scope actor=app"
-```
-
-(Returning 400 + the documented `actor=app` message is the contract
-the `linear_oauth_install_without_actor_app_rejected` M2 test
-exercises.)
+`actor=app` is the most failure-prone part of the install. The
+authorize URL the install handler redirects to must carry it as its
+own query parameter (`&actor=app`), next to `scope=` with the six
+scopes above.
 
 ## 3. Secret persistence (`infra/` repo)
 
@@ -138,13 +133,13 @@ surfaces a bug that blocks the cutover.
    `https://linear.app/oauth/authorize?...&state=<jti>&actor=app`.
 
 2. **Click "Authorize Agent Harbor".** Approve the requested
-   scopes — verify that the consent screen lists all seven scopes
-   from §2.7 above, including the `actor=app` indicator (Linear's
-   UI displays this as "Sign in as Agent Harbor"). Linear redirects
+   scopes — verify that the consent screen lists the six scopes
+   from §2.7 above and shows that the app, not you, will act
+   (Linear's UI displays this as "Sign in as Agent Harbor"). Linear redirects
    to `${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/oauth-callback?code=<code>&state=<jti>`;
    the AH server exchanges the code at
    `https://api.linear.app/oauth/token`, confirms the returned
-   `scope` list contains `actor=app` (rejects with 400 otherwise),
+   `scope` list contains the six scopes (rejects with 400 otherwise),
    fetches the workspace UUID via the `Viewer { organization { id } }`
    query, mints per-install webhook + signing secrets, and writes a
    row in `chat_org_installs`. In the same transaction, the
@@ -461,8 +456,8 @@ when all eight steps succeed against a real test workspace. Re-run
 the canary whenever any of the following change:
 
 - The Linear OAuth application's redirect URIs / scopes (re-register
-  the application from scratch — `actor=app` is the load-bearing
-  scope that CANNOT be added incrementally).
+  the application from scratch — the `actor=app` grant is the
+  load-bearing part that CANNOT be added incrementally).
 - The webhook signature verification logic.
 - The `find_by_webhook_secret` install-resolution chain.
 - Any DB migration touching `chat_org_installs`,
