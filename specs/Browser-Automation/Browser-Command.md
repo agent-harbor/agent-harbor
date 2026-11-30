@@ -685,13 +685,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
   link-local, multicast, broadcast and reserved addresses, their
   IPv4-mapped, compatible and NAT64 forms, and every address of this host's
-  own interfaces, unless the profile's own site modes name the site (an
-  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
-  the host; `default` does not count): an operator who means a profile for
-  an intranet or fixture site names it there, in the profile's
-  `metadata.json`, which no session can write. An entry names a whole
-  site: the site may be reached on any of its ports but the refused ones
-  below. Whatever the site modes say,
+  own interfaces, unless the profile's own site modes name the host itself
+  (an explicit `siteModes.sites` entry of mode `agent` or `read-only` whose
+  `site` is that host and which carries no `source`; `default` does not
+  count): an operator who means a profile for an intranet or fixture site
+  names each such host there, in the profile's `metadata.json`, which no
+  session can write. A mode is a permission to act on a site, not to reach
+  this host's networks: a domain entry gives its subdomains its mode, never
+  the exception, and an entry a site pack wrote (`source`) never carries it.
+  A host the exception admits may be reached on any of its ports but the
+  refused ones below. Whatever the site modes say,
   the daemon's own ports (its REST port, which takes the unauthenticated
   single-user path on loopback, and its session listener;
   `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
