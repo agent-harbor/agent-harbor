@@ -558,9 +558,8 @@ See each Q file for the owner and the evidence.
 - Decision (the operator's design, verbatim in `Q-936.md`): the workspace metadata models which teams can read
   which repositories; when a commit is pushed to a team repository, the pinned siblings must sit on repositories
   the same team can read. Developers may belong to several teams, and the teams' repository sets may overlap.
-- **Status: a design that needs the reprobuild-pm spec owner.** Nothing below is approved spec text. Two
-  sub-choices are still the operator's (`scratchpad/ask-queue-followups.md`, Q-936a and Q-936b); do not apply this
-  entry before they are answered.
+- **Status: a design that needs the reprobuild-pm spec owner.** Nothing below is approved spec text. The operator
+  answered both sub-choices on 2026-11-30 (Q-936a, Q-936b; see the end of this entry).
 - Applies to: reprobuild-pm `spec/Unified-Locking-And-Hooks.md` (the deferral rule's definition of "published",
   and § 9 Publication Contract), `spec/Nix-Flake-Coexistence.md` § 3.1a item 5, `spec/CLI/push-hook-publication-protocol.md`
   (the `unpublished` stage), `spec/Workspace-Manifests.md` (a new `team` fragment), reprobuild's
@@ -588,14 +587,24 @@ See each Q file for the owner and the evidence.
   > A sibling commit is **published for a push to remote R** when, for every team in R's audience, the commit is
   > reachable from a remote-tracking ref of a remote that team can read. A push to a public remote therefore needs
   > every sibling on a public remote, which is the tier-isolation invariant (§ 3) restated. When the metadata
-  > declares no teams, or does not describe R, the rule is the canonical-remote rule: the commit must be reachable
-  > on the remote whose URL matches the identity the lock records (sub-choice Q-936b).
+  > declares no teams, the rule is the canonical-remote rule: the commit must be reachable on the remote whose URL
+  > matches the identity the lock records. A push to a remote the metadata does not describe (a personal or
+  > otherwise undeclared remote) is not gated for sibling publication: the gate may print a notice and does not
+  > refuse (Q-936b).
 
 - What the lock records: unchanged. A pin keeps its repository identity and commit. The 2026-11-02 decision ("A pin
   records its commit and no branch; lock bytes do not depend on remote-tracking refs", `Unified-Locking-And-Hooks.md`
   § 14) rules out recording which remote proved publication. Consumers fetch through the identity, and when teams
   use different remotes for one repository, each team resolves the identity through its own url-prefix mapping
   (sub-choice Q-936a).
+- **Q-936a, answered 2026-11-30: each team its own remote** (not the recommendation). Each team resolves the lock's
+  repository identity through its own url-prefix map; the workspace metadata grows a per-team rewrite (the `[team]`
+  table above gains the url-prefix rewrites that apply to that team), and the gate checks one remote per team: the
+  remote the team's map resolves the identity to.
+- **Q-936b, answered 2026-11-30: a remote the metadata does not describe is not gated.** The operator: "I think we
+  can raise the gate in this situation. The gate aims to protect the teams. If I push to a personal repo, I probably
+  know what I'm doing". A push to such a remote is not gated for sibling publication; a notice is fine, a refusal is
+  not. The gate rule above already reads this way.
 
 ### Q-939 — Administrators only (2026-11-30)
 
@@ -643,3 +652,28 @@ See each Q file for the owner and the evidence.
   > **FST-B-58 Search within the session.** Ctrl+F or `/` in the feed opens the search bar of POP-33. It matches over all of the session's events: the members of collapsed groups and the rows that the current GUI style or verbosity hides count too. Each match has a stable id (the event id and its offset). Moving to a match expands its group, scrolls its row into the virtual list's window, and highlights the match with the token; Escape closes the bar and returns focus to the row it came from. "N of M" counts matches, not rows.
 
   FEED-78 then says "Ctrl+F / `/` opens the session search (FST-B-58)", POP-33 names the bar without the deleted component, and §9 lists the new stories.
+
+### Q-938 — a ReproOS image names a credential file; the hash stays outside the build (2026-11-30)
+
+- Decision: option 1, the NixOS `hashedPasswordFile` model. Generations name a credential file that activation
+  reads; an encrypted-secret provider (as agenix or sops-nix do) may supply it; no password hash enters a
+  content-addressed build or a generation, and a rollback keeps the current password.
+- Applies to: the reprobuild-pm record
+  `issues/2026-11-12-the-image-recipe-puts-the-user-password-hash-into-the-content-addressed-build.md`, the ReproOS
+  image recipe and its generation format (`pwh=<hash>` goes), inbox d033 Q3. Prior art:
+  <https://github.com/NixOS/nixpkgs/blob/nixos-unstable/nixos/modules/config/users-groups.nix>.
+
+### Q-971 — a 403 suspends the enrolled workspace file's trust (2026-11-30)
+
+- Decision: option 1. While the server refuses the caller (403), this machine's enrollment record grants the
+  workspace file no trust; the next answer that serves the caller restores it.
+- Applies to: agent-harbor `specs/Workspaces.md` § "Where enrollment state lives"; the record
+  `issues/2026-11-30-the-cached-db-workspace-layer-is-shared-between-accounts-and-survives-a-403-that-refuses-the-caller.org`
+  (an addendum, with a unit test beside `classify_error`'s); inbox d047 Q1.
+- Drafted wording (unchanged from `Q-971.md`; replaces the sentence "A stale answer never changes the enrollment
+  record ..."):
+
+  > A stale answer never changes the enrollment record (it already holds what the server last said), so the workspace
+  > file's trust stays what it was. An answer that refuses the caller access to the workspace (403) suspends it
+  > instead: while the server refuses, this machine's record grants the workspace file no trust, and the next answer
+  > that serves the caller restores it.
