@@ -452,6 +452,8 @@ the same passphrase; keep a copy outside the host.
 | `settings.execution.allowedWorkspacePrefixes` | list   | []      | Allowed workspace paths (1) |
 | `settings.execution.defaultAgent`             | string | null    | Default agent name          |
 | `settings.execution.defaultModel`             | string | null    | Default model name          |
+| `settings.execution.sandboxEnabled`           | bool   | true    | Enable sandbox execution    |
+| `settings.execution.fsSnapshotsEnabled`       | bool   | true    | Enable filesystem snapshots |
 
 (1) A service-wide bound on where the server may create or open a
 workspace, against accidental damage to the host. It names no tenant,
@@ -460,8 +462,6 @@ tenant may name any path under any prefix. Tenants that must not reach
 each other's workspaces run on their own executors, and the server
 never opens its own filesystem for them
 ([Hosted-Tenant-Isolation.md](../../specs/Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
-| `settings.execution.sandboxEnabled`           | bool   | true    | Enable sandbox execution    |
-| `settings.execution.fsSnapshotsEnabled`       | bool   | true    | Enable filesystem snapshots |
 
 ### ACP Gateway Settings
 

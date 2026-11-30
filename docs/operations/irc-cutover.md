@@ -200,8 +200,8 @@ The canary verifies the round-trip works on the live network.
    <bot-nick> | Bound. (Your binding key is account `<your-account>` on this server.)
    ```
    The key is the services account the server reports in the IRCv3
-   `account` message tag, which the bot negotiates (`CAP REQ
-   :account-tag`) along with `sasl`, and it is scoped to this
+   `account` message tag, which the bot negotiates
+   (`CAP REQ :account-tag`) along with `sasl`, and it is scoped to this
    install. Every later message is resolved by the `account` tag it
    carries, never by the nickname alone, so a user who takes the nick
    after you disconnect, or holds it on another installed server, is
