@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the chat-history store into line with what its specs state; take them in any order, each beginning with its failing test.
   :last_updated: 2026-11-30
-  :executive_summary: Planned: gaps between the chat-history sync and store specs and the code (CHG-M1, CHG-M2).
+  :executive_summary: Planned: gaps between the chat-history sync and store specs and the code (CHG-M1 to CHG-M3).
   :current_milestone: CHG-M1
   :END:
 
@@ -62,6 +62,27 @@
 
 *** Key Source Files
     - crates/ah-local-db/src/chat_history/sync.rs - =complete_listing_in=, =sync_fetch_queue=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** CHG-M3: A non-private ah ask in an agent shell records its conversation as agent_ask
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] When an =ah ask= run inside =IN_AGENT_SHELL= opts out of private mode and the provider creates a persistent conversation, the CLI records =(provider, profile_name, provider_conversation_id)= in =chat_sessions= with =origin_kind = 'agent_ask'= and =in_agent_shell = 1= as soon as the run completes, so a later backfill keeps the agent origin ([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] § 5.2). Today =ChatOrigin::from_ask_env= is called only by tests, and =crates/ah-cli/src/ask.rs= writes no history.
+
+*** Verification
+    - test_name: a_non_private_agent_ask_is_backfilled_as_agent_ask
+      description: Inside an agent shell, an ask run with private mode off against a fake provider that returns a conversation id; a backfill of the same profile then lists that conversation; the stored session's origin is agent_ask and the default human history excludes it. Control: a conversation the backfill finds with no ask record is human.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/ask.rs - the ask run.
+    - crates/ah-local-db/src/chat_history.rs - =ChatOrigin::from_ask_env=.
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
