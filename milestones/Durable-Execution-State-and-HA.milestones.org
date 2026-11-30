@@ -1555,6 +1555,12 @@
       `committed` in the side store; a crash between the two leaves a resumable
       `descriptor_pending` record, never a `committed` descriptor pointing at a
       generation the lease row never reached.
+    - [ ] Order an identity change of a running lease (in-place rebuild or
+      restore, disk swap, executor-id reissue) after its descriptor commit: the
+      provider mutation waits for `descriptor_pending → committed` of the new
+      generation, and a degraded stop that meets an unresolved pending successor
+      makes no provider call (spec §4, `SafetyDescriptorStore`, "Atomic with the
+      lease"). Nothing orders the swap against the descriptor today.
     - [ ] Recovery reconciles `descriptor_pending` records forward (commit) or
       back (invalidate) deterministically from the durable lease generation, so
       the safety store and the lease never disagree after a restart.
@@ -1570,6 +1576,9 @@
 *** Verification
     - test_name: safety_descriptor_two_phase_atomic_across_stores
       description: a crash between the descriptor_pending write and the committed transition leaves a resumable pending record and never a committed descriptor referencing a generation the lease row never committed; recovery reconciles it deterministically from the durable lease generation.
+      status: pending
+    - test_name: identity_change_of_running_lease_waits_for_descriptor_commit
+      description: an in-place rebuild of a running lease with the descriptor relay held makes no provider swap until the new generation's descriptor is committed; with Postgres failed between the lease commit and the relay, a degraded stop refuses instead of acting on the generation-N descriptor. Control: a stop with no pending successor proceeds.
       status: pending
     - test_name: reconnect_grace_counts_non_terminal_lease_as_live_for_admission
       description: during the boot reconnect-grace window a non-terminal lease counts as live for admission and quota, so a restarted node does not admit over-capacity work nor double-release a reconnecting session's quota.

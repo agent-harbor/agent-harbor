@@ -1381,7 +1381,14 @@ Contract:
   atomically with the lease. A relay then performs the `put_if_generation` into the
   descriptor store and advances `descriptor_pending → committed`; the resource is
   only allowed to transition to `running` / be targeted by a stop once its
-  descriptor is `committed`. Because the store write is a generation CAS it is
+  descriptor is `committed`. An identity change of a lease that already runs
+  (an in-place rebuild or restore, a disk swap, an executor-id reissue) makes
+  its provider mutation only after the new generation's descriptor is
+  `committed`, so the store never holds a descriptor older than the substrate
+  it names: until the commit the old resource is the one the old descriptor
+  points at. A degraded stop whose descriptor carries a `descriptor_pending`
+  successor it cannot resolve (Postgres is down) makes no provider call.
+  Because the store write is a generation CAS it is
   idempotent, so a relay crash between the two steps is resolved by
   reconciliation re-driving the pending row — Postgres is the single transactional
   authority for the intent, and the descriptor store can never end up pointing at a
