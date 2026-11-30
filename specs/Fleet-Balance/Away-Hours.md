@@ -455,16 +455,21 @@ The hub's balance evaluator raises it at a sample when all hold:
 2. The window is expected to last: quiet hours continue for at least
    `fleet.balance.away.min-remaining` (default `1h`), or `p_present` stays
    below `0.3` for that long.
-3. `U` (or `U_C` alone, for compute-only policies, see `spare.compute_sessions`)
-   has been at least `fleet.balance.away.min-spare-sessions` (default `1`)
-   for `fleet.balance.window` (default 30 minutes).
+3. The spare now, `S` and `max(0, I_away − W)` without the peak cap, has
+   been at least `fleet.balance.away.min-spare-sessions` (default `1`) on
+   both (or on `S` alone, for compute-only policies, see
+   `spare.compute_sessions`) for `fleet.balance.window` (default 30
+   minutes). The peak cap belongs to the evidence, which reports what went
+   unused; the condition asks what can run now, so a new fleet with no
+   history, or away work growing past an earlier peak, still meets it
+   (☐ Proposed 2026-11-30).
 
 It clears with a reason:
 
 | `clear_reason`      | When                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `operator_returned` | The verdict has not been `away` for `fleet.balance.away.return-confirm` (default `10m`) outside quiet hours. A response inside quiet hours does not end the window |
-| `capacity_gone`     | `U` and `U_C` are both 0 for `fleet.balance.window`, with no away work running (executors went offline, quota ran out)                                            |
+| `capacity_gone`     | The spare now is 0 for `fleet.balance.window`, with no away work running (executors went offline, quota ran out)                                                   |
 | `disabled`          | `fleet.balance.away.enabled` turned false                                                                                                                          |
 
 Away work that takes all the spare capacity does not clear the condition: using
