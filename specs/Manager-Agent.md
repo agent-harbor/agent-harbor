@@ -3371,7 +3371,7 @@ signals measured by the server and injected into every spawned Manager decision 
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
    - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
-   - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
+   - **3 or fewer concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
    - **4–19 concurrent sessions**: Balanced delegation — the Manager autonomously
      settles spec-covered questions and routine blockers, escalating genuine product

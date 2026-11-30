@@ -41,7 +41,7 @@ available attention bandwidth using two live runtime signals injected by Agent H
        coordinates in `.ah/manager-journal/`.
 
 2. **`concurrent_user_sessions` (Secondary Scale Signal — How many sessions the developer runs)**
-   - **Single or Few Sessions (`1–3` concurrent sessions)**:
+   - **Single or Few Sessions (`3` or fewer concurrent sessions)**:
      The developer is working closely on a small number of tasks and likely wants input into
      most non-trivial design and product decisions. Favor consulting the developer unless they
      are slow to respond.
