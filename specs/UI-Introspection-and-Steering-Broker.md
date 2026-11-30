@@ -127,7 +127,7 @@ clients, under the privacy rules of this spec.
 PUT    /api/v1/ui/clients/{client_id}       (authenticated as the user)
 {
   "device_id":    "<uuid>",          // one per install, random
-  "device_label": "Pixel 8 (PWA)",   // shown in the user's device list
+  "device_label": "<label>",         // shown in the user's device list, e.g. "Pixel 8 (PWA)"
   "surface":      "webui | gui | tui | pwa | native | background",
   "os_session_id": null,             // ah-background's OS login session, when linked
   "front_end_id": "ah-webui",        // a front-end descriptor id
@@ -240,10 +240,10 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
   and the broker keeps no history of it. The broker refuses a report with
   unknown fields.
 
-_Approved 2026-11-27 by Zahary Karadjov (notif-routing question 1, D1: UI-Broker
+_Approved 2026-11-27 by ZK (notif-routing question 1, D1: UI-Broker
 M1 split, its attention half built as M1a by Notification Routing), with the
 `front_end_id` rule agreed by the Front-End Surfaces owner. Camera presence
-approved 2026-11-30 by Zahary Karadjov (notif-routing question 6, revised;
+approved 2026-11-30 by ZK (notif-routing question 6, revised;
 milestone Notification-Routing A.13)._
 
 ### Camera Owner
@@ -282,7 +282,7 @@ that needs frames consumes them from it, and none opens the camera itself.
 > lands, a front-end with a webcam gaze source is the camera owner of its
 > device.
 
-_Approved 2026-11-30 by Zahary Karadjov (notif-routing question 6, revised)._
+_Approved 2026-11-30 by ZK (notif-routing question 6, revised)._
 
 ## 3. Operations Allowed vs. Disallowed
 
