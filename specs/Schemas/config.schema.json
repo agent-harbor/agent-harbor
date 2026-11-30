@@ -53,6 +53,7 @@
         "permissions",
         "feedback",
         "product-decisions",
+        "continue",
         "safety-prompts",
         "all",
         "none"
