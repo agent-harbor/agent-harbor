@@ -97,7 +97,7 @@
 ** NM4: Agent Harbor as the reference broker
    :PROPERTIES:
    :status: planned
-   :depends_on: NM2, M15
+      :depends_on: NM2, M15, M16
    :complexity: large
    :END:
 

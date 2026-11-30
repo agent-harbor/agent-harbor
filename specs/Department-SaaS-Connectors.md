@@ -6,7 +6,7 @@ last_updated: 2026-11-17
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words attenuable esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
+<!-- cspell:words retagging attenuable esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -5010,8 +5010,7 @@ In every session of that class a `[AH_TKN_<12 hex>]` token in the arguments of a
 call (a path, a query, a body, an `argv` word) refuses it, as the gateway
 refuses it for an MCP call.
 
-**Resolver steering** (restricted Linux sessions; steering _approved 2026-12-01
-by ZK (DI2)_, the relay design below agent-proposed, approval pending). A
+**Resolver steering** (restricted Linux sessions; _Approved 2026-12-01 by ZK (DI2)._ The relay design below is agent-proposed, approval pending). A
 session whose sandbox runs the filtering resolver and the
 deny-by-default ruleset of
 [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
@@ -5209,8 +5208,8 @@ and it holds no unbounded connection.
 **Retry collects the result; the effect happens once.** The approval runs
 the recorded request once through the executor (below). The request
 fingerprint is the SHA-256 of the method, host, normalized path, sorted query,
-`Content-Type`, the values of the route's `forward_headers` and the canonical
-body. Only a call the server held has one: a read forwarded under `unattended`
+`Content-Type`, the values of the route's `forward_headers`, the header named by its
+`idempotency` member if the agent sent one, and the canonical body. Only a call the server held has one: a read forwarded under `unattended`
 is never replayed. When the same session sends a request with the fingerprint
 of one of its proposals:
 
@@ -5549,6 +5548,16 @@ named):
    declares `no_local_credentials = true`.
 7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
    Extension cannot make the matching cost a denial of service.
+8. **Risk tags agree with tiers.** On a service that takes Path B every route, command
+   and tool entry has a `risk` tag from the seven of the standard; an unknown or missing
+   tag is refused. An operation listed `read_only` has the tag `read` on every entry
+   that reaches it, and an operation of any other tier never has `read`; an operation
+   with an `amount_field` has `money`. A tag is part of the `gate.operations` envelope, so
+   retagging an operation is a change that asks again, and a tag can be tightened by an
+   operator and never loosened below the map's.
+9. **A `resource` template never reads a `multipart` body**, because the gate and the
+   vendor can disagree on the parts. A route whose resource lives there cannot take
+   Path B and stays on the per-call hold, where the whole request is what is approved.
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair
@@ -5560,7 +5569,7 @@ categories to tables ("Categories travel with their tables") gain the pair
 declared credentials by name), `process.execute` (a shim or an
 Extension-shipped CLI or MCP server, by digest) and one new name,
 `gate.operations`, whose scope is the canonical set of
-`(operation, tier, capability, read_via_post)` the maps reach. A wrapped
+`(operation, tier, capability, read_via_post, action, risk, resource)` the maps reach. A wrapped
 `[[mcp_servers]]` entry is already a capability-bearing part. A route-only
 Extension has no code-bearing part, which the Marketplace shows as such, though
 it still requests credentials and egress. _(`gate.operations` is a name added
@@ -5597,7 +5606,7 @@ signed, versioned and content-addressed, with these additions:
   name; a family another Extension has declared is reserved to that Extension's
   publisher identity. Any other Extension uses a family it declares and no one
   else has declared, and an install that would collide is refused (decision
-  DI5, _approved 2026-12-01 by ZK_).
+  DI5; _Approved 2026-12-01 by ZK (DI5)._).
 - **Built-in connectors may adopt maps.** A built-in connector keeps its custom
   MCP tools and gains route and command maps beside them (Stripe first), so the same
   operations are reachable by the agent's SDK, its CLI and its MCP tool, and the
@@ -5661,13 +5670,22 @@ risk = "money"                       # the required risk tag: read, write, money
 resource = "customer:{customer}"      # a template over the captures, the query and the body
 ```
 
-A request inside a scope entry in mode `allow` runs with the full credential
-substituted, with no per-call gate; inside an entry in mode `hold` it is **held**
+A request inside a scope entry in mode `allow` runs with no per-call gate (the broker
+makes the call with the vendor credential, [below](#credential-strategy-and-dynamic-gating)); inside an entry in mode `hold` it is **held**
 for approval (the `428` exchange above); inside **no** entry it is refused with
 `403` and an `insufficient_scope` challenge naming the missing action and resource and
 how to ask for it. Operations stay what the capability model, the proposals and the
-policies key on. The scope entries are the **session's** grant, and they are derived
-from the capabilities whose effect for the session is `unattended`.
+policies key on. The scope entries are the **session's** grant. Each is derived from a capability and its
+setting, never from the agent's request alone: a capability whose effect for the session
+is `unattended` becomes an `allow` entry; one whose approval setting is **per scope**
+becomes an `allow` entry once an access request for it is approved; one whose setting is
+**per call** (every existing `approval` setting, and the default for `money`, `send`,
+`publish` and `delete`) becomes a `hold` entry, and an access request cannot turn it
+into `allow`: approving the request makes its calls reachable, each still held. A
+request carries no `mode`; the broker sets it from the capability. An entry that would
+cover actions of different tags (a `customers.*` family, a `risks` list) is split per
+action by each action's own default, and the operator sees the split. The approver may
+tighten per scope to per call, never loosen.
 
 **The session grant and the access request are the sudo broker's.** At launch the
 broker narrows each service's credential to the session's pre-approved scope (the
@@ -5742,7 +5760,12 @@ with the connector's `[[executor_credentials]]` (a read with the session
 `[[credentials]]`) with a cancel window of zero, and the answer is the vendor's response
 (`proposal_executed`). The tier rule that a write never runs in the session is
 unchanged: the broker, not the session, makes the call. A `max_amount` limit is per call;
-a cumulative cap is the capability model's limit.
+a cumulative cap is the capability model's limit. An `allow` write has the same request
+fingerprint as a held one: an identical request of the same session within the dedup
+window (10 minutes by default; agent-proposed) returns the recorded result and does
+not run again, and the vendor's idempotency key is derived from the fingerprint, so an
+SDK retry after a timeout cannot cause a second effect. To repeat a write on purpose
+the agent changes something the vendor treats as a new request.
 
 **Declaring it.** A connector declares, per capability, what each path needs:
 
@@ -5762,7 +5785,7 @@ returns a credential and its expiry); it is code, so a third party's minter is a
 
 ### Decisions (drop-in)
 
-The operator ruled on DI1 to DI5 and DI7 on 2026-12-01; the section as a whole, and
+The operator ruled on DI1 to DI5, DI7 and DI8 (NS4) on 2026-12-01; the section as a whole, and
 milestones M9 to M16, are still **approval: pending** (DI6 is open, with saas-connectors; DI7 and the NS rulings are written in).
 
 - **DI1: what an HTTP client gets while its write waits.** An immediate `428`
@@ -5819,8 +5842,8 @@ executor code, and exclude review and landing. They are estimates, not commitmen
 | Path B, broker-issued scoped credentials: scope entries, the attenuable token, `action`, `risk` and `resource` on maps, the scope check, session grant, `request-access`, ceilings | 6 to 8       | the gate, the proposal store, the Sudo Broker's policy engine, approval bus and audit |
 | Path V, vendor-narrowed credentials: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, lineage revocation                                          | 3 to 4       | the vendors' own minting APIs                                                         |
 
-The sum is 27 to 38 engineer-weeks if all of it is built; the first two rows and
-the HTTP gate give the largest part of the benefit for about 8 to 10 (10 to 14
+The sum is 30 to 41 engineer-weeks if all of it is built; the first two rows and
+the HTTP gate give the largest part of the benefit for about 7.5 to 10.5 (10 to 14
 with steering).
 
 **Phasing**, cheapest high-value surface first (the milestones are in the plan
@@ -5878,9 +5901,13 @@ agent-proposed, approval pending)_ and takes effect only when this section is ap
   [Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating);
   no effect or limit changes.
 
-It does not change [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-(operations of a map are registry entries by the existing rules), the proposal
-store's states, or the executor credential rule.
+It adds to [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+one approval value (decision DI7: `per scope`, with a default by risk tag) and the
+`gate.operations` request; operations of a map are registry entries by the existing
+rules. It changes no existing effect, the proposal store's states, or the executor
+credential rule, and an existing `approval` setting keeps its meaning (a person decides
+each call, or the session grant of that section where one exists): it becomes a `hold`
+entry.
 
 ## Catalog of Built-In Department SaaS Connectors
 

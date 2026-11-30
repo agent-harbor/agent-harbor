@@ -228,13 +228,13 @@ vendor's behalf**:
    blocks whose caveats can only narrow it; [decision NS2](#decisions), approved).
    The token carries the scope entries, the session, the audience (the broker's
    listener for that session) and an expiry as caveats, and the broker alone holds the
-   key that verifies it. The token is placed in the variable or file where the stock tool expects the
+   signing key. The token is placed in the variable or file where the stock tool expects the
    vendor's credential, in a form the tool accepts (a prefix or shape declared by
    the service's profile).
 2. The stock tool presents it to the vendor's host; the request reaches the
    broker, which sits in the network path (a proxy, or a resolver-steered relay, as
    in [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)).
-3. **The enforcement engine** maps the request to a verb and a resource: the
+3. **The enforcement engine** maps the request to an action and a resource: the
    service's **route map** (for HTTP), **command map** (for a shim) or **tool map**
    (for an MCP server) extracts the action and the resource identifiers from the
    method, the path, the query and the body. Each map entry therefore carries, besides
@@ -272,14 +272,40 @@ vendor's behalf**:
    expires, and is revoked at the end of the session at once.
 
 **Widening is re-issue; revocation is lifetime plus a list.** A token is never widened
-in place: an approved request makes the broker sign a new token (a new identifier, the
+in place: an approved request makes the broker sign a new token (a new token id, the
 wider scope, a fresh expiry) and deliver it where the tool reads its credential
-(decision NS5), and the superseded token goes on the broker's **revocation list**
-until its own expiry. Lifetimes are short (minutes to an hour, refreshed by the
-same delivery), so the list stays small and a revoked or leaked token dies on its
-own. The gate checks the list on every request, and ending a session revokes every
-token of it at once. A tool that cannot take a new credential while running
-restarts, or uses a credential helper.
+(decision NS5). The superseded token goes on the broker's revocation list until its own
+expiry. Lifetimes are short (minutes to an hour, refreshed by the same delivery), so
+the list stays small and a revoked or leaked token dies on its own. Ending a session
+revokes every token of it at once. A tool that cannot take a new credential while
+running restarts, or uses a credential helper.
+
+**The token's rules** (agent-proposed within decision NS2):
+
+- **Caveats are request predicates only.** The grant's entries and their modes are in
+  the authority block the broker signed, and are evaluated as written, with `hold`
+  winning. An appended block may add a condition a request must meet (an action, a
+  resource, an earlier expiry, a smaller `max_amount`) and nothing else; it cannot
+  remove, shadow or relax an entry or a mode, and a verifier ignores any fact it
+  supplies. Adding a block never turns a refusal into an allowance.
+- **Bounds.** At most 8 blocks, at most 4 KiB, a fixed evaluation budget, and no
+  third-party block; a token beyond a bound is invalid.
+- **Identity.** The authority block carries the token id, the session, the audience
+  (the session's listener), a not-before time and the expiry. Every attenuation shares
+  the token id, and the revocation list is keyed on it, so revoking a token revokes its
+  narrowed copies.
+- **Keys.** The broker holds the signing key in memory the agent's processes cannot
+  read (the rule for the connector servers' secret), never in the sandbox; a token
+  names its key id; keys rotate at least daily and the previous key is accepted for one
+  token lifetime.
+- **The list is durable and fails closed.** It survives a broker restart; if it cannot
+  be read the broker refuses every token until it can.
+- **The answer.** An expired, revoked or invalid token is `401` with
+  `WWW-Authenticate: Bearer error="invalid_token"`
+  ([RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html)), with no request-access
+  hint; `403 insufficient_scope` is for a valid token whose scope lacks the request.
+- **Replay.** The token is a bearer; its audience binds it to the session's listener,
+  where it gains nothing beyond what was approved.
 
 Path B needs no change at the vendor and no change in the stock tool. It needs a client
 that can use a proxy (or a steered connection) and a certificate bundle, and a
@@ -330,6 +356,12 @@ GNAP's pending state and continuation are the model). On `allow` the credential 
 stock tool uses is **re-issued** (Path B: the broker issues a new token with the wider scope, and the previous one is added to its revocation list) or
 **replaced** (Path V: a new narrowed vendor credential written where the tool reads
 it); the agent runs the stock command again.
+
+**The request carries no `mode`.** The broker sets each granted entry's mode from its
+policy: a capability whose approval is per call yields `hold` entries (the request
+makes those calls reachable, each still held), and one that is per scope yields
+`allow`. An entry covering actions of different risk tags is split per action by each
+action's default, and the approver may tighten an entry and never loosen it.
 
 **Who may ask, and who decides.** The decision channel is unreachable from the sandbox and
 needs a credential the session never holds. The broker verifies the **requesting
@@ -408,14 +440,14 @@ processes:
 `features`, `limits`, `max_wait_seconds`).
 
 **Operations and classes.** A tool declares the operations it can perform and a
-class for each: `read`, `write`, `money` (a write with an `amount`) or `forbidden`,
+risk tag for each (the seven tags of [the risk tag](#the-risk-tag), or `forbidden`),
 in an MCP tool `_meta["io.negotiated-access/v1"]` member beside the standard
 `annotations` (an unannotated tool is `write`), or in a CLI manifest printed by
 `<tool> --negotiated-access-describe` and shipped as
 `share/negotiated-access/<tool>.json` so it can be read without running the tool. The
-record carries `operation`, `class`, `idempotent`, `effects`, and for `money` an
+record carries `operation`, `risk`, `idempotent`, `effects`, and for `money` an
 `amount` path with its unit and currency; the broker reads it in place of a map. A
-declaration is an assertion: the broker's effective class is the **strictest** of the
+declaration is an assertion: the broker's effective tag is the **strictest** (`forbidden`, then a per-call tag, then `write`, then `read`; where two per-call tags differ, the policy of both applies) of the
 tool's declaration, the MCP annotations, the broker's own map and its policy, and a
 tool it does not trust is at most `write`.
 
@@ -484,14 +516,14 @@ fixture stock tool; its licence and home are decisions NS1 and NS3.
 
 ## Agent Harbor as a host
 
-| NAS                                      | Agent Harbor                                                                                                                                                                                                                                                                                                                                                                          |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Broker, full credential                  | The credential vault and the per-session egress broker ([Credential Vault Acquisition and Egress Brokering](Department-SaaS-Connectors.md#credential-vault-acquisition-and-egress-brokering)).                                                                                                                                                                                        |
-| Path B enforcement engine                | The HTTP gate and its **route maps**, the shims' command maps and the wrapped MCP servers' tool maps of [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors): each entry gains an `action` and a `resource` template, so a map reduces a request to a verb and a resource, and the gate checks the credential's scope entries instead of asking per call. |
-| Session grant, access request, decisions | The Sudo Broker's launch flags, `request-*` command, policy engine, decision values, approval bus and audit log, with the proposal store and approver chain for the approval ([Approval Proposals](Department-SaaS-Connectors.md#approval-proposals)).                                                                                                                                |
-| Mode `hold`, the core exchange           | The proposals, the `428` answer, the fingerprint and the replay already specified for the HTTP gate.                                                                                                                                                                                                                                                                                  |
-| Effects and limits                       | The capability model's effects (`unattended`, `approval`, `denied`), limits and presets, with a new granularity for `approval`: **per call** (hold each request) or **per scope** (an access request).                                                                                                                                                                                |
-| Path V                                   | Minters for the services at N3 ([Credential strategy](Department-SaaS-Connectors.md#credential-strategy-and-dynamic-gating)).                                                                                                                                                                                                                                                         |
+| NAS                                      | Agent Harbor                                                                                                                                                                                                                                                                                                                                                                             |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Broker, full credential                  | The credential vault and the per-session egress broker ([Credential Vault Acquisition and Egress Brokering](Department-SaaS-Connectors.md#credential-vault-acquisition-and-egress-brokering)).                                                                                                                                                                                           |
+| Path B enforcement engine                | The HTTP gate and its **route maps**, the shims' command maps and the wrapped MCP servers' tool maps of [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors): each entry gains an `action` and a `resource` template, so a map reduces a request to an action and a resource, and the gate checks the credential's scope entries instead of asking per call. |
+| Session grant, access request, decisions | The Sudo Broker's launch flags, `request-*` command, policy engine, decision values, approval bus and audit log, with the proposal store and approver chain for the approval ([Approval Proposals](Department-SaaS-Connectors.md#approval-proposals)).                                                                                                                                   |
+| Mode `hold`, the core exchange           | The proposals, the `428` answer, the fingerprint and the replay already specified for the HTTP gate.                                                                                                                                                                                                                                                                                     |
+| Effects and limits                       | The capability model's effects (`unattended`, `approval`, `denied`), limits and presets, with a new granularity for `approval`: **per call** (hold each request) or **per scope** (an access request).                                                                                                                                                                                   |
+| Path V                                   | Minters for the services at N3 ([Credential strategy](Department-SaaS-Connectors.md#credential-strategy-and-dynamic-gating)).                                                                                                                                                                                                                                                            |
 
 This section is the only part of this document that names Agent Harbor.
 

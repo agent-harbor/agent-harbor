@@ -4313,11 +4313,12 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    First because the existing machinery nearly supports it (decision DI3): the unclassified-tool rule, the gateway and the M7e executor already gate a connector's stdio MCP server. Estimate 2.5 to 3.5 engineer-weeks with the schema.
 
 
 *** Deliverables
+    - [ ] Validation rules 8 and 9 (risk tags agree with tiers; no `resource` template over a multipart body) and the risk tag in the `gate.operations` envelope.
     - [ ] The `gate_schema = 1` tables (`[[gate_routes]]`, `[[gate_graphql]]`, `[[gate_batches]]`, `[[gate_clis]]`, `[[gate_commands]]`, `[[gate_mcp_tools]]`), `auth` and `placeholder_shape` on credentials, and their validation rules, in `crates/ah-extensions/src/schema.rs`, with the capability requests the part adapters derive.
     - [ ] `[[gate_mcp_tools]]`: the gateway maps an upstream tool to an operation, hides and refuses unmapped upstream tools, pins `tools_digest` and reports drift once.
     - [ ] The wrapped stdio server's `env` for proxy use and a digest-pinned command inside the Extension payload, run by the M7e executor with the executor credential.
@@ -4351,7 +4352,7 @@
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Resolver steering with the in-netns relay is in this milestone (steering approved 2026-12-01 by ZK (DI2); the relay design agent-proposed, approval pending), which raises its estimate to 7.5 to 10.5 engineer-weeks. It also fixes the connector servers' secret being readable by the agent.
 
 
@@ -4359,7 +4360,7 @@
     - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session (decision DI2, approved 2026-12-01 by ZK), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
     - [ ] Resolver steering on a restricted Linux session (approved 2026-12-01 by ZK (DI2); relay design agent-proposed, approval pending): the filtering resolver answers gated hosts with the netns loopback, `ah-gate-relay` reads the server name, connects through the broker with the gate secret and holds it out of the agent's reach, and closes connections with no or an unlisted server name.
     - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5 with the strict framing, header allowlist and duplicate-key refusals, canonical re-serialization, argument normalization, the `[AH_TKN_...]` refusal, the decision through `POST /api/v1/proposals`.
-    - [ ] `action` and `resource` templates on routes, so a request reduces to a verb and a resource (used by M15's scope check).
+    - [ ] `action` and `resource` templates on routes, so a request reduces to an action, a risk tag and a resource (used by M15's scope check).
     - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
     - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
     - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
@@ -4441,7 +4442,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks, on the HTTP gate's hold and replay.
 
 
@@ -4473,7 +4474,7 @@
    :complexity: large
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    Mode P (the real CLI under the HTTP gate) is 1 engineer-week plus 0.5 per CLI; mode S (shim, gate service, runners) is 4 to 5 (decision DI4).
 
 
@@ -4513,7 +4514,7 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks. Lifts the refusal of `http` and `sse` connector servers for a wrapped server that has a tool map.
 
 
@@ -4541,12 +4542,12 @@
    :complexity: medium
    :END:
 
-   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5 are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; DI1 to DI5, DI7 and DI8 (NS4) are approved 2026-12-01 by ZK; DI6 is open and is the owner of Capabilities and Grant Bundles' to settle.
    2 to 3 engineer-weeks. Needs the Marketplace's audit view and per-plugin update authorization of Extensions.md.
 
 
 *** Deliverables
-    - [ ] The Marketplace and install views of reads, held writes and forbidden operations, hosts, credentials and `read_via_post` and `exec.binary` marks.
+    - [ ] The Marketplace and install views of reads, held writes and forbidden operations, hosts, credentials and `read_via_post` and `process.execute` marks.
     - [ ] Widening updates (a new host, a more permissive tier, a new credential scope or binary digest) ask the owner again.
     - [ ] The family namespace rule (decision DI5).
     - [ ] A route-only third-party Extension installed, granted, used and updated end to end.
@@ -4598,7 +4599,7 @@
 *** Verification
     - test_name: test_broker_credential_allows_in_scope_holds_hold_mode_and_refuses_the_rest
       file: crates/llm-api-proxy/tests/scoped_credential.rs
-      description: A stock HTTP client with the broker credential: a request inside an allow entry reaches the fixture vendor with the full credential and no hold; inside a hold entry it is held with 428; outside every entry, and an unmapped one, it gets 403 insufficient_scope naming the verb and resource.
+      description: A stock HTTP client with the broker credential: a request inside an allow entry reaches the fixture vendor with the full credential and no hold; inside a hold entry it is held with 428; outside every entry, and an unmapped one, it gets 403 insufficient_scope naming the action and resource.
       status: pending, not written yet
     - test_name: test_access_request_reissues_the_credential_after_approval
       file: crates/ah-cli/tests/request_access.rs
@@ -4618,7 +4619,7 @@
       status: pending, not written yet
     - test_name: test_access_request_identity_and_approval_rules
       file: crates/ah-cli/tests/request_access.rs
-      description: A connector or tool process cannot obtain a wider credential than the agent or reach the decision channel; the same request id with another body is refused; an approval after cancel, expiry or session end is void; the approver must hold the decide right for every reached operation; AllowPersist{User} is not offered for pay, send, publish, delete, admin or hold entries; existing approval settings stay per call.
+      description: A connector or tool process cannot obtain a wider credential than the agent or reach the decision channel; the same request id with another body is refused; an approval after cancel, expiry or session end is void; the approver must hold the decide right for every reached operation; AllowPersist{User} is not offered for money, send, publish, delete, admin or hold entries; existing approval settings stay per call.
       status: pending, not written yet
     - test_name: test_risk_tags_are_required_and_drive_the_default_approval
       file: crates/ah-extensions/tests/gate_map_risk.rs
@@ -4627,6 +4628,18 @@
     - test_name: test_reissue_revokes_the_superseded_token_and_a_tool_cannot_widen_one
       file: crates/llm-api-proxy/tests/scoped_credential.rs
       description: After a widening the previous token is on the revocation list and refused; a token a tool has narrowed offline is honoured only at the narrower scope; a token with a caveat removed or a forged block is refused; every token of a session is refused after it ends.
+      status: pending, not written yet
+    - test_name: test_token_rules_bound_attenuation_and_fail_closed
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: An appended block that tries to remove or shadow a hold entry, a ninth block, an oversized token and a third-party block are each refused; a revocation of the token id refuses its narrowed copies; the revocation list survives a broker restart and an unreadable list refuses every token; an expired or revoked token gets 401 invalid_token with no request-access hint; a retired key is refused after one token lifetime.
+      status: pending, not written yet
+    - test_name: test_in_scope_write_retry_does_not_run_twice
+      file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
+      description: An identical in-scope write repeated within the dedup window returns the recorded result and sends no second request, and the vendor idempotency key is the same; a changed body runs as a new request.
+      status: pending, not written yet
+    - test_name: test_access_request_mode_follows_capability_policy
+      file: crates/ah-cli/tests/request_access.rs
+      description: Approving a request on a per-call capability yields hold entries; on a per-scope capability, allow; a mixed-tag family is split per action; a request-supplied mode is ignored; the approver can tighten and cannot loosen.
       status: pending, not written yet
     - test_name: test_third_party_session_gets_no_credential_on_either_path
       file: crates/ah-cli/tests/scoped_credential_launch.rs
