@@ -1222,10 +1222,10 @@ in 40 h with 90% left, `acct-c` has no weekly reading, `acct-d` has no 5-hour li
 
 **Property**, appended to the [property catalog](#sel-properties):
 
-| ID          | Property                                                                                                                                                                                                                                                                                                                        | Serves      | Layers |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------ |
-| `SEL-P-L23` | **A hub is its database.** In every trace of hub operations with restarts, replacements and (for two hubs on one database) interleavings and delayed change notices, a hub restarted on the same rows decides as the uninterrupted hub did, and never two planner owners or two claim executors hold a lease for the same term. | `MAS-INV29` | S, P   |
-| `SEL-P-L24` | **No refuse-all with headroom.** In every trace, when the weekly gate refuses every `absent` candidate, none of them has weekly headroom for the session by the estimator at the same quantile, and the outcome of `OD-25` applies; the local launcher and the proxy host decide alike (`MAS-CON1`).                            |             |        |
+| ID          | Property                                                                                                                                                                                                                                                                                                                        | Serves                  | Layers  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ------- |
+| `SEL-P-L23` | **A hub is its database.** In every trace of hub operations with restarts, replacements and (for two hubs on one database) interleavings and delayed change notices, a hub restarted on the same rows decides as the uninterrupted hub did, and never two planner owners or two claim executors hold a lease for the same term. | `MAS-INV29`             | S, P    |
+| `SEL-P-L24` | **No refuse-all with headroom.** In every trace, when the weekly gate refuses every `absent` candidate, none of them has weekly headroom for the session by the estimator at the same quantile, and the outcome of `OD-25` applies; the local launcher and the proxy host decide alike (`MAS-CON1`).                            | `MAS-AREQ9`, `MAS-CON1` | U, D, S |
 
 **Tests**, appended to the [test catalog](#sel-catalog):
 
@@ -1456,6 +1456,11 @@ shown. A gap in this matrix fails the review of the strategy.
 | L16 class order and mandatory      | F4                           |
 | L17 removal safety                 | F3                           |
 | L18 wait witness                   | F3, F12                      |
+| S31 expiry only reorders           | F4, F10, F12                 |
+| S32 weekly admission sound         | F2, F4, F12                  |
+| L22 spill in reset order           | F3, F10, F12                 |
+| L23 a hub is its database          | F5, F12, F13                 |
+| L24 no refuse-all with headroom    | F2, F12                      |
 
 ### Simulation metrics report
 
@@ -1717,6 +1722,7 @@ the statement to prove, then the property, test and experiment that prove it.
 | `MAS-AREQ4` no launch stranded        | S05, S06, S09, S12, S14, S15, S17, L01, L02, L03, L09, L10, L16, L17, L18 | 110 to 114, 111, 601 to 604, 619, 621, 623, 626 to 629, 701 to 715 | FM-7, FM-9, FM-12              | X7             |
 | `MAS-AREQ5` imbalance reported        | L15                                                                       | 801 to 808                                                         | FM-13                          | X8             |
 | `MAS-AREQ7` expiry ordering           | S31, L22                                                                  | 515 to 523                                                         | FM-23                          | X14            |
+| `MAS-AREQ9` weekly admission          | S32, L24                                                                  | 126 to 132, 134 to 139                                             | none                           | X15            |
 | `MAS-CON1` same outcome both sites    | S13, S16                                                                  | 606, 607, 608 to 611, 624, 704, 713, 904                           | none                           | none           |
 | `MAS-CON2` metadata, tenancy          | S08, S09                                                                  | 612, 909, 707, 708, 215, 706, 715                                  | none                           | none           |
 | `MAS-CON3` priority order             | S10                                                                       | 505, 601                                                           | none                           | none           |
@@ -1744,6 +1750,8 @@ the statement to prove, then the property, test and experiment that prove it.
 | `MAS-INV15` bounded state and removal                   | 628, 627, 623                  |
 | `MAS-INV28` expiry ordering only reorders               | 517, 521                       |
 | `MAS-INV29` the hub holds no state outside its database | 911 to 915                     |
+| `MAS-INV31` the gating window is derived                | 126                            |
+| `MAS-INV32` weekly admission only inside stage 2        | 129                            |
 
 ### Design elements (hypotheses)
 
