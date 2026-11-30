@@ -2568,7 +2568,8 @@ fact changes, the state function gives a new state, and the next selection sees 
 
 **Composition with the forecast and reserve logic.** The pool $\text{Pool}(M)$ of the
 [access map](#mas-access-map) and every supply figure of [Reserve planning](#mas-reserve) count only accounts
-that are `entitled` (or `entitled_last_known`) for the model. An account that loses a model by a
+that are `entitled` (or `entitled_last_known`) for the model, and `not_gated` accounts the access map
+grants the model: no plan gates a `not_gated` account, so its access entry alone decides. An account that loses a model by a
 downgrade drops out of $\text{Pool}(M)$ at the next plan run and, at once, loses any hold it
 carried for $M$ (`MAS-INV15`); the capacity it contributed to the scarce model is removed, the
 floor is re-placed on the remaining pool, and if the remaining supply cannot meet it the planner
@@ -2636,7 +2637,7 @@ never writes an entitlement fact.
 | `MAS-INV18` | **Staleness is monotone.** The state is a pure function of fact, catalog, need and clock; age can only move `entitled` to `entitled_last_known` to `unknown`, and only a reading with a later `as_of` or an observation newer than `as_of` moves it back.                                                                                                                                   | AREQ6             |
 | `MAS-INV19` | **Every exclusion is explained and minimal.** Each exclusion carries one reason of the vocabulary and the same kind at both sites; the only text-derived datum is the plan label, and no token, claim body or identifier appears anywhere.                                                                                                                                                  | AREQ6, CON1, CON2 |
 | `MAS-INV20` | **Entitlement change moves no running session.** A change, by itself, binds new sessions only; a bound session is re-bound only by a provider denial, an operator action or the affinity rule above.                                                                                                                                                                                        | AREQ6, CON5       |
-| `MAS-INV21` | **Supply counts entitled accounts only.** Pools, floors and holds count `entitled` (and last-known) accounts; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                                                                                | AREQ6, AREQ1      |
+| `MAS-INV21` | **Supply counts only accounts that may serve the model.** Pools, floors and holds count `entitled` (and last-known) accounts and `not_gated` accounts with `granted` access; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                 | AREQ6, AREQ1      |
 
 **Operator controls**
 
