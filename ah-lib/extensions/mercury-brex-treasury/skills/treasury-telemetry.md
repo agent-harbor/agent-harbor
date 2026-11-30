@@ -42,6 +42,7 @@ transactions, then compute burn rate and runway into
   card spend once: the card transactions, not the card repayments from the bank.
 - **Runway** is the total cash balance divided by the monthly burn rate, in
   months. When the burn rate is zero or negative, report "not burning" and no
-  runway figure. Flag any large or unexpected
-debit with its transaction id. Anything that would move money is a request
-to a human, never a tool call.
+  runway figure.
+
+Flag any large or unexpected debit with its transaction id. Anything that
+would move money is a request to a human, never a tool call.
