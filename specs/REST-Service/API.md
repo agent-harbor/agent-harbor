@@ -2575,9 +2575,11 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
 (nginx's default).
 
 - The WebUI is supported over TLS with HTTP/2 only. The fleet hub is reached
-  through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
-  which serves `listen 443 ssl http2` and proxies each request to the hub over
-  HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
+which serves `listen 443 ssl http2` and proxies each request to the hub over
+HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+<!-- cspell:ignore Referer (the HTTP header's own spelling) -->
+
 - `ah-load-balancer`'s access log records time, method, the path without its
   query string (`$uri`), status, sizes and duration, and no referrer: a share
   token travels in the query string (`?st=`), and nginx's default `combined`
@@ -3258,9 +3260,17 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 > transitions. Either the server will hand in advance what the client should
 > switch to on the next few next/prev presses or we introduce some
 > asynchronity in the book-keeping to keep it fast."
+>
+> OPERATOR DECISIONS (2026-11-30, Notes 716 and 717, relayed by the manager
+> from agent-upgrades and confirmed by the operator to the manager directly):
+> FES-AREQ11 approved as written. The inbox default cursor is per user across
+> all devices: `default` is not keyed by `X-AH-Device-Id`; named tool cursors
+> stay as drafted. Prev past the start wraps to the last item of the order
+> (operator, 2026-11-27, confirmed 2026-11-30).
 
 **✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
-where another left off** (approved, operator, 2026-11-26). Why: the operator
+where another left off** (approved, operator, 2026-11-26; confirmed as
+written, operator, 2026-11-30). Why: the operator
 moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
 Prev to mean the same thing in each. Observed: pressing Next in the WebUI and
 then Next in CodeTracer opens the second item in the inbox's order, not the
@@ -3277,7 +3287,8 @@ asynchronously. Serves: FES-AREQ11.
 Same credentials, scoping and `org_id`/`project_id` filters as
 `GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
 caller's one walk through the inbox, shared by all of the caller's devices and
-front-ends (operator, 2026-11-26), and any other name (`[a-z0-9-]{1,64}`) is a
+front-ends and not keyed by the device (`X-AH-Device-Id`) (operator,
+2026-11-26, confirmed 2026-11-30), and any other name (`[a-z0-9-]{1,64}`) is a
 cursor a tool keeps for itself. A cursor is created on first use, holds the item
 it is on and the stack of items it visited, and lives in the server's store, so
 it survives a restart. Serves: FES-AREQ11.
@@ -3289,8 +3300,9 @@ it survives a restart. Serves: FES-AREQ11.
   `null`.
 - `prev` pops the visited stack to the most recent item that is still listed,
   skipping and discarding items that left the inbox (answered, dismissed, their
-  session deleted). At the first item, with nothing left on the stack, it wraps
-  to the last item of the selector's current order (operator, 2026-11-26).
+  session deleted). At the first item, with nothing left on the stack, Prev
+  past the start wraps to the last item of the order (operator, 2026-11-27,
+  confirmed 2026-11-30).
   With no item at all, `item` is `null`.
 - An item that leaves the inbox stays on no cursor: a cursor on it moves to
   nothing, and the next `next` starts from the top of the order.
