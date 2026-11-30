@@ -39,12 +39,13 @@ def read_index_text(text: str) -> list[dict]:
     return [dict(zip(head, ln.split("\t"))) for ln in lines[1:] if ln.strip()]
 
 
-def answered(index: list[dict], answers_text: str) -> list[dict]:
+def answered(index: list[dict], answers_text: str, applied: set[str] | None = None) -> list[dict]:
     reopened = {m.group(1) for ln in answers_text.splitlines() if "Reopened" in ln
                 for m in [re.match(r"- (Q-\d+)", ln)] if m}
     out, seen = [], set()
     for r in index:
-        if r.get("status") in ("answered", "answered-by-spec") and r["id"] not in reopened and r["id"] not in seen:
+        if (r.get("status") in ("answered", "answered-by-spec") and r["id"] not in reopened and r["id"] not in seen
+                and r["id"] not in (applied or set())):
             seen.add(r["id"])
             out.append(r)
     return out

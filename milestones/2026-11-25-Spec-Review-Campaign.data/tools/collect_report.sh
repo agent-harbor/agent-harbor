@@ -23,7 +23,7 @@ ssh -o BatchMode=yes "$host" "test -f ~/$d/report.md" || {
   exit 2
 }
 read -r born done_at < <(ssh -o BatchMode=yes "$host" "echo \$(stat -c %W ~/$d) \$(stat -c %Y ~/$d/report.md)")
-for f in report.md checks.json ledger-waiting.json candidates.json resolutions.json new-questions.md; do
+for f in report.md checks.json ledger-waiting.json candidates.json resolutions.json new-questions.md applied.tsv; do
   scp -q "$host:$d/$f" "$out/" 2>/dev/null || true
 done
 scp -q "$host:$d/friction-notes-$slug.md" "$root/reports/friction-$slug.md" 2>/dev/null || true

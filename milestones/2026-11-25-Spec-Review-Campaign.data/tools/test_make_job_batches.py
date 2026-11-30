@@ -32,6 +32,7 @@ class Edit(unittest.TestCase):
         groups = m.edit_groups(qs, {"Q-2"}, 6)
         self.assertEqual([(p, [q["id"] for q in g]) for p, g in groups],
                          [("agent-harbor", ["Q-1"]), ("reprobuild-pm", ["Q-5"])])
+        self.assertEqual([q["id"] for q in m.answered(index, "", {"Q-1"})], ["Q-2", "Q-3", "Q-5"])
         self.assertEqual(len(m.edit_groups([{"id": f"Q-{i}", "project": "p"} for i in range(7)], set(), 3)), 3)
 
     def test_write_edit_carries_the_decisions_and_the_findings_they_block(self):

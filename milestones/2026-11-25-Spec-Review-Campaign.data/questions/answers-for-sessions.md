@@ -975,3 +975,32 @@ proposals show` prints the target, and an approval approves that target.
 - Drafted wording, verbatim from `Q-972.md`:
 
   **Recommendation.** (a). Drafted wording for §"Known red", replacing its last paragraph: "Until case B is decided, the Linux leg treats exactly one failure as known: case B's `medWrite > PerturbLimitPermille` assertion in `nim-shm-lease`'s observation integration gate. The job passes with that failure alone, and it names the case B record in its summary. Any other failure, including case B failing on another assertion, fails the job. The exception ends when that record closes."
+
+### Q-962 — reprobuild knows its own older hook bodies and migrates them itself (2026-11-30)
+
+- Decision (operator: "Well, why doesn't reprobuild itself gain knowledge of its previous versions, so it can safely migrate older hooks?"): reprobuild records the hook bodies (or contract tokens) of its previous builds and, in
+  `ensure`, replaces a managed body it proves older on its own, at shell entry too. A body it cannot prove older
+  (unknown, possibly newer) is still refused. The EVM installer's legacy-set proof moves into reprobuild, and the EVM
+  installer stops passing `--re-anchor`.
+- Applies to: reprobuild-pm `spec/CLI/hooks.md` (`:45` plain `ensure`, `:109` § Re-anchoring Flag, `:510-516` and
+  `:628-633` the motivation, `:538-541` the writer-versus-runner guard, which still applies); codetracer-pm
+  `spec/Testing/EVM-Portable-Standard-Hooks.md` § "Reprobuild v0.2.35 successor: deliberate re-anchoring" (lines
+  185-255: the legacy-set check and the `--re-anchor` call are removed, and the section points to reprobuild's
+  migration); the reprobuild hook installer; inbox d044 Q2.
+- **For the session:** confirm that the set of known older bodies can be derived from reprobuild's own release
+  history (each release's generated bodies and contract tokens), so that the set is produced by the build and not
+  maintained by hand.
+- Drafted wording, `hooks.md` § `ensure` (after the sentence that `ensure` "never replaces a managed body that
+  demands a contract token this build does not generate"):
+
+  > The exception is a body this build knows to be older. Each build carries the set of managed hook bodies, with
+  > their contract tokens, that earlier reprobuild releases generated. A managed body that equals one of them was
+  > written by an older build, so `ensure` replaces it with this build's body and reports `migrated-older-body`. It
+  > does so from any caller, shell entry included. A body in no known set may have been written by a newer build:
+  > it is left byte-for-byte and reported `refused-foreign-contract`, as before. The writer-versus-runner guard
+  > applies to a migration as to any other replacement.
+
+  and § Re-anchoring Flag, replacing "Never passed by any generated or shell-entry caller.":
+
+  > It replaces bodies whose writer this build cannot identify, so it is a deliberate act: never passed by any
+  > generated or shell-entry caller. Bodies of known older builds need no flag; `ensure` migrates them.

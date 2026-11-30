@@ -128,6 +128,19 @@ class Pipeline:
         fs.save(self.ledger, rows)
         self.unmatched = lost
 
+    def record_applied(self) -> None:
+        """Append each edit session's `applied.tsv` line to the real question file (once), and treat the
+        question as taken: a decision that is in the specs is not given to another edit session."""
+        taken_p = self.questions / "edit-launches.tsv"
+        for tsv in sorted(self.hostfiles.glob("*/applied.tsv")):
+            for line in tsv.read_text(encoding="utf-8").splitlines():
+                qid, _, rest = line.partition("\t")
+                qf = self.questions / f"{qid}.md"
+                entry = "Applied: " + rest.replace("\t", " ")
+                if qf.is_file() and entry not in qf.read_text(encoding="utf-8") and not rest.startswith("none:"):
+                    with qf.open("a", encoding="utf-8") as fh:
+                        fh.write(f"\n{entry}\n")
+
     # --- 2. jobs -----------------------------------------------------------------------------
     def collect_jobs(self) -> None:
         state = self.jobs()
@@ -173,7 +186,9 @@ class Pipeline:
             if r[1] == "reconcile" and cf.is_file():
                 skip.update((f["cluster"], f["title"]) for f in json.loads(cf.read_text())["file_first"])
         # edit sessions first: an answered question is the operator's time already spent
-        qs = mj.answered(mj.read_index(self.questions / "index.tsv"), (self.questions / "answers-for-sessions.md").read_text())
+        applied = {f.stem for f in self.questions.glob("Q-*.md") if "\nApplied: " in f.read_text(encoding="utf-8")}
+        qs = mj.answered(mj.read_index(self.questions / "index.tsv"), (self.questions / "answers-for-sessions.md").read_text(),
+                         applied)
         taken_p = self.questions / "edit-launches.tsv"
         taken = {ln.split("\t")[0] for ln in taken_p.read_text().splitlines()} if taken_p.is_file() else set()
         for project, group in mj.edit_groups(qs, taken, self.a.questions_per_batch):
@@ -260,6 +275,7 @@ class Pipeline:
     def cycle(self) -> str:
         self.refresh_ledger()
         self.collect_jobs()
+        self.record_applied()
         self.launch_work()
         self.advance_rounds()
         verdict = self.next_review()
