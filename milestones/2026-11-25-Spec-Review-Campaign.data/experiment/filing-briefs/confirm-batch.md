@@ -51,3 +51,5 @@ ChatGPT Pro (`--deep-think`) reviewed {{N_CLUSTERS}} clusters of this project's 
 `## <date> <title>`, then `- Where:`, `- What happened:`, `- Expected:`, `- Category: tool-defect|spec-gap|guide-gap|prompt-gap|environment`, `- Project-agnostic? yes|no`, `- Follow-up:`.
 
 Progress markers: `STAGE A DONE` ... `STAGE F DONE`, or `BLOCKED: <reason>`.
+
+**CodeTracer marketing and website specs (operator, 2026-12-01, Q-1058; Offering-Map, Website-IA, Home-Copy, Rollout-Roadmap, pricing).** The codetracer.com site is already implemented and its online version was vetted more than these specs. Do not reset the specs to match the site (it is still a work in progress) and do not resolve a difference silently either way: compare with the live site, lean toward it (the outcome is expected to be closer to the site as it is today), and record each difference in your report and in the record or question you write. The operator's words are in `questions/answers-for-sessions.md` under the standing section at its top, once the broker has committed it.
