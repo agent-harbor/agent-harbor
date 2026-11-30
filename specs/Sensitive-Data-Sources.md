@@ -1985,13 +1985,18 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the
   daemon's masking as the filter whenever the read is masked (always for an
-  agent), so a masked secret can be neither matched nor quoted in a snippet,
-  and the masked count reaches the audit record. The filter covers every text
+  agent), so a masked secret can be neither matched (by a query or by the
+  `participant` and `partition` filters) nor quoted in a snippet, and the
+  masked count reaches the audit record. The filter covers every text
   field of the model, not only bodies and titles: ids (a message's, its
   author's, its reply parent and thread), reaction labels, attachment kinds,
   the partition, the platform and its conversation id; only the
   conversation's own id (the handle a reader passes back), the fixed
   vocabulary and the times are left as they are;
+- **a read that finds nothing is a read.** A `404` by id and a
+  `chat_recent_history` room lookup that finds nothing are audited as
+  `not-found` records with no content and charged one snippet, so guessing
+  ids or rooms costs budget and leaves a trail like any other read;
 - **sync cursors** are rows of `history_sync_cursors` (source, partition, a
   position sealed under the history key, completion, a count), one per source
   partition. `sync_adapter` drives a `HistoryAdapter` a page at a time and
@@ -2121,16 +2126,6 @@ as before.
   provider account, `SyncPage::account`, and such a page is keyed
   `id:<account id>`.)
 - **The WebUI and the GUI** still read `/api/v1/chat-history`.
-- **Filters see unmasked fields.** The `participant` and `partition` filters
-  are matched against the stored conversation before it is masked, so a
-  masked reader can confirm a guessed secret-shaped participant name one
-  query at a time
-  ([issue](../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org)).
-- **An empty read is free.** A `404` by id, and a `chat_recent_history` room
-  lookup that finds nothing (a decrypting scan of up to 2 000 conversations),
-  are neither charged nor audited, as on the chat-history tree; a search's
-  candidates are bounded in number, not in bytes
-  ([issue](../issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org)).
 - **Platforms.** The CLI, MCP and REST parts are platform-neutral and verified
   on Linux, the sandbox path through the real Linux sandbox; macOS and Windows
   have not run them.
