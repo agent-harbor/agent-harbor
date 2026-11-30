@@ -39,7 +39,13 @@ cycle, run on a cadence via
    account/category using the books' rules; keep the ledger balanced; flag every
    unexplained transaction and every document without a matching payment for
    review. Reconciliation state is the agent's source of truth for what is done
-   and what remains.
+   and what remains. Each accounting effect is posted once, from one source
+   record; the other records that evidence it are matched to it, not posted
+   again. Which record posts each effect is a books rule (for a payment
+   processor, typically: its balance transactions post revenue and fees to a
+   clearing account, the payout moves that balance to the bank, and the bank
+   deposit is matched to the payout). A rerun posts nothing whose source is
+   already in the ledger.
 3. **Report.** Produce the period's deliverables — the submission package for the
    external accountant/bookkeeper, draft tax filings, management reports — from the
    reconciled ledger. Every figure traces to a source document.
