@@ -131,3 +131,28 @@ See each Q file for the owner and the evidence.
 
   > agent-harbor files its issues in `agent-harbor-pm/issues/`, like every other family. `ah agent issue` and the
   > issue-file format (`ah-lib/specs/Issue-Files.md`) target that repository.
+
+### Q-702 — keep the tenant-move deletion commits (2026-11-30)
+
+- Decision: agent-harbor `dfb3bd39fc` and `5912521ce` stand as written (delete item by item, keep anything changed
+  since the export, re-verify the target first). Their two records proceed to the gap plan for TDM-AREQ4
+  (`specs/Tenant-Data-Moves.md:459`). No spec edit needed.
+
+### Q-712 — keep the CTFS follow-reader commits (2026-11-30)
+
+- Decision: codetracer-specs `f943fed8` and `09befce6` stand (finished means the container says so; follow mode uses
+  the container reader protocol). The reader code work goes under CKF-6a; the two records proceed. No spec edit
+  needed.
+
+### Q-013 — ~/ah/dev records the default project set (2026-11-30)
+
+- Decision: `repro ws enable --default` in `~/ah/dev`, run by the broker, so pushes from this workspace pass the
+  pre-push gate. Nothing for a session to do.
+
+### Q-014 — the campaign record lands on agent-harbor `agents` (D1 settled, 2026-11-30)
+
+- Decision: the campaign branch `campaign/spec-review-fleet` lands on `agents`. `milestones/*.data` is not part of
+  `agent-harbor-public` (`scripts/sync-to-public-repo.sh` publishes only `ah-lib/`, the docs app, the REST client
+  and the OpenAPI dump). The broker lands it through the queue as a merge of the campaign branch into
+  `origin/agents`, built without touching the manager's checkout, on the registered branch
+  `campaign/spec-review-fleet-land`. Later campaign commits land the same way.

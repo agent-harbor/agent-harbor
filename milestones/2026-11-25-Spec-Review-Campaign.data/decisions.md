@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota wslock -->
+<!-- cspell:ignore runquota wslock CTFS -->
 
 # Decisions
 
@@ -132,3 +132,7 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-503: hostile actions or same-user code are a documented limit of the `trusted` profile and are closed in `hardened` (M8), one rule for about ten reprobuild records.
 - 2026-11-30 — Q-502: a non-administrator's host-wide RunQuota query returns aggregates only; rows go to their owner or an administrator.
 - 2026-11-30 — Q-004: agent-harbor issue records move to `agent-harbor-pm/issues/` (no in-repo deviation); the move gets its own plan.
+- 2026-11-30 — Q-702: agent-harbor `dfb3bd39fc` and `5912521ce` (tenant-move deletion) stand as written.
+- 2026-11-30 — Q-712: codetracer-specs `f943fed8` and `09befce6` (CTFS follow reader) stand as written.
+- 2026-11-30 — Q-013: `~/ah/dev` records the default project set (`repro ws enable --default`) so its pushes pass the pre-push gate.
+- 2026-11-30 — Q-014 (D1 settled): the campaign record lands on agent-harbor `agents`; `milestones/*.data` is outside the published `agent-harbor-public` subset.
