@@ -2774,9 +2774,9 @@ and the default of each source is the entitlement bound if `X13` finds no differ
 
 **Usable credits.** A credit is usable at the planned spend time $s$ if its status is `available`
 and its `expires_at`, when present, is later than $s$ plus the guard (default 1 hour); when only the
-count is known (no list), the count is used and each credit is assumed to have no expiry in the
-forecast, then to be the soonest expiry the tightest bound permits (the conservative direction is
-the one that makes the credit expire early). The usable count is
+count is known (no list), each credit is assumed to expire at the soonest instant the tightest
+known bound permits (the conservative direction is the one that makes the credit expire early),
+and with no bound known it counts 0 as supply and is only shown. The usable count is
 $n_a = \min(\text{available\_count},\ |\text{usable credits}|)$; a disagreement is reported
 (`credit_count_mismatch`) and the minimum is used.
 
@@ -2800,10 +2800,13 @@ restores. Each one is **expected restorable capacity**, never a certain arrival:
 - _Per-credit expiry._ When the list gives expiries, a credit with an expiry before the first time
   the account is predicted to need it is counted only if it can be claimed before that expiry (the
   guard of the decision rule); otherwise it is forfeit capacity, reported as `reset_credit_forfeit`.
-  Count-only readings carry no expiry and count with the hypothesis above.
+  Count-only readings count with the assumed expiry of § Usable credits.
 - _Uncertainty._ Each credit is counted at probability $\pi$ times its restore: $\pi$ = 1 when the
-  account is `fresh` and the claim is reachable **without a human** (claim mode `enforce` and the account opted into
-  `auto-claim`, below), 0 otherwise; a `last_known` reading counts 0. This is the conservative
+  account is `fresh`, the claim is reachable **without a human** (claim mode `enforce` and the account opted into
+  `auto-claim`, below), and the claim at $s_c$ is executable under the claim rules (the account is
+  not frozen by an unknown or failed claim, and the claim fits C5's `min-interval` per account and
+  `max-per-day` per organization, the organization's claims taken in the order of their planned
+  times), 0 otherwise; a `last_known` reading counts 0. This is the conservative
   rule: **the plan never relies on an action that only a human may take**. In `advise` mode (and
   when the operator has not opted the account in) the planner computes the floor twice, with supply
   0 for the holds and with the credits for the advisory line "claiming one banked reset on
