@@ -62,6 +62,7 @@ pub const BUILTIN_TENANT_ID: &str = "builtin";
 const BUILTIN_CRITICAL_ID: Uuid = Uuid::from_u128(0xb1a1_b1a1_b1a1_b1a1_b1a1_b1a1_b1a1_b1a1);
 const BUILTIN_AUTOMATION_ID: Uuid = Uuid::from_u128(0xb2a2_b2a2_b2a2_b2a2_b2a2_b2a2_b2a2_b2a2);
 const BUILTIN_CATCHALL_ID: Uuid = Uuid::from_u128(0xb3a3_b3a3_b3a3_b3a3_b3a3_b3a3_b3a3_b3a3);
+const BUILTIN_URGENT_CALL_ID: Uuid = Uuid::from_u128(0xb4a4_b4a4_b4a4_b4a4_b4a4_b4a4_b4a4_b4a4);
 
 /// Return the standard set of built-in routes.  Order is not load-bearing
 /// — the resolver sorts by priority + id — but we list them in the same
@@ -119,7 +120,38 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
             created_at: ts,
             updated_at: ts,
         },
-        // 3) Catch-all: WebUI inbox, FirstAvailable, priority 0.  Ensures
+        // 3) UrgentCall → the reach order one target at a time (the screen
+        //    the user is at, their phone, their chat channel), 45 s per
+        //    target, "at the screen" meaning input within 2 minutes
+        //    (Voice-Channel.md → Urgent Calls). The user's own route replaces
+        //    it. Priority above the Critical rule so a Critical call keeps the
+        //    call settings and only shortens each target's turn.
+        NotificationRoute {
+            id: BUILTIN_URGENT_CALL_ID,
+            org_id: BUILTIN_TENANT_ID.to_string(),
+            owner_scope: OwnerScope::BuiltInDefault,
+            owner_id: BUILTIN_OWNER_ID.to_string(),
+            name: Some("builtin: urgent call reach order".to_string()),
+            match_filter: MatchFilter {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![
+                    NotificationKind::UrgentCall,
+                ])),
+                ..Default::default()
+            },
+            sink_kind: SinkKind::PresenceAware,
+            sink_config: serde_json::json!({
+                "step_timeout_secs": 45,
+                "critical_step_timeout_secs": 20,
+                "idle_limit_secs": 120
+            }),
+            priority: 1100,
+            fanout: FanoutMode::FirstAvailable,
+            failover: None,
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        },
+        // 4) Catch-all: WebUI inbox, FirstAvailable, priority 0.  Ensures
         //    no notification ever falls through with zero deliveries.
         NotificationRoute {
             id: BUILTIN_CATCHALL_ID,
@@ -147,7 +179,11 @@ mod tests {
     #[test]
     fn builtin_routes_are_well_formed() {
         let rs = builtin_routes();
-        assert_eq!(rs.len(), 3);
+        assert_eq!(rs.len(), 4);
+        let call = rs.iter().find(|r| r.priority == 1100).expect("urgent call");
+        assert_eq!(call.sink_kind, SinkKind::PresenceAware);
+        assert_eq!(call.sink_config["step_timeout_secs"], 45);
+        assert_eq!(call.sink_config["idle_limit_secs"], 120);
         // Every built-in must be in BuiltInDefault scope + enabled.
         for r in &rs {
             assert_eq!(r.owner_scope, OwnerScope::BuiltInDefault);

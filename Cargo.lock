@@ -3612,6 +3612,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "futures",
  "hex",
  "hkdf",
  "hmac",
@@ -4780,8 +4781,10 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-config-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
+ "dirs 5.0.1",
  "fastembed",
  "libloading 0.9.0",
  "ort",
@@ -4792,7 +4795,10 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.2",
  "tracing",
+ "ureq 2.12.1",
+ "url",
 ]
 
 [[package]]
