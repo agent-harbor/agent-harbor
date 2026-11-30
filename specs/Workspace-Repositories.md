@@ -1024,11 +1024,15 @@ contract, and would launch unprepared and without the grant re-check.
   stop or cancel (a session that ended on its own keeps its workspace for
   inspection until then, as a provisioned one does). The release removes exactly
   `<project-materializer-dir>/sessions/<org-id>/<session-id>/` (a real directory,
-  never followed through a symbolic link), and only when no other session that has
-  not ended works inside it (a continuation that inherited the workspace), as the
-  organization's durable session records show it, whichever server replica runs
-  that session; that
-  session's own release then reclaims it. The materializer's cache, its state
+  never followed through a symbolic link). Every session that works inside it
+  (the one it was prepared for, and each continuation that inherited it) holds a
+  durable claim on it in the organization's records, taken in the transaction
+  that makes the session runnable and dropped only when that session's own
+  resources are released ([Task-Resource-Management.md](Task-Resource-Management.md)
+  §6): a session that ended but keeps its workspace for inspection or resume
+  (`finished`, `stopped`, `interrupted`) still holds it. The directory is
+  removed only by the release that drops the last claim, decided in one
+  transaction, whichever server replica runs each session. The materializer's cache, its state
   (snapshot and invocation records) and the credential store are never removed,
   and a prepared clone is self-contained, so no shared object store is reached.
 
