@@ -135,7 +135,7 @@
 
 *** Deliverables
     - [ ] Define `SessionSearchHit` enum in `ah-rest-api-contract` with `session_kind` tag (`agent_harbor` vs `agent_native`).
-    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable: true`, `forkable: true`.
+    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable` (true only for an agent that resumes in place, spec §7.1), `forkable: true`.
     - [ ] Asynchronous Streaming Protocol: Implement SSE (`text/event-stream`) and NDJSON streaming on `GET /api/v1/search/sessions` in `ah-rest-server`.
     - [ ] Emit search hits immediately as they arrive (`event: hit`) from local node scanners, local indices, or remote executors, followed by completion summary (`event: done`).
     - [ ] Ensure UI surfaces can progressively populate search results without blocking on the slowest node.
@@ -143,6 +143,10 @@
 *** Verification
     - test_name: test_session_search_hit_serialization_distinguishes_native_from_harbor
       description: Verifies that serializing and deserializing SessionSearchHit produces expected session_kind tag and snapshot availability flags.
+      status: pending
+
+    - test_name: test_native_hit_of_a_read_only_source_is_not_resumable
+      description: A Zed or VS Code Copilot Chat hit carries resumable false and forkable true; a Claude Code or Codex hit carries resumable true.
       status: pending
 
     - test_name: test_rest_search_sessions_streams_hits_asynchronously

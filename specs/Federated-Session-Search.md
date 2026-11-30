@@ -13,7 +13,7 @@ This specification defines **Federated Session Search** across the Agent Harbor 
 - **Local Search**: When search executes locally (whether in standalone/offline mode or as part of a federated sweep), Agent Harbor searches local Agent Harbor sessions in SQLite and simultaneously scans the local machine for native session stores created by standalone developer agents (e.g. Claude Code `~/.claude/projects/`, OpenAI Codex CLI `~/.codex/sessions/`, OpenCode, Google Gemini CLI, Goose, Grok, GitHub Copilot CLI, Cursor, AntiGravity).
 - **Federated Remote Search**: When connected to upstream servers, the server searches its own persistent store and simultaneously **fans out the query to all enrolled executors**, which execute the same native session search across their respective machines.
 
-All native search hits delivered—whether originating from the local workstation or remote executors—explicitly indicate that they are **not Agent Harbor sessions** (`session_kind: "agent_native"`). When a developer inspects or views such a session in any UI surface (TUI, WebUI, CLI), Agent Harbor executes a **native-format-to-AHR converter on the fly** to stream standard `SessionEvent` records without requiring prior database migration or ingestion. Developers can **resume** or **fork** native sessions; because native sessions were run outside Agent Harbor without historical filesystem copy-on-write snapshots, forking is performed with an **explicit disclaimer** that historical workspace files cannot be rolled back to past moments in time.
+All native search hits delivered—whether originating from the local workstation or remote executors—explicitly indicate that they are **not Agent Harbor sessions** (`session_kind: "agent_native"`). When a developer inspects or views such a session in any UI surface (TUI, WebUI, CLI), Agent Harbor executes a **native-format-to-AHR converter on the fly** to stream standard `SessionEvent` records without requiring prior database migration or ingestion. Developers can **fork** any native session and **resume** one whose agent can resume it in place; because native sessions were run outside Agent Harbor without historical filesystem copy-on-write snapshots, forking is performed with an **explicit disclaimer** that historical workspace files cannot be rolled back to past moments in time.
 
 ## Implementation Status
 
@@ -46,7 +46,7 @@ All native search hits delivered—whether originating from the local workstatio
    - **Tier 2 (Upstream Server → Enrolled Executors)**: Fan-out across all active enrolled executors connected to each server.
 5. **Explicit Hit Classification**: Every search hit unambiguously identifies whether it is a managed Agent Harbor session (`agent_harbor`) or an unmanaged 3rd-party agent session (`agent_native`), along with its origin (`origin_node: "local"` or remote server/executor ID).
 6. **On-the-Fly Conversion**: Zero-cost discovery; neither local daemons nor remote executors pre-convert historical logs into the database. Conversion to AHR / `SessionEvent`s happens dynamically only when a session is inspected, previewed, or forked.
-7. **Seamless Resumption & Forking**: Any native session can be resumed in its native format or forked into an Agent Harbor supervised session.
+7. **Seamless Resumption & Forking**: Any native session can be forked into an Agent Harbor supervised session, and one whose agent resumes sessions in place ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §5, "Native session in place") can be resumed in its native format.
 8. **Honest Snapshot Disclaimers**: Explicitly inform the user whenever forking a native session that filesystem copy-on-write snapshots are unavailable for past turns, preventing developer confusion about workspace state.
 
 Goal 6 governs sessions that were never recorded. The separate path that turns a native session into a recorded one is **import** ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)): a host converts its native session files to AHR and uploads them to its server as imported sessions, outside any search. From then on the server's own index finds them, and their hits carry their provenance (§5). Federated search does not trigger, wait for, or depend on an import.
@@ -400,8 +400,8 @@ pub enum SessionSearchHit {
         matched_snippet: String,
         score: f32,
         has_filesystem_snapshots: bool, // false
-        resumable: bool,               // true
-        forkable: bool,                // true
+        resumable: bool,               // the agent resumes in place (§7.1); false for a read-only source
+        forkable: bool,                // true: a fork converts the session (§7.2)
     },
 }
 ```
