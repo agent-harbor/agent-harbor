@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 34606cce7
   :area: specs/Manager-Agent.md (FM-AREQ52; The evaluation scheduler, "Which boundary" and "Sessions on other servers"), specs/REST-Service/API.md (A Manager's credential and the session's consent), specs/Agent-Question-Automation.md (Mapping onto ConsentBoundary), crates/ah-rest-server/src/evaluation_scheduler.rs
@@ -60,8 +60,12 @@
   approved requirement and the scheduler's boundary is design. Such a
   session takes no Manager act, so the scheduler does not evaluate it.
 
-  For an explicit =none=, the documents do not settle it (see * Decision
-  needed).
+  An explicit =none= consents to nothing either (operator decision,
+  2026-11-30, * Decision below): =none= compiles to a boundary with every
+  flag =false=, =allow_continue= included, so the scheduler does not
+  evaluate a =none= session and the ordinary routes refuse every Manager
+  act on it. An operator who wants steering only names the =continue=
+  category, which sets only =allow_continue=.
 
 * Evidence
 
@@ -131,3 +135,55 @@
   (=crates/ah-rest-server/src/evaluation_scheduler.rs= still gives such a
   session a boundary that allows =continue=) and the decision on an
   explicit =none= below.
+
+* Decision, 2026-11-30
+
+  The operator, in their words: "We can have a separate setting level that
+  allows only continue. none consents to nothing". So =--auto-answer none=
+  consents to nothing, and a new category value, =continue=, permits only a
+  =continue= that decides nothing. Each of the four Manager categories
+  (=questions=, =permissions=, =feedback=, =product-decisions=, and so
+  =all=) implies =continue=. Whether =safety-prompts= alone implies it is
+  not decided: the committed mapping gives =safety-prompts= no boundary
+  flag, and the text keeps that (question raised by the confirmation
+  session for batch ed002).
+
+  Specified in =specs/Agent-Question-Automation.md= § "Category values" and
+  § "Mapping onto =ConsentBoundary="; the surfaces that list the categories
+  point there.
+
+* Gap plan
+
+  What the code must do to match the specification, in order:
+
+  1. =ah_domain_types::AutoAnswerCategory= gains =Continue= (clap and serde
+     name =continue=, =FromStr=, =as_str=), and
+     =specs/Schemas/config.schema.json= =AutoAnswerCategory= lists it.
+  2. =consent_boundary_from_categories=
+     (=crates/ah-manager-agent/src/decision/boundary.rs=) starts from every
+     flag =false=; =Continue=, =Questions=, =Permissions=, =Feedback=,
+     =ProductDecisions= and =All= set =allow_continue=; =None= and
+     =SafetyPrompts= set nothing. Its doc comment and
+     =crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs= (which
+     asserts =allow_continue= for every set) change with it.
+  3. =manager_consent::consent_permits=
+     (=crates/ah-rest-server/src/manager_consent.rs=) reads =Prompt= from
+     =allow_continue= alone; its separate "any category other than =none="
+     check becomes redundant. Today a set of only =safety-prompts= consents
+     to a prompt.
+  4. The evaluation scheduler
+     (=crates/ah-rest-server/src/evaluation_scheduler.rs=) does not evaluate
+     an item whose session's boundary has no flag set: a missing block, an
+     empty set, =none= (and, under the current text, =safety-prompts=
+     alone). Its module docs drop "the narrowest boundary, which allows only
+     =continue=".
+  5. The CLI help of =--auto-answer= (=ah task create=, the direct
+     launchers) lists =continue=.
+
+  Test (not yet written; the shared heavy-build lock had 68 waiters on
+  2026-11-30): in =crates/ah-manager-agent/tests/=, an expected-failure case
+  that asserts =consent_boundary_from_categories(&[None])= and
+  =consent_boundary_from_categories(&[])= both have =allow_continue == false=,
+  with the control =&[Questions]= keeping =allow_continue=; and in
+  =crates/ah-rest-server=, the scheduler test under * Confirmation extended
+  with a session whose stored set is =none=.
