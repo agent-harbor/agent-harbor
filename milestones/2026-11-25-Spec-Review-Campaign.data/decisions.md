@@ -231,3 +231,5 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-11-30 — Q-977: the recording stores fine-grained steps as ordinary steps; whether "Next" moves by line or within a line is a replay-engine movement policy.
 - 2026-11-30 — Q-978: a reader never declares a writer dead while its process exists; liveness by process identity, never by heartbeat age alone; writers self-fence before each seal (protocol details for the spec owner).
 - 2026-11-30 — Q-1203: a hosted CodeTracer session stays alive while a visible tab has recent input; idle or hidden tabs suspend it after a configurable idle budget.
+- 2026-12-01 — Q-969: ReproOS specs name only the requirements and contracts an agentic harness must meet; Agent Harbor is the default harness and implements them (workspaces, LLM proxy, sandbox); ReproOS duplicates none of those duties and gets no host-mediated egress.
+- 2026-12-01 — Q-988: the relaunch watchdog restarts a supervisor after any exit while the campaign is incomplete.
