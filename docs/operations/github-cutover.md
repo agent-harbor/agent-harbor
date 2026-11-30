@@ -156,12 +156,18 @@ that blocks the cutover.
    App access to one or more repositories (any selection works for
    the canary; the dispatcher only acts on bound repos). GitHub
    redirects to
-   `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback?installation_id=<id>&setup_action=install&state=<opaque>`;
+   `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback?code=<code>&installation_id=<id>&setup_action=install&state=<opaque>`;
    the AH server consumes the install state (refusing any `state` it did
-   not issue, or that has expired or already been used), mints an
-   installation token, calls `/installation/repositories` to cache the
-   allowlist, and writes a row in `chat_org_installs` under the tenant
-   recorded at step 1.
+   not issue, or that has expired or already been used). The
+   `installation_id` arrives in the browser's query string, so it is
+   not trusted on its own: the server exchanges `code` for the
+   installing user's token and requires `installation_id` among the
+   installations `GET /user/installations` returns for that user. A
+   callback without `code`, or for an installation the user cannot
+   access, is answered `403` and writes nothing. Only then does the
+   server mint an installation token, call `/installation/repositories`
+   to cache the allowlist, and write a row in `chat_org_installs` under
+   the tenant recorded at step 1.
 
 3. **Verify the install row.** Inspect:
 
@@ -389,10 +395,12 @@ delivery is handled as follows:
    webhook secret, the server's `github_webhook_secret`) is verified
    in constant time before anything else is read; a missing or wrong
    signature is answered `401`.
-2. The install is the one active `chat_org_installs` row whose
+2. The installs are the active `chat_org_installs` rows whose
    `install_metadata.installation_id` is the signed payload's
-   `installation.id`. No such row, or more than one organization's
-   row naming the same installation, answers `404`.
+   `installation.id`. No such row answers `404`. Several
+   organizations' rows naming the same installation each process the
+   delivery in their own scope
+   (`specs/External-Conversation-Routing.md` § Webhook receivers).
 
 The same flow serves the hosted (multi-tenant PostgreSQL) deployment:
 the route is exempt from the tenant middleware, and the install is
