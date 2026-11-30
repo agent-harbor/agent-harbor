@@ -115,6 +115,7 @@ mod task_names {
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
+    pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
 }
@@ -123,7 +124,9 @@ mod task_names {
 /// Circuit-Breakers M5): the coordinator, which moves a session whose recorder
 /// reports a tripped budget to `paused_by_budget` and pages its approver, and
 /// the paused-process retirer (round G1), which retires the idle agent process
-/// of such a session once its grace period runs out.
+/// of such a session once its grace period runs out, and the workspace breaker
+/// trip escalator (M7, round H1), which pages the next person of the
+/// `spend.approve` chain when nobody acknowledges a trip page in time.
 ///
 /// A separate, never-inlined function: `Server::with_state` is a very large
 /// async fn whose poll frame is laid out on the caller's stack, which in a
@@ -139,6 +142,8 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     );
     let retirer = crate::budget_pause::start_paused_process_retirer(state);
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
+    let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
+    dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -617,40 +622,48 @@ impl Server {
             );
         }
 
-        // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
-        // pass, then one per `workspace_feed_sweep_interval`: the tracked
-        // branches of every enrolled workspace's repositories, from the
-        // catalog and each workspace's membership, are fetched and their
-        // updates recorded in the workspace log. It runs on the background
-        // login, whose hosted authority on the catalog and the feed tables
-        // ah-migrate converges and the real-hosted boot verifies
-        // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
-        // without a project materializer directory has nothing it could plan
-        // and does not start it.
+        // RSF-M1/M2: the repository state fetcher's scheduler
+        // (`specs/Repository-State-Fetcher.md`). On a server with a state
+        // directory it fetches the remotes of the workspaces this server
+        // knows into mirrors of its own, never the user's checkouts; on a
+        // single-tenant server session finalization nudges it, and a
+        // multi-tenant server runs it in its `NetworkOnly` mode with
+        // per-tenant credentials (`crate::repository_fetcher`). Its rounds
+        // are not daemon activity.
         // NSP3: named starting-point maintenance runs a pass after every
-        // sweep, reading the heads the sweep recorded; started below, beside
-        // the tracked-branch maintenance worker, when it is configured.
+        // pass of the workspace feed's producer, reading the heads it
+        // recorded; started below, beside the tracked-branch maintenance
+        // worker, when it is configured.
         let feed_swept = std::sync::Arc::new(tokio::sync::Notify::new());
-        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
-            &state,
-            Some(std::sync::Arc::clone(&feed_swept)),
-        ) {
-            dependency_tasks.push(
-                task_names::WORKSPACE_FEED_COMMIT_SWEEP,
-                sweep.abort_handle(),
-            );
-        }
-
-        // RSF-M1: the repository state fetcher's scheduler
-        // (`specs/Repository-State-Fetcher.md`). On a single-tenant server
-        // with a state directory it fetches the remotes of the workspaces
-        // this server knows into mirrors of its own, never the user's
-        // checkouts, and session finalization nudges it
-        // (`crate::repository_fetcher`). Its rounds are not daemon activity.
         if let Some((fetcher, service)) =
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Enabled-Practices EP17, RSF-M2: the workspace feed's commit
+            // producer, a consumer of the fetcher. A startup pass, then one
+            // whenever the fetcher reports a change to an enrolled
+            // workspace's repository and one per `repository-fetcher.interval`:
+            // the tracked branches of every enrolled workspace's
+            // repositories, from the catalog and each workspace's
+            // membership, are compared with the fetcher's model and their
+            // updates recorded in the workspace log. It runs no Git network
+            // command of its own. It runs on the background login, whose
+            // hosted authority on the catalog and the feed tables ah-migrate
+            // converges and the real-hosted boot verifies
+            // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
+            // without a project materializer directory has nothing it could
+            // plan and does not start it; it removes the producer's retired
+            // `workspace-feed/` cache when it does.
+            if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
+                &state,
+                &service,
+                Some(std::sync::Arc::clone(&feed_swept)),
+            ) {
+                dependency_tasks.push(
+                    task_names::WORKSPACE_FEED_COMMIT_SWEEP,
+                    sweep.abort_handle(),
+                );
+            }
             // Badge milestone M6: the periodic merge detector, a consumer of
             // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
             // "Periodic detection"; `crate::badge_periodic_merge`).
@@ -1396,6 +1409,46 @@ impl Server {
                 "/voice/calls/:call_id",
                 delete(handlers::voice::finalize_voice_call),
             )
+            // Rings: call requests and urgent calls, and the first response
+            // that ends each everywhere (VCP-M1a; `crate::voice_rings`).
+            .route(
+                "/manager/call-requests",
+                post(handlers::voice_rings::create_call_request),
+            )
+            .route(
+                "/manager/call-requests/:request_id/accept",
+                post(handlers::voice_rings::accept_call_request),
+            )
+            .route(
+                "/manager/call-requests/:request_id/decline",
+                post(handlers::voice_rings::decline_call_request),
+            )
+            .route(
+                "/manager/urgent-calls",
+                post(handlers::voice_rings::create_urgent_call),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/respond",
+                post(handlers::voice_rings::respond_urgent_call),
+            )
+            .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/rings/events",
+                get(handlers::voice_rings::stream_ring_events),
+            )
+            // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
+            .route(
+                "/voice/calls/:call_id/events",
+                get(handlers::voice_engine_calls::stream_call_events),
+            )
+            .route(
+                "/voice/calls/:call_id/media",
+                get(handlers::voice_engine_calls::call_media),
+            )
+            .route(
+                "/voice/calls/:call_id/hangup",
+                post(handlers::voice_engine_calls::hang_up_call),
+            )
             .route(
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),
@@ -1427,11 +1480,14 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
-            // Workspace Template catalog (Workspace-Templates M6): the one
-            // category of `GET /extensions` that exists today.
+            // The Extensions: `GET /extensions` lists the offered Extensions
+            // and their enablement, or with `?category=` one category's
+            // catalog (the Workspace Templates, the Department Connectors);
+            // `POST /extensions` adds one from a local directory.
             .route(
                 "/extensions",
-                get(handlers::workspace_templates::list_extensions),
+                get(handlers::workspace_templates::list_extensions)
+                    .post(handlers::extensions::add_extra),
             )
             // Department SaaS Connectors M6, operator decision R: each declared
             // credential's state in the device vault, never a secret.
@@ -1467,31 +1523,31 @@ impl Server {
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
             )
-            // Extras management (EX5) — list/info/add/remove/publish
+            // Extension management (EX5): info, remove, publish.
             .route(
-                "/extras",
-                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+                "/extensions/:name",
+                get(handlers::extensions::get_extra).delete(handlers::extensions::remove_extra),
             )
             .route(
-                "/extras/:name",
-                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+                "/extensions/publish",
+                post(handlers::extensions::publish_extra),
             )
-            .route("/extras/publish", post(handlers::extras::publish_extra))
-            // Per-scope Extras-default editors (EX17) — read/write a scope's
-            // enabled Extra set + option overrides in the EX11 `extras` config
-            // fragment. Backs the WebUI defaults editors + the launch dialog's
-            // offered-extras fetch. GET is read-open; PUT is admin-gated.
+            // Per-scope Extension-default editors (EX17): read/write a scope's
+            // enabled Extension set + option overrides in the EX11 `extensions`
+            // config fragment. Backs the WebUI defaults editors + the launch
+            // dialog's offered-extensions fetch. GET is read-open; PUT is
+            // admin-gated.
             .route(
-                "/extras/defaults",
-                get(handlers::extras_defaults::get_extra_defaults)
-                    .put(handlers::extras_defaults::set_extra_defaults),
+                "/extensions/defaults",
+                get(handlers::extensions_defaults::get_extra_defaults)
+                    .put(handlers::extensions_defaults::set_extra_defaults),
             )
             // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
             // webhook route for the `webhook` capability. Inert unless
             // `experimental.plugins` is enabled; delegates HMAC verification to
             // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
             .route(
-                "/extras/:plugin/webhook",
+                "/extensions/:plugin/webhook",
                 post(crate::plugin_webhook::handle_plugin_webhook),
             )
             // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
@@ -1507,11 +1563,19 @@ impl Server {
             // enabled for tenant A streams for A only. Both 404 unless
             // `experimental.plugins` is enabled. See plugin_tenancy.rs.
             .merge(crate::plugin_tenancy::routes())
-            // Marketplace catalog browse (D10) — enumerate a registry's
-            // published Extras + their declared-capability audit surface.
+            // Marketplace catalog browse (D10): enumerate a registry's
+            // published Extensions + their declared-capability audit surface.
+            .route(
+                "/marketplace/extensions",
+                get(handlers::extensions::browse_marketplace),
+            )
+            // The old name of the browse route, kept only for the deployed
+            // agent-harbor.com website, which calls it until it is redeployed
+            // (REST-Service/API.md § Extensions; issues/2026-11-28-drop-the-
+            // marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
             .route(
                 "/marketplace/extras",
-                get(handlers::extras::browse_marketplace),
+                get(handlers::extensions::browse_marketplace),
             )
             // Local credentials REST API (Credential-Automation M12) — the
             // vault-holding daemon surfaces per-executor credential
@@ -2863,6 +2927,16 @@ impl Server {
             .route(
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
+            )
+            // Session-Handles.md SH-AREQ9/SH-AREQ10: responsibility bindings.
+            .route(
+                "/responsibilities",
+                get(handlers::responsibilities::list_responsibilities),
+            )
+            .route(
+                "/responsibilities/:label",
+                put(handlers::responsibilities::bind_responsibility)
+                    .delete(handlers::responsibilities::unbind_responsibility),
             )
             // The composers' completion and prompt history (API.md § Composer
             // Autocomplete, § Prompt History).
@@ -6200,12 +6274,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep, which starts whenever
-    /// the server has a project materializer directory (both callers give it
-    /// one of their own, so the sweep never reads this user's), and the
-    /// repository state fetcher, which starts on a single-tenant server with
-    /// a state directory (that same directory, for an in-memory database),
-    /// with the badge periodic merge detector as its consumer.
+    /// `names`, plus the repository state fetcher, which starts on a server
+    /// with a state directory (the project materializer directory, for an
+    /// in-memory database), with its consumers: the workspace feed's commit
+    /// producer, which starts whenever the server has a project materializer
+    /// directory (both callers give it one of their own, so it never reads
+    /// this user's), and the badge periodic merge detector.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
@@ -6258,6 +6332,7 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6422,6 +6497,7 @@ mod tests {
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),

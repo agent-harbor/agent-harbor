@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The Extras Marketplace's view of the **organizational context** grant model
+//! The Extensions Marketplace's view of the **organizational context** grant model
 //! ([`specs/Organizational-Context.md`]) — enough to gate the publish
 //! path on the `publication.approve` grant.
 //!

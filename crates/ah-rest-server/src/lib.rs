@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;
@@ -85,6 +84,7 @@ pub mod email_agent_threads;
 pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
+pub(crate) mod ended_cards;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
@@ -92,8 +92,8 @@ pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
-pub mod extras_consume;
-pub mod extras_entitlement;
+pub mod extensions_consume;
+pub mod extensions_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
@@ -193,6 +193,7 @@ pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
@@ -282,6 +283,8 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;

@@ -15,7 +15,8 @@
 //! catalog and configuration layers (`DefaultServerDependencies`), its
 //! materializer directory, the
 //! resolution snapshot the adapter records there, and the commit producer's
-//! sweeps of the real remotes.
+//! sweeps of the real remotes through the repository state fetcher it
+//! consumes (RSF-M2; `common/feed_fetcher.rs`).
 //!
 //! The server plans in the Linux session sandbox and never falls back to an
 //! unconfined `plan` (`CatalogTrackedRepositories::new`). On Linux the test
@@ -33,6 +34,8 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/feed_fetcher.rs"]
+mod feed_fetcher;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -182,7 +185,12 @@ async fn e2e_wa2b_feed_sweep_plans_through_workspace_materializer() {
     let mut config = ServerConfig {
         database_path: server_dir.path().join("server.sqlite").display().to_string(),
         bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
-        workspace_feed_sweep_interval: std::time::Duration::from_millis(200),
+        repository_fetcher: ah_repository_fetcher::FetcherConfig {
+            interval: std::time::Duration::from_millis(200),
+            pass_interval: std::time::Duration::from_millis(100),
+            set_refresh: std::time::Duration::from_millis(200),
+            ..ah_repository_fetcher::FetcherConfig::server()
+        },
         ..Default::default()
     };
     config.execution.project_materializer_dir = Some(materializer_dir.clone());
@@ -336,7 +344,10 @@ async fn e2e_wa2b_feed_sweep_plans_through_workspace_materializer() {
 
     // The producer's sweep carries the report, and records the real remotes'
     // tracked branches of the first workspace and nothing of the second.
-    let producer = CommitProducer::new(Arc::clone(&db), server_dir.path().join("feed-cache"));
+    let producer = CommitProducer::new(
+        Arc::clone(&db),
+        feed_fetcher::FeedFetcher::new(&db, &server_dir.path().join("feed-cache")).build(),
+    );
     let report = producer.sweep_declarations(&declarations).await;
     assert_eq!(
         report.unswept, declarations.unswept,

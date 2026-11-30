@@ -245,6 +245,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The executor-enrollment environment overrides live on the config type
     // so `ah server start` reads them identically.
     config.platform.apply_executor_env_overrides();
+    // The call engine's settings (`[voice.call]`), the same way.
+    config.voice_call.apply_env_overrides();
 
     tracing::info!(
         bind_addr = %config.bind_addr,

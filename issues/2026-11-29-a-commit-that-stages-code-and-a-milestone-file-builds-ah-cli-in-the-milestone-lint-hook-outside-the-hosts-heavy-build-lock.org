@@ -1,0 +1,61 @@
+#+TITLE: A commit that stages code and a milestone file builds =ah-cli= in the milestone-lint hook, outside the host's heavy-build lock
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =fsa13-memory= on nixos-ci-bare-003, 2026-11-29 about 07:09Z: =git commit= of a change to =crates/ah-cli= (=src/main.rs=, =src/server/mod.rs=, two tests), =specs/Fleet-Session-Archive.md= and =milestones/2026-10-21-Fleet-Session-Archive.milestones.org=, under the main manager's rule of that morning that =ah-cli= builds go to high-mem-server
+  :area: =.pre-commit-config.yaml= hook =milestone-lint= (=scripts/hooks/ah_lint_gate.py=, =main()=); the same holds for =clippy=
+  :severity: medium (a plain =git commit= starts a heavy build that no host rule bounds, on hosts where such builds are barred)
+  :END:
+
+* Observed
+
+  The commit staged code and a milestone file, so =ah_lint_gate.py= did what
+  its docstring says for a commit that is not docs only: it built =ah= before
+  linting. =ps= on the host showed
+
+  #+begin_example
+        02:37 .../rust-minimal-1.94.1/bin/cargo build --locked -p ah-cli --bin ah
+  #+end_example
+
+  started by that commit, beside another session's identical build that had
+  been running for 01:01:39. nixos-ci-bare-003 had hung for about 2.5 h that
+  morning from memory thrash with about ten concurrent Rust builds, and the
+  main manager had ruled that =ah-cli= builds go to high-mem-server and that
+  small checks run only under =flock ~/.promote-heavy.lock= with a
+  =systemd-run --user --scope -p MemoryMax=12G= cap. The hook took neither
+  the lock nor a cap. I stopped the build and committed with
+  =SKIP=clippy,milestone-lint=, after running the same hooks on
+  high-mem-server against byte-identical files.
+
+  On 2026-11-29 the rule was extended to every host: every heavy build or
+  test runs under =flock ~/.promote-heavy.lock=. A session that follows it
+  has to remember to wrap =git commit= (and =git push=, whose gate runs
+  workspace clippy) in the lock itself; the hook never does.
+
+* Expected
+
+  Not specified. Proposed: a hook that is about to start cargo takes the
+  host's heavy-build lock (=~/.promote-heavy.lock=, when it exists) for the
+  build, and says it is waiting for it, the way =cargo_disk_guard.py= already
+  refuses below the disk floor before cargo starts. A commit then cannot add
+  an unbounded build to a host that rations them, whoever runs it.
+
+* Evidence
+
+  - =scripts/hooks/ah_lint_gate.py=, =main()=: a commit that stages anything
+    but docs builds =ah= "first, unconditionally and =--locked=" (the fix of
+    the 2026-11-08 issue on the milestone hooks), and =cargo_disk_guard.py= is
+    the only host check before it.
+  - =grep -rn promote-heavy scripts .pre-commit-config.yaml= on =agents= at
+    =c2e465b4f9=: no match.
+
+* Related
+
+  - =issues/2026-11-28-a-one-file-change-in-ah-rest-server-makes-the-pre-commit-hook-clippy-32-packages-for-hours-under-load.org=
+    and
+    =issues/2026-11-27-adding-a-workspace-crate-makes-the-commit-hook-check-the-whole-workspace-which-ran-over-six-hours-with-no-progress-or-time-bound.org=:
+    their sessions wrapped =git commit= in the lock themselves, which is the
+    duty this issue would move into the hook.
+  - =issues/2026-11-17-the-milestone-lint-hook-rebuilt-31-crates-right-after-the-commit-hook-had-built-the-same-tree.org=.

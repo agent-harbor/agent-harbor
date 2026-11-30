@@ -1,0 +1,54 @@
+#+TITLE: A =platform= submodule initialised with =--reference= to the sibling =platform= checkout misses blobs, because that checkout borrows a blob-less clones cache
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =fsa13-memory= sibling workspace on nixos-ci-bare-003 (=~/ah/fixes/fsa13-memory=, created by =repro branch=), 2026-11-27 08:41Z; git 2.53
+  :area: agent-harbor =AGENTS.md= "Landing on =agents=" (initialised submodules); the =platform= submodule; reprobuild's clones cache (=~/.cache/reprobuild/clones/github.com/agent-harbor/platform.git=)
+  :severity: low (the checkout fails loudly and heals once the cache holds the blobs; the obvious way to save a download produces it)
+  :END:
+
+* Observed
+
+  The new sibling workspace's =agent-harbor/platform= submodule was not
+  initialised. To avoid a second full download I ran
+  =git submodule update --init --reference ../platform platform=: the
+  workspace's own =platform= checkout sits beside =agent-harbor=. The checkout
+  of =ff3ae0f135= failed:
+
+  #+begin_example
+  error: unable to read sha1 file of .pre-commit-config.yaml (245de4ce31f5f4a3332aff7eebfe0a7925055d92)
+  error: invalid object 100644 245de4ce31f5f4a3332aff7eebfe0a7925055d92 for '.pre-commit-config.yaml'
+  #+end_example
+
+  and =git status= in the submodule showed =D .pre-commit-config.yaml=; git
+  reported two more blobs missing (=missing blob d4ffe98dc6...=,
+  =missing blob fa7f048844...=).
+  The rest of the tree checked out, and nothing I built read that file, so I
+  carried on.
+
+  Why: =../platform/.git/objects/info/alternates= points at the clones cache,
+  and the cache is a partial clone (=remote.origin.promisor=true=,
+  =remote.origin.partialclonefilter=blob:none=). The submodule borrows the
+  cache's objects through two levels of alternates, but it is not a promisor
+  repository itself, so it cannot fetch a blob the cache lacks. On 2026-11-29
+  all three blobs were present (something had fetched them into the cache
+  since) and the same submodule read them.
+
+* Expected
+
+  AGENTS.md lists "initialised submodules (=git submodule update --init=)"
+  for a new clone or sibling workspace, and says nothing about =--reference=.
+  Not specified. Proposed: either a workspace that =repro branch= creates
+  initialises the submodules the way it clones the repos (borrowing the cache
+  as a promisor), or AGENTS.md says to run a plain =git submodule update
+  --init=, and that =--reference= to a sibling checkout fails while the cache
+  is blob-less.
+
+* Related
+
+  - =issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=
+    and
+    =issues/2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org=
+    (both resolved): other places where a blob-less store missed a blob.

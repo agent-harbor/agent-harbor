@@ -76,7 +76,7 @@ pub mod dashboard_inbox;
 pub mod dashboard_model;
 pub mod domain_approval_model;
 pub mod event_text_marks;
-pub mod extras_defaults;
+pub mod extensions_defaults;
 pub mod fleet_status;
 pub mod hydration;
 pub mod input;
@@ -152,7 +152,7 @@ pub use session_viewer_model::{
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
 };
 pub use settings_dialog::{
-    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, ExtrasTabState,
+    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, ExtensionsTabState,
     GeneralTabState, KeyboardShortcutsTabState, SettingsDialogState, SettingsTab,
     ShortcutEditingState,
 };

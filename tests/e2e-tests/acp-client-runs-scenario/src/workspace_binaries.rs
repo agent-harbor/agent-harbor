@@ -42,9 +42,9 @@ pub fn workspace_binary_spec(name: &str) -> Option<WorkspaceBinary> {
         }),
         // The hermetic stdio fixture MCP server used by the Extras EX2b
         // proxy proof (`e2e_extra_surfaced_in_agent_llm_requests_via_proxy`).
-        "extras_fixture_mcp" => Some(WorkspaceBinary {
+        "extensions_fixture_mcp" => Some(WorkspaceBinary {
             package: "ah-agents",
-            bin: "extras_fixture_mcp",
+            bin: "extensions_fixture_mcp",
         }),
         // The production terminal session viewer over a recording, which the
         // clickable-identifiers E2E (`clickable_identifiers_matrix.rs`) clicks.

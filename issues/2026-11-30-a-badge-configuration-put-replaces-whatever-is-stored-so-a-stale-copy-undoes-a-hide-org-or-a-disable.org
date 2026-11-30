@@ -1,0 +1,70 @@
+#+TITLE: A badge configuration PUT replaces whatever is stored, so a stale copy undoes a hide-org or a disable
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: crates/ah-rest-server/src/handlers/badges.rs, crates/ah-rest-server/src/telemetry_badges.rs, crates/ah-cli/src/profile_cmd.rs, webui/app/src/components/telemetry/TelemetryBadgeSettings.tsx
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-3, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =put_badge_config= validates the body and calls
+  =save_telemetry_badge_config_on(pool, user_id, config)=, which saves it with
+  no expected revision. =ah profile badge= reads the configuration, applies its
+  options and PUTs the whole configuration back; the WebUI's Public Badge tab
+  PUTs its whole draft. Neither sends the =revision= the GET returned. So a
+  WebUI draft loaded before =ah profile badge --hide-org X= or =--disable=, then
+  saved, re-shows organization X or re-enables the public badge, and the public
+  badge shows it. Organization opt-outs are enforced on the server and are not
+  affected; the user's own =hidden_org_ids=, =enabled= and visibility choices
+  are.
+
+* Expected
+
+  =specs/Public-Telemetry-Badges.md= § "3. =GET /api/v1/user/telemetry-badge-config=
+  & =PUT ...=" (commit =17e9aa958=, this batch): "=PUT= carries the =revision=
+  the client last read, and saves only while the stored configuration still
+  has that revision; otherwise it is refused with =412= and nothing is saved
+  ..."; =specs/CLI/profile.md= § "Read, change, replace" points to it.
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (design, medium).
+
+  #+begin_example
+  $ git show 1a3df2db9:crates/ah-rest-server/src/handlers/badges.rs | sed -n 530,539p
+  pub async fn put_badge_config(
+      State(state): State<AppState>,
+      Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+      Json(config): Json<TelemetryBadgeConfig>,
+  ) -> ServerResult<Json<TelemetryBadgeConfigResponse>> {
+      let owner = owner_of(&state, &principal)?;
+      let config = validated_config(config)?;
+      save_telemetry_badge_config_on(state.badge_store_pool(), &owner.user_id, &config).await?;
+      Ok(Json(config_response(&state, &owner).await?))
+  }
+  $ git grep -n -e PRECONDITION_FAILED -e expected_revision 1a3df2db9 -- crates/ah-rest-server/src/handlers/badges.rs crates/ah-rest-server/src/telemetry_badges.rs
+  (no output)
+  #+end_example
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =telemetry-badge-config=); a live =grep= of =issues/= for =badge config= and =lost update=: no record. Related
+  badge records concern the public SVG route, not the configuration.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  The code reading above demonstrates the unconditional save. The test the fix
+  owes, beside the existing badge configuration tests of =ah-rest-server=: GET
+  (revision r), PUT with =hidden_org_ids=[X]= and revision r (succeeds, r+1),
+  then PUT the stale r copy with =hidden_org_ids=[]=: it answers =412= and X is
+  still hidden; a PUT at r+1 succeeds (control). Today the stale PUT succeeds
+  and X is shown. No expected-failure test was committed: Rust's test harness has no marker that keeps the assertion and reports an unexpected pass, and a =provisional/= branch push runs the whole-workspace pre-push gate.

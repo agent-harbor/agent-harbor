@@ -538,6 +538,18 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
+- [ ] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
+  "From inside a sandbox", the egress proxy's local-address refusal): the
+  egress proxy admits a loopback, private, link-local or own-interface
+  address only for an operator-written entry (no =source=) whose =site= is
+  the request's host itself; a domain entry's subdomains and an entry a site
+  pack wrote never reach such an address. Today =decideEgress= in
+  =electron-app/src/main/browser-automation/egress-proxy.ts= admits every
+  host an =agent= or =read-only= entry covers. Verification: with an
+  operator entry =corp.example= and a pack-written entry =supplier.example=,
+  =a.corp.example= and =supplier.example= resolving at first to a private
+  address are refused (=NETWORK_REFUSED=), while =corp.example= on a private
+  address is reached; the rebinding case stays refused.
 
 *** Verification
 - test_name: e2e_login_handoff_via_cdp_screencast

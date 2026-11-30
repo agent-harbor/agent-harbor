@@ -136,8 +136,9 @@ Key environment flags:
   test-daemon and harness scripts); the dev shell deliberately does not, so an
   `ah` you run there outside a test reaches the production daemon
   (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
-- `CI=1` — activates the `ci-skip-tracker` skip path. Leave it **unset**
-  locally so that environment-gated tests actually attempt to run (and you
+- `GITHUB_ACTIONS` — activates the `ci-skip-tracker` skip path. Only CI
+  runners set it ([how-to-skip-tests-in-CI.md](how-to-skip-tests-in-CI.md)),
+  so in the dev shell environment-gated tests actually attempt to run (and you
   discover what's missing) rather than silently recording a skip.
 
 > ⚠️ **Host-side scope warning.** `just test-all` runs the _entire_ workspace
@@ -266,7 +267,7 @@ CI shards the suite (3 Linux shards, 1 macOS) and gates on a single
 `just test-rust-shard 1 3` (the runner selects `AH_DEV_MODE=1` itself).
 
 Some Rust tests are environment-gated through `ci-skip-tracker`
-(`skip_in_ci!`/`skip_in_ci_async!`). Locally (with `CI` unset) they attempt
+(`skip_in_ci!`/`skip_in_ci_async!`). Locally they attempt
 to run. If one needs a daemon, filesystem, or binary, provision it:
 
 ```bash
@@ -703,6 +704,13 @@ repository's `dev`. Promote the two together:
    input follows `ref=dev`, `nix flake update platform` resolves it. Re-run
    the pin checks, push, and open this repository's promotion pull request.
 5. **After both land**, merge `dev` back into `agents` in both repositories.
+
+Between steps 4 and 5 this repository's `dev` still pins the platform commit it
+pinned before, so it keeps working; platform `dev` is the half that waits. If
+this repository's promotion fails there, fix it forward on its
+`agents-to-dev-<date>` branch and land it; do not revert platform `dev`. Until
+it lands, promote nothing else into platform `dev`: its CI would test against
+this repository's `dev`, which lacks the API the landed half uses.
 
 A platform stabilization tip is not the tip of platform `dev`, so `nix flake
 update platform` cannot lock it. Take the values from `nix flake prefetch

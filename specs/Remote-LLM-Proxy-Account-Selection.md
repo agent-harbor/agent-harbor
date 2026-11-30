@@ -42,6 +42,7 @@ takes, besides `ah_session_id` and `agent`:
 | `account`                  | `--account`: an account of the proxy host's registry. Optional                                                                                                                                                                                                                                                 |
 | `associated_account`       | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint                                                                                                                                                                   |
 | `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
+| `forked_from`              | The parent's AH session id when the session is a fork child (a process fork, an in-place `--btw` fork, an ACP `session/fork`). Optional                                                                                                                                                                        |
 | `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
@@ -85,8 +86,8 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
 opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
-only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
-the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+with its listing only to an `entitlement_aware` device; what an older device receives is in
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement). A host that does not advertise the capability does not gate.
 
 ## Which account a session gets
 
@@ -122,7 +123,9 @@ In order; the first that applies wins:
    After it, for a request that names `continues_native_session`, **the
    proxy's conversation record** for `(agent, conversation id)`
    ([§ Affinity](#affinity), decision Q119), under the same conditions
-   (`native_session_affinity`).
+   (`native_session_affinity`). After that, for a request that names
+   `forked_from`, **the parent's affinity record** for `(agent, forked_from)`,
+   under the same conditions (`session_affinity`).
 3. **The device's `associated_account` hint**, under the same conditions.
 
    A hint of steps 2 and 3 starts a **new** session on its account, except
@@ -147,8 +150,11 @@ In order; the first that applies wins:
    - each candidate's `concurrent_sessions` is its **live load**: the open
      capture sessions of every device bound to it and used within the last
      30 minutes, the session being opened excluded. Unnamed openings are
-     serialized from their selection to their issue, so concurrent openings
-     count each other and the cap holds under concurrency;
+     serialized from their selection to their issue, and every move of a
+     live session (a runtime switch's choice of alternate and its re-bind, a
+     lost-account move, an operator switch) takes the same turn, so
+     concurrent openings and moves count each other and neither the cap nor
+     the alternates' admission is overrun under concurrency;
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the
@@ -372,7 +378,11 @@ re-binds it. The binding is durable on the proxy host:
 - `capture-sessions/<id>/session.json` records the bound `account`, its
   `account_source` and the session's `llm_policy`, rewritten atomically on a
   switch, so a restarted proxy reloads the session on the same account under
-  the same policy.
+  the same policy. The AH-session affinity record below is the binding's
+  authority and `session.json` follows it: a switch writes the affinity
+  record first and `session.json` after, and a capture session reloaded
+  with a `session.json` account that differs from its affinity record's is
+  bound to the affinity record's account.
 - `session-affinity/<sha256("<agent>:<ah_session_id>")>.json` (`0600`)
   records the session's current account per AH session id, across capture
   sessions and devices. A relay that opens a new capture session after its
@@ -404,8 +414,11 @@ U`, `codex exec fork U`) is a new AH session that no AH-session record or
   how a Manager host keeps a baseline and every fork of it on one account
   without naming it: the forks follow whatever account the baseline got; a
   launch that must use one account regardless names it with `--account`.
-- A fork child has a new session id. Its device row inherits the parent's
-  `associated_account` (RAR4), which the device sends as the hint (step 3).
+- A fork child has a new session id. Its opening names the parent's AH
+  session id as `forked_from`, so it lands on the account the parent's
+  affinity record holds now, after any runtime switch (step 2). Its device
+  row inherits the parent's `associated_account` (RAR4), which the device
+  sends as the hint (step 3) for a parent the proxy has no record of.
 - `capture-sessions/<id>/events.jsonl` (`0600`) logs `account_selected`,
   `account_switched`, `waiting_for_limit_reset` and `limit_wait_completed`
   with the accounts, the reason and the reset time: switches are reported

@@ -1,0 +1,73 @@
+#+TITLE: WhatsApp and GitLab installs have no revoke route, so their runbooks' cutover and rollback steps cannot be run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/server.rs, docs/operations/whatsapp-cutover.md, docs/operations/gitlab-cutover.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The REST server routes =DELETE /chat/<network>/install/:id= for Email, IRC,
+  Matrix and Zulip, each calling the handler's =revoke=. WhatsApp has only
+  =POST /chat/whatsapp/install= (and =GET /chat/whatsapp/metrics=); GitLab has
+  install, OAuth and rescue routes but no revoke.
+
+  The WhatsApp runbook's production cutover (§7 step 2) and rollback (§9 step
+  3) call =DELETE /api/v1/chat/whatsapp/install/<id>=. The GitLab runbook's
+  rollback (§7) and canary cleanup (§5 step 8) now call
+  =DELETE /api/v1/chat/gitlab/install/<install-id>=; before this batch they
+  revoked by an SQL =UPDATE= matching only the group's name, which reached every
+  tenant's and every host's install of a group with that name, and which does
+  not run on PostgreSQL (=datetime('now')=).
+
+* Expected
+
+  =docs/operations/whatsapp-cutover.md= § 7 step 2 and § 9 step 3, and
+  =docs/operations/gitlab-cutover.md= § 7 (amended in this batch, commits
+  =64afe3d96= and =1e1654218=): an install is revoked by
+  =DELETE /api/v1/chat/<network>/install/<id>= under the owning tenant's
+  credential, as the other channels already are.
+  =specs/External-Conversation-Routing.md= § Edge cases, "Install revoked with
+  work in flight" (commit =fec75a8ac=): "The revoke goes through the network's
+  install API".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it for each half (WhatsApp: gap, medium; GitLab: design, medium).
+
+  #+begin_example
+  $ git grep -n -A1 '"/chat/whatsapp/install\|"/chat/gitlab/install\|/chat/[a-z]*/install/:id' 0ea27574f -- crates/ah-rest-server/src/server.rs
+  server.rs:3414:  "/chat/gitlab/install",          get(handlers::gitlab_oauth::install_redirect_get)
+  server.rs:3423:  "/chat/gitlab/install/gat",      post(handlers::gitlab_oauth::install_gat),
+  server.rs:3477:  "/chat/email/install/:id",       delete(handlers::email_oauth::revoke),
+  server.rs:3483:  .route("/chat/irc/install/:id", delete(handlers::irc_oauth::revoke))
+  server.rs:3496:  "/chat/matrix/install/:id",      delete(handlers::matrix_oauth::revoke),
+  server.rs:3519:  "/chat/zulip/install/:id",       delete(handlers::zulip_oauth::revoke),
+  server.rs:3530:  "/chat/whatsapp/install",       post(handlers::whatsapp_oauth::install),
+  (output condensed to one line per route)
+  #+end_example
+
+  =ChatOrgInstallStore::revoke_in_org(org_id, id)= exists
+  (=crates/ah-bot-manager/src/org_installs.rs=) and is what the other revoke
+  handlers call. Searched =issues/= and its full history for =whatsapp/install=,
+  =gitlab/install/= and =revoke=: no record.
+
+* Related
+
+  - =issues/2026-11-30-a-gitlab-install-stores-the-admins-username-as-its-group-and-uses-it-as-the-group-id.org=
+    (the GitLab group identity the old SQL matched on).
+
+* Confirmation
+
+  The route listing demonstrates the missing routes. The test the fix owes, in
+  =crates/ah-rest-server/tests/= beside each channel's install tests: a
+  =DELETE= of an install by id as its tenant answers =204= and sets
+  =revoked_at=; as another tenant it answers =404= and leaves the row active;
+  the next webhook for the revoked install answers =404=. Control: the Zulip
+  revoke test. Today the =DELETE= answers =405=/=404= from the router.

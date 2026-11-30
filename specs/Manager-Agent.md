@@ -909,11 +909,11 @@ act writes `[origin:developer]`.
 **Change rules, by class.** Requirements, agent-added ones included, stay
 harder to change than the designs that satisfy them:
 
-| Class                                           | Who may change it, and how                                                                                                                                                                                                                                                                                                                                                                                               |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Operator-stated AREQ (`[origin:developer]`)     | Never changed by an agent. An agent proposes a change as a `requirements.change` decision ([Organizational-Context.md → Request categories](Organizational-Context.md#request-categories); [Spec-Writing.md → Findings against authoritative requirements](Spec-Writing.md#findings-against-authoritative-requirements)), and the operator decides.                                                                      |
-| Agent-added AREQ (`[origin:agent]`)             | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new AREQ (so it may land approved, or proposed for the operator). The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
-| Design (any spec text that is not an AREQ card) | Revised by agents in the ordinary course of work, through the usual review, with no approval; it must keep serving the AREQs it cites (`Serves:`). A design change that would need an AREQ to change first is an AREQ change of the row above.                                                                                                                                                                           |
+| Class                                           | Who may change it, and how                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator-stated AREQ (`[origin:developer]`)     | Never changed by an agent. An agent proposes a change as a `requirements.change` decision ([Organizational-Context.md → Request categories](Organizational-Context.md#request-categories); [Spec-Writing.md → Findings against authoritative requirements](Spec-Writing.md#findings-against-authoritative-requirements)), and the operator decides.                                                                                                                                                                                                                                                                                                                                |
+| Agent-added AREQ (`[origin:agent]`)             | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new AREQ. A revision the policy approves replaces the card's text. One that lands proposed is a new `[status:proposed]` card whose journal entry names the card it revises; the approved card stays in force, unchanged, until the revision is approved, and approving the revision marks it `[status:superseded by <ID>]`. The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
+| Design (any spec text that is not an AREQ card) | Revised by agents in the ordinary course of work, through the usual review, with no approval; it must keep serving the AREQs it cites (`Serves:`). A design change that would need an AREQ to change first is an AREQ change of the row above.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 **Who approved it, and with what authority.** Next to its provenance mark,
 an approved card records its approver and the approver's role in the
@@ -933,13 +933,18 @@ that AREQ overrides the approval. A person outranks the approver when their
 role holds `requirements.change` for the AREQ's project and the approver's did
 not, or when both hold it and the expertise profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)) shows
-them more expert in the AREQ's domain. The distilling agent writes the
+them more expert in the AREQ's domain. A policy approver holds no role, so a
+person whose role holds `requirements.change` for the AREQ's project outranks
+`policy:<value>`. An override is the overriding person's act, which the
+distilling agent writes for them, so it applies whatever the card's origin: the
+change rules' "never changed by an agent" governs what an agent changes of its
+own accord. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
 when, and the message, so the card keeps its history. The line reads
-`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+`Overridden: <person>/<role> over <approver>, <YYYY-MM-DD>: <message>`
 (the overriding person first, then the approver overridden, both spelled as in
-`[approved-by:…]`); a card overridden more than once has one such line per
+`[approved-by:…]`, so `<approver>` is `<person>/<role>` or `policy:<value>`); a card overridden more than once has one such line per
 override, oldest first. A reader that finds another form shows the text after
 `Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
@@ -2590,7 +2595,10 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
        (`<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`) so single directories never
        accumulate thousands of files over long-running workspace lifetimes, and use
        Org-mode with a required `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`,
-       `:REPOS:`, `:REFS:`) validated by `ah lint`.
+       `:REPOS:`, `:REFS:`) validated by `ah lint`. An entry never replaces another: when
+       its file name is taken (two entries with one slug in one second), the new entry
+       is created with a numeric suffix (`-2`, `-3`, …), and created exclusively, so a
+       concurrent writer gets the next suffix.
      - **Short and coalesced**: 2–6 lines of body text per entry (enforced by `ah lint`).
        One investigation or wake cycle produces at most 1–2 entries coalescing what
        happened and what was decided.
@@ -2646,7 +2654,7 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 #### Dual Mechanism: System Prompt Guidance + Post-Message `Fork-to-Distill` (`FM-AREQ28`)
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
-(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both"`,
+(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
 default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
@@ -2664,7 +2672,10 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `AREQ` spec section, Manager behavior
      file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. The next spawned Manager session's seed carries both
+     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     edit is its own commit made on the head the session read; when the file has
+     changed since, the session re-reads it and redoes the edit, never overwriting a
+     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
      (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
@@ -2692,7 +2703,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
      operator rejected it) and a **[Request Changes]** button (which spawns a Manager
-     session with the operator's correction to refine the wording).
+     session with the operator's correction to refine the wording). The Manager
+     session that the notice reaches also undoes what was built on the change: it
+     looks up the sessions and milestones tracked against the AREQ
+     (`ah agent areq show <ID>`) and redirects each one to the restored text, and
+     tells the developer about any it cannot redirect and any landed work that
+     still implements the reverted text.
 
 <a id="the-areq-ledger"></a>
 
@@ -2829,9 +2845,9 @@ development lines in the Manager Journal and milestones plans are progressing, s
 or diverging from product goals).
 
 1. **Scheduled Graph Workflows for Executive / CEO Reviews**:
-   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a visually defined
-     [Graph Workflow](Graph-Workflows.md) (e.g.,
-     `.ah/workflows/ceo-trajectory-review.workflow.toml`), which can include arbitrary
+   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a registered revision
+     of a visually defined [Graph Workflow](Graph-Workflows.md) (e.g.,
+     `ceo-trajectory-review`), which can include arbitrary
      human, metric, or CI gates (`gate:human_approval`, `gate:metric_threshold`).
    - When triggered (on schedule or by an external webhook batch), the workflow spawns
      a fleet Manager session from the journal with the
@@ -3355,7 +3371,7 @@ signals measured by the server and injected into every spawned Manager decision 
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
    - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
-   - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
+   - **3 or fewer concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
    - **4–19 concurrent sessions**: Balanced delegation — the Manager autonomously
      settles spec-covered questions and routine blockers, escalating genuine product
@@ -3441,9 +3457,12 @@ below is the drafter's tool when the question needs it, not a requirement of eve
 draft.
 
 If the Manager has already produced a recommendation and later (per the autonomy curve)
-decides to **act**, it follows **its own recommendation**. If it decides to act but has not
-yet produced one, it performs the **same heavy web research** at that point to make the
-decision. The small per-request state records whether a recommendation already exists so the
+decides to **act**, it follows **its own recommendation** while the recommendation still
+holds: it answers the question and options as they stand, and it agrees with the
+authoritative requirements and the user's preferences in force at the decision. A
+recommendation that fails either test is stale, and the Manager treats it as absent. If it
+decides to act and has no recommendation that holds, it performs the **same heavy web
+research** at that point to make the decision. The small per-request state records whether a recommendation already exists so the
 Manager doesn't redo the work.
 
 ### The evaluation scheduler
@@ -3650,9 +3669,8 @@ was given, and so it does not schedule evaluations.
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
     starts tracking the item (the timing mode) and once per evaluation (the
     consent).
-    A session without a block is evaluated under the narrowest boundary, as
-    "Which boundary" (below) says. The owner checks consent again when the
-    decision arrives (below).
+    A session without a block is not evaluated, as "Which boundary" (below)
+    says. The owner checks consent again when the decision arrives (below).
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
     there), because a claim held on another server stops no one. An item the
@@ -4052,10 +4070,10 @@ These points the decisions above leave to the implementation:
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
-  is evaluated under the narrowest boundary, which allows only `continue`.
-  That covers a direct session and a task that named no set. The
-  engine-derived default of `all` is not applied: the server does not know the
-  engine a session ran under. A session with no stored timing mode is
+  takes no Manager act, not even `continue` (FM-AREQ52), so the scheduler
+  does not evaluate its items. That covers a direct session and a task that
+  named no set. The engine-derived default of `all` is not applied: the
+  server does not know the engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none
@@ -4817,12 +4835,12 @@ charges no cache write.
 **Recommended `ManagerSessionHost` mechanism per agent, for the operator to
 decide.**
 
-| Agent                            | Recommendation                                                                                                                                                                                                       | Fallback                                                                                                                                                                      |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code                      | **Proxy-fed baseline**: a baseline whose feeds the proxy answers, forked with `--resume --fork-session`, on one account. Warm a feed only when the feeds since the last fork approach Anthropic's 20-block lookback. | **Native fork** on one account, if the proxy stage is not built. Never the fresh spawn as the steady state: its events cost 5–7× the native fork's and grow with the journal. |
-| Codex                            | **Native fork**: `exec fork --ephemeral` from a fed baseline, on one account.                                                                                                                                        | Fresh spawn. The proxy-fed baseline's extra saving over the native fork is only the feed calls, since OpenAI charges no cache write.                                          |
-| agy                              | **Fresh spawn** until a live run measures agy rewind (`RevertToCascadeStep`). A `ForkConversation` fork cannot read the parent's cache.                                                                              | —                                                                                                                                                                             |
-| goose, opencode, claude-code-acp | Native fork over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                                                               | Fresh spawn                                                                                                                                                                   |
+| Agent                            | Recommendation                                                                                                                                                                                                       | Fallback                                                                                                                                                                                                                                        |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                      | **Proxy-fed baseline**: a baseline whose feeds the proxy answers, forked with `--resume --fork-session`, on one account. Warm a feed only when the feeds since the last fork approach Anthropic's 20-block lookback. | **Native fork** on one account, if the proxy stage is not built. Never the fresh spawn as the steady state: its events cost 5–7× the native fork's and grow with the journal.                                                                   |
+| Codex                            | **Native fork**: `exec fork --ephemeral` from a fed baseline, on one account.                                                                                                                                        | Fresh spawn. The proxy-fed baseline's extra saving over the native fork is only the feed calls, since an OpenAI cache write costs at most 1.25× and nothing on a ChatGPT plan ([Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md#openai)). |
+| agy                              | **Fresh spawn** until a live run measures agy rewind (`RevertToCascadeStep`). A `ForkConversation` fork cannot read the parent's cache.                                                                              | —                                                                                                                                                                                                                                               |
+| goose, opencode, claude-code-acp | Native fork over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                                                               | Fresh spawn                                                                                                                                                                                                                                     |
 
 Every mechanism that reuses a cache needs the account to stay fixed across the
 baseline and its forks.

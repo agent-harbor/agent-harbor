@@ -187,10 +187,15 @@
     - [ ] Define scoped triggers configuration, adapter manifests, event envelopes, mapping, schemas, and credential references.
     - [ ] Implement authenticated webhook intake, polling/internal-feed cursors, per-event launch intents, backlog, concurrency, and retention.
     - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
+    - [ ] Advance a polled cursor only past the prefix of a page whose entries are each accepted or rejected with a persisted diagnostic; a retryable refusal holds the cursor at the refused entry; write the cursor by compare-and-swap (spec § "Source adapters", "Checkpoints of a polled page").
+    - [ ] Evaluate filters and mappings in the Graph Workflows operator vocabulary; a filter that is =unknown= (missing path, type mismatch) does not accept the event, and the decision is persisted with the envelope (spec § "Event envelope and mapping").
 
 *** Verification
     - test_name: e2e_gw_trigger_intake_redelivery_and_authority
       description: Real HTTP delivery/storage/execution verifies duplicate and distinct events, schema/auth refusal, scoped credentials, restart recovery, and backlog policies.
+      status: pending
+    - test_name: polled_page_cursor_stops_at_a_refusal_and_passes_a_rejection
+      description: A page of 100 entries whose entry 62 is malformed and whose intake fills at 80 advances the cursor to entry 80, records entry 62's rejection, and delivers 80-100 on the next poll without losing or duplicating a run.
       status: pending
 
 ** GW9: Triggered graphs, bridges, and practice integration
@@ -205,10 +210,15 @@
     - [ ] Let practice Extensions declare trigger bindings alongside their schedules; reconcile them through the Enabled-Practices EP5 ownership model.
     - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
     - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
+    - [ ] Let a scheduled task's =workflow= target name a registered graph revision, pinned when the schedule is created or edited, so every occurrence runs that pin and a repository edit between scheduling and firing changes nothing ([[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]] § "Visually Defined Graph Workflows").
+    - [ ] Address each trigger delivery to (organization, binding revision, source event, run, subscription) after checking the publisher's authority; a wait consumes only deliveries addressed to its run and subscription; each fan-out subscription has its own delivery record and outcome (consumed, cancelled, expired, replayed, buffer full).
 
 *** Verification
     - test_name: e2e_gw_trigger_modes_and_integration_bridges
       description: Local real integration endpoints verify vendor-shaped payloads, outbound effects, unknown custom conditions, replay, revision pinning, and distinct trigger modes.
+      status: pending
+    - test_name: e2e_gw_trigger_delivery_reaches_only_its_run
+      description: Two runs of one task wait on =ci.finished= with correlation =main=; a delivery addressed to the newer run is consumed by it while the older run keeps waiting; a second subscriber of the same event gets its own delivery and outcome. Control: one run waiting alone consumes its delivery.
       status: pending
     - test_name: e2e_gw_practice_graph_promotion_adapter
       description: Real Git remotes verify a push-triggered binding wakes the Enabled-Practices EP9 promotion workflow, which recovers and reaches zero divergence without a campaign per push.
@@ -270,4 +280,77 @@
       status: pending
     - test_name: e2e_gw_custom_program_comparison_campaign
       description: Run the same representative tasks through both modes; capture outcomes and measured cost/latency without weakening completion gates.
+      status: pending
+
+** GW13: Nested runs bounded by their lineage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4
+   :complexity: medium
+   :END:
+
+   =specs/Graph-Workflows.md= § Workflow runs ("a nested run is bounded by every run in its lineage"). Today =crates/ah-rest-server/src/workflow_run.rs= checks =maxConcurrency=, =maxCostTokens=, =maxDurationSeconds= and the workspace-writer isolation per run only, and =handlers/workflow_runs.rs= =cancel_workflow_run= cancels one run, so a router's child runs pass their own checks while jointly exceeding the parent's.
+
+*** Deliverables
+    - [ ] Admission of a run started by an execution's token reserves its concurrency slots, tokens and elapsed time against every run in its lineage, refusing with =limit_exceeded= naming the ancestor.
+    - [ ] The workspace-isolation check of concurrently runnable writers spans the lineage (=policy_violation= unless the ancestor is serial or the writers are isolated).
+    - [ ] Cancelling a run cancels the runs its executions started; =budget_exhausted= on a run freezes its descendants.
+
+*** Verification
+    - test_name: test_gw_sibling_child_runs_share_parent_limits
+      description: A parent run with =maxConcurrency: 1= and a token budget runs a registered router that starts three child runs before returning; the second child is refused =limit_exceeded= naming the parent, two children that write the task's workspace are refused =policy_violation=, and cancelling the parent cancels the admitted child. Control: the same children started by the Manager as top-level runs are admitted.
+      status: pending
+
+** GW14: Commands and completion gates pinned by their whole registration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4
+   :complexity: small
+   :END:
+
+   =specs/Graph-Workflows.md= § Shared operation API, § Operation executions on an organization's executor and § Workflow runs: a =workflow= operation pins the command's registration digest (program digest, interpreter, fixed arguments, schemas, =idempotent=, =timeoutSeconds=), placement matches =<name>@<registration digest>=, and a run pins its =commandGate= at admission. Today =OperationRecord.pinned= and =workflowPins= carry the program digest only, and =crates/ah-rest-server/src/workflow_run.rs= =command_gate= resolves the gate's command by name when the body completes.
+
+*** Deliverables
+    - [ ] A canonical registration digest computed by the server and by executors (=workflowCommands=), pinned in =OperationRecord.pinned= and advertised in =workflowPins=; a mismatch at execution is =asset_unavailable=.
+    - [ ] Run admission pins the =commandGate= command's registration digest on the run; the gate operation uses that pin.
+
+*** Verification
+    - test_name: test_gw_gate_registration_change_after_admission_is_refused
+      description: A run is admitted with a command gate; the gate command's fixed arguments are changed in the registration while the body waits; when the body completes the gate operation is =asset_unavailable= rather than running the changed registration. A second executor advertising the same program bytes with different fixed arguments receives no placement. Control: an unchanged registration runs the gate.
+      status: pending
+
+** GW15: Integration answers classified by what they show
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW2
+   :complexity: small
+   :END:
+
+   =specs/Graph-Workflows.md= § Shared operation API (=integration=): a =502=, =503= or =504= answer to an ordinary integration is a lost answer, as it already is for a connector proposal, and a =reconcile-url= is declared only for a receiver whose =404= is final. Today =crates/ah-rest-server/src/operation_effects.rs= =send= records every received non-2xx of a task integration as =execution_failed=, and =lookup= takes any =404= as not performed.
+
+*** Deliverables
+    - [ ] =operation_effects::send= classifies =502=/=503=/=504= as a lost answer for task integrations, through the same recovery as proposals.
+    - [ ] The =[operations.integration-actions]= registration documents that =reconcile-url= requires a final =404=, and the configuration reference says so.
+
+*** Verification
+    - test_name: test_gw_integration_gateway_timeout_is_recovered_not_failed
+      description: A fake receiver commits the effect and its gateway answers =504=; the operation is recovered through its idempotent re-send or its lookup (which reports performed) and ends with exactly one effect, not =execution_failed=. Control: a =400= answer stays =execution_failed= and is not re-sent.
+      status: pending
+
+** GW16: External text is never expanded as workflow commands
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW8
+   :complexity: small
+   :END:
+
+   =specs/Workflows.md= § Syntax and § Resolution Rules: only author-written task text is processed for =/= commands and =@agents-setup=; a command name is a single allowlisted path component, and a repository script or text file is used only if the file opened lies inside =.agents/workflows/= after resolving symbolic links. Today =crates/ah-workflows/src/lib.rs= checks the allowlist first but =resolve_repo_script_path= follows a symbolic link without a containment check, and task creation carries no marker that separates literal external text from author text.
+
+*** Deliverables
+    - [ ] Task prompts and follow-ups carry literal external segments marked as such through task creation, follow-ups and prompt rendering; =WorkflowProcessor= skips them.
+    - [ ] =process_workflow_command= refuses a name that is not a single path component, and =resolve_repo_script_path= refuses a file whose canonical path leaves =.agents/workflows/=.
+
+*** Verification
+    - test_name: test_workflows_literal_external_text_is_not_expanded
+      description: A task whose prompt holds an external segment with a line =/front-end-task= (an allowlisted command with a script in =.agents/workflows/=) renders the line verbatim and runs no script; a symbolic link =.agents/workflows/x= pointing outside the directory is refused. Control: the same line written by the author runs the script.
       status: pending

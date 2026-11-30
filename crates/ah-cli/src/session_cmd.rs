@@ -264,6 +264,9 @@ pub enum SessionCommands {
     Loop(SessionFeatureArgs),
     /// Enter a named agent mode (capability-model resolved).
     Mode(SessionModeArgs),
+    /// Bind responsibilities to session handles, and list who holds them
+    /// (`responsibility:<LABEL>` names the holder; Session-Handles SH-AREQ9).
+    Responsibility(crate::session_responsibility_cmd::SessionResponsibilityArgs),
 }
 
 /// Args for a capability-resolved session feature command (`plan` / `loop`).
@@ -1379,7 +1382,8 @@ pub async fn handle_session_command(
                 }
                 print_json_value(value)
             } else {
-                let mut rendered = format_session_detail(&response.session);
+                let mut rendered =
+                    format_session_detail_with(&response.session, &response.responsibilities);
                 rendered.push_str(&format_session_origin(response.origin.as_ref()));
                 rendered.push_str(&format_session_account_affinity(
                     response.account_affinity.as_ref(),
@@ -2096,6 +2100,9 @@ pub async fn handle_session_command(
             )
             .await
         }
+        SessionCommands::Responsibility(args) => {
+            crate::session_responsibility_cmd::run(config, json, args).await
+        }
         SessionCommands::Mode(args) => {
             run_session_feature(
                 config,
@@ -2162,6 +2169,8 @@ fn session_id_slots(
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
+        // A label, not a session id.
+        | SessionCommands::Responsibility(_)
         // The popup and the switch name the exact session id the app holds: the
         // daemon's viewer registry matches it, so nothing is resolved here.
         | SessionCommands::Popup(_)
@@ -6634,7 +6643,15 @@ fn format_awaiting_input(session: &Session) -> Option<&'static str> {
 /// the key fields a user expects when inspecting a live session: identity,
 /// status, agent software/model, workspace mount, VCS branch/commit, timestamps,
 /// and the REST links used to drill into events and logs.
+#[cfg(test)]
 fn format_session_detail(session: &Session) -> String {
+    format_session_detail_with(session, &[])
+}
+
+/// [`format_session_detail`] of a session that holds `responsibilities`
+/// (`specs/Session-Handles.md` SH-AREQ9), printed as `Responsible for:`
+/// under its name.
+fn format_session_detail_with(session: &Session, responsibilities: &[String]) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     // The handle in full (`specs/Session-Handles.md` SH-AREQ6): `show` names
@@ -6644,6 +6661,12 @@ fn format_session_detail(session: &Session) -> String {
         out.push_str(&format!(
             "Name:      {}\n",
             crate::session_report::inert_text(&HandleForm::Full.show(handle))
+        ));
+    }
+    if !responsibilities.is_empty() {
+        out.push_str(&format!(
+            "Responsible for: {}\n",
+            crate::session_report::inert_text(&responsibilities.join(", "))
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
@@ -9398,7 +9421,7 @@ mod approve_budget_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),
@@ -10020,7 +10043,7 @@ mod attach_version_sources_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),

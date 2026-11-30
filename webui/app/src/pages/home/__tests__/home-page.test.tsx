@@ -295,6 +295,36 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       expect(navigate).not.toHaveBeenCalled();
     });
 
+    // WHOME-AREQ10: a retry resends under its first attempt's Idempotency-Key, so
+    // a first attempt that reached the server but lost its answer starts nothing
+    // twice. Expected to fail until the rapid-fire path sends the key; the fix
+    // flips it (issues/2026-11-30-a-rapid-fire-retry-resends-without-its-first-attempts-idempotency-key-or-options.org).
+    it.fails("retries a failed message under its first attempt's idempotency key", async () => {
+      let fail = true;
+      const keys: (string | undefined)[] = [];
+      const base = createFixtureHomeApi({ replyDelayMs: 0 });
+      setup({
+        api: {
+          startConversation: req => {
+            keys.push((req as { idempotencyKey?: string }).idempotencyKey);
+            return fail
+              ? Promise.reject(new Error('504 Gateway Timeout'))
+              : base.startConversation(req);
+          },
+        },
+      });
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'Sent once' } });
+      fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+      await screen.findByTestId('home-fired-error');
+      fail = false;
+      fireEvent.click(screen.getByTestId('home-fired-retry'));
+      await screen.findByTestId('home-fired-link');
+      expect(keys).toHaveLength(2);
+      expect(keys[0], 'the first attempt carries an idempotency key').toBeTruthy();
+      expect(keys[1]).toBe(keys[0]);
+    });
+
     it('is a plain send in an open conversation', async () => {
       const { navigate } = setup({ conversationId: 'conv-areq-ledger' });
       const input = await screen.findByTestId('instructions-input');

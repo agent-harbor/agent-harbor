@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL Referer -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -1045,6 +1045,7 @@ Notes:
   }
   ```
 
+  - The field was `extras` before the Extensions rebrand. A request that still sends a top-level `extras` is refused with `400`, naming `extensions`, rather than having the key dropped silently, and a scheduled task or an Extension's schedule template whose task payload still carries it is refused the same way when it fires or is materialized. Stored requests (a session's request for its relaunches, a scheduled task's payload) were rewritten to the new key by the `20261128000300_task_request_extensions_key` migration, on SQLite and PostgreSQL.
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extensions are eligible per-role.
   - The server resolves the effective set from the merged `extensions.*.enabled` keys (the union of the tenant / team / workspace / repo enabled Extensions by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extension whose merged `extensions.<name>.disabled` key is `true` is excluded and surfaced with its remediation (`extensions.<name>.remediation-file` markdown when set, else the inline `extensions.<name>.remediation` string) rather than injected.
@@ -1383,11 +1384,11 @@ the workspace was refused, `Bash` answered "No such tool available", and the
 report was written.
 
 **MCP tools on the list come from the task's Extensions.** An Extension's MCP
-servers (`extras.with`) reach a Claude Code session through the session's own
+servers (`extensions.with`) reach a Claude Code session through the session's own
 MCP configuration: the server writes them into an owner-only file in the
 session's private directory, passes it to the launch as `--mcp-config`, and the
 launcher merges it with Agent Harbor's own servers into the `--mcp-config` file
-it writes under the agent's home. The task's `extras` are stored with the
+it writes under the agent's home. The task's `extensions` are stored with the
 session, and every launch builds that file from them: the first launch, and a
 relaunch after the session was parked (a rate-limit wait parks it and removes
 the file) or after the server restarted. A relaunch whose Extensions cannot be
@@ -1398,7 +1399,7 @@ holds one installed copy of each Extension and a request resolves to it by name
 (`load_resolved`), so a relaunch loads whatever copy is installed then: an
 Extension updated between a session's launches is relaunched at its new
 version, and one removed refuses the relaunch. A session recorded before its
-task's `extras` were stored with it has no stored request and relaunches without
+task's `extensions` were stored with it has no stored request and relaunches without
 Extensions. A branch or fork of a session does not inherit its parent's
 Extensions (`issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org`).
 Nothing is written into the workspace, so a repository's own `.mcp.json` is never
@@ -1416,7 +1417,7 @@ servers out alone (removing either one left the result unchanged; removing both
 let the user configuration's and the repository's servers start and be offered).
 
 **A task's Extensions are delivered or the task is refused.** A task whose
-`extras` name an Extension that cannot be resolved, loaded or materialized is
+`extensions` name an Extension that cannot be resolved, loaded or materialized is
 not started: the session fails with that reason (`failure_reason`, and an
 `error` event), and its agent never runs. The server no longer starts such a
 task without the Extension.
@@ -2575,9 +2576,17 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
 (nginx's default).
 
 - The WebUI is supported over TLS with HTTP/2 only. The fleet hub is reached
-  through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
-  which serves `listen 443 ssl http2` and proxies each request to the hub over
-  HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
+which serves `listen 443 ssl http2` and proxies each request to the hub over
+HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+<!-- cspell:ignore Referer (the HTTP header's own spelling) -->
+
+- `ah-load-balancer`'s access log records time, method, the path without its
+  query string (`$uri`), status, sizes and duration, and no referrer: a share
+  token travels in the query string (`?st=`), and nginx's default `combined`
+  format would write the request line with it, and the `Referer` of the next
+  page, to disk. Its error log is held to the same rule as the breakage-ingest
+  origin's ([Breakage-Ingestion-API.md § Deployment](../Breakage-Ingestion-API.md#deployment)).
 - The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
   enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
   dev root CA. Once it deploys the WebUI is served at
@@ -2617,6 +2626,13 @@ bounds the sockets of each worker, two per stream.
   `429` with `Retry-After`.
 - The client caps its own streams at **64** per page, the same as the credential
   limit, below the 128 an HTTP/2 connection allows.
+- nginx's per-address cap (`limit_conn`, which counts each HTTP/2 request) is only
+  a pre-authentication abuse guard, never the tenant boundary: many principals
+  can share one address behind a NAT or a corporate egress. It is configurable in
+  `ah-load-balancer` (`rateLimit.connectionsPerAddress`) and defaults to **256**,
+  four times the per-credential budget, so one page's streams and a few
+  principals behind one address stay below it. Isolation between principals is
+  the per-credential and per-session budgets above.
 
 **Head-of-line blocking.** HTTP/2 flow control is per stream: a slow reader of one
 stream does not stop the others at the HTTP level. TCP is not per stream, so
@@ -3245,9 +3261,17 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 > transitions. Either the server will hand in advance what the client should
 > switch to on the next few next/prev presses or we introduce some
 > asynchronity in the book-keeping to keep it fast."
+>
+> OPERATOR DECISIONS (2026-11-30, Notes 716 and 717, relayed by the manager
+> from agent-upgrades and confirmed by the operator to the manager directly):
+> FES-AREQ11 approved as written. The inbox default cursor is per user across
+> all devices: `default` is not keyed by `X-AH-Device-Id`; named tool cursors
+> stay as drafted. Prev past the start wraps to the last item of the order
+> (operator, 2026-11-27, confirmed 2026-11-30).
 
 **✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
-where another left off** (approved, operator, 2026-11-26). Why: the operator
+where another left off** (approved, operator, 2026-11-26; confirmed as
+written, operator, 2026-11-30). Why: the operator
 moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
 Prev to mean the same thing in each. Observed: pressing Next in the WebUI and
 then Next in CodeTracer opens the second item in the inbox's order, not the
@@ -3264,7 +3288,8 @@ asynchronously. Serves: FES-AREQ11.
 Same credentials, scoping and `org_id`/`project_id` filters as
 `GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
 caller's one walk through the inbox, shared by all of the caller's devices and
-front-ends (operator, 2026-11-26), and any other name (`[a-z0-9-]{1,64}`) is a
+front-ends and not keyed by the device (`X-AH-Device-Id`) (operator,
+2026-11-26, confirmed 2026-11-30), and any other name (`[a-z0-9-]{1,64}`) is a
 cursor a tool keeps for itself. A cursor is created on first use, holds the item
 it is on and the stack of items it visited, and lives in the server's store, so
 it survives a restart. Serves: FES-AREQ11.
@@ -3276,8 +3301,9 @@ it survives a restart. Serves: FES-AREQ11.
   `null`.
 - `prev` pops the visited stack to the most recent item that is still listed,
   skipping and discarding items that left the inbox (answered, dismissed, their
-  session deleted). At the first item, with nothing left on the stack, it wraps
-  to the last item of the selector's current order (operator, 2026-11-26).
+  session deleted). At the first item, with nothing left on the stack, Prev
+  past the start wraps to the last item of the order (operator, 2026-11-27,
+  confirmed 2026-11-30).
   With no item at all, `item` is `null`.
 - An item that leaves the inbox stays on no cursor: a cursor on it moves to
   nothing, and the next `next` starts from the top of the order.
@@ -6338,9 +6364,9 @@ _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposa
 - `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
-- `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt` and whether the call engine is ready ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
-- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
-- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds), `timing`, `readback`, `decision`, `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number and state). On connect it replays the call's events so far.
+- `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision`, `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number and state). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its text and state (`to_confirm`, `confirmed`, `discarded`, `delegated`).
@@ -6354,6 +6380,10 @@ _The rings, the first response winning, the service-worker responses, the call's
 event stream and media socket, hang-up, the verdicts, the inbox voice mode and the
 call records: approved 2026-11-27 by Zahary Karadjov (call-surfaces question 1, D1;
 relayed by voice-mgr)._
+
+_The prepared opening's `openingReady`, its share of `ring_updated`, and the call's
+`first_audio` timing with `prepared`: approved 2026-11-28 by Zahary Karadjov
+(call-demo question 17, A2; relayed by voice-mgr)._
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
@@ -7086,6 +7116,15 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   - `page`, `perPage`: Pagination
 
 - `GET /api/v1/sessions/{id}/files/{filePath}` → Get detailed file information and metadata.
+
+  A file the session did not change is described too, with `status: "unchanged"` and no line
+  counts, and `…/files/content/{filePath}` serves it read-only
+  ([Clickable-Identifiers.md](../Clickable-Identifiers.md) § WebUI). The path must stay inside
+  the workspace: an absolute path, a `..` component or a symlink is refused (`400`), and a path
+  that is not a regular file there is `404`. A finished session's file comes from its ending
+  snapshot; a snapshot view's from that snapshot, never from the live workspace. The durable
+  inspection bundle of a destroyed VM or devcontainer keeps only the files the session changed,
+  so there an unchanged file is `404`.
 
   Response `200 OK`:
 
@@ -8574,7 +8613,8 @@ by an admin removal), surfaced here from the merged configuration.
   }
   ```
 
-  - `state` is `enabled` or `disabled`. A `disabled` entry carries
+  - `state` is `enabled`, `disabled`, or `available` (offered, enabled
+    nowhere). A `disabled` entry carries
     `disabledReason` plus the remediation pair — an inline `remediation` message
     string and/or a `remediationFile` file reference (an `ah-db://$org|$team/<name>`
     virtual file, an `ah-lib://<path>` asset, or a repo-relative path). The disabled
@@ -8585,9 +8625,13 @@ by an admin removal), surfaced here from the merged configuration.
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
     always-on for that workspace's surfaces.
 
-  _Implementation status (2026-11-05):_ the unfiltered listing above is **not
-  implemented yet**. Only the category-filtered form below is served; the
-  Extension store is currently exposed through `GET /api/v1/extras`.
+  - `scopes` names the scopes whose `extensions` fragment enables the
+    Extension for the caller (`tenant`, `team`), and `host` when the server's
+    own configuration does.
+  - The listing names every Extension the server offers (its installed store
+    and the built-ins) and every one the organization's configuration names.
+    The response also carries the server's own effective `default` set,
+    `installed` store and `clamped` diagnostics. Any authenticated caller.
 
 - `GET /api/v1/extensions?category=workspace-template` → the installed and
   built-in Workspace Templates ([Workspace Templates](../Workspace-Templates.md)),
@@ -8888,8 +8932,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   effective default for a task is `UNION(tenant, workspace, repo)`.
   `workspaceId` is the workspace's `ws_<ULID>` catalog identity and must name a
   workspace of the caller's team (`404` otherwise): the DB workspace scope is
-  keyed by identity, never by the catalog's internal integer id. (The server
-  serves this pair as `/api/v1/extras/defaults` today.)
+  keyed by identity, never by the catalog's internal integer id.
 
 - `POST /api/v1/extensions/install/plan` → what installing an Extension would
   request, without installing it. Body `{ "name": "<name>[@<version>]",
@@ -8965,8 +9008,7 @@ partId, approved }] }`: each listed part's approval becomes exactly its
 /api/v1/extensions/publish` (gated by `publication.approve`) — add an unsigned
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
-  plugin: only an install through `POST /api/v1/extensions/install` does. (The
-  server serves these as `/api/v1/extras` and `/api/v1/extras/publish` today.)
+  plugin: only an install through `POST /api/v1/extensions/install` does.
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):
@@ -9144,6 +9186,17 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog
   (signed registry + admin-managed offered set), each entry surfacing its
   declared capabilities and credential scopes (the audit surface).
+
+  _Aliases kept for deployed clients (manager, 2026-11-27):_ the old names of the
+  Extension routes are gone, with two exceptions, each kept only until its
+  client moves:
+  - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
+    for the deployed agent-harbor.com website, whose marketplace browser calls
+    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+  - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
+    platform serves (the `platform` workspace), keeps its name for the deployed
+    platform clients
+    (issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org).
 
 The offered catalog is **refreshed by the general config reload** (below),
 not a marketplace-specific RPC.
@@ -10112,6 +10165,40 @@ _Rationale:_ today `GET /api/v1/version` and the registration's daemon
 version are informational: no client reads the server's version to decide
 anything, and the server's view of client versions covers the daemons of
 registered sessions only.
+
+_Proposed amendment 2026-11-30 (issue
+`2026-11-29-builds-reporting-the-same-version-serve-different-api-routes-so-clients-cannot-tell-what-a-server-supports`):_
+
+- **The first capabilities: the routes builds of one version differ by.**
+  Builds that all report `0.6.16-dev` or `0.6.17-dev` were measured to differ
+  in these routes and fields. A client probed for them and read a `404` as
+  "not supported", which it cannot tell apart from "no such session" on a
+  route that names one. `api.capabilities` lists each one that the server
+  serves:
+
+  | Capability                  | The server serves                                                                                |
+  | --------------------------- | ------------------------------------------------------------------------------------------------ |
+  | `inbox.list`                | `GET /api/v1/inbox`                                                                              |
+  | `inbox.events`              | `GET /api/v1/inbox/events`, the inbox's change stream                                            |
+  | `inbox.cursors`             | the inbox's server-side cursors (Next and Prev)                                                  |
+  | `sessions.events.ids`       | an `id` on every frame of a session's event stream, live and in replay, and a resume after it    |
+  | `sessions.events.fleet`     | a connected server's session events, relayed by the daemon on `GET /api/v1/sessions/{id}/events` |
+  | `sessions.roster`           | the roster of active sessions                                                                    |
+  | `session-lifecycle.host`    | the `host` field on lifecycle frames                                                             |
+  | `session-lifecycle.display` | the display fields on lifecycle frames (`title`, `description`, `handle`, `branch`, `withheld`)  |
+  | `session-lifecycle.fleet`   | the daemon's federated fleet on its own lifecycle feed                                           |
+
+  A later change that adds an optional route or field to these areas adds
+  its capability to this table in the same change.
+
+- **A development build always names its revision.** `version` names a
+  development build's source revision even when the build embeds no Git
+  metadata, as a Nix build of a source tree without `.git` does. Such a
+  build is given the revision it was built from: the flake's `self.rev`, or
+  `self.dirtyShortRev` for a dirty tree. It reports
+  `0.6.17-dev+<revision>`. A build that cannot learn its revision reports
+  `0.6.17-dev+unknown`, never a bare `0.6.17-dev`. So two builds that
+  report the same `version` were built from the same revision.
 
 _Observed by:_ a client against a server without a capability does not call
 the routes behind it; `ah hubs origins <NAME>` lists every connected client

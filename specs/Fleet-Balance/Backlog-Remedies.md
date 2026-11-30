@@ -240,7 +240,9 @@ for `settle`, keeps it from flapping around one level. After it clears it
 is **re-armed** only by a new period of plenty that begins after the
 clear, so a backlog that hovers low starts it once, not every few hours.
 And it starts at most once per `fleet.balance.backlog-low.cooldown`
-(default `7d`). A sample with `C`, `I` or `B` unknown is skipped. The
+(default `7d`). The last start, the last clear and whether it is re-armed
+survive a hub restart, as the away condition's state does
+([Away-Hours.md → Rate limits](Away-Hours.md#rate-limits)). A sample with `C`, `I` or `B` unknown is skipped. The
 defaults are guesses to calibrate, like those of
 [Away-Hours.md → Configuration](Away-Hours.md#configuration).
 

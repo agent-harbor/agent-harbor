@@ -16,7 +16,7 @@
 //! This module owns:
 //!
 //! - the descriptor's typed model and its validation, which every install
-//!   path runs (the manifest validator, [`crate::ExtraManifest::validate`],
+//!   path runs (the manifest validator, [`crate::ExtensionManifest::validate`],
 //!   calls [`validate_site_packs`]); a missing field is a serde `missing field
 //!   `<name>`` error and an empty or malformed one a validation error naming
 //!   the field, so an install is refused with the field named;
@@ -39,7 +39,7 @@ use agent_browser_profiles::SiteMode;
 use agent_browser_profiles::site_modes::normalize_site;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::ExtraError;
+use crate::schema::ExtensionError;
 
 /// The most site packs one Extension may declare.
 pub const MAX_SITE_PACKS: usize = 64;
@@ -219,16 +219,16 @@ fn is_slug(value: &str) -> bool {
 /// Validate an Extension's `[[site_packs]]` beyond what serde enforces (serde
 /// already refuses a missing required field, naming it). Every error names
 /// the pack and the field.
-pub fn validate_site_packs(extension: &str, packs: &[SitePack]) -> Result<(), ExtraError> {
+pub fn validate_site_packs(extension: &str, packs: &[SitePack]) -> Result<(), ExtensionError> {
     if packs.len() > MAX_SITE_PACKS {
-        return Err(ExtraError::Validation(format!(
+        return Err(ExtensionError::Validation(format!(
             "extra '{extension}': at most {MAX_SITE_PACKS} site packs"
         )));
     }
     let mut names = HashSet::new();
     for pack in packs {
         let fail = |field: &str, message: String| {
-            Err(ExtraError::Validation(format!(
+            Err(ExtensionError::Validation(format!(
                 "extra '{extension}': site pack '{}': {field} {message}",
                 pack.name
             )))
@@ -293,7 +293,7 @@ pub fn validate_site_packs(extension: &str, packs: &[SitePack]) -> Result<(), Ex
         }
         for fixture in &pack.fixtures {
             crate::payload::validate_path(fixture).map_err(|error| {
-                ExtraError::Validation(format!(
+                ExtensionError::Validation(format!(
                     "extra '{extension}': site pack '{}': fixtures entry '{fixture}' must stay \
                      under the extension root: {error}",
                     pack.name
@@ -327,7 +327,7 @@ pub fn validate_site_packs(extension: &str, packs: &[SitePack]) -> Result<(), Ex
                 );
             }
             crate::payload::validate_path(&script.path).map_err(|error| {
-                ExtraError::Validation(format!(
+                ExtensionError::Validation(format!(
                     "extra '{extension}': site pack '{}': scripts.path '{}' must stay under the \
                      extension root: {error}",
                     pack.name, script.path
@@ -414,9 +414,9 @@ pub fn site_pack_hash(
     extension_version: &str,
     pack: &SitePack,
     files: &BTreeMap<String, Vec<u8>>,
-) -> Result<String, ExtraError> {
+) -> Result<String, ExtensionError> {
     let descriptor = serde_json::to_vec(pack).map_err(|error| {
-        ExtraError::Validation(format!("site pack '{}' descriptor: {error}", pack.name))
+        ExtensionError::Validation(format!("site pack '{}' descriptor: {error}", pack.name))
     })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"ah.site-pack.v1");
@@ -431,7 +431,7 @@ pub fn site_pack_hash(
     let paths: BTreeSet<&str> = pack.scripts.iter().map(|script| script.path.as_str()).collect();
     for path in paths {
         let bytes = files.get(path).ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "site pack '{}': script '{path}' is not in the captured payload",
                 pack.name
             ))
@@ -514,9 +514,9 @@ impl ResolvedSitePack {
     }
 
     /// The text of the script named `name`, from the captured bytes.
-    pub fn script_text(&self, name: &str) -> Result<String, ExtraError> {
+    pub fn script_text(&self, name: &str) -> Result<String, ExtensionError> {
         let script = self.pack.script(name).ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "site pack '{}' has no script '{name}' (it has: {})",
                 self.qualified_name(),
                 self.pack
@@ -528,14 +528,14 @@ impl ResolvedSitePack {
             ))
         })?;
         let bytes = self.files.get(&script.path).ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "site pack '{}': script '{}' is not in the captured payload",
                 self.qualified_name(),
                 script.path
             ))
         })?;
         String::from_utf8(bytes.clone()).map_err(|_| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "site pack '{}': script '{}' is not UTF-8 text",
                 self.qualified_name(),
                 script.path
@@ -550,7 +550,7 @@ pub fn load_site_pack(
     dir: &std::path::Path,
     pack: &str,
     builtin: bool,
-) -> Result<ResolvedSitePack, ExtraError> {
+) -> Result<ResolvedSitePack, ExtensionError> {
     let (extension, files) = crate::load_extension_payload(dir)?;
     let manifest = &extension.manifest;
     let found = manifest
@@ -559,7 +559,7 @@ pub fn load_site_pack(
         .find(|candidate| candidate.name == pack)
         .cloned()
         .ok_or_else(|| {
-            ExtraError::Validation(format!(
+            ExtensionError::Validation(format!(
                 "extension '{}' declares no site pack '{pack}'",
                 manifest.name
             ))
@@ -569,7 +569,7 @@ pub fn load_site_pack(
     let source = if builtin {
         SitePackSource::Bundled
     } else {
-        match crate::provenance::ExtraProvenance::load_from_store_dir(dir) {
+        match crate::provenance::ExtensionProvenance::load_from_store_dir(dir) {
             Some(provenance)
                 if provenance.is_known_publisher()
                     && provenance.version_identity.as_deref() == Some(identity.as_str()) =>
@@ -600,13 +600,13 @@ pub fn load_site_pack(
 pub fn find_site_pack(
     store: &crate::builtin::InstalledWithBuiltins,
     reference: &str,
-) -> Result<ResolvedSitePack, ExtraError> {
+) -> Result<ResolvedSitePack, ExtensionError> {
     let (extension, pack) = match reference.split_once('/') {
         Some((extension, pack)) => (Some(extension), pack),
         None => (None, reference),
     };
     if !is_slug(pack) || extension.is_some_and(|name| name.is_empty() || name.contains('/')) {
-        return Err(ExtraError::InvalidReference(reference.to_string()));
+        return Err(ExtensionError::InvalidReference(reference.to_string()));
     }
     let layered = store.layered();
     let candidates: Vec<String> = match extension {
@@ -619,7 +619,7 @@ pub fn find_site_pack(
             Ok(Some(resolved)) => resolved,
             Ok(None) => continue,
             Err(error) if extension.is_some() => {
-                return Err(ExtraError::Validation(format!("{error:#}")));
+                return Err(ExtensionError::Validation(format!("{error:#}")));
             }
             // An unrelated broken Extension does not hide every pack.
             Err(_) => continue,
@@ -631,13 +631,13 @@ pub fn find_site_pack(
     }
     let (name, source) = match matches.len() {
         0 => {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "no installed or bundled extension declares site pack '{reference}'"
             )));
         }
         1 => matches.remove(0),
         _ => {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "site pack '{pack}' is declared by several extensions ({}); name one as \
                  <extension>/{pack}",
                 matches.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
@@ -650,9 +650,11 @@ pub fn find_site_pack(
             let dir = store
                 .builtins()
                 .materialized_dir(&name)
-                .map_err(|error| ExtraError::Validation(format!("{error:#}")))?
+                .map_err(|error| ExtensionError::Validation(format!("{error:#}")))?
                 .ok_or_else(|| {
-                    ExtraError::Validation(format!("built-in extension '{name}' is unavailable"))
+                    ExtensionError::Validation(format!(
+                        "built-in extension '{name}' is unavailable"
+                    ))
                 })?;
             (dir, true)
         }
@@ -666,7 +668,7 @@ pub fn find_site_pack(
 /// person enabled.
 pub fn installed_site_packs(
     store: &crate::builtin::InstalledWithBuiltins,
-) -> Vec<(String, Result<ResolvedSitePack, ExtraError>)> {
+) -> Vec<(String, Result<ResolvedSitePack, ExtensionError>)> {
     checked_site_packs(store, &std::collections::BTreeSet::new())
 }
 
@@ -686,7 +688,7 @@ pub fn installed_site_packs(
 pub fn checked_site_packs(
     store: &crate::builtin::InstalledWithBuiltins,
     enabled: &std::collections::BTreeSet<String>,
-) -> Vec<(String, Result<ResolvedSitePack, ExtraError>)> {
+) -> Vec<(String, Result<ResolvedSitePack, ExtensionError>)> {
     let layered = store.layered();
     let mut packs = Vec::new();
     for name in crate::store::ExtensionStore::extension_names(&layered) {
@@ -706,7 +708,7 @@ pub fn checked_site_packs(
                         for pack in &manifest.site_packs {
                             packs.push((
                                 format!("{name}/{}", pack.name),
-                                Err(ExtraError::Validation(format!("{error:#}"))),
+                                Err(ExtensionError::Validation(format!("{error:#}"))),
                             ));
                         }
                         continue;

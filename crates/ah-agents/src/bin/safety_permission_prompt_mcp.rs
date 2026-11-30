@@ -6,7 +6,7 @@
 //!
 //! A stdio Model Context Protocol server (newline-delimited JSON-RPC 2.0,
 //! following the in-repo precedent in
-//! [`extras_fixture_mcp`](extras_fixture_mcp.rs)) exposing exactly one tool,
+//! [`extensions_fixture_mcp`](extensions_fixture_mcp.rs)) exposing exactly one tool,
 //! `permission_prompt`. Claude Code is launched with
 //! `--permission-prompt-tool mcp__ah-safety__permission_prompt` and calls it
 //! for every tool call that still needs approval in `-p`; the answer comes

@@ -396,6 +396,10 @@ pub enum AgentSessionMouseAction {
     ShowAllShortcuts,
     /// Click on the leader caption (SVSB-AREQ14): leader mode.
     EnterLeader,
+    /// Click on a `tools` chip (SVSB-AREQ13): open the workspace tool, or
+    /// focus the one already open, as its key does (TWT-AREQ2). The
+    /// switchable session, which owns the workspace tools port, takes it.
+    OpenWorkspaceTool(crate::workspace_tools::WorkspaceTool),
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -1874,8 +1878,9 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::RedrawRequested)
             }
             // The cost and account popups, the contributed widgets' actions, the inbox,
-            // New conversation and the leader belong to the switchable
-            // session, which takes the click before the model sees it.
+            // New conversation, the leader and the workspace tools belong to
+            // the switchable session, which takes the click before the model
+            // sees it.
             OpenCostPopup
             | OpenAccountPopup
             | ContributedWidget(_)
@@ -1883,6 +1888,7 @@ impl AgentSessionViewModel {
             | OpenInbox
             | NewConversation
             | EnterLeader
+            | OpenWorkspaceTool(_)
             | OpenEventMark { .. } => None,
         }
     }

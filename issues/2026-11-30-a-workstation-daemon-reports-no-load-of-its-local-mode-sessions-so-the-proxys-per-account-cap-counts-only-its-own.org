@@ -1,0 +1,90 @@
+#+TITLE: A workstation daemon reports no load of its local-mode sessions, so the proxy's per-account cap counts only its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4852c9358
+  :area: crates/ah-account-limits/src/load.rs; crates/llm-api-proxy/src/remote/injection.rs (RemoteAccounts::report_load); the daemon's session registry (local mode against remote mode); specs/Vault-Account-Credentials-Operations.md § Selection and limits per account (Q86)
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the credential-vault-core cluster, batch d015), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Vault-Account-Credentials-Operations.md= § Selection and limits per
+  account (Q86), "Load counts every device":
+
+  #+begin_quote
+  The per-account cap
+  (`max-concurrent-per-account`) and the live load of selection step 4
+  ([Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
+  count the sessions using the account on every device. Each device
+  reports, per account, the number of its **own** live sessions: a
+  workstation's daemon those launched in local mode with a credential on
+  that device, the proxy its open capture sessions
+  #+end_quote
+
+  The same document's § Implementation (phase 3) says:
+
+  #+begin_quote
+  **Not done:** a workstation's daemon does not report its own local-mode
+  sessions yet. The session registry records the account of a remote-mode
+  launch as the session's account too (RAR-AREQ6), so its counts cannot
+  tell a local-mode session from a remote-mode one, which the proxy counts;
+  reporting them needs that distinction recorded first.
+  #+end_quote
+
+  The only load reporter in the code is the remote proxy. With two
+  workstations each running two local-mode sessions of an account, the
+  proxy's cap and its live load see none of the four.
+
+* Expected
+
+  Q86 as quoted: every device reports its own live sessions per account,
+  the workstation's daemon its local-mode ones, after the session registry
+  records which sessions run in local mode. Treating a report older than 30
+  minutes as zero is the specified choice and is not part of this record.
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =4852c9358=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ git grep -n 'report_load' -- crates | grep -v /tests/
+  crates/llm-api-proxy/src/remote/injection.rs:3350:    pub(crate) async fn report_load(&self, schedule: &mut ah_account_limits::LoadReportSchedule) {
+  crates/llm-api-proxy/src/remote/server.rs:1110:                    accounts.report_load(&mut schedule).await;
+  $ grep -n 'pub const PROXY_LOAD_REPORTER' crates/ah-account-limits/src/load.rs
+  58:pub const PROXY_LOAD_REPORTER: &str = "proxy";
+  #+end_example
+
+  No other reporter name is defined and no daemon code calls
+  =report_load=. An independent reader (a fresh sub-agent given only the
+  claim and the repository) upheld the divergence and found it disclosed in
+  the specification; it judged the claim's further harm to the five-hour
+  admission unsupported, and that the 30-minute expiry is a stated design
+  choice. No milestone carries the work: =grep -n 'local-mode'= over
+  =milestones/= finds no load-reporting item (its three hits are WebUI navigation and test names), and the Credential-Automation
+  plan's M27 items cite Q86 only for the account's shared limits.
+
+  Searched =issues/= (live and history) for =local-mode=, =report_load= and
+  "load report": no record of this gap.
+
+* Related
+
+  - [[file:../specs/Vault-Account-Credentials-Operations.md][Vault-Account-Credentials-Operations.md]] § Selection and limits per account (Q86); § Implementation (phase 3).
+  - [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets (steps 4 and 5).
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence and by the
+  specification's own implementation note. The regression test the fix
+  owes, in =crates/ah-account-limits/tests/= or the daemon's tests: a
+  daemon with two live local-mode sessions of account A and one
+  remote-mode session of A; assert that it posts a load report of 2 for A
+  under its device id (not 3: the remote-mode session is the proxy's), and
+  that the proxy's next selection counts it toward
+  =max-concurrent-per-account=. Control: a daemon with only remote-mode
+  sessions reports nothing for A.
