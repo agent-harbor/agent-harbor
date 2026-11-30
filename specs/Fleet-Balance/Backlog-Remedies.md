@@ -51,15 +51,15 @@ is removed.
 
 ## Catalogue
 
-| #   | Action                | When it is generated                                                      | Highest autonomy                           |
-| --- | --------------------- | ------------------------------------------------------------------------- | ------------------------------------------ |
-| 1   | `backlog.unblock`     | Work is [waiting on the operator](Balance-Model.md#backlog-supply-b)      | `recommend`                                |
-| 2   | `backlog.assign`      | An approved plan has no `:manager:`                                       | `execute`                                  |
-| 3   | `backlog.plan`        | An approved spec change has no milestones plan                            | `execute` (the plan still needs approval)  |
-| 4   | `backlog.parallelize` | A running plan's ready width is 1 while its remaining milestones are many | `prepare`                                  |
-| 5   | `backlog.intake`      | Configured trackers have unimported issues, or local issues are untriaged | `execute` for import and triage            |
-| 6   | `backlog.hunt`        | Actions 1–5 do not cover the deficit                                      | `prepare` (a request to the fleet manager) |
-| 7   | `backlog.discover`    | Hunting yield in a workspace has fallen below its floor                   | `recommend`                                |
+| #   | Action                | When it is generated                                                      | Highest autonomy                                                      |
+| --- | --------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| 1   | `backlog.unblock`     | Work is [waiting on the operator](Balance-Model.md#backlog-supply-b)      | `recommend`                                                           |
+| 2   | `backlog.assign`      | An approved plan has no `:manager:`                                       | `execute`                                                             |
+| 3   | `backlog.plan`        | An approved spec change has no milestones plan                            | `execute` (the plan still needs approval)                             |
+| 4   | `backlog.parallelize` | A running plan's ready width is 1 while its remaining milestones are many | `prepare`                                                             |
+| 5   | `backlog.intake`      | Configured trackers have unimported issues, or local issues are untriaged | `execute` for import and triage                                       |
+| 6   | `backlog.hunt`        | Actions 1–5 do not cover the deficit                                      | `execute` (sending a request to the fleet manager), default `prepare` |
+| 7   | `backlog.discover`    | Hunting yield in a workspace has fallen below its floor                   | `recommend`                                                           |
 
 ### 1. Unblock
 
@@ -148,9 +148,10 @@ true`, `href` `/c/<conversation id>` once accepted). Its first turn, of
   [`backlog-low`](#the-low-backlog-condition-fleetbacklog_low) conversation
   is open, accepting the remedy goes to that conversation instead of
   opening a second one.
-- **Autonomy.** Highest `prepare`; with
+- **Autonomy.** Highest `execute`, default `prepare`: at `prepare` a
+  person sends the prepared request; with
   `fleet.balance.remedies.backlog.hunt.autonomy = "execute"` the fleet
-  manager sends the request itself when the remedy is offered. Either way
+  manager sends it itself when the remedy is offered. Either way
   the triggers become active only as the operator agrees in the
   conversation and the manager's grants allow.
 - **Lifecycle.** `done` when the manager settles the conversation with

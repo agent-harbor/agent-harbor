@@ -278,10 +278,15 @@
     - [ ] Tests first: an action endpoint under the remedies resource that runs only actions at =execute= autonomy that are free and need no decision, and refuses every other action with the documented error.
     - [ ] The remedy record's lifecycle follows (offered to accepted to running).
     - [ ] The endpoint is added to the REST API spec index.
+    - [ ] Each action's level is its configured =fleet.balance.remedies.<action>.autonomy=, else its default level, else its highest; a configured level above the action's highest is refused at load (Remedies.md § Autonomy).
 
 *** Verification
     - test_name: test_popup_action_endpoint_refuses_costing_and_deciding_actions
       description: A costing action and an action needing a decision are refused; a free automatic one starts and moves the remedy to accepted.
+      status: pending
+
+    - test_name: test_an_autonomy_above_the_actions_highest_is_refused
+      description: =backlog.hunt= configured =execute= loads and runs at =execute=, unconfigured it runs at its default =prepare=; an action whose highest is =prepare= configured =execute= is refused with the key named.
       status: pending
 
 *** Modules to Study & Entry Points
