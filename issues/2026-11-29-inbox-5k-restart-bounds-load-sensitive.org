@@ -1,0 +1,124 @@
+#+TITLE: The inbox's 5k-session restart tests bound wall time at 100 ms, and miss it on a busy host with or without the change under test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor agents de33faf61d, and hub-perf-roster-seedwait on top of it (3ac6834e63 plus the watcher's logging fix), on arch while other agents' Rust builds ran
+  :area: crates/ah-rest-server/src/inbox_tests.rs (=test_restart_reads_rows_with_zero_replay_for_5k_sessions=, =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=)
+  :spec: specs/REST-Service/API.md § Hot-path performance architecture (HHP-M3: the inbox answered from the roster and the rows)
+  :END:
+
+* Observed
+
+  Both tests start the production state over a database of 5,000 sessions,
+  then time the first inbox read after the start with =Instant::now()= and
+  assert it under 100 ms:
+  - =test_restart_reads_rows_with_zero_replay_for_5k_sessions=: "the inbox
+    over 5000 sessions answered in {elapsed}" (=inbox_tests.rs:2031=);
+  - =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=:
+    "first read after a drifting restart took {first}"
+    (=inbox_tests.rs:2500=).
+
+  The bound is wall time on the test's thread, while the server's startup
+  work (the roster's seed, the startup facts, the drift catch-up, and since
+  HHP-M3 the database watcher's first compare) runs on the same runtime. On
+  a host busy with other builds, the read misses the bound with or without
+  the change under test.
+
+  Isolated runs (=--test-threads 1=, =-p ah-rest-server --lib=), arch, the
+  same hour, other agents' builds running:
+
+  | Tree                                                   | Runs | zero_replay misses     | drift misses                    |
+  |--------------------------------------------------------+------+------------------------+---------------------------------|
+  | agents de33faf61d (without hub-perf-roster-seedwait)   |    3 | 0                      | 1 (103.7 ms; its second read 144.8 ms) |
+  | seedwait + watcher logging fix (3ac6834e63 + fix)      |    6 | 1 (107.5 ms; that run's second read took 319 ms) | 2 (103.8 ms, 128.3 ms)          |
+
+  Same failure shape, at similar rates, on both trees. Most misses are a few
+  ms over the bound, with the second read (the warm one) often slower than
+  the first, which points at the host, not at the read. In parallel runs
+  (81 tests at once) the misses were 101-135 ms.
+
+  (A third test, =inbox_read_independent_of_history::inbox_read_is_independent_of_history=,
+  timed out in the same session for a different reason: the HHP-M3 watcher
+  logged its =PRAGMA data_version= poll, so the test's wait for a quiet
+  statement log never ended. That is fixed by
+  "fix(rest-server): the startup facts' watcher does not log its polls",
+  which the 2026-11-29 consolidated landing carries: 3/3 timeouts without
+  it, 6/6 passes with it.)
+
+** 2026-11-30: the hotfix-forward merge, measured against agents
+
+   On arch, the merge of the production hotfix chain (PIN 25.3, landed as
+   fa67e5d16e) missed more often than agents c83270827b. These were
+   isolated runs, interleaved with agents under the same load:
+
+   | Test        | Merge tree misses               | agents c83270827b misses |
+   |-------------+---------------------------------+--------------------------|
+   | drift       | 3 of 6 (102-297 ms)             | 0 of 7                   |
+   | zero_replay | 1 of 6 (136.8 ms)               | 0 of 7                   |
+
+   That is 4 of 12 against 0 of 14, about p = 0.03. Nothing in the merge's
+   diff is on the inbox restart path, and the two test binaries have the
+   same cargo fingerprint (rustc, features, profile, rustflags and config),
+   both built cold. So the same two binaries were rerun on xps-nixos's bench
+   slot: =taskset -c 0-3=, =--test-threads 1=, alternating A (agents,
+   sha256 168f961d68a688d9) and B (the merge, cb5781b17ae890ce), 10 runs each
+   per test, each run starting at load <= 4. Round 1 ran on a quiet host
+   (load 2.1-3.6). The later rounds overlapped another lane's single-crate
+   rustc (load 3.2-4.9). One run, taken as that build started (305 ms at
+   load 5.04), is dropped.
+
+   | Test        | A misses | B misses | First read of the misses, ms                                            |
+   |-------------+----------+----------+-------------------------------------------------------------------------|
+   | drift       | 9 of 9   | 10 of 10 | A 125.0-197.0 (median 173.7); B 115.5-205.1 (median 145.6)              |
+   | zero_replay | 3 of 10  | 3 of 10  | A 112.6, 116.6, 135.9; B 111.8, 125.9, 136.5                            |
+
+   The merge fails no more often than agents, so arch's gap was load and
+   noise, not the merge. But the drift test misses on both binaries in every
+   run on xps, even on a quiet host (round 1: A 125.0 ms, B 115.5 ms). Its
+   second reads are 157-242 ms.
+
+** Status of the drift test: known host-bound
+
+   =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions= is
+   known host-bound. On xps-nixos the first read after a drifting restart
+   over 5,000 sessions takes 115-200 ms even on a quiet host, so the test
+   fails there on correct code. Its 100 ms bound is NOT to be loosened: that
+   read being slower than 100 ms is a hub-perf hot-path target (hub-perf-lead,
+   2026-11-30, recorded in the milestones), not a test defect. When that work
+   lands, the bound holds again on these hosts. Until then, a miss on this
+   test is not, by itself, evidence against a change.
+
+* Impact
+
+  The consolidated landing's gate runs clippy and the pre-push hooks, not
+  the tests, so these do not block a landing. But a test run on a busy host
+  (CI, a developer's machine, a fleet host under load) fails on code that
+  is correct, and a real regression of a few ms cannot be told from noise.
+
+* Proposed fix (an HHP-M3 follow-up, after the drain)
+
+  2026-11-30: none of these is to loosen the drift test's 100 ms bound. That
+  read is slower than the bound on a quiet host, a hub-perf hot-path target
+  (see "Status of the drift test" above). Options 1-3 apply to the
+  zero_replay test, and to the drift test only once the read itself meets
+  the bound.
+
+  Bound what the change controls, not the host. In order of preference:
+  1. Measure the server's read time, not the wall time around the call: the
+     inbox read's own span (the =perf= request metrics, or a timing the
+     inbox read returns in a test hook), which excludes time the runtime
+     spent on other tasks. Keep the 100 ms bound on that.
+  2. Or take a percentile over N reads (say the median of 5 reads right
+     after the start, each on a fresh state), which keeps one slow tick
+     from failing the test.
+  3. Or scale the bound with a calibration read in the same run: time one
+     trivial read on the same database first, and assert the inbox read
+     under max(100 ms, k x calibration).
+  Whichever is chosen, keep the revert check meaningful: the O(history)
+  path the tests guard against takes seconds at 5,000 sessions, far above
+  any of these bounds.
+
+  Owner: hub-perf-roster (the HHP-M3 roster and inbox tests), after the
+  2026-11-29 consolidated landing.

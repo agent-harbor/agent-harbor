@@ -502,8 +502,15 @@ pub(crate) async fn session_launchers_in_org(
     let topic_of = |id: &str| topics.as_ref().and_then(|topics| topics.get(id));
     let mut launchers = HashMap::new();
     let mut unknown = Vec::with_capacity(session_ids.len());
+    // HHP-M3: an ended session the hub holds no topic for keeps its
+    // launcher with its cached card (`crate::ended_cards`), so its watch
+    // card's checks read none either.
+    let db_scope = Arc::as_ptr(&state.db) as usize;
     for id in session_ids.iter().copied() {
-        match topic_of(id).and_then(|topic| topic.launcher_in(org_id)) {
+        let known = topic_of(id)
+            .and_then(|topic| topic.launcher_in(org_id))
+            .or_else(|| crate::ended_cards::launcher(db_scope, org_id, id));
+        match known {
             Some(launcher) => {
                 launchers.insert(id.to_string(), launcher);
             }
@@ -529,6 +536,7 @@ pub(crate) async fn session_launchers_in_org(
         if let Some(topic) = topic_of(id) {
             topic.remember_launcher(org_id, launcher.clone());
         }
+        crate::ended_cards::remember_launcher(db_scope, org_id, id, launcher.clone());
     }
     launchers.extend(read);
     let without_row: Vec<&str> =
