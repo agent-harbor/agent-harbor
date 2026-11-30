@@ -141,8 +141,9 @@ that the `EIO` originates in the kernel rather than the adapter.
   `HashMap<u64 /*ino*/, Arc<BackingId>>`; the first passthrough
   open allocates the backing via `FUSE_DEV_IOC_BACKING_OPEN` and
   inserts the Arc, subsequent opens of the same inode clone it.
-  When the last `RELEASE` drops the last Arc, the entry is removed
-  and the kernel closes the backing via
+  On each `RELEASE`, once the map holds the only remaining reference
+  (`Arc::strong_count == 1`), the entry is removed, which drops the
+  `BackingId` and closes the kernel backing via
   `FUSE_DEV_IOC_BACKING_CLOSE`.
 
 ## Diagnostic recipe that pinned down the root cause
