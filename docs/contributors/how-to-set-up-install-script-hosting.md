@@ -184,11 +184,15 @@ just test-install-script-windows-served --base-url https://install.agent-harbor.
 ### Test Non-Interactive Mode
 
 ```bash
-# Non-interactive (piped) mode defaults to accepting changes
-curl -fsSL https://install.agent-harbor.com | sh
+# No controlling terminal (CI, a detached job): confirmations take their default
+curl -fsSL https://install.agent-harbor.com | setsid sh
 ```
 
-This should proceed with installation (if not already installed) since piped mode defaults to "yes" for confirmations.
+Piping the script into `sh` does not by itself make it non-interactive: with a
+controlling terminal it asks on `/dev/tty`. Only with no controlling terminal
+does each confirmation take its default. A new installation proceeds; an
+installed Agent Harbor is left unchanged and the script asks for `--yes` to
+upgrade it.
 
 ### Test Help Output
 
