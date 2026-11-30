@@ -1388,14 +1388,19 @@ URL a tenant supplies leaves from inside the server's network, which reaches
 what no tenant should: loopback services, the private network the server runs
 in, an internal anonymous Git server, the cloud instance-metadata service at
 `169.254.169.254`. Letting the tenant choose that destination is a server-side
-request forgery (SSRF), so a multi-tenant server fetches a tenant's URL only
-from **globally routable** addresses, unless its operator allow-lists the host
-or network. This is the network counterpart of
+request forgery (SSRF), so a multi-tenant server connects to a destination a
+tenant supplies (a URL it fetches, or a host and port it opens a connection to)
+only at **globally routable** addresses, unless its operator allow-lists the
+host or network. This is the network counterpart of
 [the server's own credentials](#the-servers-own-credentials).
 
-One classifier decides what is global, for every server-side fetcher of a
-supplied URL (`ah_rest_server::outbound_address`; the GitLab install flow's
-`platform_base_url` guard uses it too). Not global, and refused: `0.0.0.0/8`,
+One classifier decides what is global, for every server-side connection to a
+supplied destination (`ah_rest_server::outbound_address`): the repository state
+fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
+channels' install validation and workers, which connect to a tenant's IMAP and
+SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+once, refuses it when any resolved address is not global and not allow-listed,
+and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`), link-local (`169.254.0.0/16`, the metadata address
 included, and `fe80::/10`), carrier-grade NAT `100.64.0.0/10`, the IETF
@@ -1413,7 +1418,7 @@ registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
 The repository state fetcher's multi-tenant mode, which the workspace feed
-consumes, is the one such fetcher of tenant URLs today
+consumes, applies the rule to tenant repository URLs
 ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
 RSF-M2, approval pending operator review: the feed's commit sweep, which did
 this before RSF-M2, now runs no fetch of its own). Before a
