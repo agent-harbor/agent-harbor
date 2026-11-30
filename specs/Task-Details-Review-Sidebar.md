@@ -434,6 +434,15 @@ shared milestone parser (`crates/ah-rest-server/src/milestone_parser.rs`). The
 Requirements and Specs tabs read the record. Wiring the parser into `ReviewRecord` is
 RS2 in the milestone.
 
+### Reopen Milestone
+
+Reopening a completed milestone sets its `:status:` to `in_progress`, a value
+of the status vocabulary of
+[Milestones-Files.md](../ah-lib/specs/Milestones-Files.md), written as
+`ah milestone` writes a status, so the file still passes `ah lint`. In a
+split layout the root or index row of the milestone changes with its detail
+page. The operator's feedback goes to the plan's campaign (`@<plan-slug>`).
+
 ## Divergences recorded for the operator
 
 1. The FM5 plan cites `specs/Milestones-Execution.md` §"Milestone Review Record".
