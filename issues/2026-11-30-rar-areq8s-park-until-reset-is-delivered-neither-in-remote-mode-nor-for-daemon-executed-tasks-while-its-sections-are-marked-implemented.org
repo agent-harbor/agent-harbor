@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision: remote-mode park)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 7a089ee96
   :area: specs/Credentials-Management.md § RAR-AREQ8 and § Configurable 5-Hour Session Limit Wait-Out Before Switching; specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out
@@ -168,3 +168,42 @@
   and decision Q114, also the owner's, kept the pass-through for the case
   with no alternate while reasoning that "remote mode cannot park the
   device's session".
+
+* Decision, 2026-11-30
+
+  The operator chose "the device parks the session": in remote mode, a
+  wait-out with no permitted alternate is answered with a durable =park=
+  intent, and the device's daemon parks the session =Dormant= and resumes
+  it at the reset on the same account. =RAR-AREQ8= is unchanged; it holds
+  in both modes. Specified in
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Runtime switching and
+  wait-out ("wait out, park") and Q37's amendment. The daemon-task half
+  needed no decision and stays as * Expected item 1 describes.
+
+* Gap plan
+
+  No milestone plans either half. What remains, in order:
+
+  1. *Specification of the wire form.* The capture-session protocol
+     (=specs/Remote-LLM-Proxy-Account-Selection.md= § The capture-session
+     request, and the relay's frames in =specs/Remote-LLM-Proxy.md=) names
+     how the =park= intent reaches the device: the event or frame that
+     carries =reset_at_ms= and the binding generation, what the agent's
+     request receives meanwhile, and whether a far reset with no permitted
+     alternate (beyond $N$) parks too, as =RAR-AREQ8='s last clause reads.
+  2. *Proxy* (=crates/llm-api-proxy=): where =decide_rate_limit_action=
+     would pass the provider's =429= on for want of an alternate, emit the
+     =park= intent instead, once per binding generation, and count it.
+  3. *Device relay and daemon*: deliver the intent durably to the device's
+     daemon; the daemon parks the session =Dormant= with the reset as its
+     wake time and resumes it on the same account through the =Dormant=
+     delivery path; a repeated intent for the same generation is a no-op.
+  4. *Daemon-executed tasks*: route =ah task= / REST-created sessions
+     through the switcher (* Expected item 1), then the same park applies.
+  5. *Status markers*: =Credentials-Management.md= § "Configurable 5-Hour
+     Session Limit Wait-Out Before Switching ✓" keeps its mark only once
+     both paths park.
+
+  Test: the two behaviour tests under * Confirmation; the remote one
+  asserts the device-side park and resume, with the switch (Q114) as its
+  control. Not written yet: it needs the wire form of step 1.

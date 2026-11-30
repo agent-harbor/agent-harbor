@@ -539,19 +539,19 @@ reset). It then decides with `decide_rate_limit_action`:
 - **wait out, hold:** the request is held for $\Delta t$ and replayed on the
   same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
   at most the hold limit in total per request;
-- **wait out, park:** the proxy cannot park the device's session `Dormant`
-  (it has no access to the device's daemon). A wait-out whose hold cannot be
-  served (the request's holds so far plus $\Delta t$ exceed the hold limit)
-  therefore **switches** when a permitted alternate exists, as a far reset
-  does (`account_switched`, reason `rate_limit`; decision Q114), whatever
-  $\Delta t$ is against $N$. Only with no permitted alternate (a named
-  session has none) does the proxy pass the provider's `429` on, with its
-  `Retry-After` (`waiting_for_limit_reset` with its cause, and the
-  `passed_on` counter of
-  [Remote-LLM-Proxy.md § Switching counters](Remote-LLM-Proxy.md#switching-counters));
-  the device's agent sees the limit. A near reset is thus kept on the
-  account only while the agent's hold can absorb it: for Claude Code, whose
-  hold limit is 328 s, a reset between 328 s and $N$ away switches;
+- **wait out, park:** a wait-out whose hold cannot be served (the
+  request's holds so far plus $\Delta t$ exceed the hold limit) **switches**
+  when a permitted alternate exists, as a far reset does
+  (`account_switched`, reason `rate_limit`; decision Q114), whatever
+  $\Delta t$ is against $N$. With no permitted alternate (a named session
+  has none), it is answered with `waiting_for_limit_reset` carrying a
+  `park` intent (`reset_at_ms`, the binding generation); the device's
+  daemon parks the session `Dormant` and resumes it at the reset on the
+  same account through the `Dormant` delivery path, and a repeated intent
+  for the same generation changes nothing. With an alternate, a near reset
+  is thus kept on the account only while the agent's hold can absorb it:
+  for Claude Code, whose hold limit is 328 s, a reset between 328 s and $N$
+  away switches;
 - **switch:** the capture session and its affinity record are re-bound to
   the alternate (`account_switched`), and the request is replayed at once
   with the alternate's credential; every connection of the session uses it
@@ -857,9 +857,8 @@ Q116), and, on its **first** occurrence:
   account onto one its organization refuses) is detoured once more, within
   the replay bound, with reason `organization_refused`; the session stays
   on its own account. With no alternate (a named session, a single
-  permitted account) the refusal goes to the agent: the proxy cannot park
-  the device's session (decision Q37), and the mark is what the operator
-  acts on. A refusal of a WebSocket upgrade reaches the agent too: an
+  permitted account) the refusal goes to the agent: a refusal has no reset
+  to park the session until, and the mark is what the operator acts on. A refusal of a WebSocket upgrade reaches the agent too: an
   upgrade is neither recognised nor replayed. In a session whose credential shim carries the
   switch ([Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)),
   the switch is ordered through the shim and the agent retries on the
@@ -1330,7 +1329,11 @@ The index of every decision is in
   the proxy cannot reach the device's daemon; named sessions never switch.
   _Amended by Q114 (2026-11-04):_ a park is taken only when no permitted
   alternate exists; with one, a wait-out the hold limit cannot serve
-  switches instead.
+  switches instead. _Amended (operator decision, 2026-11-30):_ a park does
+  not pass the `429` on: the proxy answers with a durable `park` intent and
+  the device's daemon parks the session `Dormant` until the reset and
+  resumes it on the same account, so RAR-AREQ8 holds in remote mode as in
+  local mode.
 - **Q38. Telemetry in memory until AL17.** _Resolved:_ the limit headers the
   proxy sees feed an in-memory limit book and a limit back-off used by
   selection and the switcher; nothing is persisted or reported yet.
