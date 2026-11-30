@@ -185,8 +185,8 @@ reports in `experiment/`.
   finding in full per cluster. Round 9 held 0.7 per cluster, and 16 of its findings were "already specified:
   reviewer miss". The clusters that still hold real defects are agent-harbor and codetracer-specs, and one
   back-office cluster (`bod-*`).
-- Spec commits audited for a recorded gap: seven audits (`~/spec-review-run/reports/gap-audit*.md`), about 110
-  commits, 10 weak, all fixed by five gap-fix sessions (`experiment/confirm-report-gap-record-fix*.md`).
+- Spec commits audited for a recorded gap: seven audits (`~/spec-review-run/reports/gap-audit*.md`), 116
+  commits (`experiment/spec-commit-ledger.md`: 104 OK, 12 weak, none missing), the weak ones fixed by five gap-fix sessions (`experiment/confirm-report-gap-record-fix*.md`).
 - Landing: 32 commits held by the landing hold are on `origin/agents` (`pending-push.md`).
 - Failing-test pass (operator rule, 2026-11-29): pilots and two further stages added strict expected-failure
   tests in io-mon, the shared-memory set library, reprobuild and the CodeTracer repositories (`experiment/pilot-report-*.md`,
@@ -244,6 +244,6 @@ named in its report. That back-office cluster is the one place the loop did not 
 defects each round, which makes it the owner's backlog and not another review round.
 
 Every prepared cluster has a saved `--deep-think` review. Every batch of findings was confirmed by a fleet session,
-with provisional issues filed up to the bound and the rest in the ledgers. Spec commits (about 116 in eight audits)
+with provisional issues filed up to the bound and the rest in the ledgers. Spec commits (116 in eight audits, listed one per row in `experiment/spec-commit-ledger.md`)
 carry a recorded gap or the evidence that none is needed, except where noted for the owner (`9bbae6a5`). The
 recurring monitor and pipeline-tick jobs of the manager session are deleted; nothing in the campaign is running.
