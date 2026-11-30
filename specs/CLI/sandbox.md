@@ -156,9 +156,10 @@ OVERRIDES (every launching command; applied over the profile under its
   name (the TUI always passes one, `disabled` included), or nothing. With
   nothing the agent's command says `--no-sandbox`, for `ah agent start` as for
   the direct launchers and `ah acp client`, so a caller that asks for nothing
-  keeps the unsandboxed launch it had before SBP-M3. ☐ Spec gap: which profile
-  such a surface selects by default is not specified here; the TUI's picker is
-  SBP-M9.
+  keeps the unsandboxed launch it had before SBP-M3. `approval: pending`: which
+  profile such a surface selects by default (stay unsandboxed until SBP-M8 and
+  SBP-M9 specify REST and the TUI's picker, or resolve `local` like the commands)
+  is not yet decided.
 - `--print-sandbox-spec` prints the resolved `SandboxSpec` as its RFC 8785
   canonical JSON form on one line of stdout (so the SHA-256 of the line is the
   spec's digest) and exits `0` without launching or creating anything, or exits
