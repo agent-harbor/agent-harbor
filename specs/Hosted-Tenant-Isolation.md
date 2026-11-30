@@ -1398,7 +1398,9 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the egress proxy of the project materializers' fetches
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
 SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,

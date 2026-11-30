@@ -424,11 +424,15 @@ run in the sandbox.
   runs with no system or global configuration and never prompts. The sandbox
   replaces `/tmp` and `/dev/shm` with private mounts, so a readable path below
   either is refused rather than silently missing.
-- **Network.** The host network only when the descriptor declares
+- **Network.** Network access only when the descriptor declares
   `network.fetch` and the preparer grants it; otherwise a private network with
-  only loopback. The sandbox has no per-host allowlist, so a fetch with
-  `network.fetch` can reach any host, not only the granted remotes; narrowing
-  it to them needs an egress-filtering sandbox and is not claimed here.
+  only loopback. On a multi-tenant server a granted fetch leaves only through
+  the preparer's egress proxy, which applies the server's rule for
+  tenant-supplied destinations
+  ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-network-position)):
+  every connection, including a redirect's and a submodule's, goes to a vetted,
+  pinned global address unless the deployment allow-lists the host or network
+  (a private mirror). A developer machine grants the host network.
 - **Credentials.** Only through the preparer's credential broker (below), for
   the repositories whose credential reference the caller releases.
 
@@ -511,10 +515,9 @@ network only with `network.fetch`, and only the scoped repository credentials th
 admitted contract releases for the plan ("Isolation of each operation" above).
 On top of that, nothing is _published_ unless it is exactly the plan:
 `materialize` is pointed at the staging directory, which is inspected before it
-is renamed onto the destination. Remaining limits: with `network.fetch` the
-fetch can reach any host (the sandbox has no per-host allowlist); the broker
-serves HTTP(S) credentials only; and the interactive `ah workspace materialize`
-runs fetches unconfined with its user's own rights, which it reports.
+is renamed onto the destination. Remaining limits: the broker serves HTTP(S)
+credentials only, and the interactive `ah workspace materialize` runs fetches
+unconfined with its user's own rights, which it reports.
 
 A multi-tenant server's repository state fetcher, which fetches the URLs a
 membership declares for the workspace feed, never fetches with the server
