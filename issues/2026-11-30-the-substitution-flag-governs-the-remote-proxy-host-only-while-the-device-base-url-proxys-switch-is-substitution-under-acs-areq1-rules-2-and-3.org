@@ -1,0 +1,115 @@
+#+TITLE: The `substitution` flag governs only the remote proxy host, while decision Q6 and P2 put the device's base-URL proxy switch under ACS-AREQ1 rules 2 and 3 and under `recorded`
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2), § Stop and resume (ACS-M3, proposed) P2, § Decisions Q6; crates/llm-api-proxy/src/proxy.rs (send_provider_request, the base-URL proxy's credential switch)
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-fault-injection-and-credential-switching cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/3rd-Party-Agents/Credential-Switching.md= gives two answers to
+  whether the device's base-URL proxy may switch a session's credential for
+  an agent version with no recorded source study or blessing.
+
+  § "Decisions", Q6 (decided by the operator 2026-11-05): the base-URL proxy
+  is "kept, and changed to forward the agent's own headers and replace only
+  the credential: substitution, allowed under ACS-AREQ1 rules 2 and 3 like
+  the remote proxy's".
+
+  § "Stop and resume (ACS-M3, proposed)", P2: "The switch coordinator
+  (remote) or the device's LLM proxy (local) decides a switch exactly as
+  today ... A switch is made by stop and resume when ... substitution is not
+  allowed: =substitution = "recorded"= and the version records no
+  intervention".
+
+  § "Configuration flags (ACS-M2)": "=substitution= (remote proxy host;
+  review rows 1, 7, 8)", and at the end of the section: "The base-URL
+  proxy's own credential switch (row 10, column S) is not under
+  =substitution=, which governs the remote proxy host only."
+
+  =Credential-Substitution-Review.md= row 10 (the base-URL proxy's switch)
+  names "2 or 3 for the switch" as what it needs.
+
+  So under =substitution = "recorded"= the device's base-URL proxy may still
+  substitute an alternate's credential for an unrecorded version (no flag
+  governs it), while Q6, P2 and the review require that switch to obey
+  rules 2 and 3 and to fall to stop and resume.
+
+  On the remote proxy host the check runs before every credential it
+  presents, detours and fallbacks included
+  (=crates/llm-api-proxy/src/remote/injection.rs=, =headers_with=), so the
+  contradiction is confined to the device.
+
+* Expected
+
+  =ACS-AREQ1= (approved): "the proxy intervenes on the agent's auth headers
+  only for a version that is explicitly blessed for it", with no exception
+  for a proxy on the device, and Q6, which places the base-URL proxy's
+  switch under rules 2 and 3. Proposed: =substitution= governs every proxy
+  that switches a session's credential, the device's base-URL proxy
+  included; under =recorded= a switch for an unrecorded version is not made
+  by substitution there either.
+
+* Evidence
+
+  Measured by a search over the documents at agent-harbor =34606cce7=
+  (branch =agents=); =Credential-Switching.md= is unchanged since the review
+  snapshot =f75b7d7ab6= (=git diff --quiet f75b7d7ab6 34606cce7 -- specs/3rd-Party-Agents/Credential-Switching.md= exits 0):
+
+  #+begin_example
+  $ grep -n "governs the remote proxy host only\|substitution, allowed under ACS-AREQ1 rules\|2 and 3 like the remote proxy's\|device's LLM proxy (local) decides a switch\|substitution = \"recorded\"\` and\|(remote proxy host; review rows 1, 7, 8)" specs/3rd-Party-Agents/Credential-Switching.md
+  376:- **`substitution`** (remote proxy host; review rows 1, 7, 8).
+  487:`substitution`, which governs the remote proxy host only. The default of
+  517:device's LLM proxy (local) decides a switch exactly as today: the RAR5
+  521:session, and substitution is not allowed: `substitution = "recorded"` and
+  763:  replace only the credential: substitution, allowed under ACS-AREQ1 rules
+  764:  2 and 3 like the remote proxy's. Its forged identities
+  #+end_example
+
+  The code agrees with the narrower text: the only readers of the flag are
+  on the remote host.
+
+  #+begin_example
+  $ rg -n -l 'substitution_recorded_only' crates/ --glob '!**/tests/**'
+  crates/llm-api-proxy/src/remote/selection.rs
+  crates/llm-api-proxy/src/remote/injection.rs
+  #+end_example
+
+  An independent reader (a sub-agent that saw only the claim and its
+  citations) upheld the claim in part: it rejected the remote-host half (the
+  =recorded= check already sits before every remote credential send) and
+  confirmed the device half, rated =contradiction=, medium.
+
+  Searched =issues/= at =34606cce7= (=grep -il= for =base-URL proxy=,
+  =substitution=, =Credential-Switching=) and its history (=git log
+  origin/agents -i -S= over =issues/= for =substitution=, =base-URL proxy=,
+  =InterventionNotRecorded=): no record of this. Related:
+  =issues/2026-11-29-recorded-substitution-learns-the-agent-version-and-sends-the-restart-request-only-over-a-shim-that-the-sessions-it-governs-do-not-have.org=
+  (how the version is learned in remote mode; a different defect).
+
+  Reach: =substitution= defaults to =unrestricted= until ACS-M3 (Q7), so the
+  contradiction bites once an operator sets =recorded= on a device that uses
+  =--llm-api-proxy-url=.
+
+* Related
+
+  - [[file:../specs/3rd-Party-Agents/Credential-Switching.md][Credential-Switching.md]] § Configuration flags (ACS-M2), § Stop and resume (ACS-M3, proposed) P2, § Decisions Q6.
+  - [[file:../specs/3rd-Party-Agents/Credential-Substitution-Review.md][Credential-Substitution-Review.md]] row 10.
+  - =issues/2026-11-29-recorded-substitution-learns-the-agent-version-and-sends-the-restart-request-only-over-a-shim-that-the-sessions-it-governs-do-not-have.org=
+
+* Confirmation
+
+  The contradiction is demonstrated by the search above. Once the document
+  is corrected, the code half is confirmed by a test in
+  =crates/llm-api-proxy/tests/local_base_url_interventions.rs=: with
+  =substitution = "recorded"= and a session whose agent version records no
+  intervention, a =429= from the provider on account A must not produce a
+  request on account B (assert zero requests reach the fake provider with
+  B's key, and the agent receives the provider's own answer); the control
+  is the same run with =unrestricted=, which switches to B.

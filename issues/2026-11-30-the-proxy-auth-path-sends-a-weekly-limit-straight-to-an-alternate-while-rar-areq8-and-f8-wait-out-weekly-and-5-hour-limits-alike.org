@@ -1,0 +1,74 @@
+#+TITLE: The proxy-auth path sends a weekly limit straight to an alternate account, while RAR-AREQ8 and experiment F8 wait out weekly and 5-hour limits by the same reset rule
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md § Proxy-Auth Path (steps 3 and 4), § Experiment Matrix (F8); specs/Credentials-Management.md § Authoritative Requirements (RAR-AREQ8)
+  :kind: stale
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-fault-injection-and-credential-switching cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=
+  § "Proxy-Auth Path" waits out only a session limit and switches on a
+  weekly one:
+
+  - step 3: "If the fault is a rolling session limit and $\Delta t \le N$
+    minutes, *hold the request and wait out the limit*";
+  - step 4: "*Select a policy-permitted alternate credential (when $\Delta t
+    > N$ minutes, $N = 0$, or the fault is an auth failure / weekly cap)*".
+
+  The same document's § "Experiment Matrix", F8, expects the "unified
+  $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and
+  weekly limits", and =specs/Credentials-Management.md= =RAR-AREQ8= waits out
+  a limit whose reset is $\le N$ minutes away "regardless of whether the
+  limit is a 5-hour session limit or a weekly limit".
+
+  A weekly limit that resets in two minutes is held by RAR-AREQ8 and F8, and
+  switched by steps 3 and 4.
+
+* Expected
+
+  =RAR-AREQ8= (authoritative): one $\Delta t \le N$ rule for every limit
+  that carries a reset time, 5-hour or weekly. Steps 3 and 4 follow it, and
+  switch at once only on an auth failure or a limit with no reset time.
+
+* Evidence
+
+  Measured by a search over the documents at agent-harbor =34606cce7=
+  (branch =agents=); both documents are unchanged since the review snapshot
+  =f75b7d7ab6= for these lines:
+
+  #+begin_example
+  $ grep -n "rolling session limit and\|fault is an auth failure / weekly cap\|regardless of whether the limit is a 5-hour session limit or a weekly" specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md specs/Credentials-Management.md
+  specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md:1279:   - If the fault is a rolling session limit and $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
+  specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md:1286:   fault is an auth failure / weekly cap)**:
+  specs/Credentials-Management.md:6409:    $\le N$ minutes away — **regardless of whether the limit is a 5-hour session limit or a weekly
+  $ grep -n -F 'unified $\Delta t \le N$ wait-out' specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md
+  1339:| F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ✓ | ... | ... unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
+  #+end_example
+
+  (The F8 table row is abridged here; =grep= prints it whole.)
+
+  The code follows RAR-AREQ8: =ah_credentials::limit_reset= classifies any
+  limit with a reset as =TimeBoundedLimit= ("wait it out or switch,
+  depending on $\Delta t$ (=RAR-AREQ8=)"), so the stale text is in the design
+  section only. An independent reader (a sub-agent that saw only the claim)
+  upheld this part of a wider claim and rated it a stale-text correction.
+
+  Searched =issues/= at =34606cce7= (=grep -il= for =weekly cap=, =wait-out=,
+  =RAR-AREQ8=) and its history (=git log origin/agents -i -S= over =issues/=
+  for =weekly cap=): no record of this.
+
+* Related
+
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] RAR-AREQ8.
+
+* Confirmation
+
+  Demonstrated by the search above; no software has to run. Fixed by
+  editing steps 3 and 4 to follow RAR-AREQ8.
