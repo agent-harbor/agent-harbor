@@ -698,7 +698,7 @@ pub enum RunState {
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
     Running,        // dispatched; a `task` fire's run stays here until its task ends
     Succeeded,      // a `task` fire's task succeeded; a `delegated_agent_inbound` fire's inbound was accepted
-    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
+    Failed,         // the dispatch failed, its task failed, crashed or ended with no outcome, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
@@ -716,7 +716,13 @@ status):
   `ScheduledTaskFailed`.
 - otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
   notification is published.
-- otherwise `Succeeded`.
+- otherwise `Succeeded` if at least one session carries the outcome
+  succeeded ([Terminal Outcome](Glossary.md): `finished` and `reclaimed`
+  carry none and count for nothing here).
+- otherwise `Failed` with the error `downstream task <id>: no session
+  carries an outcome`: a run is never green because its sessions went
+  quiet. A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
 
 A `delegated_agent_inbound` fire's run ends `Succeeded` when the inbound
 is accepted, with the session it reached recorded as `target_session_id`.
