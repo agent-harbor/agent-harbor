@@ -243,7 +243,7 @@ list is not documented _(measure in M1)_.
 
   ```yaml
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
-  permissionMode: bypassPermissions # default | auto | bypassPermissions | off
+  permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
   ```
 
@@ -288,10 +288,11 @@ _(source: `packages/shared/src/local-runtime-paths.ts`,
 ## What is the format of the persistent chat sessions?
 
 JSONL (`messages.jsonl`) plus a SQLite index. The record schema (pi message
-shape with MiniMax extensions) and whether a trimmed `messages.jsonl` is
-accepted without also rewriting `ledger.jsonl` and the index are _(measure in
-M1/M4)_. The index makes session writing (M10) harder than for pure-JSONL
-agents.
+shape with MiniMax extensions), the rows a written or trimmed session needs,
+and the absolute paths in `manifest.json` that a writer rewrites are in
+[MiniMax-Code-Session-File-Format.md](../../docs/research/MiniMax-Code-Session-File-Format.md#writing-a-session-measured-m10):
+`messages.jsonl` is authoritative for the model, and a new session id needs
+its `runtime-state.sqlite` rows.
 
 ## Reverse‑engineering policy for session formats
 
@@ -459,13 +460,19 @@ region=cn`, an optional field of the onboarding descriptor). A China key
 
 ## Agent Harbor Output Options Mapping
 
-| AH Options                    | Agent Native Option                         | Notes                                |
-| ----------------------------- | ------------------------------------------- | ------------------------------------ |
-| `--output-format=text`        | `mcode [prompt]` (TUI)                      | Full TUI                             |
-| `--output-format=basic-text`  | `mcode exec --output-format text`           | Final text only; no live line stream |
-| `--output-format=json`        | `mcode exec --output-format json`           | One `ExecResult`                     |
-| `--output-format=stream-json` | `mcode exec --output-format stream-json`    | NDJSON events                        |
-| `--non-interactive`           | `mcode exec --permission full` (or `smart`) | `ask` is refused headless            |
+| AH Options                    | Agent Native Option                      | Notes                                |
+| ----------------------------- | ---------------------------------------- | ------------------------------------ |
+| `--output-format=text`        | `mcode [prompt]` (TUI)                   | Full TUI                             |
+| `--output-format=basic-text`  | `mcode exec --output-format text`        | Final text only; no live line stream |
+| `--output-format=json`        | `mcode exec --output-format json`        | One `ExecResult`                     |
+| `--output-format=stream-json` | `mcode exec --output-format stream-json` | NDJSON events                        |
+| `--non-interactive`           | `mcode exec --permission smart`          | `ask` is refused headless            |
+
+The permission level follows the launch's restriction, never its output
+format or interactivity: `--permission full` and `permissionMode:
+bypassPermissions` only for an unrestricted launch (Agent Harbor owns
+containment, and the launch has no tool allow-list); every other launch
+keeps `smart`, which refuses risky calls headless instead of approving them.
 
 | Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
 | ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
@@ -598,10 +605,22 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
 
 - The public source lags npm by several releases; fixtures and parsers must be
   validated against the npm build AH pins, not the source mirror.
-- `mcode login` defaults to the **China** region; AH must always pass the
-  region explicitly.
+- `mcode login` and the runtime both default to the **China** region. AH
+  derives the region from the session's account (its `region` companion,
+  `global` when absent) and passes it on every launch surface: `--region` to
+  `mcode login` and `mcode acp login`, and `MAVIS_REGION` (`en` for `global`,
+  `cn` for `cn`) in the environment of every `mcode` run, TUI, `exec` and
+  ACP alike, including custom-provider launches. `MCODE_REGION` does not
+  select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
+- A run's outcome comes from its events, not its exit status, because a run
+  can abort in teardown (§ Measured behaviour). A run that emitted
+  `exec.completed` (over ACP, a completed prompt) is complete whatever its
+  exit. A run that ended before its first `turn.started` failed before doing
+  anything and may be retried. A run that ended after `turn.started` without
+  a terminal event is indeterminate: AH records it so, with its `runId`,
+  `turnId` and last event, and never replays it automatically.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
   this must be disabled or isolated under AH-pinned versions.
 - The desktop app shares `~/.minimax`; the synthetic data dir avoids

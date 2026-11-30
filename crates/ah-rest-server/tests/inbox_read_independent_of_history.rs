@@ -103,6 +103,17 @@ impl Statements {
         self.0.lock().expect("statements").len()
     }
 
+    /// How many of the statements read a table that grows with the history
+    /// ([`reads_history_tables`]).
+    fn history_reads(&self) -> usize {
+        self.0
+            .lock()
+            .expect("statements")
+            .iter()
+            .filter(|(statement, _)| reads_history_tables(statement))
+            .count()
+    }
+
     /// The statements a measured operation ran since `mark`.
     fn measured_since(&self, mark: usize) -> Vec<String> {
         self.0.lock().expect("statements")[mark..]
@@ -165,14 +176,20 @@ fn config(dir: &std::path::Path) -> ServerConfig {
     }
 }
 
-/// Wait until no statement has been logged for `quiet`, at most `limit`.
+/// Wait until no statement over the history tables ([`reads_history_tables`])
+/// has been logged for `quiet`, at most `limit`: the first read's background
+/// work (the completeness count, the cache-warmth hydrations) reads those.
+/// Statements over other tables are not waited for: the hub's periodic
+/// background work (the notification queue's write watch, its escalation
+/// scan) logs some all the time, so the log as a whole is never quiet, and
+/// none of them is what the measured read is checked against.
 async fn until_quiet(statements: &Statements, quiet: Duration, limit: Duration) {
     let deadline = Instant::now() + limit;
-    let mut count = statements.len();
+    let mut count = statements.history_reads();
     let mut since = Instant::now();
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let now = statements.len();
+        let now = statements.history_reads();
         if now != count {
             count = now;
             since = Instant::now();

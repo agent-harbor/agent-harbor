@@ -160,6 +160,11 @@ When an answer changes the text, a mark outside the changed words stays on its w
 inside them is dropped: those words are now the user's. After a model's correction, a mark stays
 only if its word is still in the text exactly once.
 
+A replacement whose new words are the words it replaces changes nothing: it is asked about once,
+as an answer that does not apply, never taken as a change. When an answer does change the text,
+the next read-back's `understood` sentence names the change ("LedgerReader instead of
+LedgerWriter"), so a misheard replacement is heard, not only shown, before the OK. _Proposed._
+
 An answer no pattern matches goes to a model, which reads it as OK, cancel or a correction.
 Approval with any change ("yes, but with 256") is a correction, never OK. When the model is
 unsure or fails, or its correction does not apply to the text, the answer is asked about once.

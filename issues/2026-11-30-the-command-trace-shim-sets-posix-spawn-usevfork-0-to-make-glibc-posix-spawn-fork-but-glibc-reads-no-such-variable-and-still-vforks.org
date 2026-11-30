@@ -1,0 +1,100 @@
+#+TITLE: The command-trace shim sets POSIX_SPAWN_USEVFORK=0 to make glibc's posix_spawn fork, but glibc reads no such variable and still vforks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 10dffdf261
+  :area: crates/stackable-hooks/DESIGN.md, crates/ah-command-trace-shim/src/platform/linux.rs
+  :kind: mistake
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the cov-agent-harbor-misc-s1 cluster, batch d039), checked and measured 2026-11-30
+  :END:
+
+* Observed
+
+  =crates/stackable-hooks/DESIGN.md= § "=vfork= Considerations", item 2:
+  "Force glibc's =posix_spawn= implementation to fall back to =fork= by
+  setting =POSIX_SPAWN_USEVFORK=0= when the shim initializes."
+
+  The shim does that. =crates/ah-command-trace-shim/src/platform/linux.rs=,
+  in the branch taken when =decisions.trace_hooks= is set, with the comment
+  "Force glibc's posix_spawn to fall back to fork() to keep shim logic
+  vfork-safe. The shim performs allocations and logging that violate vfork
+  constraints, so using fork avoids corrupting the suspended parent.":
+
+  #+begin_example
+  std::env::set_var("POSIX_SPAWN_USEVFORK", "0");
+  #+end_example
+
+  glibc does not read that variable. =POSIX_SPAWN_USEVFORK= is a flag for
+  =posix_spawnattr_setflags=, and glibc 2.24 and later ignore even the flag:
+  =posix_spawn= always creates the child with =clone(CLONE_VM | CLONE_VFORK)=.
+  With the variable set to =0=, glibc 2.42 still vforks (measured, below).
+  So the step does nothing. And because it is an environment variable, every
+  child the shim starts carries it into its environment.
+
+* Expected
+
+  =crates/stackable-hooks/DESIGN.md= § "=vfork= Considerations", as amended
+  with this record: glibc's =posix_spawn= always creates its child in the
+  parent's memory, and no environment variable changes that. The shim's
+  =posix_spawn*= hooks run in the caller, before the clone. A hook that can
+  run in a child sharing its parent's memory (an =exec*= hook called after
+  =vfork=) allocates nothing, takes no lock and makes only
+  async-signal-safe calls. The shim sets no =POSIX_SPAWN_USEVFORK= variable.
+
+* Evidence
+
+  Measured 2026-11-30 on this host (NixOS, Linux 6.18, glibc 2.42-67). The
+  first command spawns a child with the variable set and traces how it is
+  created. The second searches glibc's shared object for the variable's
+  name:
+
+  #+begin_example
+  $ POSIX_SPAWN_USEVFORK=0 strace -f -e trace=clone,clone3,vfork,fork \
+      python3 -I -c 'import os; pid=os.posix_spawn("/bin/sh",["sh","-c","true"],dict(os.environ)); os.waitpid(pid,0)'
+  clone3({flags=CLONE_VM|CLONE_VFORK|CLONE_CLEAR_SIGHAND, exit_signal=SIGCHLD, stack=0x728218b4c000, stack_size=0x9000}, 88strace: Process 3507476 attached
+
+  $ grep -c POSIX_SPAWN_USEVFORK /nix/store/8kvxvr3pmsypxiypq4g8zy13glnfr7nx-glibc-2.42-67/lib/libc.so.6
+  0
+  #+end_example
+
+  =CLONE_VM|CLONE_VFORK= is the vfork shape, and glibc's code contains no
+  =getenv= of that name. An independent checker, given only the claim,
+  reached the same result with the same =strace= probe. The text is the same
+  at =f75b7d7ab6=, the commit the review read, and at =10dffdf261=.
+
+  Not measured: whether the shim's =exec*= hooks are vfork-child safe today.
+  =issues/2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org=
+  (entry of 2026-11-05) describes the =exec= and spawn hooks building a
+  =malloc=ed copy of the environment. In a child made by =vfork= that is the
+  allocation the design forbids.
+
+* Suggested direction
+
+  Remove the =set_var= and its comment. Then check each =exec*= hook for
+  the vfork-child constraints. Keep the =malloc=ed environment copy only on
+  paths that run in the caller (=posix_spawn*=), or build it in a buffer
+  that is set up before the fork. Removing the variable also takes it out of
+  the child environments that the records below had to allow for.
+
+* Related
+
+  - =issues/2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org=
+    (names this =std::env= write as one of the shim's own environment
+    writes).
+  - =issues/2026-11-13-rest-server-tests-that-assert-an-exact-child-environment-see-the-command-trace-shims-variables.org=
+    and =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org=
+    (the variable reaching children).
+
+* Confirmation
+
+  Demonstrated by the measurement under =* Evidence=. The regression test
+  the fix owes lives in =crates/ah-command-trace-shim/tests/=. It loads the
+  shim into a child process and asserts that =POSIX_SPAWN_USEVFORK= is
+  absent from the environment of a grandchild started with =posix_spawn=.
+  Today the grandchild has =POSIX_SPAWN_USEVFORK=0=. Its control is the same
+  grandchild with the shim not loaded, which also lacks the variable. Linux
+  only. No test was written: Rust's harness has no expected-failure marker,
+  and a =provisional/= branch push runs the whole-workspace pre-push gate.

@@ -1140,3 +1140,36 @@
     - [X] Resolved by D7 (012b912ecd; the D7 Spec Changes entry, wording approved 2026-11-26 by operator, relayed by fm-mgr: =badges.merge-detector-interval= and =badges.merge-detector-lookback=) and RSF-M1 stage 4 (the =[repository-fetcher]= keys, landed on agents in 3575ee9d58). Former gap (report): RSF-M1 stage 4 (the =[repository-fetcher]= configuration keys, =ah workspace repos=) is not in M6; the detector's cadence (one minute) and the 90-day window are constants (=DetectorSettings::default=), not configuration.
     - [X] M6 completes once RSF-M1 completes: the detector uses the fetcher's keep, and RSF-M1's keep-copy issue (=issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=) still needs an operator decision. Done 2026-11-29: the operator decided the keep copy on 2026-11-29 (relayed by fm-mgr); it was built in 7efd12b724, and RSF-M1 was completed in d060dcab09 (issue resolved). On the tree merged with agents 91f6affd14, =badge_periodic_merge_detection= passed 9/9 with the new keep (cfb94a9308). M6 is completed under the operator's A4 rule.
 
+
+** M7: Badge policy changes fence every rollup computed before them
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   =specs/Public-Telemetry-Badges.md= § Badge Scope Across Organizations: a materialization that finds the opt-outs moved after storing its rollup deletes the row and computes again, and never answers with the stale rollup. Today =badge_rollup= in =crates/ah-rest-server/src/telemetry_badges.rs= deletes the row (=rollups.invalidate=) but still returns the view it computed, so that one response, which public caches may keep for 65 minutes, carries the opted-out organization's numbers.
+
+*** Deliverables
+    - [ ] =badge_rollup= recomputes under the new opt-outs when the post-store re-read differs, and answers only with that.
+
+*** Verification
+    - test_name: test_badge_opt_out_between_read_and_store_is_not_served
+      description: A materialization is paused after reading the opt-outs; an administrator opts the user's organization out; the materialization resumes, and the response it serves and the stored row exclude that organization's sessions. Control: with no change during the pause, the computed rollup is served and stored.
+      status: pending
+
+** M8: Per-organization observations behind each deduplicated ledger row
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :END:
+
+   =specs/Public-Telemetry-Badges.md= § 2 "Organization of a row": the ledger keeps one observation per observing organization beside each deduplicated commit and request row, and materialization counts the row under the earliest observation of a feeding organization. Today =badge_attributed_commits= and =badge_attributed_prs= hold one =org_id= per row, which moves only on a later feeding observation (=takeover_predicate= in =crates/ah-local-db/src/telemetry_badges.rs=), and uploaded frames are not replayed, so a row first observed under an organization that then opts out stops counting although another organization observed it.
+
+*** Deliverables
+    - [ ] A per-organization observation relation (row key, =org_id=, first observation time, line counts) written by the ledger's idempotent writes at ingest and at replay, with a migration that seeds it from each existing row's =org_id=.
+    - [ ] Materialization chooses each row's organization, time and counts from the earliest observation of a feeding organization; =takeover_predicate= and =not_feeding_predicate= are retired.
+
+*** Verification
+    - test_name: test_badge_commit_seen_by_two_orgs_survives_one_opt_out
+      description: Uploaded sessions of organizations A then B record the same commit; A opts out with no further session activity; the next materialization counts the commit once, under B, with B's time and counts; A opts back in and it counts under A again. The same with B observed first. Control: a commit only A observed stops counting while A is opted out.
+      status: pending
