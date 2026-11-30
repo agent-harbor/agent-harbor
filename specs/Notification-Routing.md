@@ -1336,8 +1336,11 @@ host's local SQLite file in that mode, by design: it is per-machine daemon state
 addressed by file path (as are the recorder's own database and the account-limits
 snapshot import), not part of the hub's shared state. No data flows from that
 queue into the inbox: the router writes the inbox when it publishes, and the
-agent-session sink writes the queue as one delivery of that notification. The
-hosted multi-tenant schema is unchanged and carries no notification table.
+agent-session sink writes the queue as one delivery of that notification.
+
+The hosted multi-tenant deployment carries no notification table, so it serves
+no notification routing: a hosted server mounts neither
+`/api/v1/notification-routes` nor `/api/v1/notifications`.
 
 ## Quiet Hours
 
