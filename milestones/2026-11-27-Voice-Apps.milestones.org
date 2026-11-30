@@ -421,6 +421,9 @@
     - test_name: child_audience_enforcement_integration
       description: A real session: a non-home model endpoint stops the game from starting; no audio file is written; the transcript is gone at the end; a blocked segment never reaches TTS; Stop ends it at once; the desk's Manager wake does nothing meanwhile
       status: pending
+    - test_name: child_audience_output_gate_fails_closed
+      description: With the gate's classifier stopped, made to time out, and given a language it has no model for, no talker segment reaches TTS, a neutral line is spoken instead, and the counter of unjudged segments rises apart from content blocks; a session in a language the gate does not cover does not start; control: the same segments with a working classifier pass or block as their fixtures say
+      status: pending
 
 ** VA-I8: Characters in the call engine
    :PROPERTIES:
