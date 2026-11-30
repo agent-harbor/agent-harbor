@@ -176,9 +176,12 @@ ARGUMENTS
 ## ah extensions connector-gateway
 
 The Connector Tool Gateway's interceptor. The launch path wraps every connector's
-stdio MCP server in it, so the agent has no route to the connector that does not
-pass through the connector's `[connector_policy]`; it is run by hand only to test
-a policy.
+stdio MCP server in it, so every MCP call the agent makes to the connector passes
+through the connector's `[connector_policy]`; it is run by hand only to test a
+policy. A process that bypasses the MCP route is bounded by the credentials the
+session's broker holds, not by the gateway
+(Department-SaaS-Connectors.md § What each effect does to a connector call,
+"Credential withholding").
 
 ```text
 ah extensions connector-gateway --extension <NAME> [OPTIONS] -- <COMMAND> [ARGS]...
