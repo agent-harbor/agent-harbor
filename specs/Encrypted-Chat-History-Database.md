@@ -136,7 +136,10 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   "mirror" at `<state dir>/chat-history.master.key` or
   `$AH_CHAT_HISTORY_KEY_FILE`) is imported into an empty store, read back to
   confirm it was stored, and then deleted. When the store already holds a key
-  the file is deleted (the store's key is authoritative). `key-storage =
+  the store's key is used, and the file is deleted only when it holds that
+  same key. A file that holds a different key is kept and the load warns
+  that two keys exist: the file may be the only key of a restored state
+  directory, so only the operator removes it. `key-storage =
 "file"` is ignored there with a warning.
 - **Linux** uses the `0600` key file only when `key-storage = "file"` is
   configured or when no Secret Service exists (connecting to it fails), and
@@ -147,7 +150,8 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   remedy. With the default `"os-store"` a key file left by an earlier version
   is migrated as on macOS and Windows (imported into an empty Secret Service,
   confirmed, deleted). It is still read while the Secret Service fails, and it
-  is deleted the next time the Secret Service confirms it holds the key.
+  is deleted the next time the Secret Service confirms it holds the file's
+  key; a file holding another key is kept, as on macOS and Windows.
 - **Key files are created atomically and owner-only**
   (`crates/ah-local-db/src/secret_file.rs`): created under a temporary name
   with `O_CREAT | O_EXCL` and mode `0600` passed to `open(2)`, the mode set
