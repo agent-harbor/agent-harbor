@@ -1,0 +1,71 @@
+#+TITLE: Chat export stores a partial or empty extraction as complete and lets it replace a fuller export
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: scripts/chat-sync.ts, scripts/download-worker.ts, scripts/thread-extractor.ts, scripts/extractors/*-adapter.ts, scripts/chat-maildir.ts (completeChatDownload, updateExistingChat)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  Each adapter scrolls (up to 30 iterations up, 50 down, stopping on three
+  stable scrollHeight readings), then extracts once; a missing element yields
+  an empty array. extractThread returns whatever was extracted and
+  downloadChat passes the messages to completeChatDownload, which moves the
+  chat from tmp/ to cur/; updateExistingChat overwrites an existing export
+  with the new, possibly smaller, set. No adapter or the extractor reports
+  completeness (no completeness field, no incompleteArtifacts entry for
+  history). A virtualized conversation, slow loading or a changed DOM thus
+  produces a truncated or empty export recorded as complete, and can replace a
+  complete one.
+
+* Expected
+
+  scripts/CHAT_EXPORT_TESTING.md § Interface Enhancement, § Adapter
+  Implementation and § Error Handling: extraction merges messages by identity
+  at every scroll step and returns complete, partial or failed, complete only
+  on evidence that both ends were reached; only a complete result reaches cur/
+  or replaces an export; a partial first export carries incompleteArtifacts
+  [{"kind": "history"}] so the next sync retries it.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding as written, reading claude-
+  adapter.ts in full and the download and update paths. The document was
+  brought to the intended design in 5a3d2d061 (branch campaign/spec-
+  review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:scripts/chat-sync.ts | grep -n -e completeChatDownload -e loadAndExtractMessages -e extractThread
+  60:import { extractThread } from './thread-extractor.js';
+  281:  // Use extractThread() with the existing page and context
+  283:  const result = await extractThread(adapter.config.name.toLowerCase(), metadata.url, {
+  523:          maildir.completeChatDownload(claimed.filename, chatExport, tmpAttachmentsDir);
+  $ git grep -n -e completeness -e incompleteArtifacts 1a3df2db91e3 -- scripts/extractors scripts/thread-extractor.ts | wc -l
+  0
+  #+end_example
+
+* Related
+
+  - issues/2026-11-30-incremental-chat-sync-treats-an-unchanged-or-unknown-
+    message-count-as-unchanged-content.org (incompleteArtifacts and the
+    Incomplete state).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix drives downloadChat with a fake adapter over a temporary Maildir, next
+  to scripts/test-incremental-sync.ts: (1) extraction hits the iteration cap →
+  the chat is not moved to cur/ as complete and carries incompleteArtifacts
+  history; (2) an existing 40-message export and a new partial result of 10
+  messages → the stored export keeps 40; (3) no message elements → the
+  download fails. Control: a complete result of 42 messages replaces the
+  40-message export. No test was written in this batch: scripts/ has no test
+  framework with an expected-failure marker and node is not available outside
+  the dev shell here.

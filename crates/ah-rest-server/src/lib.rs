@@ -193,6 +193,7 @@ pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
@@ -282,6 +283,8 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;

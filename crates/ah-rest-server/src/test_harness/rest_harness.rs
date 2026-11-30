@@ -328,6 +328,7 @@ impl RestHarness {
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
@@ -434,6 +435,7 @@ impl RestHarness {
             notification_resolver: None,
             notification_webpush: None,
             notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),

@@ -178,8 +178,9 @@ async fn matrix_my_feature() -> anyhow::Result<()> {
         run_agent_scenario_test(agent, path).await
     }).await;
 
-    // At least one agent should pass, or all should be skipped
-    assert!(results.has_passes() || results.all_skipped());
+    // No agent may fail; at least one should pass, or all should be skipped
+    anyhow::ensure!(!results.has_failures(), "matrix failed: {}", results.summary());
+    assert!(results.has_passes() || results.skipped.len() == agents.len());
     Ok(())
 }
 ```

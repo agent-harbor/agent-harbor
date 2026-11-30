@@ -499,12 +499,22 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
   grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
-  target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
-  A session popup or an account switch goes to the session viewer that shows
-  the session, through the viewer registry proposed in
-  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
-  (☐ proposed design, M9e); until it exists those intents are `unavailable`
-  when no Agent Harbor surface shows the session in process.
+  target. A session popup or an account switch from an Extension goes by the
+  scope its grant was decided for (authoritative, operator decision of
+  2026-11-29):
+  - `viewed`, an intent from a viewer's own widget about the session that
+    viewer shows: the server sends the decided intent back to that viewer over
+    the per-viewer plugin-frame stream it already reads (the viewer routing of
+    M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
+    connection is opened.
+  - `any`, an intent about another session of the tenant: the server pushes it
+    to the user's daemon, which delivers it to that session's registered viewer
+    through the registry of
+    [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed),
+    or, with no live viewer, the session's task page at the matching panel.
+    Neither path is built yet. Milestone M9h builds both and the end-to-end
+    popup test of M9d; until it lands, the core answers a granted popup
+    `unavailable` with the reason that no surface it can reach shows the session.
 
 ## Testing strategy
 

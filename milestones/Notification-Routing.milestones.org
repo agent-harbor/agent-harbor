@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: A.10a and A.10b are completed (A.10a's WebUI shell call waits for ux-home); A.10c lacks only its real-browser test (it needs the PWA's service worker); A.10d is next; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :next_steps: A.10a, A.10b and A.10d are completed (A.10a's WebUI shell call waits for ux-home); A.10c lacks only its real-browser test (it needs the PWA's service worker); A.12 follows A.10a; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
   :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by Zahary Karadjov in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
   :last_updated: 2026-11-27
-  :current_milestone: A.10d
+  :current_milestone: A.10c
   :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -760,7 +760,8 @@
 
 ** A.10d: The reach order for calls: ringing across devices
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-11-29
    :depends_on: A.10a A.10b A.10c
    :complexity: medium
    :END:
@@ -770,23 +771,23 @@
    Resolution; Voice-Channel.md § Urgent Calls).
 
 *** Deliverables
-    - [ ] =ScreenSink= and =GET /api/v1/notifications/stream= (=delivered=, =retracted=, =snapshot=)
-    - [ ] The built-in UrgentCall and Critical routes on the reach order (45 s and 20 s per target, 120 s idle limit for calls)
-    - [ ] Retraction across screens, push and channels within 1 s
+    - [X] =ScreenSink= (=src/sinks/screen.rs=, per-client =ScreenHub=) and =GET /api/v1/notifications/stream= (=src/screen_handlers.rs=: =snapshot=, =delivered=, =retracted=); the =UrgentCall= notification kind
+    - [X] The built-in UrgentCall route (priority 1100: 45 s per target, 20 s when Critical, 120 s idle limit) and the Critical route on the reach order
+    - [X] Retraction across screens, push and channels within 1 s
 
 *** Verification
     - test_name: urgent_call_rings_screen_then_phone_then_channel_in_turn
       file: crates/ah-rest-server/tests/notification_call_ladder.rs
       description: The present client rings; unanswered after its timeout (±1 s) it stops ringing and the push fires; unanswered again, the Telegram test server gets the message with an Open-the-call link; never two at once.
-      status: pending
+      status: passing
     - test_name: answer_on_phone_retracts_screen_and_channel_within_one_second
       file: crates/ah-rest-server/tests/notification_call_ladder.rs
       description: An answer through the push action retracts the screen delivery (a retracted stream event) and the channel message within 1 s.
-      status: pending
+      status: passing
     - test_name: away_user_goes_straight_to_push
       file: crates/ah-rest-server/tests/notification_call_ladder.rs
       description: With no device at the screen, the first ring is the push.
-      status: pending
+      status: passing
 
 ** A.11: APNs and FCM push providers for the native shell
    :PROPERTIES:
@@ -841,6 +842,48 @@
     - test_name: macos_and_windows_backends_read_real_os_state
       file: crates/ah-os-attention/tests/platform.rs
       description: On macOS and Windows executors, idle seconds advance without input and an unlocked session reads locked=false.
+      status: pending
+
+** A.13: Camera presence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.10a, A.12
+   :external_prereqs: Eye-Tracking.md § Privacy and Consent agreed by its owner (VUC, through voice-mgr) for the webcam gaze source to consume from the camera owner; a recogniser deployment on the inference node (Inference-Node plan) and, for the private cloud, AgentHarborOS's privacy-preserving inference (platform AgentHarborOS plan, M8)
+   :complexity: large
+   :END:
+
+   A device tells whether the person at it is in front of the screen from its
+   camera, in one of two operator-chosen modes: =face= presence on the
+   device, or =operator= recognition on the operator's own inference node or
+   an AgentHarborOS machine in the privacy-preserving cloud. One camera owner
+   per device (ah-background on desktops) serves camera presence and webcam
+   gaze alike (UI-Introspection-and-Steering-Broker.md § Client Attention
+   Reports, § Camera Owner; Notification-Routing.md § Whereabouts). Approved
+   2026-11-30 by Zahary Karadjov (notif-routing question 6, revised).
+
+*** Deliverables
+    - [ ] The =camera_presence= report field (=mode=, =seen_at=): REST contract, broker validation, and the tracker rule that =seen_at= stands in for input without overriding a locked session or a hidden client, also for ah-background's report applied to linked clients
+    - [ ] The camera owner: in ah-background, with the desktop app consuming from it; in the desktop app when ah-background is absent; in the WebUI and PWA, one per browser profile; one camera control naming each consumer, one stop for all, the platform indicator or an own one
+    - [ ] =face= mode: an on-device face-presence detector fed by the camera owner, at most 4 frames a second, no frame kept or written
+    - [ ] =operator= mode: a recogniser on the inference node with the operator's enrolment stored there, the authenticated and encrypted frame path from the camera owner (at most 2 frames a second), a yes/no answer only, and no =face= fallback when it cannot be reached; its AgentHarborOS deployment is delivered with the platform plan's privacy-preserving inference milestone
+    - [ ] The per-device opt-in and mode setting, changeable only on the device
+
+*** Verification
+    - test_name: camera_presence_stands_in_for_input_but_not_for_a_lock
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A visible client with no recent input and a fresh =camera_presence.seen_at= is at the screen; with its own =locked: true=, or a linked background report's, it is away; a hidden client stays away whatever its camera presence.
+      status: pending
+    - test_name: camera_presence_with_an_unknown_mode_is_refused
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A report whose =camera_presence.mode= is neither =face= nor =operator= is refused with 400 and changes nothing.
+      status: pending
+    - test_name: one_camera_owner_serves_every_consumer
+      file: crates/ah-camera-owner/tests/owner.rs
+      description: Against a stand-in camera device (CI hosts have no camera), a second consumer gets frames without a second open of the device; stopping the camera stops both consumers; with every consumer off the device is closed.
+      status: pending
+    - test_name: operator_mode_sends_frames_only_to_the_configured_recogniser
+      file: crates/ah-camera-owner/tests/operator_mode.rs
+      description: With the recogniser unreachable the report carries =null= and no =face= fallback runs; with it reachable, no frame is sent to any address other than the configured node.
       status: pending
 
 * References

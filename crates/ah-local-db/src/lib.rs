@@ -90,6 +90,7 @@ pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
+pub mod session_responsibilities;
 pub mod session_suggestions;
 pub mod session_wait_state;
 pub mod session_workspace_cleanups;
@@ -661,8 +662,9 @@ pub use org_cell_directory::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
-    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    BusyBackoff, ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND,
+    SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
+    shard_id_for,
 };
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):

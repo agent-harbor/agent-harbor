@@ -1,0 +1,70 @@
+#+TITLE: The Linear install creates its webhook with =webhookCreate=, which an =actor=app= token may not call, and swallows the failure
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/linear_oauth.rs, crates/ah-rest-server/src/config.rs
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The install callback calls =webhookCreate= with the new app-actor token
+  and, on failure, logs "webhookCreate mutation failed; persisting install"
+  and continues, so the install is written with no webhook. The default
+  scopes carry no =admin=. Linear: "Only workspace admins, or OAuth
+  applications with the =admin= scope, can create or read webhooks"
+  (https://linear.app/developers/webhooks) and "integrations using the
+  =actor=app= mode are not able to also request =admin= scope", with agent
+  apps told to enable webhooks in the application settings
+  (https://linear.app/developers/agents).
+
+* Expected
+
+  =docs/operations/linear-cutover.md= § 2 step 6, § 2 step 9, § 4 step 2,
+  § 5 and Appendix A: the app configures one webhook URL
+  (=/api/v1/chat/linear/webhook=) with the agent-session and
+  inbox-notification categories, Linear creates it in every authorizing
+  workspace, deliveries are checked with the app's signing secret and
+  routed by =organizationId=, and the install makes no webhook call.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =f0dacaba5= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'webhookCreate\|"admin"' -- crates/ah-rest-server/src/handlers/linear_oauth.rs crates/ah-rest-server/src/config.rs | head -8
+  crates/ah-rest-server/src/config.rs:4478:                    updated_by: Some("admin".to_string()),
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:24://!   `webhookCreate` (auto-subscribe at OAuth install time).
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:240:    // Subscribe to AppUserNotification webhooks via `webhookCreate`.
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:253:            "chat/linear: webhookCreate mutation failed; persisting install \
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:629:/// Call Linear's `webhookCreate` mutation to subscribe to
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:640:        "query": "mutation WebhookCreate($input: WebhookCreateInput!) { webhookCreate(input: $input) { success webhook { id } } }",
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:660:        resp.json().await.map_err(|e| format!("webhookCreate json: {e}"))?;
+  crates/ah-rest-server/src/handlers/linear_oauth.rs:663:            "webhookCreate returned HTTP {}: {}",
+  #+end_example
+
+* Related
+
+  - The Linear =actor=app= record filed with this one.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence= and Linear's documentation.
+  The regression test owed by the fix, beside =linear_m2.rs=: the install
+  callback issues no =webhookCreate= request to the mock; a delivery to
+  =/api/v1/chat/linear/webhook= signed with the app signing secret for a
+  known =organizationId= is dispatched to that install, and one for an
+  unknown organization is acknowledged and dropped.

@@ -95,6 +95,21 @@
   =multi-site= and =n_sel=, and the names of deleted records: no record of
   this defect.
 
+  2026-11-30 (spec-review campaign 2026-11, batch d001, deep-think review
+  of the account-selection-policy cluster at agent-harbor =d99fdcbdc6=):
+  a second review re-found this defect with the same W21 figures (two
+  sites, 4 admissions each, 120,000 against 100,000), and an independent
+  reader upheld it in part at =7a089ee96=. Since =2dc64359b= the
+  concurrency paragraph makes the hub, as planner owner, the admission
+  owner across sites, and the margin applies "Only where no planner owner
+  exists" (Credentials-Management.md line 4426 at =7a089ee96=). So the
+  margin mode, and this record's overshoot, now concern only a deployment
+  with no hub, or the time the hub cannot be reached; the question under
+  * Decision needed stands for that case. W21 and SC-SP-11 are unchanged
+  (=grep -n 'four are admitted' specs/Account-Selection-Test-Strategy.md=
+  prints line 1390 at this branch). The missing owner itself is
+  =2026-11-29-placement-has-each-site-admit-from-its-own-snapshot-with-the-admission-owner-optional-while-od-13-and-od-18-make-the-hub-serialize-every-opening.org=.
+
 * Related
 
   - [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] § F12 (SC-SP-11), § W21, SEL-T-625.

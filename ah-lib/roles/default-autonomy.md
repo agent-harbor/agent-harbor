@@ -9,8 +9,8 @@ last_updated: 2026-10-27
 > **Built-in default (`FM-AREQ30`).** This document governs how the Manager Agent calibrates
 > its level of autonomy when no workspace-specific `.ah/autonomy.md` file has been written by
 > the developer. To customize or override these rules for your workspace, create a short
-> `.ah/autonomy.md` file in your workspace root; `ah agent monitor` will deliver your changes
-> to the running Manager immediately.
+> `.ah/autonomy.md` file in your workspace root; the Manager applies your changes from its next
+> event on.
 
 ## 1. Core Principle: Bandwidth-Aware Self-Adjusting Autonomy
 

@@ -66,9 +66,18 @@ Each producer supplies a JSON summary using schema
 summaries directly with `--evidence-summary FILE` or scans directories supplied
 with `--evidence-dir DIR` for `package-activation-evidence.json` files.
 
+Release mode takes the release candidate from the orchestration that runs it:
+`--candidate-manifest FILE` names, for each required family/channel, the
+SHA-256 digest of the artifact being promoted, and the identities of the
+producer runs the orchestration started for that candidate.
+
 Each summary must include:
 
 - exact `family` and `channel` identity for one required release family;
+- `candidate.sha256`, the digest of the artifact the producer installed, equal
+  to the manifest's digest for that family/channel;
+- `producer_run`, the identity of the producer run that wrote the summary
+  (its CI provider, run id and commit), one of the runs the manifest names;
 - the expected package-family `producer`;
 - `status: "passed"`;
 - `mode: "release"` and `release_coverage: true`;
@@ -93,6 +102,11 @@ Release mode fails for:
   post-takeover publication-failure rollback, or cleanup;
 - summaries whose family/channel identity does not match a required family;
 - summaries from the wrong producer;
+- summaries whose `candidate.sha256` is missing or differs from the
+  candidate manifest, or whose `producer_run` is not a run the manifest names,
+  so evidence from another build, an earlier run or a self-test fixture cannot
+  satisfy the gate;
+- release mode without a candidate manifest;
 - duplicate evidence for the same required family/channel;
 - evidence for a family/channel the gate does not require, the retired
   `docker-rolling-replacement` / `docker-image` family included.
@@ -132,6 +146,9 @@ fixtures. It proves:
 - a Linux-only evidence bundle is insufficient for full release coverage;
 - malformed, failing, stale, and non-release evidence fails;
 - wrong family or producer evidence cannot satisfy another family;
+- evidence for another candidate digest, or from a producer run the candidate
+  manifest does not name, fails, and the fixture bundle without a manifest
+  naming its fixture runs fails;
 - missing or failing rollback coverage fails for every family;
 - missing or failing post-takeover publication-failure rollback coverage fails
   for every family;

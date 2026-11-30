@@ -227,9 +227,12 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   agent role) this "can't be the same handler" — the Manager may have to **disambiguate which
   workspace** and then dispatch a sub-prompt into it.
 - **Injected context.** Everything above, **minus** the single pinned workspace, **plus**
-  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces + recent activity) and
-  `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and the
-  list-workspaces + dispatch-sub-prompt tools.
+  `{{USER_TENANTS_WORKSPACES}}` (all reachable workspaces, each with its spec root and recent
+  activity) and `{{PINNED_WORKSPACE}}` (the DM's session-pinned workspace, may be empty), and
+  the list-workspaces + dispatch-sub-prompt tools. `{{SPEC_ROOT}}` is the pinned workspace's
+  spec root, empty when none is pinned; the Manager reads the authoritative requirements of the
+  workspace it acts in. The reachable set is loaded on every inbound, and a pin counts only
+  while its workspace is in it.
 - **Desired outcome.** Resolve/ask which workspace, pin it for the DM session, then act or
   dispatch into it.
 - **Context sufficiency.** Disambiguation needs the reachable-workspaces list + the (possibly

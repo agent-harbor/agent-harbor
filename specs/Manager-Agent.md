@@ -912,7 +912,7 @@ harder to change than the designs that satisfy them:
 | Class                                           | Who may change it, and how                                                                                                                                                                                                                                                                                                                                                                                               |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Operator-stated AREQ (`[origin:developer]`)     | Never changed by an agent. An agent proposes a change as a `requirements.change` decision ([Organizational-Context.md → Request categories](Organizational-Context.md#request-categories); [Spec-Writing.md → Findings against authoritative requirements](Spec-Writing.md#findings-against-authoritative-requirements)), and the operator decides.                                                                      |
-| Agent-added AREQ (`[origin:agent]`)             | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new AREQ (so it may land approved, or proposed for the operator). The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
+| Agent-added AREQ (`[origin:agent]`)             | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new AREQ. A revision the policy approves replaces the card's text. One that lands proposed is a new `[status:proposed]` card whose journal entry names the card it revises; the approved card stays in force, unchanged, until the revision is approved, and approving the revision marks it `[status:superseded by <ID>]`. The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
 | Design (any spec text that is not an AREQ card) | Revised by agents in the ordinary course of work, through the usual review, with no approval; it must keep serving the AREQs it cites (`Serves:`). A design change that would need an AREQ to change first is an AREQ change of the row above.                                                                                                                                                                           |
 
 **Who approved it, and with what authority.** Next to its provenance mark,
@@ -3441,9 +3441,12 @@ below is the drafter's tool when the question needs it, not a requirement of eve
 draft.
 
 If the Manager has already produced a recommendation and later (per the autonomy curve)
-decides to **act**, it follows **its own recommendation**. If it decides to act but has not
-yet produced one, it performs the **same heavy web research** at that point to make the
-decision. The small per-request state records whether a recommendation already exists so the
+decides to **act**, it follows **its own recommendation** while the recommendation still
+holds: it answers the question and options as they stand, and it agrees with the
+authoritative requirements and the user's preferences in force at the decision. A
+recommendation that fails either test is stale, and the Manager treats it as absent. If it
+decides to act and has no recommendation that holds, it performs the **same heavy web
+research** at that point to make the decision. The small per-request state records whether a recommendation already exists so the
 Manager doesn't redo the work.
 
 ### The evaluation scheduler
@@ -3650,9 +3653,8 @@ was given, and so it does not schedule evaluations.
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
     starts tracking the item (the timing mode) and once per evaluation (the
     consent).
-    A session without a block is evaluated under the narrowest boundary, as
-    "Which boundary" (below) says. The owner checks consent again when the
-    decision arrives (below).
+    A session without a block is not evaluated, as "Which boundary" (below)
+    says. The owner checks consent again when the decision arrives (below).
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
     there), because a claim held on another server stops no one. An item the
@@ -4052,10 +4054,10 @@ These points the decisions above leave to the implementation:
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
-  is evaluated under the narrowest boundary, which allows only `continue`.
-  That covers a direct session and a task that named no set. The
-  engine-derived default of `all` is not applied: the server does not know the
-  engine a session ran under. A session with no stored timing mode is
+  takes no Manager act, not even `continue` (FM-AREQ52), so the scheduler
+  does not evaluate its items. That covers a direct session and a task that
+  named no set. The engine-derived default of `all` is not applied: the
+  server does not know the engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none

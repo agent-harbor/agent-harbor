@@ -552,9 +552,11 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
    no reservation while they run: an ask is recorded as a finished session once
    it is answered, and a Manager turn is not a sub-session. Their spend, too,
    counts once the ledger commits it. Hierarchical
-   admission is serialized per organization by an in-process lock. Like the
-   task-level lock, two daemons serving one organization can each over-admit by
-   one reservation.
+   admission is serialized per organization the way task admission is serialized
+   per task ([Task-Orchestration-SDK.md § Spend budget](Task-Orchestration-SDK.md#spend-budget)),
+   under the organization's admission lock, taken after the task's when both
+   apply, in the transaction that records the admission, so no server process
+   over-admits.
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn
    before the Manager is asked. The turn is a dispatch of the `manager` role into

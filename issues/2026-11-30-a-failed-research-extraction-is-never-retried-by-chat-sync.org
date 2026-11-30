@@ -1,0 +1,61 @@
+#+TITLE: A failed research extraction is never retried by chat sync: the export is written complete-looking and nothing records the gap
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: scripts/thread-extractor.ts, scripts/chat-sync.ts, scripts/chat-maildir.ts, docs/Incremental-Sync-Guide.md, docs/Deep-Research-Implementation.md
+  :kind: gap
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =extractThread= (=scripts/thread-extractor.ts=) catches a research
+  extraction error per message and only logs it ("Failed to extract
+  research"). The chat export is still written to =cur/= with its
+  =messageCount=, and no field records the missing report. Incremental
+  discovery (=discoverChats=) requeues an existing chat only when its count
+  changes, and full discovery (=ChatMaildir.addDiscoveredChat=) skips any
+  chat already in =cur/=. The report is therefore retried only if the chat
+  changes upstream or the operator deletes the export by hand.
+
+* Expected
+
+  =docs/Incremental-Sync-Guide.md= § Metadata Tracking and § Change
+  Detection: a failed extraction is listed in =metadata.incompleteArtifacts=,
+  and incremental discovery queues a chat whose export lists any.
+  =docs/Deep-Research-Implementation.md= § Error Handling points at that rule.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran. An independent reader upheld the finding as written and
+  rated it low (the developer exporter, not the product's history path).
+  The guides were corrected in =33c12d622= (branch =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:scripts/thread-extractor.ts | sed -n 336,338p
+          } catch (error) {
+            console.error(`  Message ${i + 1}: Failed to extract research:`, error);
+          }
+  $ git grep -c incompleteArtifacts origin/agents -- scripts/ ; echo "exit=$?"
+  exit=1
+  #+end_example
+
+* Related
+
+  =issues/2026-11-30-incremental-chat-sync-treats-an-unchanged-or-unknown-message-count-as-unchanged-content.org=.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, beside =scripts/test-incremental-sync.ts=: download a chat
+  with a fake research extractor that throws once; assert the export in
+  =cur/= lists the research artifact in =incompleteArtifacts=; run
+  incremental discovery with an unchanged upstream chat and assert the chat
+  is queued; on the retry the extractor succeeds, and the export then lists
+  no incomplete artifact. Control: an export with no failure is not queued
+  within the revalidation age.
