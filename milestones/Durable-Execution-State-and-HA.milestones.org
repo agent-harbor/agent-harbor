@@ -1622,3 +1622,34 @@
     - test_name: mutation_identity_backs_outbox_idempotency_key
       description: a replayed mutation resolves to the same operations-outbox identity via the canonical derivation, so the fenced external effect is not duplicated.
       status: pending
+
+** M20: Durable restore barrier
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M8
+   :END:
+
+   A database restore (§3, "Database restore is a special, dangerous case")
+   must keep every replica and worker from deleting resources until the
+   restore is reconciled, including a replica restarted with its normal
+   configuration halfway through. Today quarantine-only is the per-process
+   =ReconcilerConfig= =RestoreMode=, and =Reconciler::run_restore_runbook= is
+   called only from tests.
+
+*** Deliverables
+    - [ ] A restore row (=restore_id=, restored horizon, per-account inventory
+      progress, =deletion_enabled= generation), written by the restore tooling
+      before any replica serves (spec §3).
+    - [ ] The reaper, the unknown-resource quarantine, the operations worker
+      for a destructive operation and the safety-action importer read the
+      barrier in the same transaction as their claim and make no destructive
+      provider call while it is closed.
+    - [ ] Only the audited operator approval of the runbook's step 5,
+      recorded with the =restore_id= after steps 2-4, opens the barrier by
+      advancing =deletion_enabled=.
+
+*** Verification
+    - test_name: restore_barrier_holds_a_replica_started_mid_restore
+      description: with the restore barrier closed, a second replica started with its normal reconciler configuration claims an inventory lease and finds an old desired=terminated lease and an unknown resource past its quarantine threshold; it deletes neither. After the operator approval opens the barrier, the reaper deletes the terminated lease's resource. Control: with no restore row the same replica reaps as today.
+      status: pending

@@ -548,7 +548,7 @@ temporarily-unreachable DB, or a deliberate recovery. So:
 1. record the unknown resource durably and verify deployment ownership;
 2. require it to persist across **≥2 successful inventory scans** and meet
    a **minimum age**;
-3. honor restore/migration markers (skip while set);
+3. skip while the restore barrier below is closed;
 4. **alert** an operator;
 5. delete only after the quarantine threshold elapses.
 
@@ -565,14 +565,29 @@ that are valid at the provider but absent from the restored DB — exactly the
 "unknown resource" the reaper would otherwise delete. The operational
 restore procedure is therefore a guarded runbook, not an automatic reap:
 
-1. bring up in **quarantine-only mode** — destructive reconciliation is
-   disabled;
+1. close the **restore barrier** — destructive reconciliation is disabled
+   cluster-wide (below);
 2. **inventory every provider account/region** before re-enabling deletion;
 3. compare each resource's **creation time against the restored DB
    horizon** (resources newer than the horizon are expected to be unknown);
 4. **reconstruct leases** wherever ownership can be proven from tags/handles;
 5. require **operator approval** for the remaining unknown set;
 6. resume normal reaping **only after** reconciliation completes.
+
+Quarantine-only is a durable, cluster-wide state, not a per-process
+setting, because replicas and workers restart independently during a
+restore. The barrier is one row in the restored database, written before
+any replica serves (the restore tooling writes it as part of the restore
+itself): `restore_id`, the restored horizon, per-account inventory
+progress, and a `deletion_enabled` generation. Every worker that would
+delete or stop a provider resource (the reaper, the unknown-resource
+quarantine, the operations worker for a destructive operation, the
+safety-action importer) reads the barrier in the same transaction as its
+claim and makes no destructive provider call while it is closed. Only the
+audited operator approval of step 5, recorded with the `restore_id` once
+steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
+replica that starts while it is closed runs quarantine-only whatever its
+local configuration says.
 
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.
