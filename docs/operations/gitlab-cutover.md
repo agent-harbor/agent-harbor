@@ -231,8 +231,13 @@ that blocks the cutover.
 
 6. **Bind a project + invoke.** In the test group, create an issue
    on any project. Mint a project-bind token via the AH webUI
-   (`Settings → Projects → Generate token for project X`) and post
-   the following as a comment on the issue:
+   (`Settings → Projects → Generate token for project X`). On an
+   install whose `webhook_scope` is `"project"`, minting the token first
+   registers that project's hook (`POST /api/v4/projects/{id}/hooks`
+   with the install's credential), after checking that the credential
+   can administer the project, and the token is shown only once the hook
+   exists: the comment below is delivered through it. Post the
+   following as a comment on the issue:
 
    ```
    /connect <token>
@@ -309,9 +314,9 @@ differences:
 
 3. **Group webhook scope.** Self-hosted Premium installs work
    identically; self-hosted Free installs fall back to per-project
-   webhooks at binding time (the install row records
-   `webhook_scope = "project"` and the project-bind handler
-   registers a hook on `/projects/{id}/hooks` instead).
+   webhooks (the install row records `webhook_scope = "project"`, and
+   minting a project-bind token registers a hook on
+   `/projects/{id}/hooks` before the token is shown; section 5 step 6).
 
 To install on a self-hosted instance, the tenant admin:
 
@@ -399,9 +404,12 @@ state), the rescue procedure is:
    ```
 
 For installs whose `webhook_scope = "project"` (Free tier + per-
-project hook fallback), the rescue endpoint returns 400 — re-running
-the binding flow for each affected project is the operator
-remediation. M4 will lift this restriction.
+project hook fallback), the same endpoint repairs every project hook
+the install registered: for each bound project it deletes the old hook
+(tolerating 404), registers a new one on `/api/v4/projects/{id}/hooks`
+with the fresh secrets, and records the new hook id on the project
+binding, all in one update. No chat command is needed, since none can
+arrive while the hooks are disabled.
 
 ## 9. OAuth refresh-token rotation + needs_reauth
 
@@ -448,9 +456,9 @@ Access Token** from a dedicated bot user account:
    like a GAT, and proceeds without the `/groups/{id}` tier check
    (the install record's `webhook_scope` falls back to `project`
    because PATs cannot register group-level webhooks).
-5. The dispatcher's per-project webhook registration at project
-   binding time handles per-project hooks; everything else flows
-   identically to the GAT path.
+5. Each project's hook is registered when its project-bind token is
+   minted (section 5 step 6), so the `/connect` comment arrives over
+   it; everything else flows identically to the GAT path.
 
 The PAT is bound to the bot user account, not to the group; rotating
 or revoking the bot user disables the integration cleanly.
