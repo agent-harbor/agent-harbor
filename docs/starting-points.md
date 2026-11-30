@@ -329,8 +329,9 @@ the implementation.
 #### GC Settings (CLI flags for `ah gc starting-points`)
 
 These settings control the garbage collection pipeline and can be passed as CLI flags.
-They have different defaults from the config-file cache settings because GC operates at
-a system level (all tenants, all repos):
+They have different defaults from the config-file cache settings because GC operates
+over a whole tenant's store (all of its repositories); it never reads another tenant's
+records:
 
 | Flag                    | Default  | Description                                                                              |
 | ----------------------- | -------- | ---------------------------------------------------------------------------------------- |
@@ -755,22 +756,29 @@ The garbage collection pipeline (implemented in
    exceeds the retention period.
 
 3. **Orphan removal**: If `--known-repos` is provided, removes starting points
-   whose `repo_url` is not in the known set. Skipped if the flag is absent.
+   whose `repo_url` is not in the known set. Skipped if the flag is absent. In-use
+   entries are skipped.
 
 4. **Stale removal**: Removes active starting points whose `created_at` timestamp
    exceeds `--max-age` days. In-use entries are skipped.
 
-5. **Corruption detection**: Identifies entries with malformed `storage_json`,
-   zero-byte `disk_usage_bytes`, or other integrity violations. Corrupted entries
-   are deleted.
+5. **Corruption detection**: Identifies entries with a negative
+   `disk_usage_bytes` or an unknown kind, and deletes them unless in use. A zero
+   size is not corruption. Malformed `storage_json` is reported by health
+   diagnostics; reconciliation keeps such rows rather than deleting them.
 
 6. **LRU eviction**: If the total cache size exceeds `--eviction-threshold`, evicts
-   the least-recently-used entries (by `created_at`) until the cache is within budget.
+   the least-recently-used entries (by `last_used_at`, or `created_at` for an entry
+   never used) until the cache is within budget.
    In-use entries are skipped.
 
 7. **Per-repo quota eviction**: For each repository, if the total size exceeds
    `--per-repo-quota`, evicts the oldest entries until within budget. In-use entries
    are skipped.
+
+Every deletion, in every phase, first takes an atomic claim on the record that holds
+only while the record is not in use, so a session that acquires a starting point after
+the phase listed it keeps it. A failed provider deletion restores the claim.
 
 Each phase operates independently and reports its actions. The `--dry-run` flag causes
 all phases to report planned actions without making changes.
