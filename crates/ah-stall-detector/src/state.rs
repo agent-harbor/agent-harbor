@@ -60,6 +60,14 @@ pub struct WorkspaceState {
     /// Tracks the most recent action taken by the agent.
     last_action: Option<String>,
 
+    /// Count of new commands run since baseline: commands that were not a
+    /// repeat of the one run just before them, however their run was
+    /// observed. Growth is progress, as a changed [`Self::last_action`] is;
+    /// a caller with more than one source of command runs counts them here,
+    /// where one string could not tell two sources' spellings of one run
+    /// from two runs.
+    commands_run: u64,
+
     /// Count of API calls made.
     /// High API calls with no file changes may indicate "analysis paralysis".
     api_calls: u64,
@@ -92,6 +100,7 @@ impl WorkspaceState {
             files_modified: 0,
             output_bytes: 0,
             last_action: None,
+            commands_run: 0,
             api_calls: 0,
             file_reads: 0,
             file_writes: 0,
@@ -127,6 +136,12 @@ impl WorkspaceState {
     #[must_use]
     pub fn last_action(&self) -> Option<&str> {
         self.last_action.as_deref()
+    }
+
+    /// Returns the count of new commands run.
+    #[must_use]
+    pub fn commands_run(&self) -> u64 {
+        self.commands_run
     }
 
     /// Returns the count of API calls made.
@@ -178,6 +193,13 @@ impl WorkspaceState {
     #[must_use]
     pub fn with_last_action(mut self, action: impl Into<String>) -> Self {
         self.last_action = Some(action.into());
+        self
+    }
+
+    /// Sets the count of new commands run and returns self.
+    #[must_use]
+    pub fn with_commands_run(mut self, count: u64) -> Self {
+        self.commands_run = count;
         self
     }
 
@@ -253,7 +275,8 @@ impl WorkspaceState {
     /// - Files hash differs (file content/metadata changed)
     /// - Files modified count increased
     /// - Output bytes increased significantly (more than 100 bytes)
-    /// - New tool/command was executed
+    /// - New tool/command was executed (a changed last action, or more new
+    ///   commands run)
     ///
     /// # Arguments
     ///
@@ -280,6 +303,9 @@ impl WorkspaceState {
 
         // New tool invocation
         if self.last_action != other.last_action && self.last_action.is_some() {
+            return true;
+        }
+        if self.commands_run > other.commands_run {
             return true;
         }
 
@@ -313,6 +339,11 @@ pub struct WorkspaceStateSnapshot {
     /// Last tool/command executed.
     pub last_action: Option<String>,
 
+    /// Count of new commands run (absent from snapshots written before it
+    /// was counted).
+    #[serde(default)]
+    pub commands_run: u64,
+
     /// Count of API calls made.
     pub api_calls: u64,
 
@@ -341,6 +372,7 @@ impl WorkspaceState {
             files_modified: self.files_modified,
             output_bytes: self.output_bytes,
             last_action: self.last_action.clone(),
+            commands_run: self.commands_run,
             api_calls: self.api_calls,
             file_reads: self.file_reads,
             file_writes: self.file_writes,
@@ -415,6 +447,15 @@ mod tests {
         let new = WorkspaceState::new().with_last_action("cargo build");
 
         assert!(new.has_meaningful_change_from(&old));
+    }
+
+    /// A new command run is progress whatever its text: a caller that
+    /// counts runs from several sources compares counts, not strings.
+    #[test]
+    fn test_meaningful_change_commands_run() {
+        let old = WorkspaceState::new().with_commands_run(3);
+        assert!(WorkspaceState::new().with_commands_run(4).has_meaningful_change_from(&old));
+        assert!(!WorkspaceState::new().with_commands_run(3).has_meaningful_change_from(&old));
     }
 
     #[test]

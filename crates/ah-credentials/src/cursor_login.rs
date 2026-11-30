@@ -461,6 +461,10 @@ impl CursorExchanges {
                     Err(ExchangeError::Reuse) => CursorFailure::KeyRejected {
                         reason: "refused".to_string(),
                     },
+                    // Claude's trusted-device codes; a refusal here too.
+                    Err(ExchangeError::TrustedDevice(code)) => CursorFailure::KeyRejected {
+                        reason: code.to_string(),
+                    },
                     Err(
                         ExchangeError::BeforeDelivery(reason) | ExchangeError::AfterSend(reason),
                     ) => CursorFailure::ExchangeUnavailable {

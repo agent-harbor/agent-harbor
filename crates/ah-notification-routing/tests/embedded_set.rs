@@ -123,5 +123,5 @@ fn embedded_postgres_routing_migrations_match_tree() {
         tree.entries(),
         "postgres_routes::POSTGRES_MIGRATION_FILES does not embed exactly the files in pg-migrations/"
     );
-    assert_eq!(NOTIFICATION_POSTGRES_EMBEDDED_SET.head_version, Some(2));
+    assert_eq!(NOTIFICATION_POSTGRES_EMBEDDED_SET.head_version, Some(3));
 }

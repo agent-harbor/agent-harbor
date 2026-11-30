@@ -808,3 +808,57 @@ async fn real_fixtures_pagination() {
     // The real 400 for a malformed id.
     assert_eq!(code(client.get_session(BAD_ID).await), "invalid_session_id");
 }
+
+/// CLD-M1, operator decision 2026-11-26: Claude's refusal of an untrusted
+/// device is `trusted_device_required`, also when it comes as a 401, so it is
+/// never read as an expired login; a plain 401 stays `login_expired`.
+#[tokio::test]
+async fn trusted_device_refusal_is_not_login_expired() {
+    let server = FixtureServer::start(vec![
+        Route::get(
+            "/v1/code/sessions",
+            401,
+            r#"{"type":"error","error":{"type":"permission_error","code":"untrusted_device"}}"#,
+        ),
+        Route::get(
+            "/v1/code/sessions/session_proof",
+            403,
+            r#"{"error":"no_device_proof"}"#,
+        ),
+        Route::post(
+            "/v1/code/sessions/session_proof/events",
+            403,
+            r#"{"error":{"code":"untrusted_device"}}"#,
+        ),
+        Route::get(
+            "/v1/code/sessions/session_plain",
+            401,
+            r#"{"error":{"message":"untrusted_device?"}}"#,
+        ),
+    ])
+    .await;
+    let (dir, _) = config_dir_with_credentials(FAR_FUTURE_MS);
+    let env = CloudEnv {
+        base_url: Some(server.base.to_string()),
+        ..CloudEnv::default()
+    };
+    let client = CloudClient::from_env(Some(dir.path()), &env).expect("client");
+    let list = client.list_sessions_page(None, &[]).await.unwrap_err();
+    assert_eq!(list.code(), "trusted_device_required");
+    assert!(list.to_string().contains("untrusted_device"));
+    assert!(list.to_string().contains("not an expired login"));
+    assert_eq!(
+        code(client.get_session("session_proof").await),
+        "trusted_device_required"
+    );
+    // Before the device-bound-session rule of a 403 on events.
+    assert_eq!(
+        code(client.post_user_message("session_proof", "hi").await),
+        "trusted_device_required"
+    );
+    assert_eq!(
+        code(client.get_session("session_plain").await),
+        "login_expired"
+    );
+    assert!(!list.is_retryable());
+}

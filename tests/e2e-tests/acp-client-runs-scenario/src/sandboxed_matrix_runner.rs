@@ -1089,18 +1089,18 @@ async fn run_matrix_cell(
         );
     }
 
-    // MockAgent doesn't support NativeTui mode
-    if execution_mode == ExecutionMode::NativeTui && !agent.supports_native_tui() {
-        return SandboxedCellResult::skipped(
-            agent,
-            working_copy_mode.to_string(),
-            sandbox_profile,
-            execution_mode,
-            format!(
-                "Agent {:?} does not support NativeTui execution mode",
-                agent
-            ),
-        );
+    // MockAgent has no NativeTui mode, and a host's MiniMax Code may be a
+    // version that cannot run under the recorder.
+    if execution_mode == ExecutionMode::NativeTui {
+        if let Some(reason) = agent.native_tui_host_unavailable_reason() {
+            return SandboxedCellResult::skipped(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Agent {agent:?} cannot run in NativeTui execution mode: {reason}"),
+            );
+        }
     }
 
     // For NativeTui mode, check if required binaries are available

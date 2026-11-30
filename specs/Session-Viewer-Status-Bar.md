@@ -495,8 +495,8 @@ Operator decisions (2026-11-21):
 | All shortcuts       | `<key> All shortcuts`                        | same                                 | always                                                                                                                                                                            | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)                                |
 | GUI style (planned) | `[E] Executive` (padded to the longest name) | `[E]`                                | planned, not built: the Agent Activity view only, never the native views, which keep its slot blank (ETS-AREQ17, ETS-AREQ18)                                                      | planned: opens the GUI style picker in the [shared popup](#the-shared-status-row-popup); `keys:pick-gui-style` (default `v`); `keys:cycle-gui-style` (`Alt+V`) cycles      | [Executive-Turn-Summary.md → ETS-AREQ17](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row) |
 | Model               | `<model>`                                    | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup) at its per-model spend, with the model switch of Agent-Session-Supervision.md §7.5 where the agent supports it (default)               | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
-| Cost                | `$12.34` / `~$12.34`                         | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
-| Spending rate       | `$4.20/h` / `~$4.20/h`                       | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
+| Cost                | `$12.34` / `≈$12.34` / `~$12.34`             | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
+| Spending rate       | `$4.20/h` / `≈$4.20/h` / `~$4.20/h`          | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
 | Runway              | `⟳ 1h40m` / `⟳ resets 2h`                    | same                                 | the account has window observations                                                                                                                                               | opens the [account popup](#account-popup)                                                                                                                                  | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                                                  |
 | Context             | `N% ctx`                                     | same                                 | a usage source is attached                                                                                                                                                        | opens the [context breakdown](#context-breakdown)                                                                                                                          | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                                            |
 | Halts               | `N halts prevented`                          | `N halts`                            | always                                                                                                                                                                            | opens the Session Analytics session view                                                                                                                                   | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
@@ -537,11 +537,15 @@ Label details:
 - **ACP label.** The agent name is the launch binary's file stem mapped to a
   recognized agent (`codex-acp` → Codex, `claude-code-acp` → Claude), verbatim
   otherwise. It occupies the switch affordance's slot.
-- **Cost.** The `~` prefix marks a figure that is the API-equivalent although
-  the real cost was chosen, because the account has no plan cost: its plan has
-  no prior row and no measurement, or no plan price
-  ([Plan cost](Credentials-Management.md#mas-plan-cost)). Every plan in the
-  prior table has a real cost from the session's first request.
+- **Cost.** The real cost of a subscription request is its account's plan
+  cost, an estimate ([Plan cost](Credentials-Management.md#mas-plan-cost),
+  operator decision of 2026-11-23). The `≈` prefix marks a real figure that
+  holds such an estimate. The `~` prefix marks a figure that is the
+  API-equivalent although the real cost was chosen, because some request has
+  no plan cost: its account has no priced plan (no prior row and no
+  measurement, or no plan price), or its model class or mode has no estimate.
+  `~` wins over `≈` when a figure has both. A plan with a prior series for the
+  request's class and mode has a real cost from the session's first request.
 - **Runway.** `⟳ <duration>` is the time until the binding window reaches the
   rotation point; `⟳ resets <duration>` when the window resets first. The
   viewer renders what the hub serves of the session's account
@@ -549,8 +553,13 @@ Label details:
   and works out no rate or runway itself (approved by the operator on
   2026-11-20). The session's account is the one that
   served its latest request (the usage record's `account`), looked up in
-  `GET /api/v1/account-limits`, which the viewer reads again every 30 seconds
-  and when the account popup opens. `<duration>` is the served `exhausts_at`
+  `GET /api/v1/account-limits`, which the viewer reads about every 30 seconds
+  and when the account popup opens. A host runs a viewer per session, so the
+  reads are paced (RA-M11): the first is drawn within the first 30 seconds,
+  each later wait is 30 seconds ±20 %, drawn again every time, and while the
+  hub fails (a `5xx` or `429`, or no answer) the waits grow up to 2 minutes
+  and are never sooner than its `Retry-After`. Opening the popup reads at
+  once. `<duration>` is the served `exhausts_at`
   of the account's `binding` window less the viewer's clock; with no binding
   window, or with a hub that serves no runway, `<duration>` is the time to the
   account's nearest reset ahead of its account-wide 5-hour and weekly windows;
@@ -863,7 +872,7 @@ Serves: SVSB-AREQ12.
 - Halts: the count in `color:success` when nonzero, `color:muted` at zero.
 - Context: `color:text` below 80%, `color:warning` from 80%, `color:error`
   from 95%.
-- Cost: `color:text`; the `~` prefix in `color:muted`.
+- Cost: `color:text`; the `≈` and `~` prefixes in `color:muted`.
 - Runway: `color:text`; `color:warning` under 30 minutes; `color:error` while
   the account is limited.
 - Switch affordance `color:accent`; ACP label `color:muted`; leader caption
@@ -996,9 +1005,13 @@ Serves: SVSB-AREQ6.
 Title `Session cost`, 56 columns wide.
 
 - The two figures, the shown one first: **real cost** and **API-equivalent
-  cost**, each with its basis (the plan-cost estimate's state, `prior`,
-  `blended` or `measured`, and its interval, per
-  [Plan cost](Credentials-Management.md#mas-plan-cost)).
+  cost**, each with its basis. The real figure's basis states each
+  subscription plan's estimate behind it (operator decision of 2026-11-23,
+  [Plan cost](Credentials-Management.md#mas-plan-cost)): the estimate's state,
+  `assumed` (the prior alone), `blended` or `measured`, its interval, `assumed
+tier` when the plan-tier mapping is not confirmed and `unrescaled` when the
+  prior is not rescaled to the account's cache mix; and the real figure's
+  interval.
 - A breakdown by model, by role (main conversation, subagents, compaction,
   auxiliary calls), by token kind (uncached input, cache reads, 5-minute and
   1-hour cache writes, output) and by account.
@@ -1020,8 +1033,9 @@ Title `Session cost`, 56 columns wide.
   view when the popup opens, however short the screen; `Space` or `Enter`
   toggles it wherever the popup is scrolled to, and so does a click on it. Below it come the two figures, the shown one first, each with
   its basis (the real figure: how many requests were served on an API key,
-  whose real cost is the API-equivalent, and how many on a plan without a
-  plan-cost estimate yet or by an unknown account, which make it `~`; the
+  whose real cost is the API-equivalent, how many on a plan with a plan-cost
+  estimate, which make it `≈`, and how many on a plan without one or by an
+  unknown account, which make it `~`; the
   API-equivalent figure: the price table's version), the lineage total and
   the agent's own total when known, the spending rate in both figures over
   the configured window, the sparkline, then the breakdowns by model, role,
@@ -1050,8 +1064,24 @@ Title `Session cost`, 56 columns wide.
   earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
   as implemented), with a note when some earlier session's cost could not be
   read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
-  the cross-check, with a note that it is one. The plan-cost basis (`prior`,
-  `blended`, `measured`) arrives with the plan-cost estimate.
+  the cross-check, with a note that it is one.
+
+**As implemented (M6b, 2026-11-24).**
+
+- The viewer prices each subscription request with its account's estimate
+  from the hub's plan-worth listing
+  (`GET /api/v1/account-limits/plan-worth`), which it asks for with the
+  account limits it already polls, at most every five minutes; the account
+  model holds it (`AccountModel::plan_estimates`) and the cost ledger is
+  priced again when a new listing differs
+  (`SessionCost::from_ledger_with_plans`). A viewer with no hub source (a
+  local-proxy session, the `.ahr` replay viewer) has no estimates, so its
+  subscription requests keep `~`.
+- Below the real figure's request counts, each plan series has two lines:
+  `<account> <class>[ <mode>]: <state>[, unrescaled][, assumed tier]` and
+  `K $<K>/week, 90% $<low>-$<high>`; then `90% interval: $<low>-$<high>`, the
+  real figure at the two ends of each estimate's interval of `K`, and the note
+  `≈: plan cost estimated from K`.
 
 ### Context breakdown
 

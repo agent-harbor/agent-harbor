@@ -7,20 +7,28 @@
 //! Real Git: a bare remote and a working clone from
 //! `ah_repo::test_helpers::create_git_repo_with_remote`, changed with the
 //! `git` CLI exactly as a developer would (commit, push, branch, merge,
-//! force-push, delete). The producer fetches the remote by path into its own
-//! cache and records into the real database layer, on a SQLite file and on
-//! PostgreSQL (`DATABASE_URL`, mandatory: provided by the `just test-*`
-//! recipes' ephemeral cluster).
+//! force-push, delete). The repository state fetcher fetches the remote by
+//! path into its mirror (RSF-M2: the producer consumes the fetcher and runs no
+//! Git network command of its own; `common/feed_fetcher.rs`), and the producer
+//! records into the real database layer, on a SQLite file and on PostgreSQL
+//! (`DATABASE_URL`, mandatory: provided by the `just test-*` recipes'
+//! ephemeral cluster).
 //!
 //! # Mocks
 //!
-//! None. "Restart" is the producer and its database closed and reopened over
-//! the same database and the same fetch cache — everything the producer keeps
-//! across a server restart; it holds no other state.
+//! One: the periodic test gives the fetcher's scheduler its repository
+//! through a fixed set source (`common/feed_fetcher.rs`, `EnrolledSource`)
+//! instead of the server's, which plans enrolled workspaces through their
+//! materializers; the server end-to-end test here runs the real one.
+//! "Restart" is the producer and its database closed and reopened over the
+//! same database and the same fetcher mirrors — everything the producer
+//! keeps across a server restart; it holds no other state.
 
 use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/feed_fetcher.rs"]
+mod feed_fetcher;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,6 +40,7 @@ use ah_local_db::{
 };
 use ah_rest_server::workspace_feed::{CommitProducer, RepositorySweep, TrackedRepository};
 use failure_log::FailureLog;
+use feed_fetcher::FeedFetcher;
 
 const ORG: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -264,7 +273,10 @@ async fn commit_derived_events_on(log: &mut FailureLog, fixture: &Fixture, backe
     git(local, &["push", "-q", "origin", "main"]);
 
     let db = backend.open().await;
-    let producer = CommitProducer::new(db.clone(), fixture.cache.path().join(backend.name()));
+    let producer = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, &fixture.cache.path().join(backend.name())).build(),
+    );
     let repository = tracked(fixture, &workspace, &["main"]);
     let baseline = sweep(log, &producer, &repository).await;
     assert!(baseline.baselined, "the first sweep takes a baseline");
@@ -431,7 +443,7 @@ async fn ref_updates_once_on(log: &mut FailureLog, fixture: &Fixture, backend: &
     let base = git(local, &["rev-parse", "HEAD"]);
 
     let db = backend.open().await;
-    let producer = CommitProducer::new(db.clone(), &cache);
+    let producer = CommitProducer::new(db.clone(), FeedFetcher::new(&db, &cache).build());
     assert!(sweep(log, &producer, &repository).await.baselined);
 
     // A branch is created with a commit of its own, and main receives a push.
@@ -461,7 +473,7 @@ async fn ref_updates_once_on(log: &mut FailureLog, fixture: &Fixture, backend: &
         Err(_) => panic!("the database is still shared"),
     }
     let db = backend.open().await;
-    let producer = CommitProducer::new(db.clone(), &cache);
+    let producer = CommitProducer::new(db.clone(), FeedFetcher::new(&db, &cache).build());
     assert_eq!(
         sweep(log, &producer, &repository).await,
         RepositorySweep::default(),
@@ -633,7 +645,10 @@ async fn an_unreachable_repository_does_not_stop_the_sweep() {
     let fixture = fixture().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Backend::Sqlite(dir.path().join("feed.sqlite")).open().await;
-    let producer = CommitProducer::new(db.clone(), fixture.cache.path());
+    let producer = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, fixture.cache.path()).build(),
+    );
     let workspace = workspace_uid();
     let good = tracked(&fixture, &workspace, &["main"]);
     let mut missing = tracked(&fixture, &workspace, &["main"]);
@@ -666,7 +681,15 @@ async fn the_periodic_sweep_records_a_push() {
     let store = || WorkspaceFeedStore::new(db.pool());
     let workspace = workspace_uid();
     let repository = tracked(&fixture, &workspace, &["main"]);
-    let producer = Arc::new(CommitProducer::new(db.clone(), fixture.cache.path()));
+    // The producer consumes the fetcher; the fetcher's own scheduler runs
+    // its rounds, as a server's does.
+    let fetcher = FeedFetcher::new(&db, fixture.cache.path()).build();
+    let scheduler = feed_fetcher::schedule(
+        &fetcher,
+        std::slice::from_ref(&repository),
+        std::time::Duration::from_millis(50),
+    );
+    let producer = Arc::new(CommitProducer::new(db.clone(), fetcher));
     let sweeper = spawn_commit_sweep(
         producer,
         Arc::new(StaticTrackedRepositories(vec![repository])),
@@ -696,6 +719,8 @@ async fn the_periodic_sweep_records_a_push() {
     };
     sweeper.abort();
     let _ = sweeper.await;
+    scheduler.abort();
+    let _ = scheduler.await;
     log.record(format_args!("{events:#?}"));
     assert_eq!(count(&events, kinds::COMMIT, &late), 1);
 }
@@ -887,7 +912,12 @@ async fn e2e_feed_server_sweeps_declared_branches() {
     let mut config = ServerConfig {
         database_path: server_dir.path().join("server.sqlite").display().to_string(),
         bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
-        workspace_feed_sweep_interval: Duration::from_millis(200),
+        repository_fetcher: ah_repository_fetcher::FetcherConfig {
+            interval: Duration::from_millis(200),
+            pass_interval: Duration::from_millis(100),
+            set_refresh: Duration::from_millis(200),
+            ..ah_repository_fetcher::FetcherConfig::server()
+        },
         ..Default::default()
     };
     config.execution.project_materializer_dir = Some(materializer_dir.clone());
@@ -1064,7 +1094,6 @@ async fn e2e_feed_server_sweeps_declared_branches() {
 /// nothing is recorded for it.
 #[tokio::test]
 async fn a_network_only_sweep_refuses_local_repositories() {
-    use ah_rest_server::workspace_feed::RepositoryUrlPolicy;
     let mut log = FailureLog::new("workspace-feed", "network_only_sweep");
     let fixture = fixture().await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1075,8 +1104,10 @@ async fn a_network_only_sweep_refuses_local_repositories() {
     by_file_url.repository = "file-url".into();
     by_file_url.url = format!("file://{}", fixture.remote.display());
 
-    let hosted = CommitProducer::new(db.clone(), fixture.cache.path())
-        .with_url_policy(RepositoryUrlPolicy::NetworkOnly);
+    let hosted = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, fixture.cache.path()).network_only().build(),
+    );
     let reports = hosted.sweep(&[by_path.clone(), by_file_url.clone()]).await;
     log.record(format_args!("{reports:?}"));
     for report in &reports {
@@ -1095,6 +1126,9 @@ async fn a_network_only_sweep_refuses_local_repositories() {
         );
     }
     // Control: the single-tenant policy sweeps the same repository.
-    let local = CommitProducer::new(db.clone(), fixture.cache.path());
+    let local = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, fixture.cache.path()).build(),
+    );
     assert!(sweep(&mut log, &local, &by_path).await.baselined);
 }

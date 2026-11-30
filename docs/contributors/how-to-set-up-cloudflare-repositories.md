@@ -346,10 +346,29 @@ script, which supports all four repository types:
       --arch-repo dist/arch-repo
 ```
 
-The upload script configures rclone and syncs each repository to its corresponding
-R2 bucket (`apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`,
+The upload script configures rclone and publishes each repository to its
+corresponding R2 bucket (`apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`,
 `arch-agent-harbor`). Each repository domain also serves an auto-generated
 `index.html` landing page with setup instructions for end users.
+
+A publication is consistent at every moment a client can observe it:
+
+1. **Packages first.** New package files and unsigned indexes are uploaded
+   under names that never change, and each is read back and its hash checked
+   before anything refers to it.
+2. **Signed metadata last.** The signed metadata (`InRelease`, `Release.gpg`,
+   `repomd.xml.asc` and `repomd.xml`, `APKINDEX.tar.gz`, the Arch database) is
+   uploaded after every file it names is in place. Uploading it is the commit
+   point of the release: before it, clients see the previous release; after
+   it, the new one. A run that stops earlier leaves the previous release
+   intact and is completed by running it again.
+3. **Old packages outlive the metadata that names them.** A package the new
+   metadata no longer lists is deleted only after a retention period (at least
+   the longest metadata cache lifetime plus a day), so a client holding the
+   previous metadata can still fetch what it lists.
+4. **One publication at a time.** Publications to these buckets share one
+   workflow concurrency group across all tags and dispatches, so two releases
+   never interleave their uploads.
 
 ## Cost Considerations
 
@@ -417,19 +436,13 @@ medium projects.
 
 **Problem:** Users see stale package metadata after release
 
-**Solution:** R2 caching can be configured via Cloudflare Cache Rules:
-
-1. Go to **Caching** > **Cache Rules**
-2. Create a rule for `apt.agent-harbor.com/*`:
-   - Set TTL based on your release frequency
-   - Consider shorter TTL for `InRelease` and `repomd.xml`
-
-Or add cache-control headers during upload:
-
-```bash
-rclone copy dist/apt-repo/dists/ r2:apt-agent-harbor/dists/ \
-  --header-upload "Cache-Control: max-age=300"
-```
+**Solution:** The upload script serves metadata with
+`Cache-Control: no-store, max-age=0, must-revalidate` and purges the metadata
+URLs from the Cloudflare cache after the commit point, so a client sees new
+metadata on its next `apt update` or `dnf makecache`. Stale metadata is
+harmless anyway: the packages it lists are retained (point 3 above). If a
+client still sees old metadata, check that no Cache Rule overrides the
+upload's `Cache-Control` for the metadata paths.
 
 ## Security Considerations
 

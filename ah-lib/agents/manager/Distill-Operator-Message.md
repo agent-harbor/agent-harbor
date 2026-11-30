@@ -53,7 +53,9 @@ Check the developer's message against these three destinations **in strict order
    - **Never change an operator-stated card (`[origin:developer]`)**: propose the change as a
      `requirements.change` decision. An agent-added card (`[origin:agent]`) may be revised when
      evidence shows it is wrong or incomplete: write the reason into the card, and the revision
-     passes the approval policy again like a new AREQ.
+     passes the approval policy again like a new AREQ. A revision that lands proposed is a new
+     card naming the one it revises; the approved card stays as it is until the revision is
+     approved (`FM-AREQ50`, change rules).
 2. **Manager & Workspace Behavior Files**
    - **When it applies**: The developer stated or corrected _how_ the Manager Agent or
      workspace agents should coordinate, triage, review, communicate, escalate, or calibrate

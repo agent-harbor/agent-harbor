@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Voice Channel
 
-<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers -->
+<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers WCALL -->
 
 ## Summary
 
@@ -190,7 +190,11 @@ receives the whole brief in its first prompt. The brief's identifiers are the AS
 call ([Voice Transcription](Voice-Transcription.md)). The live responder speaks from **In plain
 words** first, and its summary item carries that section at its head, within the same limit; the
 identifiers stay in the other sections, for the page, the notes, the ASR prompt and the user's own
-questions. **In plain words** is optional in the VUC-C1 brief template until a run measures that
+questions. The brief writer applies the vocabulary rule: the plain words and the summary use the project's
+own terms (its glossary's terms and its specs' names of components, requirements and milestones) as they
+are, and name a requirement or milestone rather than giving its id ([Live Responder Prompt
+Contract](#live-responder-prompt-contract)). _(Approved 2026-11-28 by Zahary Karadjov, call-demo question
+17, B.)_ **In plain words** is optional in the VUC-C1 brief template until a run measures that
 it does not lower the brief-alone coverage. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S1, S2; relayed by voice-mgr)._
 
 ### Persistent Voice Call Contract
@@ -218,9 +222,13 @@ The transport contract is:
 3. Streaming VAD proposes the end of an utterance once speech is followed by
    the configured silence, or at the max-duration limit. A semantic turn-end
    model may retract that end (a veto) while the user's turn could still
-   continue; a retraction must land before any reply audio is audible, and
-   the reply it cancels is not heard. When the model holds the turn open, a
-   silence fallback ends it.
+   continue. The reply may be generated from a provisional end, but none of
+   its audio is played until the model confirms the end or the silence
+   fallback ends the turn, so the reply a retraction cancels is never heard,
+   however late the verdict comes. A retraction cancels that reply by its id
+   and discards its audio and its text; nothing of it enters the
+   conversation record. When the model holds the turn open, a silence
+   fallback ends it.
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
@@ -235,15 +243,23 @@ The transport contract is:
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
 
-_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov._
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov. Step 3's rule that no reply audio plays before the end is confirmed: Proposed._
 
-Always-on listening does not start a call: a call starts only from a call request or an
-urgent call. What a wake phrase starts is specified in
+An accepted Manager wake does not start a call. A call starts from a call request, an urgent
+call, or a voice app whose mode is `call`, once its trigger is verified
+([Voice Apps](Voice-Apps.md)). What a wake phrase starts is specified in
 [Voice Activation](Voice-Activation.md#always-on-listening). During a call, follow-up
 utterances need no leader phrase, and the call ends on an end phrase ("end call", "hang
 up", "goodbye", "that's all"), when the caller marks the situation decided, or by the idle
-or maximum-duration policy. Every origin uses the same ASR/TTS backends and
-artifact-retention policy.
+or maximum-duration policy. A whole, verified trigger of another voice app, heard on the
+call's endpoint, pauses the call: its speech stops and its brain stops receiving audio until it
+resumes ([Voice Apps → Nested triggers and task switching](Voice-Apps.md#nested-triggers-and-task-switching)).
+An endpoint that carries a call must have working echo cancellation. During a child-audience
+call, only the apps a parent listed can interrupt it. Every origin uses the same ASR/TTS backends
+and artifact-retention policy.
+
+_Voice-app calls, nested triggers and the child-session rule: approved 2026-11-27 and 2026-11-29
+by Zahary Karadjov (voice-apps questions 2, 3 and 5, D6, D18, D19; relayed by voice-mgr)._
 
 Initial implementation lives in `ah_voice::VoiceCallSession`. It is deliberately
 transport-neutral: adapters push WAV chunks into the session and consume
@@ -266,6 +282,28 @@ hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
 calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by Zahary Karadjov (call-surfaces
 question 1, D2; relayed by voice-mgr)._
+
+**The prepared opening.** The call's first words are made before it is answered.
+
+- **When it is made.** While the call rings, the engine writes the opening's text from the brief, by
+  the opening rule (who and what, why it matters, then the first question), and makes its speech. For
+  an inbox voice mode call, a later item's opening is made while the item before it is discussed.
+- **When it plays.** When the user answers, the opening plays at once. While it plays, the live
+  responder's conversation takes up the brief with the opening as its own first turn, and the thinking
+  assistant is primed with the brief, so the user's first reply continues from the opening.
+- **If the user speaks over it,** what was heard of it is recorded, as for any interrupted reply.
+- **The engine reports its state** with its warming state: `preparing`, `ready`, `failed` or `none`.
+  An opening that failed, or is not ready, never holds up the answer: the call opens live, as it
+  would without one.
+- **A changed brief.** An opening made from a brief that changes before the opening is spoken (an
+  inbox item re-briefed) is made again.
+- **It is measured:** each call records the time from the answer to the first audible word, and
+  whether the opening was prepared. The engine and the hub each measure it
+  ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls): `openingReady` on the ring,
+  `first_audio` on the call's `timing`).
+
+_Requested 2026-11-28 by Zahary Karadjov after window 4b; approved 2026-11-28 by Zahary Karadjov
+(call-demo question 17, A, with call-surfaces' API.md lines as A2; relayed by voice-mgr)._
 
 The REST server now exposes an HTTP chunk bridge for this contract:
 
@@ -376,12 +414,16 @@ The prompt must contain:
   consent policy, and audio/TTS backend ids.
 - The call brief and the current task/project/session/page/channel snapshot
   summary, so the first answer does not require a tool call for critical
-  context. Together they must fit the live responder's context limit; for a
-  speech-to-speech talker, the brief's summary and the screen summary go in as
+  context. Together they must fit the live responder's context limit, and the limit holds for
+  the whole call, not only its start: the instructions, the brief's summary, the screen summary,
+  the turns so far and the findings inserted, with room left for the reply. As the call grows,
+  the oldest turns leave the conversation first; the brief's summary and the newest screen item
+  stay. For a speech-to-speech talker, the brief's summary and the screen summary go in as
   conversation items while the user is silent and the talker idle, not in the
   instructions, where each 1000 tokens delayed the first reply by about 0.4 s in
   the prototypes. (MiniCPM-o 4.5 on a 24 GB GPU answered reliably with up to
-  about 4000 tokens of context.)
+  about 4000 tokens of context.) _(The limit over the whole call, and the oldest turns leaving
+  first: Proposed.)_
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -394,6 +436,19 @@ The prompt must contain:
   itself; then it gives it exactly as the brief writes it. The implementation must test, on the
   staged call's fixtures, that the opening and the answers to the brief's questions name no
   identifier the user did not ask for. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (i); relayed by voice-mgr)._
+
+  **The project's own terms are not identifiers.** The brief writer uses the terms of the project's
+  glossary ([Glossary](Glossary.md)) and the names its specs give to components, requirements and
+  milestones freely in the brief's plain words and in the live responder's summary, as they are, without
+  swapping them for everyday words or explaining them ([The call brief](#the-call-brief)). A requirement or
+  milestone is named, not given by its id (WCALL-AREQ3, M12): ids, like every identifier, stay out of
+  speech. The live responder speaks the summary's words; its own prompt carries no vocabulary rule, since
+  its context is limited. The thinking assistant's prompt carries the rule. The implementation must test
+  that a glossary term the brief uses reaches the talker summary from the writer, and that the live
+  responder's prompt does not grow. _Approved 2026-11-28 by Zahary Karadjov (call-demo question 17, B,
+  names only, with his refinement: "the brief preparer should be given the instructions regarding the
+  vocabulary use"; relayed by voice-mgr)._
+
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague
   or incomplete, ask one brief clarification or fallback question before acting.
@@ -408,7 +463,8 @@ The prompt must contain:
   - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
     think it failed on the clippy step, but let me check." It hands the question on all the
     same, and if the finding differs it corrects itself: "I checked: it was the test step,
-    not clippy."
+    not clippy." From then on the finding stands in place of the brief's fact it contradicts:
+    the live responder does not state the brief's version again in that call.
   - **When the brief gives no evidence**, only an acknowledgement in the caller's own voice: "Let me
     check." or "Let me think about this." The call is one mind to the user: the live responder never
     mentions a thinking assistant, another agent or handing a question on, and it tells a finding as
@@ -442,6 +498,8 @@ The prompt must contain:
   - one the brief does not cover: an acknowledgement only, with no stated fact.
 
   The tests check what the responder states, not whether it mentions the brief.
+  _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
+
   _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
   Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
   2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
@@ -807,9 +865,10 @@ Milestone VMC8 - Urgent Calls:
 
 - The Manager places an urgent call with a reason from the closed list and a
   brief with **Why now**; a session can only propose one.
-- It rings presence-aware, escalates along the user's failover chain, honours
-  quiet hours below `override_for`, and ends as a call request plus a text brief
-  when unanswered.
+- It rings the user's reach order one target at a time (the screen they are
+  at, their phone, their chat channel), honours quiet hours below
+  `override_for`, and ends as a call request plus a text brief when
+  unanswered.
 - Tests: a session's direct urgent call is refused; a call without a listed
   reason is refused; a storm fixture of 20 urgent proposals in an hour rings at
   most `max_per_hour`; a declined situation does not ring again within the
@@ -832,15 +891,18 @@ interrupting them. Urgent calls are rare by design: the Manager must name a reas
 list, every urgent call is recorded with its outcome, a budget limits how often the user is rung,
 and the user can always decline.
 
-Notification Routing provides the delivery: the `Urgency` levels, failover chains, the built-in
-"Critical → fan out to all available sinks" route, the first response retracting sibling
-deliveries, and quiet hours with `override_for`
+Notification Routing provides the delivery: the `Urgency` levels, the presence-aware reach order
+that rings one target at a time in the order the user set (Critical included, with shorter
+timeouts), failover chains, the first response retracting every other notified target, and quiet
+hours with `override_for`
 ([Notification-Routing.md](Notification-Routing.md),
 [Communication-Channels.md](Communication-Channels.md) `[communication.quiet_hours]`). The
 budget below is the Voice Channel's own: the router has no rate limit on notifications to the user.
 
 _Approved 2026-11-21 by Zahary Karadjov, carrying out the operator's direction of 2026-11-20 that
 an agent may call the user without prior approval when a matter is urgent enough._
+
+_Ringing in turn approved 2026-11-27 by Zahary Karadjov (notif-routing questions 1–2)._
 
 ### What counts as urgent
 
@@ -872,12 +934,20 @@ or answers the session itself. No other agent can ring the user.
 
 1. The call is published as a notification of kind `UrgentCall`, with `urgency` High or Critical
    and `expect_response` set. Its responses are `answer`, `decline`, `later(time)` and `text_me`.
-2. **Ring:** it is delivered first through the presence-aware sink, to the surface where the user
-   is active: the desktop launcher's incoming-call overlay, the WebUI, or a channel.
-3. **Escalation:** if it is unanswered after `ring_timeout_s`, the route's failover chain moves to
-   the next sink the user configured, for example a phone push or a Telegram or Slack voice call,
-   up to `max_escalations` (default 2). A Critical call fans out to all available sinks at once,
-   and the first answer or decline retracts the others.
+2. **Ring:** it is delivered through the presence-aware sink's reach order
+   ([Notification-Routing.md](Notification-Routing.md) § Presence-Aware Resolution), which rings
+   one target at a time in the order the user set in their preferences. The default order is the
+   screen the user is at (the one Agent Harbor client with the most recent input within the last
+   2 minutes: the desktop launcher's incoming-call overlay, the desktop app, the WebUI, or the PWA
+   in the foreground); then the phone (the Agent Harbor app as a real incoming call, else the PWA
+   as a push notification whose tap opens the call); then the chat channel the user last wrote
+   from (Telegram, Slack, …), as a message with the plain situation and an **Open the call** link.
+3. **Escalation:** each target rings for its own timeout (by default `ring_timeout_s`, 45 s)
+   before the next is tried, and a target that is not available (no screen, no app or PWA, no
+   channel) is skipped at once. A Critical call walks the same order with 20 s per target instead
+   of ringing everything at once. Earlier targets stay answerable, and the first answer or decline
+   on any of them retracts every other notified target within 1 s. After the last target, the
+   route's failover chain continues, up to `max_escalations` (default 2).
 4. **Quiet hours:** only urgency at or above `override_for` rings during quiet hours, which is
    Critical by default. A High call waits for the end of quiet hours as a call request.
 5. **End of the chain:** an unanswered call becomes a call request in the inbox, and the brief is

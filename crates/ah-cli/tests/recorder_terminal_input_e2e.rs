@@ -441,9 +441,11 @@ const HOST_HOME: &[&str] = &["--home-isolation", "host"];
 /// `keys:ah-leader`'s default, as a tmux key name: `C-^` sends 0x1E
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
 const LEADER: &str = "C-^";
-/// The native status row's leader caption (LRK-AREQ5). tmux sets
-/// `TERM_PROGRAM` to `tmux`, so the caption names the plain form (LRK-AREQ2).
-const LEADER_CAPTION: &str = "Ctrl+6 to execute AH commands";
+/// The live recorder's leader caption, `<leader> then key` (LRK-AREQ5;
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14, shown in both views of
+/// the live recorder). tmux sets `TERM_PROGRAM` to `tmux`, so the caption
+/// names the plain form (LRK-AREQ2).
+const LEADER_CAPTION: &str = "Ctrl+6 then key";
 
 /// A stand-in agent: enables bracketed paste, puts its terminal in raw mode
 /// and appends every byte it reads, as two hex digits, to `$UXFIX_BYTES`.
@@ -680,12 +682,15 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
     }
 
     // Leader F4 flips to the Agent Activity view, whose affordance names the
-    // agent.
+    // agent. Its row names the leader too: both views of the live recorder
+    // show the same row, the caption included
+    // (`specs/Session-Viewer-Status-Bar.md`, "Its leader caption is shown in
+    // both"), so only the affordance tells the views apart.
     tmux.press_keys_until(
         &mut log,
         "leader F4 shows the Agent Activity view",
         &[LEADER, "F4"],
-        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains(LEADER_CAPTION),
+        |screen| screen.contains("F4 Switch to Claude TUI"),
     );
 
     // The agent keeps running and printing while its terminal is hidden.
@@ -1931,11 +1936,16 @@ fn recorder_leader_palette_switches_views_and_bare_f4_is_the_agents() {
         &mut log,
         "leader ? opens the palette",
         &[LEADER, "?"],
-        |screen| screen.contains("Ctrl+6 t"),
+        |screen| screen.contains("Ctrl+6 Tab"),
     );
-    tmux.type_text("activity");
+    // The toggle is named "Switch between the agent's TUI and the AH TUI"
+    // (its operation's description, as the `?` help names it, LRK-AREQ4); no
+    // other command's name holds "between".
+    tmux.type_text("between");
     tmux.wait_for(&mut log, "the palette narrows to the toggle", |screen| {
-        screen.contains("activity") && screen.contains("Ctrl+6 t") && !screen.contains("Ctrl+6 F10")
+        screen.contains("\u{203a} between")
+            && screen.contains("Ctrl+6 Tab")
+            && !screen.contains("Ctrl+6 F10")
     });
     tmux.keys(&["Enter"]);
     tmux.wait_for(&mut log, "Enter runs the toggle", |screen| {

@@ -1263,6 +1263,15 @@ impl RecordingAggregator {
         let mut marked = 0;
         let mut recorder_alive = Vec::new();
         let mut runner_alive = Vec::new();
+        // The candidates are every recording the start found, often tens of
+        // thousands, nearly all of them ended. Each is read on the blocking
+        // pool, one at a time, and the pass rests after each
+        // (ah_rest_server::background_pace): read on an async worker back to
+        // back, under the adoption lock, these reads held the runtime for
+        // minutes after a start (25.2 staging, 2026-11-27).
+        let pace = ah_rest_server::background_pace::Pace::new(
+            self.inner.recordings_index.as_ref().map(|index| index.db().pool().clone()),
+        );
         for session_id in &self.inner.startup_reconciliation_candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
@@ -1290,6 +1299,23 @@ impl RecordingAggregator {
                     "left running a session whose runner process lives; it is stopped only if the runner exits before reconnecting"
                 );
                 runner_alive.push(session_id.clone());
+                continue;
+            }
+            // An ended recording is left as it is, decided without the
+            // adoption lock; only one that has not ended is decided under it
+            // ([`Self::mark_stale_recording_interrupted`] reads it again there).
+            let read_started = std::time::Instant::now();
+            let lifecycle =
+                read_lifecycle_off_worker(events_ahr_path(&self.inner.recordings_dir, session_id))
+                    .await;
+            pace.rest_after(read_started.elapsed()).await;
+            let unended = lifecycle.is_some_and(|lifecycle| {
+                lifecycle
+                    .latest_status
+                    .as_ref()
+                    .is_some_and(|status| !is_terminal_status(status))
+            });
+            if !unended {
                 continue;
             }
             if self.mark_stale_recording_interrupted(session_id).await {
@@ -1360,7 +1386,7 @@ impl RecordingAggregator {
         if self.session_has_active_connection(session_id) {
             return false;
         }
-        let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
+        let Some(lifecycle) = read_lifecycle_off_worker(events_path).await else {
             return false;
         };
         let Some(status) = lifecycle.latest_status.as_ref() else {
@@ -2476,6 +2502,16 @@ async fn watch_awaited_recorders(
         }
         tokio::time::sleep(LIVE_RECORDER_POLL_INTERVAL).await;
     }
+}
+
+/// [`RecordedLifecycle::read`] on the blocking pool: it decodes the
+/// recording, which on a long session takes long enough to hold an async
+/// worker. `None`: unreadable.
+async fn read_lifecycle_off_worker(events_path: std::path::PathBuf) -> Option<RecordedLifecycle> {
+    tokio::task::spawn_blocking(move || RecordedLifecycle::read(&events_path).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
 fn capture_startup_reconciliation_candidates(recordings_dir: &std::path::Path) -> BTreeSet<String> {
@@ -6088,6 +6124,132 @@ mod tests {
             vec![SessionStatus::Running],
             "the delayed previous-daemon reconciliation pass must not inject Stopped into a session created by this aggregator"
         );
+    }
+
+    /// 25.2 staging (2026-11-27): the start's reconciliation read every
+    /// recording, tens of thousands of them, each decoded whole on an async
+    /// worker, so the hub's requests starved for minutes. It now reads them on
+    /// the blocking pool, one at a time, paced, and decides an ended one
+    /// without the adoption lock. On a runtime of one worker, a probe that
+    /// sleeps 5 ms in a loop is never late by a third of one recording's
+    /// decode while the reconciliation reads 8 large ended recordings (read on
+    /// the async worker, each decode holds the one worker that long, and the
+    /// probe is late by about as much); the one recording that had not ended
+    /// is marked interrupted and the ended ones are left as they were.
+    #[test]
+    fn startup_reconciliation_reads_recordings_off_the_async_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a one-worker runtime");
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let recordings = tmp.path().to_path_buf();
+            let writer = RecordingAggregator::new(recordings.clone());
+            // Text Brotli cannot shrink much: each recording takes a
+            // noticeable decode.
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut noise = |len: usize| -> String {
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from(b'a' + (state % 26) as u8)
+                    })
+                    .collect()
+            };
+            let ended: Vec<String> = (0..8).map(|n| format!("ended-{n}")).collect();
+            for session_id in &ended {
+                writer.write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+                for n in 0..1000_u64 {
+                    let line = SessionEvent::log(
+                        ah_rest_api_contract::SessionLogLevel::Info,
+                        noise(8 * 1024),
+                        None,
+                        2 + n,
+                    );
+                    writer.write_event(session_id, &line);
+                }
+                writer.write_event(
+                    session_id,
+                    &SessionEvent::status(SessionStatus::Completed, 400),
+                );
+                writer.registry().flush_session(session_id);
+            }
+            writer.write_event("unended", &SessionEvent::status(SessionStatus::Running, 1));
+            writer.registry().flush_session("unended");
+            drop(writer);
+            // What one recording's decode costs here: the bound below is in
+            // proportion to it, and it must be large enough to tell a held
+            // worker from scheduling noise.
+            let decode = {
+                let events = events_ahr_path(&recordings, &ended[0]);
+                tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    RecordedLifecycle::read(&events).expect("read a recording");
+                    started.elapsed()
+                })
+                .await
+                .expect("the timed decode")
+            };
+            assert!(
+                decode >= Duration::from_millis(60),
+                "premise: a recording decodes in {decode:?}, too fast to tell a held worker"
+            );
+
+            let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+                recordings.clone(),
+                Duration::ZERO,
+            );
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let asked = std::time::Instant::now();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        worst = worst.max(asked.elapsed().saturating_sub(Duration::from_millis(5)));
+                    }
+                    worst
+                }
+            });
+            // On the runtime's one worker, beside the probe: `block_on` runs
+            // its own future on the test's thread, which no probe shares.
+            let marked = tokio::spawn(async move {
+                restarted.mark_stale_recordings_interrupted_for_tests().await
+            })
+            .await
+            .expect("the reconciliation task");
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let worst = probe.await.expect("the probe");
+            assert_eq!(marked, 1, "the recording that had not ended is marked");
+            assert!(
+                worst < decode / 3,
+                "an async worker was held {worst:?} while the reconciliation read the recordings \
+                 (one decode takes {decode:?})"
+            );
+            let last_status = |session_id: &str| {
+                reconstruct_session_events(&events_ahr_path(&recordings, session_id))
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        SessionEvent::Status(status) => Some(status.status),
+                        _ => None,
+                    })
+                    .last()
+            };
+            assert_eq!(last_status("unended"), Some(SessionStatus::Interrupted));
+            for session_id in &ended {
+                assert_eq!(
+                    last_status(session_id),
+                    Some(SessionStatus::Completed),
+                    "{session_id} is left as it was"
+                );
+            }
+        });
     }
 
     #[cfg(unix)]

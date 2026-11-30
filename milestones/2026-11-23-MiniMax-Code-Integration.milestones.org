@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: M5-M7 landed (ad39f17a01); M4/M8/M9 and the M10 writer land next; M10 forking waits on the foreign-SQLite decision; then M11 and M12.
-  :last_updated: 2026-11-24
-  :current_milestone: M12
+  :last_updated: 2026-11-27
+  :current_milestone: M14
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -305,7 +305,7 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M8, M9
    :END:
 
@@ -315,7 +315,7 @@
     - [X] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user= 0.7.6: single/multi/free-form, max 4 steps, option descriptions, answer as tool result, native transport; =agent-requests/minimax-code/0.7.6/tools.json=)
     - [X] =recognize_minimax_code= + golden screens (real 80x24 captures; the card layout was also captured at 120x40)
     - [X] Mode entries in =resolve_mode_entry= (Plan Mode: =/plan on=, measured; default and Plan descriptors in =modes.rs=)
-    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths (needs native-TUI harness support for =mcode=: =supports_native_tui=, command builder, session discovery)
+    - [X] =matrix_native_tui.rs= row answered via the human and Manager paths (=e2e_native_tui_question_human_path_minimax_code=, =e2e_native_tui_question_real_agent_minimax_code=; pass on 0.7.9; tracked skip without =mcode= or on 0.7.6, which aborts under the recorder). The harness gates the prompt on =mcode='s composer placeholder, and the =ask_user= descriptor is a change point from 0.7.6 (same schema through 0.7.9)
 
 *** Verification
     - =test_capability_registry_matches_captured_fixtures_full_supported_set= and =test_native_tui_recognizer_per_supported_agent= include minimax-code

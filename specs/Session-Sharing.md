@@ -640,6 +640,18 @@ top.
   until externally wired, and **raw recording bytes stay owner-only** (an external
   seek is grid-only — the base64 PTY byte stream is never scrubbed and never
   served externally, because byte-level secret scrubbing is not reliable).
+- **Authority is checked per request, and a changed grant reaches open
+  connections.** The descriptor a join resolved is not a standing
+  credential: every steering message, suggestion, approval, export and
+  stream subscription resolves the grant again, as permalink resolution
+  does, and is refused when the grant no longer allows it. When a grant is
+  revoked, downgraded or expires, a participant is removed, or the session
+  ends (a completed session offers View only), the server closes that
+  grantee's open event streams and command channels at once with a reason
+  (`share_revoked`, `share_expired`, `participant_removed`,
+  `share_downgraded`, `session_ended`). A downgraded or ended grantee may
+  reconnect, and is then served at the new mode; a draft in a composer the
+  new mode no longer allows stays in the viewer's browser and is not sent.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /
   server audit log and surfaced in the Manage panel. Every co-driver steering message

@@ -33,16 +33,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ah_rest_api_contract::{FilterQuery, SessionAgentQuestionKind, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    FilterQuery, ManagerRequest, SessionAgentQuestionKind, SessionEvent, SessionStatus,
+};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::wait_state::{Stream, WaitStateRow};
 use sqlx::ConnectOptions as _;
+use tracing::Instrument as _;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const HISTORY: usize = 10_000;
 const WAITING: usize = 5;
+/// The waiting session whose task stored Manager settings.
+const MANAGED: &str = "waiting-0";
 
 /// Per-test log file (AGENTS.md "Test writing guidelines").
 struct TestLog {
@@ -73,17 +78,49 @@ impl Drop for TestLog {
     }
 }
 
-/// Every statement sqlx logged, whitespace collapsed and lowercased.
+/// The target of the span a measured operation runs in
+/// ([`measured`]): only the statements logged inside it are its own.
+const MEASURED_TARGET: &str = "inbox_read_measured";
+
+/// The span a measured operation (the inbox read, the claim check) runs in.
+/// sqlx logs a statement from the task that awaits it, inside that task's
+/// span, so the statements of the server's background jobs (a polled
+/// `pragma data_version`, the row checks, cache-warmth hydrations), which
+/// run in tasks of their own, are told apart from the operation's however
+/// busy the host is. Counting every statement of a time window instead made
+/// the test fail about one run in five under load.
+fn measured() -> tracing::Span {
+    tracing::info_span!(target: MEASURED_TARGET, "measured")
+}
+
+/// Every statement sqlx logged, whitespace collapsed and lowercased, and
+/// whether it ran inside a [`measured`] span.
 #[derive(Clone, Default)]
-struct Statements(Arc<Mutex<Vec<String>>>);
+struct Statements(Arc<Mutex<Vec<(String, bool)>>>);
 
 impl Statements {
     fn len(&self) -> usize {
         self.0.lock().expect("statements").len()
     }
 
-    fn since(&self, mark: usize) -> Vec<String> {
-        self.0.lock().expect("statements")[mark..].to_vec()
+    /// How many of the statements read a table that grows with the history
+    /// ([`reads_history_tables`]).
+    fn history_reads(&self) -> usize {
+        self.0
+            .lock()
+            .expect("statements")
+            .iter()
+            .filter(|(statement, _)| reads_history_tables(statement))
+            .count()
+    }
+
+    /// The statements a measured operation ran since `mark`.
+    fn measured_since(&self, mark: usize) -> Vec<String> {
+        self.0.lock().expect("statements")[mark..]
+            .iter()
+            .filter(|(_, measured)| *measured)
+            .map(|(statement, _)| statement.clone())
+            .collect()
     }
 }
 
@@ -100,16 +137,21 @@ impl tracing::field::Visit for StatementText {
     fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+impl<S> tracing_subscriber::Layer<S> for Statements
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
         let mut text = StatementText(String::new());
         event.record(&mut text);
         let normalized = text.0.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        self.0.lock().expect("statements").push(normalized);
+        let in_measured = ctx
+            .event_scope(event)
+            .is_some_and(|mut scope| scope.any(|span| span.metadata().target() == MEASURED_TARGET));
+        self.0.lock().expect("statements").push((normalized, in_measured));
     }
 }
 
@@ -134,14 +176,20 @@ fn config(dir: &std::path::Path) -> ServerConfig {
     }
 }
 
-/// Wait until no statement has been logged for `quiet`, at most `limit`.
+/// Wait until no statement over the history tables ([`reads_history_tables`])
+/// has been logged for `quiet`, at most `limit`: the first read's background
+/// work (the completeness count, the cache-warmth hydrations) reads those.
+/// Statements over other tables are not waited for: the hub's periodic
+/// background work (the notification queue's write watch, its escalation
+/// scan) logs some all the time, so the log as a whole is never quiet, and
+/// none of them is what the measured read is checked against.
 async fn until_quiet(statements: &Statements, quiet: Duration, limit: Duration) {
     let deadline = Instant::now() + limit;
-    let mut count = statements.len();
+    let mut count = statements.history_reads();
     let mut since = Instant::now();
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let now = statements.len();
+        let now = statements.history_reads();
         if now != count {
             count = now;
             since = Instant::now();
@@ -159,7 +207,8 @@ async fn inbox_read_is_independent_of_history() {
     let subscriber = tracing_subscriber::registry().with(
         statements.clone().with_filter(
             tracing_subscriber::filter::Targets::new()
-                .with_target("sqlx::query", tracing::Level::TRACE),
+                .with_target("sqlx::query", tracing::Level::TRACE)
+                .with_target(MEASURED_TARGET, tracing::Level::TRACE),
         ),
     );
     // Global: SQLite statements run on sqlx's worker threads. This binary
@@ -180,13 +229,20 @@ async fn inbox_read_is_independent_of_history() {
         let ended = (0..HISTORY).map(|n| (format!("history-{n:05}"), SessionStatus::Completed));
         let waiting = waiting_ids.iter().map(|id| (id.clone(), SessionStatus::Running));
         for (id, status) in ended.chain(waiting) {
+            // The first waiting session's task stored Manager settings, as
+            // the store writes them (`runtime_config`'s `manager_request`).
+            let runtime_config = (id == MANAGED).then(|| {
+                serde_json::json!({ "manager_request": { "autoAnswer": ["questions"] } })
+                    .to_string()
+            });
             sqlx::query(
-                "INSERT INTO sessions (id, org_id, status, started_at) \
-                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z')",
+                "INSERT INTO sessions (id, org_id, status, started_at, runtime_config) \
+                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z', ?)",
             )
             .bind(&id)
             .bind(org)
             .bind(status.to_string())
+            .bind(runtime_config)
             .execute(&mut *tx)
             .await
             .expect("insert a session");
@@ -280,10 +336,10 @@ async fn inbox_read_is_independent_of_history() {
 
     let mark = statements.len();
     let started = Instant::now();
-    let inbox = read().await;
+    let inbox = read().instrument(measured()).await;
     let elapsed = started.elapsed();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let read_statements = statements.since(mark);
+    let read_statements = statements.measured_since(mark);
     log.line(format!(
         "inbox read: {} statements in {elapsed:?}",
         read_statements.len()
@@ -291,6 +347,10 @@ async fn inbox_read_is_independent_of_history() {
     for statement in &read_statements {
         log.line(format!("  {statement}"));
     }
+    assert!(
+        !read_statements.is_empty(),
+        "the read's own statements are captured (it reads the waiting sessions' rows)"
+    );
     let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
     listed.sort();
     assert_eq!(listed, waiting_ids, "the waiting sessions, and only them");
@@ -308,6 +368,20 @@ async fn inbox_read_is_independent_of_history() {
         (None, 0),
         "every row is complete"
     );
+    // Each item carries its session's Manager settings, from the roster,
+    // with no read of the session (FM25; the evaluation scheduler needs no
+    // GET per item).
+    for item in &inbox.items {
+        let expected = (item.session.id == MANAGED).then(|| ManagerRequest {
+            auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        });
+        assert_eq!(
+            item.manager, expected,
+            "{}'s manager block",
+            item.session.id
+        );
+    }
 
     // A claim's check reads the one item.
     let item = inbox.items[0].id.clone();
@@ -320,10 +394,11 @@ async fn inbox_read_is_independent_of_history() {
         true,
         &item,
     )
+    .instrument(measured())
     .await
     .expect("the claim check");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let claim_statements = statements.since(mark);
+    let claim_statements = statements.measured_since(mark);
     log.line(format!(
         "claim check: {} statements",
         claim_statements.len()
@@ -332,6 +407,10 @@ async fn inbox_read_is_independent_of_history() {
         log.line(format!("  {statement}"));
     }
     assert!(waits, "the listed item waits");
+    assert!(
+        !claim_statements.is_empty(),
+        "the claim check's own statements are captured"
+    );
     assert!(
         claim_statements.len() <= 2,
         "the claim check reads the one session's row, not the inbox: {claim_statements:#?}"

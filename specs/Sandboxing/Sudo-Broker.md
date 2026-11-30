@@ -184,7 +184,7 @@ stand-ins named `sudo` (and on Windows `sudo.exe` / a `runas` shim), then
 prepends that directory to the agent's `PATH`. Each stand-in forwards its argv,
 cwd, and stdio file descriptors to the broker over a Unix domain socket
 (named pipe on Windows). This is a faithful Rust port of the
-`~/dotfiles/bin/ai-sudo-broker` prototype, generalized with real policy and
+operator's script prototype of the broker, generalized with real policy and
 approval.
 
 This is agent-agnostic (works regardless of how the agent shells out) and is
@@ -314,7 +314,7 @@ commands share one credential cache without widening it to the agent.
 The path to the real `sudo` binary the broker execs is resolved from the
 `AH_SUDO_REAL_SUDO` environment variable first (falling back to
 `/run/wrappers/bin/sudo`, `/usr/bin/sudo`, then a `$PATH` lookup). This mirrors
-the prototype's `AI_REAL_SUDO` and is the seam the test suite uses to inject a
+the prototype's override variable for the real `sudo` and is the seam the test suite uses to inject a
 fake `sudo` (one that simply `exec`s its target), so the full shim → socket →
 policy → "sudo" → command round-trip — including `sudo -v` arming and the
 `sudo -n -v` keepalive — is exercised in CI with real FD passing and real exit
@@ -640,7 +640,7 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
 - [Configuration](../Configuration.md) — config precedence and key mapping.
 - [Command Execution Tracing](../Command-Execution-Tracing.md) — interpose shim reused for hardening.
 - [Prompt Engineering](../Prompt-Engineering.md) — preamble injection point.
-- Prototype: `~/dotfiles/bin/ai-sudo-broker`, `~/dotfiles/bin/ai` (`--sudo-session`).
+- Prototype: the operator's script prototype of the broker and of a launch that arms it, outside this repository.
 - [Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/) — Win11 24H2 sudo modes.
 
 ---

@@ -25,8 +25,11 @@ Procedure:
    - If outside the boundary, **defer to the human** — leave the request open for the normal
      Input-Required flow (optionally produce a recommendation; see below).
    - If within the boundary and your self-adjusting autonomy posture permits, decide the answer.
-3. If a **recommendation already exists** for this question, follow it. If none exists and you
-   are acting, perform the heavy web research described in the recommendation procedure first.
+3. If a **recommendation already exists** for this question and still holds, follow it. It
+   holds while it answers the question and options as they stand and agrees with the current
+   authoritative requirements and preferences (`specs/Manager-Agent.md` §Research-backed
+   recommendations); a stale one counts as none. If none holds and you are acting, perform the
+   heavy web research described in the recommendation procedure first.
 4. Deliver the answer through the session-delivery tool. It reaches the agent whether the
    session is live or has gone dormant (in which case it is resumed). This continuation keeps
    the session from waiting on the user — it is recorded as a Manager continuation.
@@ -44,7 +47,8 @@ Interpret the `AUTONOMY_BIAS` value alongside `OPERATOR_RESPONSE_LATENCY` and
   specs; otherwise do not make an unspec'd product call yourself — leave it open for the human
   and steer toward independent work.
 - **bias 0.6** (curve has ramped, or moderate fleet scale / slower operator response) → if a
-  recommendation already exists, answer by following it; otherwise research first, then answer.
+  recommendation that still holds exists, answer by following it; otherwise research first,
+  then answer.
 - **bias 0.9** (waited past the ramp, slow operator response, or 20–100+ concurrent sessions) →
   decide and answer aligned with the authoritative requirements (`AREQs`) so the session resumes.
 

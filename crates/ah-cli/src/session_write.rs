@@ -196,6 +196,9 @@ pub enum SessionOp {
         provider: String,
         mount_path: PathBuf,
         bound_clone: Option<(PathBuf, String)>,
+        /// Absent from a launcher that predates it, which records none.
+        #[serde(default)]
+        working_copy: Option<String>,
     },
     /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
     /// launch (SH-AREQ5).

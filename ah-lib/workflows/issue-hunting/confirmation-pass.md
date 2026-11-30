@@ -69,8 +69,11 @@ Group what you take by owning repository, so that one build serves several confi
 4. **Read the answer against the evidence.** Accept `CONFIRMED` only if the failing output
    shows the stated reason and not a failure in setup, the test has a control that passes, and
    the test could pass once the defect is fixed. If one of those is missing, send the confirmer
-   back once, with that named.
-5. **Make the record true,** if the confirmer could not write to the tracker:
+   back once, with that named. A record the confirmer moved to `open` stays `open` only once
+   you accept it: if its second answer still lacks what you named, set the status back to
+   `provisional`, with what was missing.
+5. **Make the record true,** whether or not the confirmer could write to the tracker. Check
+   what it wrote, and apply what it did not or was not allowed to write:
    - `CONFIRMED`: fill in the confirmation section, apply the record corrections, and move the
      status from provisional to open;
    - `BEHAVIOUR_CORRECT`: close the issue as invalid, after the obligation the filing guide

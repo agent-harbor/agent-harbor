@@ -64,6 +64,10 @@ optional = true
 default = []
 local-whisper = ["dep:whisper-rs"]
 cloud-whisper = ["dep:reqwest"]
+# Self-hosted server backends (`kind = "openai-audio-http"`): speech-to-text
+# and text-to-speech over an OpenAI-compatible audio server such as the
+# Agent Harbor inference node (Voice-Backend-System.md).
+openai-audio-http = ["dep:reqwest"]
 communication-channel = ["dep:ah-core"]
 semantic-index = ["dep:ah-semantic-index"]
 neural-vad-onnx = ["dep:ort"]
@@ -79,5 +83,7 @@ default-features = false
 features = ["load-dynamic"]
 
 [dev-dependencies]
+# The fixture audio server of tests/openai_audio_http.rs.
+axum = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }

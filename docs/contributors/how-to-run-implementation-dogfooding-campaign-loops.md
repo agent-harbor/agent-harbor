@@ -227,14 +227,12 @@ Notes:
   binary rejects these flags, that is the prerequisite infra fix to land first
   (thread them through `ah implement` → loop driver → session creation, with
   tests), before the campaign proper begins.
-- Use only flags the current binary documents (`--file`, `--agent`, `--dry-run`,
-  `--max-retries`, `--parallel`, `--mode`, `--non-interactive`,
-  `--remote-server`, plus the newly-added `--no-sandbox` / `--working-copy`). Do
-  **not** invent conveniences such as `--follow` for `ah implement`; if a needed
+- Use only flags the current binary documents (`ah implement --help`,
+  [`specs/CLI/ai-workflow.md`](../../specs/CLI/ai-workflow.md)). Do **not**
+  invent conveniences such as `--follow` for `ah implement`; if a needed
   convenience is missing, that is a candidate issue to file and fix, exactly as in
-  the issue-fixing runbook.
-- `--parallel` may be added once dependency-correct ordering is proven, to run
-  independent milestones (e.g. M7) alongside others.
+  the issue-fixing runbook. Milestones run one at a time: every phase of a
+  milestone shares the one in-place working copy.
 - `--mode transparent` copies the loop driver for editing when you are
   dogfooding changes to the driver itself; default `opaque` uses the installed
   driver.
@@ -376,10 +374,11 @@ mirrors `specs/Implementation-Agent.md`):
    the required higher-layer coverage (the Verification blocks name them).
 5. Run each verification command; debug until it passes. Never weaken a test to
    pass.
-6. When all deliverables are checked and verification passes, set the milestone
-   `:status:` to `completed`.
-7. Let `ah implement` run the boundary `ah review`; address findings before the
-   next milestone.
+6. When all deliverables are checked and verification passes, signal readiness.
+   Do not edit `:status:`: `ah implement` runs the boundary review and closes
+   the milestone through its gate, which sets `:status:` and `:review:` together
+   ([`specs/Implementation-Agent.md` § Milestone Closure](../../specs/Implementation-Agent.md#milestone-closure)).
+7. Address the review's findings; the milestone stays open until the gate passes.
 8. If blocked, record a concrete open item (failing command + evidence) in the
    plan and move on to any unblocked milestone.
 
@@ -421,7 +420,12 @@ The campaign (for the targeted phase) is complete when:
 - Every targeted milestone in the plan has `:status: completed` with all
   deliverables checked `[x]`.
 - Each milestone's Verification tests exist and pass (status `passing`), at the
-  documented layers, with no new skips or weakened assertions.
+  documented layers, with no new skips or weakened assertions. "Pass" means
+  executed: the full-suite report of the completing commit
+  (`just test-results --profile default`) lists each of them by name as passed.
+  A verification test that returned early (`skip_in_ci!` with `CI` set, or a
+  missing prerequisite) has not passed; run it where it executes, or with
+  `AH_RUN_CI_SKIPPED_TESTS=1` so that it fails instead of skipping.
 - The boundary `ah review` for each milestone ran and its findings were resolved
   or recorded as real follow-up items.
 - `just test-rust` (and any package suites the milestones touched — Electron,

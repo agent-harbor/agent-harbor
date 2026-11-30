@@ -54,23 +54,29 @@ popup_during_fullscreen leave_fullscreen
 
 ### Usage
 
+`scripts/wayland-run-test.sh --compositor sway --record <command>` does all of
+this for you. By hand, give the compositor a runtime directory of its own, so
+that the only sockets in it are the ones this run creates and cleanup touches
+nothing else:
+
 ```bash
-# Set up environment
-export XDG_RUNTIME_DIR=/run/user/$(id -u)
+# A private runtime directory for this run (mktemp -d creates it mode 0700)
+export XDG_RUNTIME_DIR=$(mktemp -d)
 export WLR_BACKENDS=headless
 export WLR_RENDERER=pixman  # Software rendering for headless
-
-# Clean up any stale sockets
-rm -f "$XDG_RUNTIME_DIR"/wayland-* "$XDG_RUNTIME_DIR"/sway-ipc.*
 
 # Start Sway with headless config
 sway -c nix/sway-headless.conf &
 SWAY_PID=$!
-sleep 2
 
-# Find the Wayland socket (use newest one)
-export WAYLAND_DISPLAY=$(ls -t "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -1 | xargs basename)
-export SWAYSOCK=$(ls -t "$XDG_RUNTIME_DIR"/sway-ipc.* 2>/dev/null | head -1)
+# Wait until this Sway has created its sockets (they are the only ones here)
+for _ in $(seq 50); do
+  ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock >/dev/null 2>&1 && break
+  kill -0 "$SWAY_PID" || exit 1
+  sleep 0.1
+done
+export WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-* | grep -v '\.lock$')")
+export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
 
 # Verify Sway is running and output is configured
 swaymsg -t get_outputs
@@ -86,8 +92,10 @@ WF_PID=$!
 kill -INT $WF_PID
 wait $WF_PID
 
-# Cleanup
+# Cleanup: this run's compositor and its own runtime directory only
 kill $SWAY_PID
+wait $SWAY_PID
+rm -r "$XDG_RUNTIME_DIR"
 ```
 
 ### Test Results

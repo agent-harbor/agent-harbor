@@ -357,4 +357,4 @@ All implementation requirements from the task specification have been met:
 
 ## Conclusion
 
-The DeepSeek adapter is **fully implemented** and **ready for testing**. The code compiles without errors, follows all project conventions, and implements all required functionality. The next step is manual verification of UI selectors with a logged-in DeepSeek account, followed by functional testing using the chat-sync commands.
+The DeepSeek adapter is **implemented with unverified selectors** and **ready for testing**. The code compiles without errors, follows all project conventions, and implements all required functionality. The next step is manual verification of UI selectors with a logged-in DeepSeek account, followed by functional testing using the chat-sync commands.

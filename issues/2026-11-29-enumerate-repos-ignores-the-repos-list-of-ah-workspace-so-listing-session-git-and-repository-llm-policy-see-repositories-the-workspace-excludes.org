@@ -1,0 +1,169 @@
+#+TITLE: enumerate_repos ignores the repos list of .ah-workspace, so listing, session git and repository LLM policy see repositories the workspace excludes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2
+  :area: crates/ah-core/src/workspace.rs, crates/ah-cli/src/agent/repo_llm_policy.rs, crates/ah-cli/src/workspace_cmd.rs, crates/ah-rest-server/src/session_git.rs, specs/Workspaces.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the workspaces-and-execution-profiles cluster, batch r2bah-b14), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Workspaces.md= § "Explicit Configuration", the =.ah-workspace=
+  field table: "`repos` | string[] | No | Explicit list of repository
+  directory names. When set, only these are used." Below it: "When `repos`
+  is specified, AH validates that each listed directory exists and
+  contains a recognized VCS root."
+
+  =ah_core::workspace::enumerate_repos= (=crates/ah-core/src/workspace.rs=)
+  takes only the workspace root and returns every child directory that is a
+  VCS root; it never reads =repos=. Its callers inherit that:
+
+  - =crates/ah-cli/src/agent/repo_llm_policy.rs= (repository LLM policy
+    membership): =for repo in ah_core::workspace::enumerate_repos(root) {=
+  - =crates/ah-rest-server/src/session_git.rs= (session git discovery):
+    =let mut paths = ah_core::workspace::enumerate_repos(workspace);=
+  - =crates/ah-cli/src/workspace_cmd.rs= (=ah workspace= listing), which
+    prints the configured =repos= and then lists =enumerate_repos(&ws.root)=
+    unfiltered;
+  - =ah_core::workspace= itself (=.chain(enumerate_repos(&workspace.root))=).
+
+  One caller applies the list:
+  =crates/ah-rest-server/src/repository_fetcher.rs= (=members.retain(...)=
+  over =config.repos=), as =specs/Repository-State-Fetcher.md= says ("only
+  those its `.ah-workspace` `repos` lists, when it lists them"). So the
+  repository fetcher and the other callers disagree about which
+  repositories belong to the same workspace.
+
+  =specs/Workspace-Repositories.md= § "Current State" records the gap
+  ("`repos`/`server` are only printed: `enumerate_repos` ignores the
+  `repos` filter."), and is itself out of date for the fetcher.
+
+  Reach: =.ah-workspace= is a file in the checkout, so =repos= is a scoping
+  rule, not an access-control boundary. A repository the file excludes
+  still enters the workspace listing, session git discovery and the set of
+  repositories whose LLM policy governs a session.
+
+* Expected
+
+  =specs/Workspaces.md= § "Explicit Configuration": when =repos= is set,
+  only the listed repositories are members of the workspace, for every
+  consumer of membership.
+
+* Evidence
+
+  Measured by a search over the documents and the code at agent-harbor
+  =1281895a2= (the cited specs are unchanged since the review snapshot
+  =f75b7d7ab=). Nothing was built or run.
+
+  #+begin_example
+  $ grep -n "When set, only these are used" specs/Workspaces.md | cut -c1-120
+  109:| `repos`       | string[] | No       | Explicit list of repository directory names. When set, only these are used.
+  $ grep -no 'enumerate_repos` ignores the `repos` filter' specs/Workspace-Repositories.md
+  36:enumerate_repos` ignores the `repos` filter
+  $ rg -n 'enumerate_repos\(' crates --type rust | grep -v 'fn enumerate_repos'
+  crates/ah-core/src/workspace.rs:272:        .chain(enumerate_repos(&workspace.root))
+  crates/ah-core/src/workspace.rs:673:    fn test_workspace_enumerate_repos() {
+  crates/ah-core/src/workspace.rs:679:        let repos = enumerate_repos(tmp.path());
+  crates/ah-cli/src/agent/repo_llm_policy.rs:225:    for repo in ah_core::workspace::enumerate_repos(root) {
+  crates/ah-cli/src/workspace_cmd.rs:994:    let repos = workspace::enumerate_repos(&ws.root);
+  crates/ah-cli/src/workspace_cmd.rs:1241:    for repo in workspace::enumerate_repos(&ws.root) {
+  crates/ah-rest-server/src/session_git.rs:1149:    let mut paths = ah_core::workspace::enumerate_repos(workspace);
+  crates/ah-rest-server/src/repository_fetcher.rs:160:    let mut members = ah_core::workspace::enumerate_repos(&workspace.root);
+  #+end_example
+
+  =enumerate_repos= at =1281895a2=, =crates/ah-core/src/workspace.rs=:
+
+  #+begin_src rust
+  pub fn enumerate_repos(workspace_root: &Path) -> Vec<PathBuf> {
+      let mut repos = Vec::new();
+      if let Ok(entries) = std::fs::read_dir(workspace_root) {
+          for entry in entries.flatten() {
+              let path = entry.path();
+              if path.is_dir() && is_vcs_root(&path) {
+                  repos.push(path);
+              }
+          }
+      }
+  #+end_src
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim, found the callers above and the one that
+  filters, and lowered the severity from high to medium (no security
+  boundary). It also could not find the load-time warning for a listed
+  directory that is missing (not searched exhaustively).
+
+  Searched =issues/=, =milestones/= and the history of =issues/= at
+  =1281895a2= for =enumerate_repos=, =repos filter=, =.ah-workspace=: no
+  record and no plan item.
+
+* Suggested direction
+
+  Apply =repos= once, in the membership enumerator, so that every caller
+  gets the same members (the repository fetcher's =retain= then goes), and
+  emit the load-time warning =Workspaces.md= specifies. The § "Current
+  State" row of =Workspace-Repositories.md= changes with the fix.
+
+* Related
+
+  - [[file:../specs/Workspaces.md][Workspaces.md]] § "Explicit Configuration".
+  - [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Current State".
+  - [[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]] (the one consumer that filters).
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence. The regression test
+  belongs in =crates/ah-core= next to =test_workspace_enumerate_repos=: a
+  temporary workspace with Git children =public/= and =private/= and an
+  =.ah-workspace= with =repos = ["public"]=; the membership enumerator
+  returns =public= only, and =repo_llm_policy= and =session_git= see the
+  same set. All platforms (it is path handling only).
+
+* Addendum 2026-11-30: found again by a later review, still present at =c20527c5ac=
+
+  A later deep-think review of the same cluster (batch d047) reported this
+  defect again, with the trigger of an =.ah-workspace= that lists only
+  =public-app= while a neighbouring =private-client= checkout is present.
+  An independent reader checked it at =c20527c5ac= (branch =agents=) and
+  upheld the divergence and narrowed the review's harm paths:
+
+  - Workspace search fan-out is specified (=specs/Workspaces.md=:
+    "Workspace-level searches fan out to the indexes of all constituent
+    repositories", and the same section further down) but not built: =ah
+    search= runs on one repository (=crates/ah-cli/src/search.rs=, =run=
+    takes one =repo_root=). Manager heartbeats are specified to "query the
+    Semantic Index across all workspace repositories" (=specs/Workspaces.md=
+    § "Manager operations"). No code under =crates/= that mentions heartbeats
+    queries the Semantic Index (searched with =git grep -l -i heartbeat=,
+    then for =semantic_index=). Whoever builds either must take the members
+    from the same filtered enumeration, or it inherits this defect. (The reader
+    looked for the heartbeat rule in =specs/Manager-Agent.md= only and
+    missed this sentence. It was checked by hand.)
+  - =repo_llm_policy= adding an unlisted repository widens the set of
+    policies that govern a session. That makes the policy stricter, not
+    leakier.
+
+  The callers are as listed above. Only the repository fetcher filters,
+  and it has moved to line 186:
+
+  #+begin_example
+  $ git grep -n "enumerate_repos(" c20527c5ac -- crates | grep -v "fn enumerate_repos"
+  c20527c5ac:crates/ah-cli/src/agent/repo_llm_policy.rs:225:    for repo in ah_core::workspace::enumerate_repos(root) {
+  c20527c5ac:crates/ah-cli/src/workspace_cmd.rs:994:    let repos = workspace::enumerate_repos(&ws.root);
+  c20527c5ac:crates/ah-cli/src/workspace_cmd.rs:1241:    for repo in workspace::enumerate_repos(&ws.root) {
+  c20527c5ac:crates/ah-core/src/workspace.rs:272:        .chain(enumerate_repos(&workspace.root))
+  c20527c5ac:crates/ah-core/src/workspace.rs:673:    fn test_workspace_enumerate_repos() {
+  c20527c5ac:crates/ah-core/src/workspace.rs:679:        let repos = enumerate_repos(tmp.path());
+  c20527c5ac:crates/ah-rest-server/src/repository_fetcher.rs:186:    let mut members = ah_core::workspace::enumerate_repos(&workspace.root);
+  c20527c5ac:crates/ah-rest-server/src/session_git.rs:1149:    let mut paths = ah_core::workspace::enumerate_repos(workspace);
+  #+end_example
+
+  The reader judged the defect low in reach today: the consumers that
+  ignore =repos= list repositories or snapshot their Git state. The
+  regression test of =* Confirmation= should also carry a sentinel file
+  that exists only in the unlisted repository, and assert that no
+  consumer reports it.

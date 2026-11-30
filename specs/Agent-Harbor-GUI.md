@@ -369,7 +369,7 @@ capabilities, and a menu entry it cannot gate could be a dead link.
 ### Native OS Integration
 
 - System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-background`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running, and passes its own executable (`AH_BACKGROUND_APP_BIN`; the AppImage path for an AppImage) so the tray's "Open Agent Harbor" can start it on Linux and Windows. Tier 1 remembers the path for its login launches; on macOS it opens the bundle by identifier.
-- Native OS notifications for task completion
+- Native OS notifications for task completion, and for incoming calls ([Incoming Calls](#incoming-calls))
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)
 
@@ -589,6 +589,50 @@ settings they are read from the command line and the environment at startup:
 - **Unit tests** (`electron-app/src/main/__tests__/tray-activity.test.ts`): exercise the pure classifier (including idle decay boundaries), animation tables, alpha curve, formatters, fill-level computation, and SVG output (constellation dot count, monochrome override, badge construction).
 - **Visual gallery** (`electron-app/scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant — plus the macOS monochrome rows — into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) against a split light/dark background. The renderer has no Electron dependencies, so the gallery rasterizes via `sharp` without booting the full app. Used with the [visual review workflow](../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, fill discrimination, and badge centering.
 - **Storybook stories** (`webui/app/src/stories/electron/TrayIcon.stories.tsx`): mount the same pure renderer (via the `@agent-harbor/tray-activity` alias) for live, interactive design review. Provided stories include the full state gallery (static and animated), per-state focused views, an Idle Decay Timeline that fast-forwards the 10-minute decay in ~10 seconds, a streaming-rate demo, and dedicated **macOS — light appearance** / **macOS — dark appearance** stories that mirror the activity gallery in monochrome. The Playground story exposes every TrayActivity input plus an `appearance` selector (`state` / `mac-light` / `mac-dark`) so any input combination can be previewed in either rendering mode. The Storybook test runner verifies all stories render without errors.
+
+## Incoming Calls `(proposed)`
+
+The app shows the WebUI's incoming calls
+([WebUI-PRD.md → Incoming Calls](WebUI-PRD.md#incoming-calls)): its window
+rings, answers and holds the call as any WebUI tab does, and the first answer on
+any surface stops the ring in the app too. It adds what only a desktop app can:
+
+- **A native notification** for each ring, raised by the main process from the
+  same ring stream, even while the window is hidden or minimised, and removed
+  when the ring ends. On macOS it carries **Answer** and **Decline** (Electron's
+  notification actions are macOS-only,
+  [Electron `Notification`](https://www.electronjs.org/docs/latest/api/notification)).
+  On Windows and Linux, clicking it opens the window on the ring.
+- **The window comes to the front on Answer**, from the notification or the
+  window, and shows the call panel.
+- **The microphone.** The app grants the `media` permission only to the WebUI's
+  own origin (`session.setPermissionRequestHandler`). On macOS the bundle
+  declares `NSMicrophoneUsageDescription` and the
+  `com.apple.security.device.audio-input` entitlement, and the system prompt
+  appears on the first Answer, never at launch.
+- **"In a call" on the tray icon.** Tier 1, which owns the icon (Native OS
+  Integration), shows a call state while a call of the user is active, from the
+  daemon, with "Return to the call" in its menu.
+- **Through the daemon.** The app talks only to its daemon, as for the inbox
+  (DAPP-AREQ3). The daemon relays the connected hub's ring stream, the call's
+  events and its audio, as it relays fleet terminals (Self-Hosted-Fleet M15).
+  The hub's credential never reaches the renderer.
+
+The launcher's incoming-call overlay is unchanged
+([Slint-Tier1-Launcher-PRD.md → Incoming Calls](Slint-Tier1-Launcher-PRD.md#incoming-calls)).
+Until presence is known
+([Voice-Channel.md → How the call reaches the user](Voice-Channel.md#how-the-call-reaches-the-user)),
+both ring, and the first answer on either stops the other.
+
+**Tests.** The notifier over a scripted ring stream through an injected fetch:
+one notification per ring, removed when the ring ends, none for a ring that
+ended before the app started. Answer from the notification focuses the window
+and answers once. The permission handler grants `media` to the WebUI's origin
+and refuses every other.
+
+_Approved 2026-11-27 by Zahary Karadjov (call-demo question 10, decision 1; the
+text: call-surfaces question 1; relayed by voice-mgr). Agreed by BPP
+(bg-packaging@voice-mgr), 2026-11-27._
 
 ## The App Works and Shows the Fleet `(proposed)`
 

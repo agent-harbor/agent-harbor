@@ -1,0 +1,100 @@
+#+TITLE: A late veto lets the user hear part of the reply the Voice Channel spec says is never heard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 10dffdf26
+  :area: PoC/voice-mode/conductor/conductor.py (provisional turn end, reply playback), PoC/voice-mode/conductor/call_server.py (=--smart-turn= default =veto=), specs/Voice-Channel.md § Persistent Voice Call Contract step 3
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the voice-mode prototype clusters, batch d041), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The call engine (=PoC/voice-mode/conductor=, the engine the product's
+  calls run on per =specs/Voice-Channel.md= § "Persistent Voice Call
+  Contract", "The call engine of the product's calls") ends a turn
+  provisionally at the VAD pause and sends =response.create= at once; the
+  reply's audio is queued for playback as it arrives
+  (=conductor.py=, the =audio= branch of the talker loop:
+  =self.player.enqueue(ev.audio, rid)=). =call_server.py= runs it with
+  =--smart-turn veto= by default. When the semantic model's "not done"
+  verdict comes after the reply's first audio, the start of the reply is
+  played and then cut. The prototype's own README says so ("Only a verdict
+  later than that would let the start of the reply be heard and cut,
+  exactly like a barge-in"), and its test
+  =test_veto_after_playback_began_stops_it_and_drops_the_rest= asserts
+  =rec["heard_secs"] >= 0.15=.
+
+  A new strict expected-failure test,
+  =PoC/voice-mode/conductor/tests/test_turn_modes.py::test_veto_after_the_first_audio_arrived_is_never_heard=,
+  gives the verdict 0.2 s after the first reply audio arrives and checks that
+  nothing of that reply was played. Run with =--runxfail=:
+
+  #+begin_example
+  >       assert c.player.played.get(at["id"], 0) == 0, "audio of the vetoed reply was played"
+  E       AssertionError: audio of the vetoed reply was played
+  E       assert 24000 == 0
+  tests/test_turn_modes.py:563: AssertionError
+  #+end_example
+
+  24000 bytes of 24 kHz 16-bit audio is 0.5 s of the cancelled reply played.
+
+* Expected
+
+  =specs/Voice-Channel.md= § "Persistent Voice Call Contract", step 3, before
+  this batch: "a retraction must land before any reply audio is audible, and
+  the reply it cancels is not heard". It now also states the mechanism: "The
+  reply may be generated from a provisional end, but none of its audio is
+  played until the model confirms the end or the silence fallback ends the
+  turn, so the reply a retraction cancels is never heard, however late the
+  verdict comes. A retraction cancels that reply by its id and discards its
+  audio and its text; nothing of it enters the conversation record."
+  (Proposed, commit =ce6169d8c=.)
+
+* Evidence
+
+  - The test above, run at =10dffdf26= plus the test, from a scratch venv of
+    the conductor's =uv.lock= (=uv sync --frozen --group dev=, Python 3.12):
+
+    #+begin_example
+    $ python -m pytest -p no:cacheprovider tests/test_turn_modes.py -rxX
+    XFAIL tests/test_turn_modes.py::test_veto_after_the_first_audio_arrived_is_never_heard - ...
+    ============= 13 passed, 1 xfailed, 1 warning in 75.84s (0:01:15) ==============
+    #+end_example
+
+    The 13 existing tests of the file pass beside it.
+  - =grep -n '"--smart-turn", choices' PoC/voice-mode/conductor/call_server.py=
+    prints =1387:    ap.add_argument("--smart-turn", choices=["off", "gate", "veto"], default="veto")=.
+  - Measured margins (=conductor/README.md= "Turn end: gate or veto"): Smart
+    Turn answers 30-40 ms after the pause on m4 (0.19 s at most on
+    m1-mini), the talker's first audible audio comes at least 0.6 s after
+    =response.create=, so holding the audio until the verdict costs no
+    latency in the measured cases and only matters when the verdict is late.
+  - An independent reader (a sub-agent given only the claim and its
+    citations) upheld the claim as written, =gap=, medium.
+  - Searched =issues/= at =10dffdf26= (=grep -il= for =veto=, =retract=,
+    =smart turn=) and the 544 deleted records by name: no record of this
+    defect.
+
+* Suggested direction
+
+  Keep generating the reply at the provisional end, but do not hand its
+  audio to the player until the turn end is confirmed (or the silence
+  fallback ends the turn); on a retraction drop the held audio with the
+  response id. The cost is one held buffer per provisional end; nothing is
+  delayed while the verdict is faster than the talker.
+
+* Related
+
+  - [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § Persistent Voice Call Contract, step 3.
+  - =PoC/voice-mode/conductor/README.md= "Turn end: gate or veto";
+    =PoC/voice-mode/conductor-design.md= "Turn end" (describe today's
+    behaviour).
+
+* Confirmation
+
+  Demonstrated by the test above; the fix flips it (the strict marker then
+  reports an unexpected pass, and the marker is removed).

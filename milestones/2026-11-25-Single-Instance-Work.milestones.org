@@ -54,7 +54,7 @@
    | RA-M1a    | The daemon batches its own writes       | =ra-daemon-writer@agent-upgrades=           | when HHP-M5's committer is on =agents=       | M1b, M2, M4, M5, M6          | =arch:hub-perf-ingest@agent-upgrades= (the committer's API and any generalization) |
    | RA-M1b    | Other processes stop writing the DB     | =ra-db-routing@agent-upgrades=              | at once                                      | M1a, M2, M4, M5, M6          | ra-daemon-writer (the daemon routes it calls); sds3 owners (the DB key) |
    | RA-M2     | Cheap short-lived =ah=                  | =ra-cli-start@agent-upgrades=               | at once                                      | everything                   | the leak-sweeper owner                                                |
-   | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
+   | RA-M3     | Hub traffic through the daemon          | =ra-cli-start= (2026-11-27; ra-hub-relay never started) | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
    | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
@@ -63,6 +63,7 @@
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
    | RA-M10    | Remote traffic report on one connection | =ra-proxy-quiet= (after RA-M5)              | at once                                      | everything                   | the remote proxy's operators (deploy of =serve-remote=)               |
+   | RA-M11    | Clients do not poll the hub in a herd   | =ra-proxy-quiet= (2026-11-27, urgent)       | at once                                      | everything                   | =ra-hub-relay= (RA-M3 later moves both reads to the daemon); =hub-perf-lead= (bench mirror) |
 
    Six executors at once at most (M1a, M1b, M2, M4, M5, and M3 after M1a).
    Files more than one track touches:
@@ -318,18 +319,24 @@
    polling wrappers and 70 stream holders.
 
 *** Deliverables
-    - [ ] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+    - [X] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+      Fallback to the hub only when no daemon is reachable, the relay's origin is =local_only=, or its hub is not this launch's hub. A 429 or 503 from the daemon is not "no relay": the wrapper backs off (honouring =Retry-After=) and asks the daemon again (ruling, 2026-11-27).
+      The account picker's alternates and the account switch stay direct hub calls: they run only when the operator opens the picker or confirms a switch, so they add no idle traffic.
+      Done: the feed (=crates/ah-cli/src/agent/remote_llm_proxy/daemon_account_source.rs=) pushes the relay's lists into the model (=AccountSource::live=), which does not poll while the source is fed and polls on RA-M11's =PollPacer= every 5 minutes on the hub fallback; the feed's own reconnects use RA-M11's =StreamPacer=. For RA-M4: =AccountModel::answers()= (=Changed::arrived()=) and =next_look(has_account, now_ms)=.
     - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
+      Residual (2026-11-27): the hub has no stream that carries usage for more than one session (hub-perf-lead, read from agents 0a98ff9745: =llm_usage= is served only on the per-session stream; the usage bus is keyed by org and session), so one daemon subscription per hub cannot be built on the client. It depends on a new hub item: one subscription over the usage bus, filtered to a list of session ids or an owner, with an id cursor. hub-perf-lead offers to scope it as an HHP item; agent-upgrades assigns it. HTTP/2 is ruled out: the hub serves HTTP/1.1 and h2c with prior knowledge only, the load balancer forwards each stream as its own HTTP/1.1 request and allows 128 streams on a connection, and the hub would still hold one subscription per session and replay each after a restart.
     - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side is HHP-M3, hub-perf-roster).
-    - [ ] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Client side done: =from== the last event id and =kinds=llm_usage=; a replay from a hub that ignores them is dropped on (event id, request id). The hub keeps the cursor and the filter since HHP-M4 (be2c267589). Open on the hub (HHP-M3, hub-perf-roster): the remote proxy's usage frames carry no id, so a reconnect is sent the hub's backlog of them again, and only the recorder's ledger removes them.
+    - [X] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Done by RA-M10 (fd1167b00d5e, =llm-api-proxy/src/remote/relay.rs=, =tests/relay_traffic_report.rs=).
 
 *** Verification
     - test_name: fifty_wrappers_make_one_hub_connection
       description: Against a fake hub, 50 sessions in remote-proxy mode, idle for 5 minutes, open one long-lived connection (the daemon's), and make at most one account-limits request per 30 s between them.
-      status: pending
+      status: passing (=crates/ah-cli/tests/account_limits_daemon_feed.rs=, a real hub and daemon; 320 s on gpu-server-002). Subscribers arriving together share one snapshot read: the relay's single-flight (=relay.rs=, =subscribers_arriving_together_share_one_snapshot_read=: 50 at once, 1 read; one more after the 5 s reuse window, or after a frame).
     - test_name: a_usage_stream_reconnect_replays_nothing
       description: The fallback stream drops and reconnects; the hub serves only events after the cursor.
-      status: pending
+      status: passing against a fake hub (=usage_feed.rs=, with =an_older_hubs_replay_is_dropped_on_its_event_ids=); the real hub's remote-proxy usage stream awaits HHP-M3.
     - production: =ss= on a fleet host shows no wrapper connection to the hub.
 
 ** RA-M4: An idle session wakes only on events
@@ -611,3 +618,104 @@
     - test_name: kept_connections_are_bounded_and_freed_on_close
       description: Keep-alive slots run out at their capacity, after which reads are answered and closed; a connection that closes frees its slot.
       status: passed
+
+** RA-M11: Wrappers do not poll or reconnect to the hub in a herd
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+   The client half of the 2026-11-27 hub storms (agent-upgrades; evidence from
+   hub-perf-lead). In steady state the wrappers poll =GET
+   /api/v1/account-limits= about 600 times a minute. After the 09:16 hub
+   restart, 452 of those polls arrived in the first 70 s. They starved the
+   hub's write lock for a minute and crashed its startup at 09:17. The hourly
+   pool-exhaustion storms were 230-480 =500= answers a minute, mostly that
+   route. On a restart every wrapper's usage stream also reconnects at once:
+   a stream that had delivered a new record waits only 125-250 ms. Each
+   session's first event after a restart is the costliest request the hub
+   serves (on hub-perf's bench, fanout p99 is 10-40x and inbox p99 about 13x
+   their steady state for a minute). Nothing on the client spreads these
+   requests or slows them while the hub is failing: the poll stays at its
+   fixed 30 s period, whatever the hub answers.
+
+   This is the client's stopgap until RA-M3 moves both reads to the daemon's
+   relay. The pacing lives in one place (=ah_rest_client::herd=), so RA-M3's
+   daemon client and its no-daemon fallback reuse it. The hub side is
+   hub-perf-roster's: a 5 s TTL cache with single-flight on
+   =/account-limits=.
+
+*** Deliverables
+    - [X] =ah_rest_client::herd=, one pacing module for every per-session client of the hub:
+      - a reconnect spread: full jitter, uniform over 0-30 s;
+      - a period jitter: each wait is drawn again, uniformly within ±20 % of the period;
+      - an exponential backoff with full jitter (base 1 s, doubling, cap 60 s), reset only by a success, which never answers sooner than the hub's =Retry-After= (delta-seconds or HTTP-date);
+      - =Retry-After= honoured up to 10 min. A longer one is logged and read as 10 min, so a bad header cannot silence a client for hours (audit lead, 2026-11-27);
+      - a classification of failures. =5xx=, =429=, timeouts and connection errors are the hub failing, and are backed off. Other =4xx= answers are refusals, and keep each caller's own rule.
+    - [X] The client keeps the hub's =Retry-After= of a refused account-limits read (=RestClient::get_account_limits=) and of a refused session event stream (=SessionEventStream=), and says whether a stream connected. The generic =RestClientError= is left as it is.
+    - [X] The account-limits poll (=account_popup.rs:47=, =AccountModel::tick=):
+      - The first poll is drawn within the first period, not made at once. An opened popup still asks at once.
+      - Each later wait is the 30 s period ±20 %.
+      - After a failure the wait is the longest of: the period's draw, the backoff's draw on a 30 s base (cap 2 min), and the hub's =Retry-After=.
+      - The operator's own asks (opening the popup, after a switch) are not paced.
+    - [X] The usage stream (=usage_feed.rs= =feed_records=):
+      - The first connection waits 0-3 s. A session's usage still shows almost at once, and a fleet restart that relaunches every wrapper together spreads over 3 s (audit lead, 2026-11-27).
+      - When a stream that had connected ends (a hub restart or a disconnect), the wait is drawn over 0-30 s, or longer if the backoff has grown (a stream that keeps dropping without a new record).
+      - A connection the hub fails (=5xx=, =429=, timeout, connect error) is backed off from 1 s up to 60 s, never sooner than =Retry-After=.
+      - A refused session (=404=, not served yet) keeps today's 5-minute ceiling, now drawn with full jitter from 1 s, so a launch whose capture opens later is still connected within the current wait.
+      - Reset on a new record, as today.
+    - [X] Observable: each entry into backoff, and each reconnect delay after a disconnect, is logged with its wait and cause. The first is logged at info, and repeats at debug, as today's =FailureLog= does.
+    - [X] Every other per-wrapper hub poll found in the survey is paced the same way, or listed here with why it is not. The survey (2026-11-27) found none that repeats:
+      - The context breakdown (=HubContextSource=) asks only when the operator opens it or presses =r=.
+      - The launch-time registration, CA report and capture session (=connect_retry.rs=) run once per launch, on a fixed 250 ms-2 s schedule (3.75 s in all).
+      - Credential renewal runs only after a =401= or an expiry.
+      - The recording upload runs in the daemon, once per host.
+      - The viewing heartbeat, the traffic stream and the dashboard's account-limits stream belong to other commands, not the wrapper.
+    - [X] The parameters go to hub-perf-lead, to mirror in =ah-hub-loadgen='s restart scenario.
+    - [X] [[file:../specs/LLM-Request-Capture.md::- **Reconnecting to the hub's stream**][LLM-Request-Capture.md § Reconnecting to the hub's stream]] and Session-Viewer-Status-Bar.md § Requests describe the new rules.
+
+    Not done here, by design:
+    - One poller per process and org: a wrapper has one viewer, so one poller. Sharing a poll across wrappers is RA-M3's daemon relay.
+    - Polling only as a slow fallback behind a push stream: there is no push path for account limits yet (HHP-M3's =/account-limits/events=). RA-M3 does that.
+
+*** Verification
+    - test_name: herd::tests (=ah-rest-client=, unit)
+      description: Each rule's bounds over 2,000 draws from a seeded source:
+        - the reconnect spread within 0-30 s, with draws in every tenth of it;
+        - the period within ±20 %, with the draws differing;
+        - the backoff doubling 1 → 60 s, resetting on success, drawing with full jitter, and never answering under =Retry-After=, bounded at 10 min;
+        - =Retry-After= as seconds and as an HTTP-date, with a malformed value read as absent;
+        - the failure classes;
+        - the poll and stream pacers' first waits and backoffs.
+      status: passed
+    - test_name: two_hundred_wrappers_return_from_a_restart_spread_over_thirty_seconds
+      description: 200 simulated wrappers (the real pacers, a simulated clock and hub, a seeded source) through one hub restart. In the 30 s after it, no 1 s bucket of all their requests holds more than twice the mean; the reconnects alone stay under 2.5 times. The rule this replaces (125-250 ms) puts all 200 reconnects in the first second, and fails the same check.
+      status: passed
+    - test_name: a_failing_hub_backs_the_wrappers_off
+      description: The same 200 against a hub that answers =503= for its first minute back:
+        - no poll comes sooner than 24 s after the last;
+        - the stream attempts average at most 8 per wrapper in the failing minute, and thin out over it;
+        - every stream is back within a minute of the hub serving.
+      status: passed
+    - test_name: a_hub_asking_to_retry_later_is_not_asked_sooner
+      description: The same 200 against a hub that answers =503= with =Retry-After: 20=: no stream or poll comes back sooner than 20 s after a failure.
+      status: passed
+    - test_name: a_failing_hub_slows_the_account_poll
+      description: The real =RestAccountSource= and =RestClient= against a local hub, with the poll's clock and source injected:
+        - the first poll is scheduled within 30 s, not made at once;
+        - after a =503= with =Retry-After: 50=, the next poll waits at least 50 s;
+        - through =500= answers, each wait is within 24 s-2 min and grows past 36 s;
+        - after a =200=, the wait is back within 24-36 s.
+      status: passed
+    - test_name: first_polls_of_many_viewers_spread_over_the_period
+      description: 200 viewers ticked at the same instant schedule their first polls across the 30 s, with no second holding a burst.
+      status: passed
+    - test_name: a_restarted_hub_is_reconnected_with_a_spread_wait, a_failing_hub_is_backed_off_and_its_retry_after_honoured
+      description: =feed_records= against a real local hub:
+        - a stream that delivers a new record and ends reconnects after a wait within 0-30 s, spread across it;
+        - =503= answers are backed off 1, 2, 4 … s up to 60 s;
+        - =Retry-After: 20= is honoured.
+        The existing refusal, reset and logging tests pass against the new rules.
+      status: passed
+    - production: the peak per second of =GET /api/v1/account-limits= and of usage-stream connections (=GET /api/v1/sessions/{id}/events= from wrappers), in the minute after a hub restart, before and after the pin carrying this. Both come from the hub's access log. Before: 452 account-limits requests in the first 70 s at 09:16 on 2026-11-27. The steady rate (about 600/min) is expected to stay the same until RA-M3: a wrapper still polls about every 30 s. A flat steady rate is therefore not a failure of this milestone; the peak after a restart is what it changes.
