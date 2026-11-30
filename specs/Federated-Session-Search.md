@@ -308,6 +308,8 @@ Claude and Grok research docs and in
 
 Local search (and executor search) is tailored to the exact storage format of each agent to achieve maximum performance and minimum latency:
 
+Every strategy below reads a store an agent may still be writing under the native read contract of [Native-Session-Migration.md](Native-Session-Migration.md) R2: a last line without a newline stays unread, and a store that cannot be scanned to its end yields no hits for that session rather than hits from a prefix. A store is opened read-only and its scan stops at the request's deadline; a node that stops early reports `truncated`, as §3.3 describes for executors.
+
 1. **Goose (SQLite / WAL)**:
    - Modern Goose stores sessions in `<goose-dir>/sessions.db`.
    - Instead of loading files into memory, Agent Harbor executes a direct read-only query against the SQLite database:

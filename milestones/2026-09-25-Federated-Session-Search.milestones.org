@@ -100,6 +100,7 @@
     - [ ] AH Native Search Acceleration: Leverage optional search indices (SQLite FTS5 full-text index and `ah-semantic-index` vector embeddings) when available for sub-millisecond local AH session retrieval, with graceful fallback to SQLite scans.
     - [ ] Extract session header metadata: initial user prompt (title), working directory (`cwd`), timestamps, and total event counts.
     - [ ] Ensure non-destructive, strictly read-only file access respecting node filesystem permissions.
+    - [ ] Read live stores under the native read contract (a last line without a newline stays unread; a store that cannot be scanned to its end yields no hits rather than prefix hits), and stop at the request's deadline reporting =truncated= (spec §4.1).
     - [ ] Support local offline search: local resident daemon uses this scanner directly to discover workstation native sessions even with no remote servers enrolled.
 
 *** Verification
