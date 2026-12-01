@@ -5379,27 +5379,60 @@ Behavior:
 
 `[status:proposed]` Proposed 2026-12-01. Not yet approved.
 
+Two tables, because one host can run both CI sandbox jobs and agent
+sessions, and only the CI jobs may claim the `ci` class:
+
 ```toml
-[sandbox.runquota]
-endpoint = "/run/runquota/class-ci.sock"  # the host daemon's socket to carry into every sandbox (no default)
-class = "ci"                              # RUNQUOTA_CLASS, for hosts that serve no class sockets (no default)
+[sandbox.runquota]                  # every sandbox that is not a REST sandbox job
+endpoint = "/run/runquota/runquotad.sock"   # the daemon's shared socket (no default)
+# class = …                         # no default; never set by Agent Harbor
+
+[sandbox-jobs.runquota]             # REST sandbox jobs (CI runners) only
+endpoint = "/run/runquota/class-ci.sock"    # a class socket, so the jobs get class `ci` (no default)
+class = "ci"                        # RUNQUOTA_CLASS, only where no class socket is served (no default)
 ```
 
-- **`endpoint`** names the one RunQuota socket that every sandbox on this
-  host carries in
-  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-the-hosts-runquota-endpoint-statusproposed)).
-  It makes the sandbox's width a lease range
+- **`[sandbox.runquota]`** applies to every sandbox that is not a REST sandbox
+  job: agent sessions, `ah sandbox` run by hand, and nested sandboxes.
+  - **`endpoint`** names the RunQuota socket each such sandbox carries in
+    ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-the-hosts-runquota-endpoint-statusproposed)).
+    It is normally the daemon's **shared** socket, so agent builds lease in
+    the host's one domain without a class. A class socket named here is
+    refused at load and reported: a class socket would give every agent
+    session that class.
+  - **`class`** is unset unless the operator sets it.
+- **`[sandbox-jobs.runquota]`** applies only to REST sandbox jobs
+  ([Direct-Sandbox-Launch](REST-Service/Direct-Sandbox-Launch.md#leases-in-the-hosts-runquota-domain-statusproposed)).
+  - **`endpoint`** is normally `class-ci.sock`, whose group admits the
+    sandbox-job account.
+  - **`class`** sets `RUNQUOTA_CLASS` where the host serves no class sockets.
+    This is macOS today, where the class is claimed by name over the shared
+    socket.
+  - **How it reaches the job.** The daemon that runs the jobs resolves this
+    table and hands the result to each job's launcher in its pinned
+    environment, which a request cannot override (it is applied after the
+    request's `env`, and the request may not name the variables). A sandbox
+    job therefore never reads `[sandbox.runquota]`, and no other sandbox
+    reads `[sandbox-jobs.runquota]`.
+- **Either table** makes a sandbox's width a lease range
   ([§ 21](Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)).
-  It is unset by default, and no endpoint is carried then.
-- **`class`** sets `RUNQUOTA_CLASS` for the sandbox's clients. Set it only
-  where the endpoint is the daemon's shared socket and the class cannot come
-  from a class socket. This is macOS today.
+  Each is unset by default, and no endpoint is carried then.
 
-Both keys are **daemon-wide**. They are read from the system and managed
-layers only, never from a user, workspace or database layer, the environment,
-a flag or a REST request
+**Scope.** All four keys are **daemon-wide**. They are read from the system and
+managed layers only, never from a user, workspace or database layer, the
+environment, a flag or a REST request
 ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). The reason is
 that a socket a caller could choose is a socket a caller could plant.
+
+**Two daemons on one host.** A CI sandbox daemon and a user's daemon for
+agent sessions both read the same system layer. They still get different
+endpoints, because each table is read by different launches, not by
+different daemons.
+
+**Test:** `t_ah_sandbox_agent_session_lease_has_no_class_while_a_job_has_ci`.
+On one host, against one test-owned `runquotad` that serves `class-ci.sock`,
+both tables are configured. An `ah sandbox` launch's lease has no class, and
+a sandbox job's lease has class `ci`.
 
 #### Host-relative resource defaults
 

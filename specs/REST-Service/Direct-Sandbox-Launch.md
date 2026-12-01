@@ -796,7 +796,7 @@ The tests:
 A CI host runs one RunQuota daemon. Its sandbox jobs and the agent builds
 beside them lease from that one daemon, which keeps the host busy without
 overcommitting its memory. A job reaches the daemon when the host configures
-an endpoint (`[sandbox.runquota] endpoint`,
+an endpoint for sandbox jobs (`[sandbox-jobs.runquota] endpoint`,
 [Configuration](../Configuration.md#sandbox-runquota-endpoint)). The rules
 are those of every `ah sandbox` launch
 ([Local-Sandboxing-on-Linux § 5.4.2](../Sandboxing/Local-Sandboxing-on-Linux.md#542-the-hosts-runquota-endpoint-statusproposed)).
@@ -844,6 +844,10 @@ and owns, and fails before the change:
   `status --json`.
 - `t_ah_sandbox_runquota_endpoint_not_replaceable`: inside the job, the
   endpoint cannot be unlinked, renamed or bound over.
+- `t_ah_sandbox_agent_session_lease_has_no_class_while_a_job_has_ci`:
+  against one daemon, an `ah sandbox` launch's lease has no class, while a
+  sandbox job's lease has class `ci`
+  ([Configuration](../Configuration.md#sandbox-runquota-endpoint)).
 - `t_ah_rest_env_cannot_name_runquota_variables`: a request that sets
   `RUNQUOTA_SOCKET` is refused with `422`.
 - `t_ah_sandbox_leased_step_runs_at_granted_width`: for each N in
