@@ -171,7 +171,9 @@ fn migration_recorded(history: &Path) -> bool {
 
 /// Whether the SDS3 migration recorded a completed copy for the
 /// `daemon.sqlite` at `daemon`: its marker, and the `history.sqlite` beside
-/// it. The offline `drop-legacy-history` step requires it.
+/// it. The marker only says a copy completed once; the offline
+/// `drop-legacy-history` step checks the rows themselves
+/// (`super::migration::legacy_history_parity`).
 #[must_use]
 pub fn migration_recorded_beside(daemon: &Path) -> bool {
     migration_recorded(&history_database_path_beside(daemon))
@@ -186,8 +188,8 @@ pub fn migration_recorded_beside(daemon: &Path) -> bool {
 /// ([`backup_before_migration`]), copies idempotently and resumably, and
 /// records the completed copy in a marker ([`migrated_marker_path`]). It does
 /// not drop the legacy tables or `VACUUM` `daemon.sqlite` (that is an
-/// explicit offline step, `drop_legacy_history_tables`): nothing reads the
-/// tables any more.
+/// explicit offline step, `drop_legacy_history_tables_after_parity`):
+/// nothing reads the tables any more.
 ///
 /// # Errors
 ///

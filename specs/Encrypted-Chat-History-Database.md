@@ -2432,6 +2432,25 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
        a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
        (point `SQLITE_TMPDIR` at a disk with room for the database).
+    5. **The drop is guarded by parity, not by the marker** (FHA-M2,
+       `milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`).
+       `drop-legacy-history` opens the legacy store and `history.sqlite`
+       with the chat history master key (`--key-file
+       <chat-history.master.key>`, or the configured key storage) and, under
+       one write transaction on `daemon.sqlite`, compares every legacy row
+       with `history.sqlite`: a chat-session record by id and `updated_at`,
+       an adapter conversation by id and last activity, a sync cursor that
+       names a partition by source and partition. It drops the legacy tables,
+       all of them in that transaction, only when none is missing and none is
+       newer than its copy; otherwise it drops nothing and prints the counts.
+       A missing row is copied by the migration's next run (remove the
+       marker and start the server); a stale one (a legacy update after its
+       copy, which the copy skips by id) is not, and still refuses: Q-831's
+       explicit catch-up is open. A cursor whose partition no conversation
+       names is reported and does not block, since no copy can carry it. The
+       drop does not `VACUUM`. Test: `ah-local-db`
+       `legacy_history_tables_are_dropped_only_after_parity` and
+       `a_legacy_update_after_the_copy_refuses_the_drop`.
   - **The CLI becomes a history-key holder.** `ah chat-history` installs
     the foreign-database helper and declares isolation before it opens the
     store, as the daemon does, so its cookie checks run in `ah foreign-helper`.

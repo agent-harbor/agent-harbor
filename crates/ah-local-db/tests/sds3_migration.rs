@@ -12,16 +12,20 @@
 //! No mocks: real SQLite files, real SQLCipher on the target, the real SDS8
 //! store as the source.
 
-use ah_local_db::chat_history::EncryptedChatHistoryStore;
+use ah_local_db::chat_history::{
+    ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatOriginFilter, ChatRole, ChatSurface,
+    ChatTurn, EncryptedChatHistoryStore, SessionKindFilter, UpsertChatSessionRequest,
+};
 use ah_local_db::history::conversation::{
     Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
     InboundMessage, MESSAGES_SOURCE,
 };
 use ah_local_db::history::migration::{
-    CopyPacing, backup_path_for, copy_conversations, copy_conversations_paced, migrate_history,
+    CopyPacing, LEGACY_HISTORY_TABLES, LegacyHistoryDrop, backup_path_for, copy_conversations,
+    copy_conversations_paced, drop_legacy_history_tables_after_parity, migrate_history,
 };
 use ah_local_db::history::{
-    EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SyncAccount, SyncPage,
+    ChatSessionStore as _, EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SyncAccount, SyncPage,
 };
 use ah_local_db::{Database, PoolConfig};
 use ah_vault_crypto::SymmetricKey;
@@ -782,5 +786,267 @@ async fn a_stale_marker_without_its_history_file_migrates_again() {
         target.conversation_count().await.expect("count"),
         originals.len() as u64,
         "the history was copied again, not served empty"
+    );
+}
+
+/// A chat session (Agent Harbor's own source) of the legacy store, written
+/// through the chat-session seam as a daemon writes it.
+fn chat_session(session_id: &str, title: &str, updated_at: &str) -> UpsertChatSessionRequest {
+    UpsertChatSessionRequest {
+        session_id: session_id.to_string(),
+        provider: "claude".to_string(),
+        profile_name: "default".to_string(),
+        provider_conversation_id: Some(format!("conv-{session_id}")),
+        origin: ChatOrigin::Human {
+            surface: ChatSurface::Webui,
+        },
+        cipher: ChatAeadCipher::Aes256Gcm,
+        created_at: "2026-10-20T08:00:00Z".to_string(),
+        updated_at: updated_at.to_string(),
+        payload: ChatConversationPayload {
+            title: title.to_string(),
+            provider_url: None,
+            model: Some("fixture-model".to_string()),
+            turns: vec![ChatTurn {
+                turn_index: 0,
+                role: ChatRole::User,
+                content: format!("a question about {title}"),
+                created_at: Some("2026-10-20T08:00:00+00:00".to_string()),
+                model: None,
+                citations: Vec::new(),
+            }],
+            extra_metadata: std::collections::BTreeMap::new(),
+        },
+        source: None,
+        account: None,
+    }
+}
+
+/// The SDS8 store over `daemon`, as a server opens it.
+async fn open_legacy(daemon: &std::path::Path) -> (Database, EncryptedChatHistoryStore) {
+    let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let store = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open the SDS8 store");
+    (db, store)
+}
+
+/// `history.sqlite` beside `daemon`, under the key every opener derives.
+async fn open_target(daemon: &std::path::Path) -> Fts5HistoryStore {
+    Fts5HistoryStore::open(
+        &ah_local_db::history::history_database_path_beside(daemon),
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open history.sqlite")
+}
+
+/// The legacy history tables `daemon.sqlite` still has.
+async fn legacy_tables_present(pool: &sqlx::AnyPool) -> Vec<String> {
+    let mut present = Vec::new();
+    for table in LEGACY_HISTORY_TABLES {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .expect("read sqlite_master");
+        if found != 0 {
+            present.push(table.to_string());
+        }
+    }
+    present
+}
+
+/// FHA-M2 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`):
+/// the legacy history tables the SDS3 cutover copied are dropped only when
+/// `history.sqlite` holds every legacy row. On a partial copy (rows written
+/// to the legacy tables after the copy ran, as an older binary or an
+/// interrupted copy leaves them) the drop refuses and names what is missing;
+/// once the copy has caught up it drops every legacy table, does not
+/// `VACUUM` (the space is a deployment's to reclaim), and the server's own
+/// open then serves the whole history from `history.sqlite`.
+#[tokio::test]
+async fn legacy_history_tables_are_dropped_only_after_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, adapter_originals) = populate(&daemon).await;
+    let sessions = legacy.inner().clone();
+    sessions
+        .upsert_session(&chat_session(
+            "chat-heron",
+            "heron migration routes",
+            "2026-10-20T09:00:00Z",
+        ))
+        .await
+        .expect("write a legacy chat session");
+
+    // The first copy runs, then more history reaches the legacy tables: a
+    // chat session and an adapter conversation the copy never saw.
+    let target = open_target(&daemon).await;
+    copy_conversations(&legacy, &target).await.expect("first copy");
+    sessions
+        .upsert_session(&chat_session(
+            "chat-lantern",
+            "lantern paper folding",
+            "2026-10-21T09:00:00Z",
+        ))
+        .await
+        .expect("write a legacy chat session after the copy");
+    let late = convo("2026-10-24", "late kingfisher sighting", "a kingfisher dives");
+    legacy
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account().partition()),
+            account: Some(account()),
+            conversations: vec![late],
+            position: Some("p2".to_string()),
+            complete: true,
+        })
+        .await
+        .expect("write a legacy conversation after the copy");
+
+    let refused = drop_legacy_history_tables_after_parity(&legacy, &target)
+        .await
+        .expect("the parity check runs");
+    let LegacyHistoryDrop::Refused(report) = refused else {
+        panic!("a partial copy must refuse the drop, got {refused:?}");
+    };
+    assert_eq!(report.sessions_missing, 1, "{report}");
+    assert_eq!(report.conversations_missing, 1, "{report}");
+    assert_eq!(report.sessions_stale + report.conversations_stale, 0, "{report}");
+    assert!(!report.holds());
+    assert_eq!(
+        legacy_tables_present(sessions.pool()).await.len(),
+        LEGACY_HISTORY_TABLES.len(),
+        "a refused drop leaves every legacy table"
+    );
+    let legacy_sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions")
+        .fetch_one(sessions.pool())
+        .await
+        .expect("count legacy sessions");
+    assert_eq!(legacy_sessions, 2, "and every legacy row");
+
+    // The copy catches up (it copies what is missing, by id); parity holds
+    // and the drop goes ahead.
+    copy_conversations(&legacy, &target).await.expect("catch-up copy");
+    let pages_before: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(sessions.pool())
+        .await
+        .expect("page count");
+    let dropped = drop_legacy_history_tables_after_parity(&legacy, &target)
+        .await
+        .expect("the drop runs");
+    let LegacyHistoryDrop::Dropped(report) = dropped else {
+        panic!("full parity must drop the legacy tables, got {dropped:?}");
+    };
+    assert!(report.holds(), "{report}");
+    assert_eq!(report.sessions, 2, "{report}");
+    assert_eq!(
+        report.conversations,
+        adapter_originals.len() as u64 + 1,
+        "{report}"
+    );
+    assert!(
+        legacy_tables_present(sessions.pool()).await.is_empty(),
+        "every legacy history table is dropped"
+    );
+    // No VACUUM: the file keeps its pages, the freed ones on the freelist.
+    let pages_after: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(sessions.pool())
+        .await
+        .expect("page count");
+    let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(sessions.pool())
+        .await
+        .expect("freelist count");
+    assert_eq!(pages_after, pages_before, "the drop does not VACUUM");
+    assert!(free > 0, "the dropped tables' pages are free, not returned");
+    drop((legacy, sessions, target));
+
+    // The server starts on the shrunk daemon.sqlite (its open recreates the
+    // legacy tables empty, finds nothing to migrate) and serves the history
+    // from history.sqlite.
+    let (_db, sync) = open_legacy(&daemon).await;
+    let backend = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect("the server opens the history after the drop");
+    let mut titles: Vec<String> = backend
+        .sessions()
+        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 100)
+        .await
+        .expect("list the chat sessions")
+        .into_iter()
+        .map(|session| session.payload.title)
+        .collect();
+    titles.sort();
+    assert_eq!(
+        titles,
+        vec!["heron migration routes", "lantern paper folding"],
+        "every chat session is served"
+    );
+    let history = backend.history();
+    for original in &adapter_originals {
+        let served = history
+            .transcript(&original.conversation.id, &messages_filter())
+            .await
+            .expect("read a conversation")
+            .expect("every adapter conversation is served");
+        assert_eq!(served.messages.len(), original.messages.len());
+    }
+    assert!(
+        history
+            .transcript("slack:C0GEN/2026-10-24", &messages_filter())
+            .await
+            .expect("read the late conversation")
+            .is_some(),
+        "the conversation written after the first copy is served"
+    );
+}
+
+/// The copy skips a session it already has, so an update a legacy writer
+/// makes after the copy (an older binary still writing `daemon.sqlite`) never
+/// reaches `history.sqlite`. The drop must refuse it as stale, even after the
+/// copy runs again, rather than lose the update.
+#[tokio::test]
+async fn a_legacy_update_after_the_copy_refuses_the_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    let sessions = legacy.inner().clone();
+    sessions
+        .upsert_session(&chat_session("chat-heron", "heron notes", "2026-10-20T09:00:00Z"))
+        .await
+        .expect("write a legacy chat session");
+    let target = open_target(&daemon).await;
+    copy_conversations(&legacy, &target).await.expect("copy");
+
+    sessions
+        .upsert_session(&chat_session(
+            "chat-heron",
+            "heron notes, revised",
+            "2026-10-22T09:00:00Z",
+        ))
+        .await
+        .expect("update the legacy session after the copy");
+    copy_conversations(&legacy, &target).await.expect("copy again");
+
+    let outcome = drop_legacy_history_tables_after_parity(&legacy, &target)
+        .await
+        .expect("the parity check runs");
+    let LegacyHistoryDrop::Refused(report) = outcome else {
+        panic!("a legacy update newer than its copy must refuse the drop, got {outcome:?}");
+    };
+    assert_eq!(report.sessions_stale, 1, "{report}");
+    assert_eq!(report.sessions_missing, 0, "{report}");
+    assert_eq!(
+        legacy_tables_present(sessions.pool()).await.len(),
+        LEGACY_HISTORY_TABLES.len()
     );
 }
