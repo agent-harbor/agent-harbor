@@ -1091,6 +1091,15 @@ impl Server {
         // authentication is enabled or whether the server will
         // silently accept unauthenticated requests.
         auth_config.log_startup_summary();
+        // HF-reqid: the slow-request and 5xx lines name the client a
+        // request's credential belongs to (a named key's name), never the
+        // credential itself (`crate::perf`).
+        {
+            let namer = auth_config.clone();
+            crate::perf::install_client_namer(move |authorization| {
+                namer.client_name_of(authorization).ok().flatten()
+            });
+        }
 
         // Build tenant middleware config
         // Self-Hosted-Fleet M5: the signer the embedding process shares with

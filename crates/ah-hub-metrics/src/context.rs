@@ -284,6 +284,12 @@ pub fn record_wal_reset(pool: &str, outcome: &str) {
     }
 }
 
+/// Record the checkpointer's current WAL reset backoff on `pool` (HF10c) as
+/// `ah_hub_db_wal_reset_backoff_seconds{pool}`.
+pub fn record_wal_reset_backoff(pool: &str, seconds: f64) {
+    hub().db_wal_reset_backoff_seconds.with(&[pool]).set(seconds);
+}
+
 /// The mode of a WAL checkpoint (`PRAGMA wal_checkpoint(<mode>)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointMode {

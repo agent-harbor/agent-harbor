@@ -117,6 +117,8 @@ struct AcquireFields {
     checkpointed: Option<i64>,
     wal_bytes: Option<u64>,
     reset: Option<String>,
+    /// HF10c: the reset backoff after the attempt, seconds.
+    backoff_secs: Option<f64>,
 }
 
 /// The `event` of `ah-local-db`'s line per committed transaction (HHP-M5's
@@ -156,6 +158,7 @@ impl Visit for AcquireFields {
             "aquired_after_secs" | "acquired_after_secs" => self.acquired_after_secs = Some(value),
             "slow_acquire_threshold_secs" => self.slow_threshold_secs = Some(value),
             "elapsed_secs" => self.elapsed_secs = Some(value),
+            "backoff_secs" => self.backoff_secs = Some(value),
             _ => {}
         }
     }
@@ -232,6 +235,9 @@ impl<S: Subscriber> Layer<S> for PoolAcquireLayer {
                     }
                     if let Some(reset) = fields.reset.as_deref() {
                         ah_hub_metrics::record_wal_reset(pool, reset);
+                    }
+                    if let Some(backoff) = fields.backoff_secs.filter(|secs| secs.is_finite()) {
+                        ah_hub_metrics::record_wal_reset_backoff(pool, backoff);
                     }
                 }
                 _ => {}

@@ -97,16 +97,114 @@ pub fn route_label(matched: Option<&str>) -> Arc<str> {
     Arc::from(label)
 }
 
+/// Names the client a request's `Authorization` header presents, for the
+/// slow-request and 5xx lines (HF-reqid): the server installs its
+/// `AuthConfig::client_name_of` ([`install_client_namer`]). It returns a NAME
+/// (a named API key's, or the one a session was exchanged for), never the
+/// credential.
+type ClientNamer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+static CLIENT_NAMER: std::sync::OnceLock<ClientNamer> = std::sync::OnceLock::new();
+
+/// Install how the slow-request and 5xx lines name a request's client (once;
+/// later calls are ignored).
+pub fn install_client_namer(namer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+    let _ = CLIENT_NAMER.set(Box::new(namer));
+}
+
+/// Who sent a request, as far as a log line may say (HF-reqid, 0.6.18: a
+/// production 503 named neither its session nor its client). The credential
+/// is kept only to be NAMED when a line is logged, and is never logged.
+struct Caller {
+    request_id: String,
+    /// The path segment at the route's `{id}` (or `{session_id}`).
+    session_id: String,
+    /// The TCP peer the connection came from (the load balancer, when the
+    /// hub sits behind one).
+    peer: String,
+    /// The first `X-Forwarded-For` entry: CLIENT-SUPPLIED, not verified. A
+    /// proxy in front of the hub sets it, but anyone who reaches the hub
+    /// directly can write any value there; read it with `peer`.
+    forwarded_for: String,
+    /// Kept only to be named ([`Caller::client`]); never logged.
+    authorization: Option<axum::http::HeaderValue>,
+}
+
+impl Caller {
+    fn of(request: &Request, route: &str) -> Self {
+        let peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.to_string())
+            .unwrap_or_default();
+        let forwarded_for = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(|first| loggable(first.trim(), 64))
+            .unwrap_or_default();
+        Self {
+            request_id: request
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .map(|id| loggable(id, 64))
+                .unwrap_or_default(),
+            session_id: path_param(route, request.uri().path(), &["{id}", "{session_id}"]),
+            peer,
+            forwarded_for,
+            authorization: request.headers().get(header::AUTHORIZATION).cloned(),
+        }
+    }
+
+    /// The client the credential names: its name, `unnamed` for a valid or
+    /// unknown credential that names none, `none` without a credential.
+    fn client(&self) -> String {
+        let Some(authorization) = self.authorization.as_ref() else {
+            return "none".to_string();
+        };
+        let named = authorization
+            .to_str()
+            .ok()
+            .zip(CLIENT_NAMER.get())
+            .and_then(|(authorization, namer)| namer(authorization));
+        named.map_or_else(|| "unnamed".to_string(), |name| loggable(&name, 64))
+    }
+}
+
+/// The path segment where the route template has one of `params` (`{id}`),
+/// for a log line; empty when it has none.
+fn path_param(route: &str, path: &str, params: &[&str]) -> String {
+    route
+        .split('/')
+        .zip(path.split('/'))
+        .find(|(template, _)| params.contains(template))
+        .map(|(_, value)| loggable(value, 128))
+        .unwrap_or_default()
+}
+
+/// `value` as a log field: at most `max` characters of `[A-Za-z0-9._:-]`,
+/// anything else replaced, so a field can't forge or break a line.
+fn loggable(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .take(max)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Measure one request (see the module documentation).
 pub async fn request_metrics_middleware(request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
     let route = route_label(request.extensions().get::<MatchedPath>().map(MatchedPath::as_str));
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let caller = Caller::of(&request, &route);
 
     let metrics = hub();
     let in_flight = metrics.http_requests_in_flight.with(&[&route]);
@@ -132,14 +230,22 @@ pub async fn request_metrics_middleware(request: Request, next: Next) -> Respons
 
     let target = route_target(&method, &route);
     if elapsed > target {
-        log_slow_request(
-            &method,
-            &route,
+        log_slow_request(&method, &route, status, elapsed, target, &context, &caller);
+    } else if status >= 500 {
+        // HF-reqid: every 5xx names its session and client, slow or not (a
+        // slow one is in the slow-request line).
+        tracing::info!(
+            target: PERF_TARGET,
+            route = route.as_ref(),
+            method = method.as_str(),
             status,
-            elapsed,
-            target,
-            &context,
-            request_id.as_deref(),
+            duration_ms = round_ms(elapsed),
+            request_id = caller.request_id.as_str(),
+            session_id = caller.session_id.as_str(),
+            peer = caller.peer.as_str(),
+            forwarded_for = caller.forwarded_for.as_str(),
+            client = caller.client().as_str(),
+            "server error response"
         );
     }
 
@@ -160,7 +266,7 @@ fn log_slow_request(
     elapsed: Duration,
     target: Duration,
     context: &TaskContext,
-    request_id: Option<&str>,
+    caller: &Caller,
 ) {
     let Some(suppressed) = slow_line_budget() else {
         return;
@@ -181,7 +287,11 @@ fn log_slow_request(
         pool_wait_ms = round_ms(pool_wait),
         pool_wait_share = (pool_wait_share * 1000.0).round() / 1000.0,
         pool_acquisitions = context.acquisitions(),
-        request_id = request_id.unwrap_or(""),
+        request_id = caller.request_id.as_str(),
+        session_id = caller.session_id.as_str(),
+        peer = caller.peer.as_str(),
+        forwarded_for = caller.forwarded_for.as_str(),
+        client = caller.client().as_str(),
         suppressed,
         "slow request"
     );
@@ -422,6 +532,10 @@ mod tests {
             )
             .route("/test/perf/fast/:id", get(|| async { "fast" }))
             .route(
+                "/test/perf/fail/:id",
+                get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
                 "/test/perf/block/:id",
                 get(|| async {
                     // Blocks its worker: the defect the watchdog reports.
@@ -471,7 +585,12 @@ mod tests {
         assert!(line.contains("duration_ms=3"), "about 300 ms: {line}");
         assert!(line.contains("pool_wait_share="), "{line}");
         assert!(line.contains("request_id="), "{line}");
-        assert!(!line.contains("s-1f2e3d"), "never the raw path: {line}");
+        // HF-reqid: the {id} as its own field, never the raw path.
+        assert!(line.contains("session_id=\"s-1f2e3d\""), "{line}");
+        assert!(
+            !line.contains("/test/perf/slow/s-1f2e3d"),
+            "never the raw path: {line}"
+        );
 
         assert_eq!(total("/test/perf/slow/{id}"), slow_before + 1);
         assert_eq!(total("/test/perf/fast/{id}"), fast_before + 1);
@@ -570,5 +689,62 @@ mod tests {
             blocked[0]
         );
         assert!(blocked[0].contains("phase=\"handler\""), "{}", blocked[0]);
+    }
+
+    /// HF-reqid (0.6.18: a production 503 named neither its session nor its
+    /// client): a slow request and a 5xx on an `{id}` route log the session
+    /// id, the peer and the client's NAME, never the credential.
+    #[tokio::test]
+    async fn slow_and_failed_requests_name_their_session_and_client_never_the_credential() {
+        use tower::ServiceExt as _;
+        const SECRET: &str = "TOPSECRET-hf-reqid-7f3a";
+        install_client_namer(|authorization| {
+            (authorization == format!("ApiKey {SECRET}")).then(|| "laptop".to_string())
+        });
+        let (logs, _guard) = capture_logs();
+        let app = test_app();
+        let send = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::get(path)
+                    .header(header::AUTHORIZATION, format!("ApiKey {SECRET}"))
+                    .header("x-forwarded-for", "203.0.113.7, 10.0.0.1")
+                    .body(Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 41234)),
+                ));
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                status
+            }
+        };
+        assert_eq!(send("/test/perf/slow/sess-42").await, 200);
+        assert_eq!(send("/test/perf/fail/sess-43").await, 503);
+
+        let slow = logs.lines("slow request");
+        let failed = logs.lines("server error response");
+        assert_eq!((slow.len(), failed.len()), (1, 1), "{slow:?} {failed:?}");
+        for (line, session) in [(&slow[0], "sess-42"), (&failed[0], "sess-43")] {
+            assert!(line.contains(" INFO "), "{line}");
+            assert!(
+                line.contains(&format!("session_id=\"{session}\"")),
+                "{line}"
+            );
+            assert!(line.contains("peer=\"127.0.0.1:41234\""), "{line}");
+            assert!(line.contains("forwarded_for=\"203.0.113.7\""), "{line}");
+            assert!(line.contains("client=\"laptop\""), "{line}");
+            assert!(!line.contains("TOPSECRET"), "never the credential: {line}");
+        }
+        assert!(failed[0].contains("status=503"), "{}", failed[0]);
+
+        // No credential: named `none`, still no secret anywhere.
+        assert_eq!(get_to_end(&app, "/test/perf/fail/sess-44").await, 503);
+        let failed = logs.lines("server error response");
+        assert!(
+            failed.last().unwrap().contains("client=\"none\""),
+            "{failed:?}"
+        );
     }
 }

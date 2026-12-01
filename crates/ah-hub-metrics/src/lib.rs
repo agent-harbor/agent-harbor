@@ -25,7 +25,8 @@ pub use context::{
     CheckpointMode, Instrumented, PERF_TARGET, TaskContext, append_step_histogram, in_background,
     record_append_step, record_db_checkpoint, record_db_checkpoint_result, record_db_commit,
     record_fold_commit, record_job, record_pool_acquire, record_pool_acquire_timeout,
-    record_wal_reset, register_collector, set_group_commit_totals, time_job,
+    record_wal_reset, record_wal_reset_backoff, register_collector, set_group_commit_totals,
+    time_job,
 };
 pub use hub::{HubMetrics, Job, Outcome, hub, status_class};
 

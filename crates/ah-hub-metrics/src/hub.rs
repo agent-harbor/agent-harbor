@@ -62,6 +62,9 @@ pub struct HubMetrics {
     pub db_wal_resets_total: Family<Counter>,
     /// HF10: when the WAL was last reset, Unix seconds, by pool.
     pub db_wal_last_reset_seconds: Family<Gauge>,
+    /// HF10c: how long the checkpointer waits before trying a reset again
+    /// after a busy one, seconds (0: no backoff), by pool.
+    pub db_wal_reset_backoff_seconds: Family<Gauge>,
     // Recording appends (HHP-M5).
     pub append_step_duration_seconds: Family<Histogram>,
     // The recording-summary fold writer, SQLite's other writer beside the
@@ -119,8 +122,12 @@ pub struct HubMetrics {
     pub account_limits_view_rebuilds_total: Family<Counter>,
     pub account_limits_view_wait_seconds: Family<Histogram>,
     pub account_limits_view_probes_total: Family<Counter>,
+    pub account_limits_view_stale_serves_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The cache-warmth tracker's size (0.6.18 HF-warmth2).
+    pub cache_warmth_tracked_sessions: Family<Gauge>,
+    pub cache_warmth_tracked_requests: Family<Gauge>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
@@ -275,6 +282,12 @@ impl HubMetrics {
                 &["pool"],
                 Gauge::default,
             ),
+            db_wal_reset_backoff_seconds: Family::new(
+                "ah_hub_db_wal_reset_backoff_seconds",
+                "How long the checkpointer waits before trying a WAL reset again after a busy one, seconds (0: none).",
+                &["pool"],
+                Gauge::default,
+            ),
             runtime_watchdog_lateness_seconds: Family::new(
                 "ah_hub_runtime_watchdog_lateness_seconds",
                 "How late the 100 ms watchdog tick ran: the time a worker was blocked.",
@@ -402,6 +415,27 @@ impl HubMetrics {
                 &["result"],
                 Counter::default,
             ),
+            cache_warmth_tracked_sessions: Family::new(
+                "ah_hub_cache_warmth_tracked_sessions",
+                "Sessions the cache-warmth tracker holds (built, cold tombstones included), as of \
+                 its last sweep.",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_tracked_requests: Family::new(
+                "ah_hub_cache_warmth_tracked_requests",
+                "Requests the cache-warmth tracker holds over all its sessions, as of its last \
+                 sweep.",
+                &[],
+                Gauge::default,
+            ),
+            account_limits_view_stale_serves_total: Family::new(
+                "ah_hub_account_limits_view_stale_serves_total",
+                "Reads of the account limits answered from a view without this process's \
+                 latest writes, after waiting the bound for it (0.6.18 HF-al-view2).",
+                &[],
+                Counter::default,
+            ),
             ended_cards_dropped_total: Family::new(
                 "ah_hub_ended_cards_dropped_total",
                 "Ended cards dropped from the cache, by reason (the in-process writer that \
@@ -513,6 +547,7 @@ impl HubMetrics {
             &self.db_checkpoint_busy_total,
             &self.db_wal_resets_total,
             &self.db_wal_last_reset_seconds,
+            &self.db_wal_reset_backoff_seconds,
             &self.append_step_duration_seconds,
             &self.fold_commit_duration_seconds,
             &self.fold_commit_hold_seconds,
@@ -546,9 +581,12 @@ impl HubMetrics {
             &self.wait_facts_watch_tick_seconds,
             &self.ended_cards_lookups_total,
             &self.ended_cards_dropped_total,
+            &self.cache_warmth_tracked_sessions,
+            &self.cache_warmth_tracked_requests,
             &self.account_limits_view_rebuilds_total,
             &self.account_limits_view_wait_seconds,
             &self.account_limits_view_probes_total,
+            &self.account_limits_view_stale_serves_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,

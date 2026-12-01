@@ -40,6 +40,97 @@ pub const RESET_THRESHOLD_BYTES: u64 = 32 << 20;
 /// growing log is truncated too.
 pub const RESET_EVERY: Duration = Duration::from_secs(10 * 60);
 
+/// The first wait before trying a reset again after one came back busy
+/// (HF10c); it doubles with each busy result, up to [`RESET_EVERY`].
+pub const RESET_BACKOFF_START: Duration = Duration::from_secs(60);
+
+/// When the checkpointer resets the WAL ([`reset`]): past `threshold` bytes
+/// or `every` since the last successful reset, and never while a busy result
+/// is being backed off.
+///
+/// HF10c (0.6.18, 2026-12-01): on production every reset came back busy (long
+/// read transactions held frames from before the last backfill), and each
+/// attempt, every 5 s, held SQLite's write lock for its busy timeout while it
+/// waited, stalling the appends' group commit for 5-14 % of wall time. A busy
+/// result now waits [`RESET_BACKOFF_START`], doubling up to `every`; an `ok`
+/// ends the backoff.
+///
+/// No skip on reader-held frames (a passive checkpoint leaving
+/// `checkpointed < log`): short overlapping reads leave that too, mid-read,
+/// and there a reset succeeds by waiting them out within its busy timeout, so
+/// such a skip suppressed exactly the resets that work (with it, HF10's own
+/// bounded-WAL test grew its WAL to 30 MB).
+#[derive(Clone, Debug)]
+pub struct ResetPolicy {
+    pub threshold: u64,
+    pub every: Duration,
+    pub backoff_start: Duration,
+    /// Counts the reset attempts (tests).
+    pub attempts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ResetPolicy {
+    /// The hub's: [`RESET_THRESHOLD_BYTES`], [`RESET_EVERY`] and
+    /// [`RESET_BACKOFF_START`].
+    pub fn production() -> Self {
+        Self {
+            threshold: RESET_THRESHOLD_BYTES,
+            every: RESET_EVERY,
+            backoff_start: RESET_BACKOFF_START,
+            attempts: Default::default(),
+        }
+    }
+}
+
+/// The reset schedule a checkpointer keeps ([`ResetPolicy`]).
+#[derive(Debug)]
+pub struct ResetSchedule {
+    policy: ResetPolicy,
+    last_ok: std::time::Instant,
+    backoff: Option<Duration>,
+    next_at: std::time::Instant,
+}
+
+impl ResetSchedule {
+    pub fn new(policy: ResetPolicy, now: std::time::Instant) -> Self {
+        Self {
+            policy,
+            last_ok: now,
+            backoff: None,
+            next_at: now,
+        }
+    }
+
+    /// Whether to try a reset now, with the WAL at `wal_bytes`.
+    pub fn due(&self, now: std::time::Instant, wal_bytes: u64) -> bool {
+        let wanted = wal_bytes >= self.policy.threshold
+            || (wal_bytes > 0 && now.duration_since(self.last_ok) >= self.policy.every);
+        wanted && now >= self.next_at
+    }
+
+    /// Record an attempt's outcome: `ok` ends the backoff, a busy or failed
+    /// one starts or doubles it.
+    pub fn record(&mut self, now: std::time::Instant, ok: bool) {
+        self.policy.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ok {
+            self.last_ok = now;
+            self.backoff = None;
+            self.next_at = now;
+        } else {
+            let wait = self.backoff.map_or(self.policy.backoff_start, |wait| {
+                (wait * 2).min(self.policy.every)
+            });
+            self.backoff = Some(wait);
+            self.next_at = now + wait;
+        }
+    }
+
+    /// The current backoff, zero when none (`ah_hub_db_wal_reset_backoff_seconds`).
+    pub fn backoff(&self) -> Duration {
+        self.backoff.unwrap_or_default()
+    }
+}
+
 /// The row of `PRAGMA wal_checkpoint(...)`: whether it was blocked (`busy`),
 /// the WAL's frames (`log`) and how many of them are in the database
 /// (`checkpointed`).
@@ -124,7 +215,18 @@ mod tests {
             .await
             .expect("table");
         let checkpointer = db
-            .spawn_wal_checkpointer_with(Duration::from_millis(100), reset_threshold)
+            .spawn_wal_checkpointer_with(
+                Duration::from_millis(100),
+                // The reset mechanism alone, retried on every tick as HF10
+                // made it: the backoff after busy resets (HF10c) has its own
+                // tests, and on this fast writer its doubling would let the
+                // WAL past the bound by design.
+                reset_threshold.map(|threshold| ResetPolicy {
+                    threshold,
+                    backoff_start: Duration::ZERO,
+                    ..ResetPolicy::production()
+                }),
+            )
             .expect("a file database's checkpointer");
         let stop = Arc::new(AtomicBool::new(false));
         let spawner = {
@@ -190,6 +292,144 @@ mod tests {
         assert!(
             grown >= written * 3 / 4,
             "passive checkpoints alone let it grow with the writes: {grown} of {written} bytes"
+        );
+    }
+
+    /// HF10c: ten minutes of 5 s ticks against a reset that always comes back
+    /// busy: a few attempts (backoff 60, 120, 240 s ...), not one per tick
+    /// (120, as before HF10c); and an `ok` ends the backoff.
+    #[test]
+    fn a_busy_reset_backs_off_and_an_ok_ends_the_backoff() {
+        let attempts = |policy: ResetPolicy| {
+            let start = std::time::Instant::now();
+            let mut schedule = ResetSchedule::new(policy, start);
+            let mut tried = 0;
+            for tick in 0..120_u32 {
+                let now = start + Duration::from_secs(5 * u64::from(tick));
+                if schedule.due(now, 64 << 20) {
+                    tried += 1;
+                    schedule.record(now, false);
+                }
+            }
+            tried
+        };
+        assert_eq!(
+            attempts(ResetPolicy::production()),
+            4,
+            "0, 60, 180 and 420 s"
+        );
+        let before_hf10c = ResetPolicy {
+            backoff_start: Duration::ZERO,
+            ..ResetPolicy::production()
+        };
+        assert_eq!(attempts(before_hf10c), 120, "every tick, as before");
+
+        let start = std::time::Instant::now();
+        let mut schedule = ResetSchedule::new(ResetPolicy::production(), start);
+        schedule.record(start, false);
+        assert_eq!(schedule.backoff(), RESET_BACKOFF_START);
+        assert!(!schedule.due(start + Duration::from_secs(30), 64 << 20));
+        let later = start + Duration::from_secs(61);
+        assert!(schedule.due(later, 64 << 20));
+        schedule.record(later, true);
+        assert_eq!(schedule.backoff(), Duration::ZERO, "an ok ends the backoff");
+    }
+
+    /// HF10c against the database: reads that overlap without a gap, half of
+    /// them longer (80 ms) than the reset's busy timeout, so every reset comes
+    /// back busy; a writer appends throughout. The checkpointer ticks every
+    /// 20 ms and backs off from 240 ms (production's schedule scaled 1:250).
+    /// It tries a few times; as before HF10c (no backoff) it tries
+    /// on nearly every tick, and each busy attempt held the write lock, so the
+    /// appends' p99 is higher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failing_resets_back_off_and_stop_stalling_the_appends() {
+        async fn run(policy: ResetPolicy) -> (u64, Duration) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("wal_backoff.sqlite");
+            let url = format!("sqlite:{}", path.display());
+            let db = crate::Database::open(&url, &crate::PoolConfig::default())
+                .await
+                .expect("open sqlite database");
+            sqlx::query("CREATE TABLE wal_load (id INTEGER PRIMARY KEY, body BLOB NOT NULL)")
+                .execute(db.pool())
+                .await
+                .expect("table");
+            let attempts = Arc::clone(&policy.attempts);
+            let checkpointer = db
+                .spawn_wal_checkpointer_with(Duration::from_millis(20), Some(policy))
+                .expect("a file database's checkpointer");
+            let stop = Arc::new(AtomicBool::new(false));
+            let spawner = {
+                let (pool, stop) = (db.read_pool().clone(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    let mut reads = tokio::task::JoinSet::new();
+                    let mut every = tokio::time::interval(Duration::from_millis(10));
+                    let mut long = false;
+                    while !stop.load(Ordering::Relaxed) {
+                        every.tick().await;
+                        long = !long;
+                        let hold = Duration::from_millis(if long { 80 } else { 5 });
+                        let pool = pool.clone();
+                        reads.spawn(async move {
+                            let mut conn = pool.acquire().await.expect("read connection");
+                            sqlx::query("BEGIN").execute(&mut *conn).await.expect("begin");
+                            sqlx::query("SELECT count(*) FROM wal_load")
+                                .fetch_one(&mut *conn)
+                                .await
+                                .expect("read");
+                            tokio::time::sleep(hold).await;
+                            sqlx::query("COMMIT").execute(&mut *conn).await.expect("commit");
+                        });
+                        while reads.try_join_next().is_some() {}
+                    }
+                    while reads.join_next().await.is_some() {}
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let body = vec![7_u8; 4 * 1024];
+            let mut latencies = Vec::new();
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(2_400) {
+                let write = std::time::Instant::now();
+                sqlx::query("INSERT INTO wal_load (body) VALUES (?)")
+                    .bind(&body)
+                    .execute(db.pool())
+                    .await
+                    .expect("write");
+                latencies.push(write.elapsed());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            stop.store(true, Ordering::Relaxed);
+            spawner.await.expect("reads");
+            checkpointer.abort();
+            latencies.sort_unstable();
+            let p99 = latencies[latencies.len() * 99 / 100];
+            (attempts.load(Ordering::Relaxed), p99)
+        }
+        let scaled = || ResetPolicy {
+            threshold: 64 * 1024,
+            every: Duration::from_millis(2_400),
+            backoff_start: Duration::from_millis(240),
+            attempts: Default::default(),
+        };
+        let (with_backoff, p99_with) = run(scaled()).await;
+        let (before_hf10c, p99_before) = run(ResetPolicy {
+            backoff_start: Duration::ZERO,
+            ..scaled()
+        })
+        .await;
+        assert!(
+            with_backoff <= 5,
+            "{with_backoff} attempts with the backoff"
+        );
+        assert!(
+            before_hf10c >= 15,
+            "{before_hf10c} attempts as before HF10c"
+        );
+        assert!(
+            p99_with < p99_before,
+            "the appends' p99: {p99_with:?} with the backoff, {p99_before:?} before"
         );
     }
 }

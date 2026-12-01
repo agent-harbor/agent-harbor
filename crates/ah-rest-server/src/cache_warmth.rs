@@ -92,6 +92,34 @@ fn cold_after() -> ChronoDuration {
     ChronoDuration::hours(1)
 }
 
+/// How often the tracker sweeps its sessions (HF-warmth2): a session cold by
+/// age ([`TrackedSession::cold_since`]) has its observations dropped, an
+/// ended one its entry.
+const SWEEP_INTERVAL_SECS: i64 = 60;
+
+/// The tracker's sweep (HF-warmth2): every session cold by age loses its
+/// observations (a cold tombstone, [`TrackedSession::make_tombstone`]), an
+/// ended one its entry, and an entry nothing is built for (a placeholder no
+/// rebuild was queued for) goes. The tracker then holds the sessions active
+/// within [`cold_after`], open sessions' tombstones, and nothing else; the
+/// gauges say how much.
+fn sweep_sessions(sessions: &mut HashMap<String, TrackedSession>, now: DateTime<Utc>) {
+    sessions.retain(|_, tracked| {
+        let placeholder = !tracked.hydrated && !tracked.hydrating;
+        !(placeholder || (tracked.ended && tracked.cold_at(now)))
+    });
+    let mut requests = 0_usize;
+    for tracked in sessions.values_mut() {
+        if tracked.cold_at(now) {
+            tracked.make_tombstone();
+        }
+        requests += tracked.observations.requests.len();
+    }
+    let metrics = ah_hub_metrics::hub();
+    metrics.cache_warmth_tracked_sessions.with(&[]).set(sessions.len() as f64);
+    metrics.cache_warmth_tracked_requests.with(&[]).set(requests as f64);
+}
+
 /// When `session` was last active, if its record knows: an ended session's
 /// end (or a later update). An open session's persisted record has no
 /// last-activity column (its `updatedAt` falls back to its start), so its
@@ -688,9 +716,61 @@ struct TrackedSession {
     /// Live events observed so far: a history install loaded before the
     /// latest of them would miss it and is retried.
     live_events: u64,
+    /// When the session was last known active before anything was observed
+    /// of it: its record's last activity when installed (an ended session's
+    /// end), else the install's time (HF-warmth2).
+    active_at: Option<DateTime<Utc>>,
+    /// The session's record said it ended (HF-warmth2): once cold by age
+    /// its entry is dropped, not kept as a tombstone, since its row alone
+    /// says it is cold ([`cold_by_age`]).
+    ended: bool,
+    /// The entry is a cold tombstone (HF-warmth2): built, with nothing
+    /// observed and no heap of its own, until a live event warms it again.
+    tombstone: bool,
 }
 
 impl TrackedSession {
+    /// When the session was last active as the tracker saw it: its last
+    /// request, agent activity or model selection, else when it was
+    /// installed.
+    fn last_active(&self) -> Option<DateTime<Utc>> {
+        let requests = self.observations.requests.iter().map(|request| request.started_at).max();
+        let selection = self.model_selections.last().map(|(at, _)| *at);
+        [requests, self.activity_at, selection, self.active_at]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    /// Whether the session is cold by age at `now` (HF-warmth2): built, not
+    /// being built, and inactive for longer than [`cold_after`].
+    fn cold_at(&self, now: DateTime<Utc>) -> bool {
+        self.hydrated
+            && !self.hydrating
+            && self
+                .last_active()
+                .is_some_and(|at| now.signed_duration_since(at) > cold_after())
+    }
+
+    /// Make this entry a cold tombstone (HF-warmth2): built, nothing observed,
+    /// no heap of its own (every `String` and `Vec` emptied, the profile
+    /// too), so it costs `size_of::<TrackedSession>()` and its key. A live
+    /// event starts it fresh; its last activity is kept so it is not swept
+    /// again.
+    fn make_tombstone(&mut self) {
+        if self.tombstone {
+            return;
+        }
+        *self = TrackedSession {
+            hydrated: true,
+            live_events: self.live_events,
+            active_at: self.last_active(),
+            ended: self.ended,
+            tombstone: true,
+            ..TrackedSession::default()
+        };
+    }
+
     /// The model the session ran at `at`: the last it selected at or before
     /// then, else its configured model, else the first it selected after. A
     /// native agent's selection is the model its transcript shows on a turn's
@@ -910,6 +990,7 @@ impl CacheWarmthTrackerBuilder {
             commands,
             queued_hydrations: std::sync::atomic::AtomicU64::new(0),
             hydrations_in_flight: std::sync::atomic::AtomicU64::new(0),
+            next_sweep: Mutex::new(None),
             cold_installs: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(Some(PendingWorker {
                 receiver,
@@ -950,8 +1031,11 @@ struct Inner {
     /// still being read or whose install is not applied yet:
     /// [`CacheWarmthTracker::settled`] waits for them.
     hydrations_in_flight: std::sync::atomic::AtomicU64,
-    /// Sessions installed cold by age without a history read (HF-warmth).
+    /// Sessions installed cold by age without a history read (HF-warmth),
+    /// or listed cold by their row and not tracked at all (HF-warmth2).
     cold_installs: std::sync::atomic::AtomicU64,
+    /// When the worker next sweeps the sessions ([`SWEEP_INTERVAL_SECS`]).
+    next_sweep: Mutex<Option<DateTime<Utc>>>,
     pending: Mutex<Option<PendingWorker>>,
     /// The permits of the background rebuilds a list asked for
     /// ([`LISTED_HYDRATIONS_AT_ONCE`]).
@@ -1226,27 +1310,55 @@ impl CacheWarmthTracker {
         self.inner.queued_hydrations.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Install `session` as rebuilt from no history (cold by age, HF-warmth):
-    /// through the worker's install, as a background hydration, without a
-    /// read. A live event that arrived since `generation` makes the install
-    /// load the history after all (the session is active again).
-    fn install_cold(&self, session: Box<Session>, generation: u64) {
-        self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner
-            .hydrations_in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.send(Command::Install {
-            session_id: session.id.clone(),
-            session: Some(session),
-            history: Vec::new(),
-            generation,
-            attempt: 0,
-            reply: None,
-        });
+    /// The requests the tracker holds for `session_id` (`None`: not
+    /// tracked).
+    #[cfg(test)]
+    pub(crate) fn tracked_requests(&self, session_id: &str) -> Option<usize> {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.get(session_id).map(|tracked| tracked.observations.requests.len())
     }
 
-    /// How many sessions were installed cold by age without a history read
-    /// (HF-warmth).
+    /// How many sessions, and requests over all of them, the tracker holds.
+    #[cfg(test)]
+    pub(crate) fn tracked_totals(&self) -> (usize, usize) {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let requests = sessions.values().map(|tracked| tracked.observations.requests.len()).sum();
+        (sessions.len(), requests)
+    }
+
+    /// Whether `session_id`'s entry is a cold tombstone with no heap of its
+    /// own (every `String` and `Vec` of it empty, capacity included).
+    #[cfg(test)]
+    pub(crate) fn is_heap_free_tombstone(&self, session_id: &str) -> bool {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.get(session_id).is_some_and(|tracked| {
+            tracked.tombstone
+                && tracked.hydrated
+                && tracked.observations.requests.capacity() == 0
+                && tracked.observations.changes.capacity() == 0
+                && tracked.model_selections.capacity() == 0
+                && tracked.observations.agent_report.is_none()
+                && tracked.capture_host.is_none()
+                && tracked.account.is_none()
+                && tracked.account_name.is_none()
+                && tracked.account_resolved.is_none()
+                && tracked.published.is_none()
+                && tracked.profile.org_id.capacity() == 0
+                && tracked.profile.agent_version.is_none()
+                && tracked.profile.model.is_none()
+                && tracked.profile.configured_host.is_none()
+        })
+    }
+
+    /// The byte size of one tracked entry's value without heap: a cold
+    /// tombstone's whole cost besides its key.
+    #[cfg(test)]
+    pub(crate) fn tombstone_size() -> usize {
+        std::mem::size_of::<TrackedSession>()
+    }
+
+    /// How many sessions were answered cold by age without a history read:
+    /// installed empty (HF-warmth) or, listed, not tracked at all (HF-warmth2).
     pub fn cold_installs(&self) -> u64 {
         self.inner.cold_installs.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1273,22 +1385,32 @@ impl CacheWarmthTracker {
         let rebuild_missing = rebuild_missing
             && self.inner.history.read().unwrap_or_else(|p| p.into_inner()).is_some();
         let mut rebuild = Vec::new();
-        let mut cold = Vec::new();
         {
             let mut tracked_sessions =
                 self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let now = self.inner.now();
             for session in sessions.iter_mut() {
+                let building = tracked_sessions
+                    .get(&session.id)
+                    .is_some_and(|tracked| tracked.hydrated || tracked.hydrating);
+                // Cold by age by its row (HF-warmth): not tracked at all, no
+                // read (HF-warmth2: an entry per ended session listed would
+                // be the next slow growth; the row says it again next time).
+                if !building && cold_by_age(session, now) {
+                    tracked_sessions.remove(&session.id);
+                    self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    session.activity.cache_warmth = None;
+                    continue;
+                }
+                if !building && !rebuild_missing {
+                    session.activity.cache_warmth = None;
+                    continue;
+                }
                 let tracked = tracked_sessions.entry(session.id.clone()).or_default();
                 session.activity.cache_warmth = if tracked.hydrated {
                     self.inner.current(tracked)
                 } else {
-                    if !tracked.hydrating && cold_by_age(session, now) {
-                        // Cold by age (HF-warmth): installed without a read,
-                        // outside the list's permits.
-                        tracked.hydrating = true;
-                        cold.push((Box::new(session.clone()), tracked.live_events));
-                    } else if rebuild_missing && !tracked.hydrating {
+                    if !tracked.hydrating {
                         tracked.hydrating = true;
                         tracked.queued_by_list = true;
                         rebuild.push(Box::new(session.clone()));
@@ -1296,9 +1418,6 @@ impl CacheWarmthTracker {
                     None
                 };
             }
-        }
-        for (session, generation) in cold {
-            self.install_cold(session, generation);
         }
         for session in rebuild {
             self.send(Command::Hydrate { session });
@@ -1442,6 +1561,12 @@ impl Inner {
 
     /// The estimate of `tracked` at `now`, `None` without material.
     fn estimate(&self, tracked: &mut TrackedSession, now: DateTime<Utc>) -> Option<CacheWarmth> {
+        // Cold by age (HF-warmth2): its observations can only say cold; they
+        // are dropped at the first read after the hour (the sweep drops the
+        // rest).
+        if tracked.cold_at(now) {
+            tracked.make_tombstone();
+        }
         if !tracked.has_material() {
             return None;
         }
@@ -1671,9 +1796,17 @@ impl Worker {
                 return;
             };
             let clock = inner.clock.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let next_sweep =
+                *inner.next_sweep.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(
+                    || inner.now() + ChronoDuration::seconds(SWEEP_INTERVAL_SECS),
+                );
             let next_wake = {
                 let sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
-                sessions.values().filter_map(|tracked| tracked.wake_at).min()
+                sessions
+                    .values()
+                    .filter_map(|tracked| tracked.wake_at)
+                    .chain([next_sweep])
+                    .min()
             };
             // Do not keep the tracker alive while waiting.
             drop(inner);
@@ -1765,17 +1898,38 @@ impl Worker {
                 inner.recompute_and_publish(session_id, tracked);
             }
         }
+        let sweep = {
+            let mut next = inner.next_sweep.lock().unwrap_or_else(|p| p.into_inner());
+            let due = next.is_none_or(|at| at <= now);
+            if due {
+                *next = Some(now + ChronoDuration::seconds(SWEEP_INTERVAL_SECS));
+            }
+            due
+        };
+        if sweep {
+            sweep_sessions(&mut sessions, now);
+        }
     }
 
     async fn live_event(&self, session_id: String, event: SessionEvent) {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
+        let mut rewarm = None;
         let (sample, needs_hydration) = {
             let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let tracked = sessions.entry(session_id.clone()).or_default();
             tracked.live_events += 1;
-            if tracked.hydrated {
+            if tracked.tombstone {
+                // A cold tombstone (HF-warmth2) warms again from its record
+                // and this event; its history, older than any cache
+                // lifetime, is not read.
+                tracked.hydrated = false;
+                tracked.tombstone = false;
+                tracked.hydrating = true;
+                rewarm = Some(tracked.live_events);
+                (None, None)
+            } else if tracked.hydrated {
                 let sample = inner.apply(&session_id, tracked, &event);
                 (sample, None)
             } else if tracked.hydrating && !tracked.queued_by_list {
@@ -1791,6 +1945,10 @@ impl Worker {
         if let Some(generation) = needs_hydration {
             // The history the store already holds includes this event.
             self.spawn_hydration(&inner, session_id, generation, 0);
+            return;
+        }
+        if let Some(generation) = rewarm {
+            self.spawn_rewarm(&inner, session_id, generation, event);
             return;
         }
         if let Some(sample) = sample {
@@ -1921,6 +2079,34 @@ impl Worker {
         });
     }
 
+    /// Warm a cold tombstone again (HF-warmth2): its record, and `event`
+    /// as its whole history.
+    fn spawn_rewarm(
+        &self,
+        inner: &Arc<Inner>,
+        session_id: String,
+        generation: u64,
+        event: SessionEvent,
+    ) {
+        let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let commands = self.commands.clone();
+        inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let session = match source {
+                Some(source) => source.session(&session_id).await.map(Box::new),
+                None => None,
+            };
+            let _ = commands.send(Command::Install {
+                session_id,
+                session,
+                history: vec![event],
+                generation,
+                attempt: 0,
+                reply: None,
+            });
+        });
+    }
+
     fn spawn_hydration(
         &self,
         inner: &Arc<Inner>,
@@ -2009,6 +2195,11 @@ impl Worker {
                 profile: profile.unwrap_or_default(),
                 published: tracked.published.take(),
                 live_events: tracked.live_events,
+                // HF-warmth2: the sweep's age and whether to drop the entry.
+                active_at: Some(
+                    session.as_deref().and_then(last_activity).unwrap_or_else(|| inner.now()),
+                ),
+                ended: session.as_ref().is_some_and(|session| session.ended_at.is_some()),
                 ..TrackedSession::default()
             };
             for event in &history {

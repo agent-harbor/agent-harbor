@@ -2791,15 +2791,18 @@ impl Database {
         &self,
         interval: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        self.spawn_wal_checkpointer_with(interval, Some(crate::wal_reset::RESET_THRESHOLD_BYTES))
+        self.spawn_wal_checkpointer_with(
+            interval,
+            Some(crate::wal_reset::ResetPolicy::production()),
+        )
     }
 
-    /// [`Self::spawn_wal_checkpointer`] resetting the WAL at `reset_threshold`
-    /// bytes, or never with `None` (passive checkpoints only, as before HF10).
+    /// [`Self::spawn_wal_checkpointer`] resetting the WAL under `reset`, or
+    /// never with `None` (passive checkpoints only, as before HF10).
     pub fn spawn_wal_checkpointer_with(
         &self,
         interval: Duration,
-        reset_threshold: Option<u64>,
+        reset: Option<crate::wal_reset::ResetPolicy>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         if self.backend != DatabaseBackend::Sqlite || self.sqlite_read_pool.is_none() {
             return None;
@@ -2807,7 +2810,9 @@ impl Database {
         let pool = self.pool.clone();
         Some(tokio::spawn(async move {
             let wal_path = sqlite_wal_path(&pool).await;
-            let mut last_reset = std::time::Instant::now();
+            let mut schedule = reset.map(|policy| {
+                crate::wal_reset::ResetSchedule::new(policy, std::time::Instant::now())
+            });
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticks.tick().await;
@@ -2848,12 +2853,10 @@ impl Database {
                     Ok(_) => {}
                     Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
                 }
-                let Some(threshold) = reset_threshold else {
+                let Some(schedule) = schedule.as_mut() else {
                     continue;
                 };
-                let due = wal_bytes >= threshold
-                    || (wal_bytes > 0 && last_reset.elapsed() >= crate::wal_reset::RESET_EVERY);
-                if !due {
+                if !schedule.due(std::time::Instant::now(), wal_bytes) {
                     continue;
                 }
                 let started = std::time::Instant::now();
@@ -2865,9 +2868,7 @@ impl Database {
                     Ok(_) => "busy",
                     Err(_) => "error",
                 };
-                if reset == "ok" {
-                    last_reset = std::time::Instant::now();
-                }
+                schedule.record(std::time::Instant::now(), reset == "ok");
                 let wal_after = wal_path
                     .as_deref()
                     .and_then(|path| std::fs::metadata(path).ok())
@@ -2884,6 +2885,7 @@ impl Database {
                     checkpointed = row.checkpointed,
                     wal_bytes = wal_after,
                     reset,
+                    backoff_secs = schedule.backoff().as_secs_f64(),
                     "SQLite WAL reset"
                 );
                 if let Err(error) = &outcome {
