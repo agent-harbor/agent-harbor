@@ -501,11 +501,11 @@ Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain
 Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1103	agent-harbor	inbox re052/new:2	Should `time-to-answer` accept `auto`? (agent-harbor, d076 F1)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	open	needs-operator		
-Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	open	needs-operator		
-Q-1106	codetracer-pm	inbox re052/new:5	Which toolchain builds the shipping Linux x64 launcher? (codetracer-pm, d078 #9)	open	needs-operator		
-Q-1107	codetracer-pm	inbox re052/new:6	Does x86_64-darwin gate the Marketing promotion while no runner exists for it? (codetracer-pm, d078 #18)	open	needs-operator		
-Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, and pin secret-receiving actions to a commit SHA? (codetracer-pm, d078 #20 and #21)	open	needs-operator		
+Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1106	codetracer-pm	inbox re052/new:5	Which toolchain builds the shipping Linux x64 launcher? (codetracer-pm, d078 #9)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1107	codetracer-pm	inbox re052/new:6	Does x86_64-darwin gate the Marketing promotion while no runner exists for it? (codetracer-pm, d078 #18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, and pin secret-receiving actions to a commit SHA? (codetracer-pm, d078 #20 and #21)	open	needs-operator	2026-12-01	
 Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg accept AMD64 Bash under x64 emulation? (codetracer-pm, d078 #25)	open	needs-operator		
 Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	open	needs-operator		
 Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	open	needs-operator		
