@@ -6,4 +6,6 @@ prototyping.
 
 Then verify: the migrated version must match the visual fidelity of the raw HTML/CSS
 prototype. A migration that quietly loses spacing, type scale, or a transition has failed,
-however clean the component tree looks.
+however clean the component tree looks. The state, routing and interactivity you hooked up
+are tested the way the project tests its UI, and those tests are committed with the
+implementation (`guides/Visual-Design-Iteration.md`, "When to Stop Iterating").
