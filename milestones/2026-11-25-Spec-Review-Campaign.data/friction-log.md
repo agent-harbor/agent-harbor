@@ -770,3 +770,13 @@ report was overwritten and is lost (its spec commits are landed; its verdict fil
 `next_number` takes the largest slug used, with a test; the duplicate rows were renamed (`d082b`, `d084b`),
 and codetracer batch-023 and reprobuild-specs batch-008 were requeued under new slugs. Category: tool defect
 (state handling).
+
+## 2026-12-01: `ah ask --deep-think` cannot select the Pro mode on any profile (tool defect, not mine)
+
+From 22:19 on 2026-11-30 every review attempt of round 15 failed on all three working ChatGPT profiles: fast
+attempts (21-28 s) end with `Research brief error: Element not found: power slider or menuitemradio matching
+Pro Extended | Pro (Intelligence mode option for "deep-think")` and nothing is sent; the others hang until the
+one-hour timeout. Rounds 12 and 13 worked until about 18:00. Round 15 has 0 of 11 answers after three driver runs.
+Likely causes: the Pro option is hidden once an account's Pro usage limit is reached, or the menu changed. Not
+verified: it needs a look at the page. The fix belongs in the browser automation of agent-harbor (`ah ask`), not in
+a workaround here. Category: tool defect (external UI dependency).
