@@ -56,8 +56,9 @@
   1. Recommended: *persisted usage rows.* The posting handler commits each
      record as a row, unique on =(org, session, request_id)=, before it
      acknowledges the proxy. A re-post then hits the unique key instead of the
-     in-memory backlog. The rows are retained for the bus's existing bounds:
-     per-session backlog, per-owner quota, =SESSION_IDLE_TTL=. The change
+     in-memory backlog. The bus's per-session backlog and per-owner quota
+     still bound what is served; the table itself has a retention bound in
+     days (FHA-M10). The change
      channel (G3) carries a notice, and each replica's bus serves backlogs from
      the rows. Bindings take one writer for the deployment (a lease, G5), or
      per-row compare-and-set.

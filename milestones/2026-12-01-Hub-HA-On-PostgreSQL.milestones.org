@@ -260,7 +260,7 @@
    | FHA-M2 | Drop the legacy tables | =hub-defects@agent-upgrades= | after FHA-M0 | FHA-M1, FHA-M3 | fsa-mgr (SDS30) |
    | FHA-M3 | History store on PostgreSQL | =hub-ha-history= (to launch) | after FHA-M1 | FHA-M4, FHA-M6 | sds3-fix (history schema), Hub-Synced-Session-Search owner |
    | FHA-M4 | Local state to the database | =hub-ha-state= (to launch) | after FHA-M1 | FHA-M3, FHA-M6 | hub-perf-roster (lifecycle journal), vault owners |
-   | FHA-M5 | Copy tool and rehearsal | =hub-ha-migrate= (to launch) | after FHA-M2 | FHA-M3, FHA-M4 | — |
+   | FHA-M5 | Copy tool and rehearsal | =hub-ha-nixos= (after FHA-M6, 2026-12-01) | after FHA-M2 | FHA-M3, FHA-M4 | — |
    | FHA-M6 | Database pair as a NixOS configuration | =hub-ha-nixos= (to launch) | after FHA-M0 | FHA-M3..M5 | — |
    | FHA-M8 | Replica-safe startup, identity, singleton leases | =hub-ha-replica= (to launch) | after FHA-M1 | FHA-M3..M6 | Durable-HA M14/M17/M18 owners |
    | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
@@ -500,6 +500,13 @@
     - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
     - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
+    - [ ] Prerequisites of a deployment's cutover, found by FHA-M5's schema survey (2026-12-01): 9 tables exist only in the SQLite migrations, yet the PostgreSQL-mode server queries them. The fixes are their features' owners'; this plan tracks them.
+      - GitHub-Channel: =chat_project_bindings=, =chat_webhook_deliveries= ([[file:../issues/2026-12-01-postgresql-mode-github-channel-stores-query-tables-postgresql-does-not-have.org][issue]]).
+      - Delegated-Agent-Layer: the seven =delegated_agent*= tables ([[file:../issues/2026-12-01-postgresql-mode-delegated-agent-stores-query-tables-postgresql-does-not-have.org][issue]]).
+      Six more SQLite-only tables are not migrated, each for a cited reason:
+      - feature off in PostgreSQL mode: =repository_catalog= (=repository_fetcher.rs:1273=), and =branch_catalog= and =repository_metadata= (only through =LocalRepositoriesEnumerator=, which no server or daemon builds);
+      - never reached at run time: =refresh_tokens=, =vm_provisioning_attempts=, =vm_lifecycle_events=.
+      The copy tool still refuses any of them that is non-empty, unless the operator names it with =--accept-unmigrated=.
 
 *** Verification
     - test_name: postgres_mode_runs_with_a_read_only_state_dir
