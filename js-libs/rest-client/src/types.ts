@@ -1430,7 +1430,8 @@ export interface InboxItem {
    * What the Manager did with the item, present once a Manager acted on it
    * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-AREQ55).
    * An item the Manager owns is not listed; its reframed question is, with
-   * `reframes` naming it.
+   * `reframes` naming it. Not sent by the server yet (API.md: not built);
+   * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
 }
@@ -7050,7 +7051,8 @@ export interface FeedbackResponseItem {
   /**
    * Set by the server on a request a Manager's event fork creates while it
    * evaluates an inbox item: the item it reframes (specs/REST-Service/API.md
-   * § feedback requests; specs/Manager-Agent.md FM-AREQ55).
+   * § feedback requests; specs/Manager-Agent.md FM-AREQ55). Not sent by the
+   * server yet (API.md: not built); the WebUI's stand-ins send it.
    */
   reframes?: FeedbackReframes;
 }

@@ -382,13 +382,15 @@ export interface TaskDetailsPageOptions {
   openFeedbackId?: string;
   /**
    * The questions a Manager's fork is composing a reframed question for, by
-   * question id, with that fork's session id (its Stop stops it). The API
-   * carries no such state yet (TDP-AREQ26 "Composing"); a story's.
+   * question id, with that fork's session id (its Stop stops it). Stand-in
+   * only: the API carries no such state yet (TDP-AREQ26 "Composing"), so only
+   * stories and tests set it.
    */
   managerComposing?: Readonly<Record<string, string>>;
   /**
-   * The Manager's proposed answers (**Send draft**), by question id. The API
-   * carries no draft yet (FM-AREQ55 "Pass on"); a story's.
+   * The Manager's proposed answers (**Send draft**), by question id. Stand-in
+   * only: the API carries no draft yet (FM-AREQ55 "Pass on"), so only stories
+   * and tests set it.
    */
   managerProposals?: Readonly<Record<string, unknown>>;
   /** The model dialog opens with the page, at a step (a story's). */

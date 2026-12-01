@@ -6,7 +6,8 @@
  * (TDP-AREQ26 "The form first"; FM-AREQ55): collapsed to its text and its
  * options, so both questions are on screen, with **Ask the agent's question
  * instead** as a secondary button (which ends the Manager's ownership and
- * lists the original again).
+ * lists the original again; not available until the server has a route for
+ * it).
  */
 
 import { For, Show, type JSX } from 'solid-js';
@@ -18,8 +19,6 @@ export interface ReframedOriginalProps {
   question: string;
   /** Its options' labels, when it offered a choice. */
   options?: readonly { id: string; label: string }[] | undefined;
-  /** Ask the agent's question instead; none: the button is not shown. */
-  onAskInstead?: (() => void) | undefined;
 }
 
 export function ReframedOriginal(props: ReframedOriginalProps): JSX.Element {
@@ -41,16 +40,23 @@ export function ReframedOriginal(props: ReframedOriginalProps): JSX.Element {
           </ul>
         </Show>
       </div>
-      <Show when={props.onAskInstead}>
+      {/* Ending the Manager's ownership needs a server route that does not
+          exist yet (FM-AREQ55), so the action is shown, unavailable, and says
+          so. */}
+      <div class="flex flex-none flex-col items-end gap-0.5">
         <button
           type="button"
-          class="btn btn-secondary btn-sm flex-none"
+          class="btn btn-secondary btn-sm"
+          disabled
+          aria-describedby="reframed-ask-original-why"
           data-testid="reframed-ask-original"
-          onClick={() => props.onAskInstead?.()}
         >
           Ask the agent's question instead
         </button>
-      </Show>
+        <span id="reframed-ask-original-why" class="text-[11px] text-secondary">
+          Not available yet
+        </span>
+      </div>
     </div>
   );
 }

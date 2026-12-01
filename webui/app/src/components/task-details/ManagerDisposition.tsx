@@ -63,17 +63,13 @@ export function ManagerComposing(props: { onStop?: () => void; stopping?: boolea
 }
 
 /**
- * A passed-on item's Manager note: one line of plain secondary text above the
- * agent's question, with no border and no left rule; the full note is its
- * tooltip.
+ * A passed-on item's Manager note: plain secondary text above the agent's
+ * question, with no border and no left rule. Usually one line; a longer note
+ * wraps rather than hiding its end in a tooltip.
  */
 export function ManagerNote(props: { note: string }): JSX.Element {
   return (
-    <p
-      class="m-0 truncate px-2 pt-1.5 text-xs text-secondary"
-      title={props.note}
-      data-testid="manager-note"
-    >
+    <p class="m-0 break-words px-2 pt-1.5 text-xs text-secondary" data-testid="manager-note">
       {props.note}
     </p>
   );

@@ -257,15 +257,6 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
       ...(reframedBy ? { reframedBy } : {}),
     };
   };
-  // "Ask the agent's question instead": the original's form, in its place.
-  // Ending the Manager's ownership on the server is not wired yet (the API
-  // names no call for it).
-  const askOriginal = (reframed: FeedbackResponseItem) => {
-    const question = original(reframed);
-    deps.setOpenFeedbackId(question?.id ?? null);
-    if (question) setFocusFormOf(question.id);
-  };
-
   return {
     focusFormOf,
     /** The landed-on form took the focus (or had no control to take it). */
@@ -291,7 +282,6 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     viewerTerminalMoment,
     pair,
     managerState,
-    askOriginal,
   };
 }
 

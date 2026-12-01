@@ -203,9 +203,10 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
   createEffect(() => {
     if (!props.focusForm || !mounted()) return;
     queueMicrotask(() => {
+      // Done either way: a form with no control to focus does not keep the
+      // request pending for the next time it opens.
       const control = form && firstFormControl(form);
-      if (!control) return;
-      control.focus({ preventScroll: false });
+      control?.focus({ preventScroll: false });
       props.onFormFocused?.();
     });
   });

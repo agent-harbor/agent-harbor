@@ -256,6 +256,37 @@ export const ReframedQuestionSessionViewLlm: Story = {
 };
 
 /**
+ * The reframed question at phone width (390 px): the embedded session view
+ * starts collapsed to its "Show <session>" row, so the question stays in view.
+ */
+export const ReframedQuestionPhoneWidth: Story = {
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' } },
+  render: () => {
+    const fixture = reframedFixture();
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+};
+
+/**
+ * The embedded session view full screen: a dialog over the page that holds
+ * the focus, with "Exit full screen" (Esc) to return to the form.
+ */
+export const ReframedQuestionSessionViewFullScreen: Story = {
+  render: () => {
+    const fixture = reframedFixture();
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('embedded-session-view-fullscreen'));
+    await expect(
+      (await canvas.findByTestId('embedded-session-view-box')).getAttribute('role'),
+    ).toBe('dialog');
+  },
+};
+
+/**
  * A question the Manager passed on with a proposal: the row's chip "Passed
  * on by the Manager", the Manager's note as one plain line above the agent's
  * question, and **Send draft**.

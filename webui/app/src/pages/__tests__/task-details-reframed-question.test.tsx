@@ -190,7 +190,11 @@ describe('a reframed question on the task page', () => {
     const original = within(form).getByTestId('reframed-original');
     expect(original.textContent).toContain('Should I store the refresh tokens');
     expect(original.textContent).toContain('Postgres');
-    expect(within(form).getByTestId('reframed-ask-original').className).toContain('btn-secondary');
+    // Shown as a secondary action, unavailable until the server has a route.
+    const askInstead = within(form).getByTestId('reframed-ask-original') as HTMLButtonElement;
+    expect(askInstead.className).toContain('btn-secondary');
+    expect(askInstead.disabled).toBe(true);
+    expect(within(form).getByText('Not available yet')).toBeTruthy();
   });
 
   it("the original's row says the Manager reframed it, with the MG glyph in one chip", async () => {

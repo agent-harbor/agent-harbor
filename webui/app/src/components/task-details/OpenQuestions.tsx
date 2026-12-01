@@ -49,8 +49,6 @@ export interface OpenQuestionsProps {
   manager?: (item: FeedbackResponseItem) => ManagerQuestionState | undefined;
   /** Stops the Manager composing a reframed question for `item`. */
   onStopComposing?: (item: FeedbackResponseItem) => void;
-  /** "Ask the agent's question instead" on a reframed question. */
-  onAskOriginal?: (reframed: FeedbackResponseItem) => void;
   /**
    * The original question's text when it is no open request here (a blocked
    * question the inbox names), for a reframed question's header.
@@ -129,9 +127,6 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
                   asker={original() ? props.asker(original()!) : 'The agent'}
                   question={original()?.question ?? props.originalText?.(item()) ?? ''}
                   options={original()?.options}
-                  onAskInstead={
-                    props.onAskOriginal ? () => props.onAskOriginal!(item()) : undefined
-                  }
                 />
                 {untrack(() => props.sessionView?.(item))}
               </Show>

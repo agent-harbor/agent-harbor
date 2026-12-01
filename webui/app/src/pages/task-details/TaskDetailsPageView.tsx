@@ -1450,7 +1450,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   onFormFocused={reframedState.formFocusHandled}
                   manager={reframedState.managerState}
                   onStopComposing={item => void stopManagerComposing(item.id)}
-                  onAskOriginal={reframedState.askOriginal}
                   originalText={reframedState.originalText}
                   sessionView={embeddedSessionView}
                   bottomEdge={centerDock}
