@@ -621,7 +621,7 @@
 
 ** RA-M11: Wrappers do not poll or reconnect to the hub in a herd
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -679,6 +679,23 @@
     - One poller per process and org: a wrapper has one viewer, so one poller. Sharing a poll across wrappers is RA-M3's daemon relay.
     - Polling only as a slow fallback behind a push stream: there is no push path for account limits yet (HHP-M3's =/account-limits/events=). RA-M3 does that.
 
+    Landed as =5f822117850c= (=ra-proxy-quiet@785e47b2f456=, 2026-11-29).
+
+    Measured on hub-perf-lead's restart bench (xps, 2026-11-27): one hub (=ah-ingest-after-e7a3d24961=, account limits served from memory), started fresh with no warm-up, measured for 90 s. 300 wrappers in the daemon's upload shape, =ah-hub-loadgen= =ddb755997a= with =--wrapper-herd burst= (the client before this) against =ra-m11= (these parameters). Six runs, three each, interleaved, 0 errors:
+
+    | first 90 s after a restart       | burst                  | ra-m11                 |
+    |----------------------------------+------------------------+------------------------|
+    | GET /account-limits p50 / p99 ms | 2.1-3.2 / 379-464      | 1.3-1.4 / 21-28        |
+    | account-limits server time       | 28-40 s (989-991 req)  | 2 s (901-902 req)      |
+    | inbox p99 ms                     | 254-284                | 202-265                |
+    | fanout p99 ms                    | 213-323                | 157-193                |
+    | list_sidebar_200 p99 ms          | 1062-1387              | 803-974                |
+    | append p99 ms                    | 929-1309               | 671-826                |
+    | main-pool acquire mean / >25 ms  | 2.1-2.6 ms / 1951-2483 | 1.7-1.9 ms / 1364-1926 |
+    | hub CPU (cores)                  | 2.13-2.26              | 2.23-2.29              |
+
+    The bench did not exercise the backoff or =Retry-After=: its hub never failed a poll. The unit and herd tests above cover them. The production reading below waits for a pin carrying =5f822117850c=.
+
 *** Verification
     - test_name: herd::tests (=ah-rest-client=, unit)
       description: Each rule's bounds over 2,000 draws from a seeded source:
@@ -719,3 +736,4 @@
         The existing refusal, reset and logging tests pass against the new rules.
       status: passed
     - production: the peak per second of =GET /api/v1/account-limits= and of usage-stream connections (=GET /api/v1/sessions/{id}/events= from wrappers), in the minute after a hub restart, before and after the pin carrying this. Both come from the hub's access log. Before: 452 account-limits requests in the first 70 s at 09:16 on 2026-11-27. The steady rate (about 600/min) is expected to stay the same until RA-M3: a wrapper still polls about every 30 s. A flat steady rate is therefore not a failure of this milestone; the peak after a restart is what it changes.
+      status: pending (measured after the first hub restart under a wrapper pin carrying =5f822117850c=)
