@@ -569,10 +569,11 @@
     - test_name: no_subscriber_sees_an_uncommitted_event
       description: A replica killed between accepting an event and committing it leaves no subscriber, on either replica, holding that event's sequence number; the producer's retry commits it once.
       status: pending
-    - Acceptance numbers. Proposed 2026-12-01; agreed with hub-perf-lead before the milestone starts. Measured with the HHP harness (=bench/hub-hot-paths/=, =ah-hub-loadgen=) at the reference workload on two replicas, with followers spread evenly across them. =ah-hub-loadgen= counts sequence-number gaps and duplicates per stream and reports them in its JSON (hub-perf-lead, 2026-12-01).
+    - Acceptance numbers. Agreed with hub-perf-lead on 2026-12-01. One input is still open: the batch window of HHP-M5's batched ingest writer. If it is over ~5 ms, the same-replica p50 is set from that measured window. Measured with the HHP harness (=bench/hub-hot-paths/=, =ah-hub-loadgen=) at the reference workload on two replicas, with followers spread evenly across them. =ah-hub-loadgen= counts sequence-number gaps and duplicates per stream and reports them in its JSON (hub-perf-lead, 2026-12-01).
       | Measure | Target |
       |---------+--------|
       | Commit-to-subscriber latency, same replica (the cost of publishing after the commit) | p50 ≤ 5 ms, p99 ≤ 20 ms |
+      | HPA-AREQ2's fan-out target, append accepted to frame on every subscriber's socket. With publish-after-commit, "accepted" includes the commit. | p99 ≤ 20 ms plus the measured commit p99 (one group commit on PostgreSQL; on SQLite with =synchronous=FULL= also HHP-M5's batch window) |
       | Commit-to-subscriber latency, other replica (notice plus read by sequence number) | p50 ≤ 20 ms, p99 ≤ 100 ms |
       | End-to-end append-to-follower latency against single-replica HHP-M4 on the same hardware | p99 no worse than 1.25× |
       | A lost notice is repaired by the periodic re-read within | 1 s (re-read interval ≤ 500 ms) |
