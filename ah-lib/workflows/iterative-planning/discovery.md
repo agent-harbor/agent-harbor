@@ -103,6 +103,19 @@ misstate without your help, flag them explicitly:
 - Version pins, format specs, wire protocols whose deviation breaks
   consumers
 
+### 7. What you did not examine
+
+Name what the inventory does not cover, so that the planning session can
+tell a clean search from an unfinished one:
+
+- Search terms you derived and did not follow, and citations you did not
+  follow past the second level
+- Files you read only in part, and repositories or paths you could not
+  read
+- Anything you left out to keep the report short
+
+Write "Nothing" when the search finished.
+
 ## How to investigate
 
 You have read access to the repository and to any tools the orchestrator
@@ -133,7 +146,7 @@ grounded in something you actually read.
 
 ## Output format
 
-Plain markdown, sections in the order listed above (1 → 6). Use the
+Plain markdown, sections in the order listed above (1 → 7). Use the
 section numbers verbatim so the orchestrator can parse the report.
 
 Begin.
