@@ -1423,6 +1423,18 @@ the repositories its own options name.
   method) or `failed` (a read of the model or a mirror failed; the reason
   stays in the server log). A later minor may add codes, which a plugin
   treats as `failed`.
+- **Protocol 1.8 (☐ planned, RSF-M4).** The direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ The details
+  are approval: pending
+  ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-part-two-prefixes-comparisons-and-change-notices-rsf-m4)).
+  `ctx.repositories.query(url, { branchPrefix? })` lists only the branches
+  whose names start with the prefix (at most 255 bytes).
+  `ctx.repositories.compare(url, base, { heads | branchPrefix })` answers,
+  per head, the commits it has that the base lacks, the reverse, and its
+  tip's committer date (`repositories/compare` → `repositories/compare-result`).
+  `ctx.repositories.onChanged(handler)` receives the `repositories/changed`
+  notices for the repositories the plugin holds interest in; they are not
+  durable, so a plugin re-reads on start and on a suspected gap. With 1.8 the
+  capability is no longer one-shot, but still writes nothing.
 
 ## Plugin Options
 
@@ -1864,6 +1876,17 @@ with the `1.6` record kept beside the others. A core of an older minor drops
 `unavailable` when its timeout passes, and `repositories/register` the
 same way; a host of an older minor never sends them, so its plugins find no
 `ctx.repositories`.
+
+Protocol `1.8` (☐ planned, RSF-M4; the direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ this wording
+approval: pending) extends [`repositories.read`](#repositories-read) as one
+**additive minor**: the optional `branchPrefix` of `repositories/query`, the
+`repositories/compare` request with its `repositories/compare-result` reply
+(echoing `requestId` and `plugin`, exactly one of `remotes` and `error`), and
+the `repositories/changed` notification from the core (routing tag `scope`,
+`tenant`; no `requestId`). The baseline is re-frozen at `1.8` with the `1.7`
+record kept. A core of an older minor drops `repositories/compare` (the host
+answers `unavailable` at its timeout) and sends no notices; a host of an
+older minor never sends a compare and passes no notice on.
 
 ## CI Custom Metrics Scheme
 

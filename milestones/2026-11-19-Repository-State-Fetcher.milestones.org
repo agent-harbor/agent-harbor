@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: RSF-M2 and RSF-M3 have landed (RSF-M3 on agents as a85a70f83b, 2026-12-01) and their wording and "as implemented" amendments are approved. RSF-M3 deliverable 4 (the promotion monitor reads its facts through the capability) belongs to the Promotion Monitor plan. Next: RSF-M4 (protocol 1.8: a branch-prefix filter, =repositories/compare= and the =repositories/changed= notification, which the promotion monitor's decision 3 expects), approved 2026-12-01 as option A. RSF-M0's commit by the review agent and the Reprobuild pool-lock interface (reprobuild-pm) stay open.
   :last_updated: 2026-12-01
-  :current_milestone: RSF-M3
+  :current_milestone: RSF-M4
   :executive_summary: One shared periodic fetcher in the daemon and server keeps a local model of every workspace repository's remote state (branches, tips, default branch, freshness), fetched into daemon-owned bare mirrors or, optionally, the user's existing Reprobuild clone caches (never pruned or garbage-collected, only the fetcher's own refs moved), with the user's existing git credentials and no prompts. On by default: active remotes every 5 minutes, dormant ones hourly. Badge merge detection and the workspace feed consume it instead of fetching on their own.
   :END:
 
@@ -598,3 +598,53 @@
 
 *** Outstanding Tasks
     - Deliverable 4: the promotion monitor reads its Git-visible facts through the capability (PMON milestone).
+
+** RSF-M4: =repositories.read= prefixes, comparisons and change notices (protocol 1.8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RSF-M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Plugin protocol 1.8, one additive minor over 1.7: the optional =branchPrefix= of =repositories/query=, =repositories/compare= / =repositories/compare-result= and the =repositories/changed= notification; schema, goldens, the 1.7 record kept beside the others and the additive test over every recorded minor.
+    - [ ] Branch prefix: a query with =branchPrefix= (at most 255 bytes) lists only the branches starting with it, at most 1000 by name with =branchesTruncated=.
+    - [ ] Compare: a =base= revision and either =heads= (at most 64 revisions) or a =branchPrefix= (at most 1000 matching branches, =truncated= beyond); per remote of the canonical form and per head, =known=, =ahead= (commits the base lacks), =behind= and =committedAt= (the head tip's committer date), computed through =MirrorReader= with only model tips or full commit ids reaching Git.
+    - [ ] Change notices: each =RepositoryEvent= of a remote whose canonical form the plugin holds a live interest in for that tenant reaches that tenant's worker as =repositories/changed= (canonical form, generation, the branches created, moved or deleted with old and new tips, the default branch's change, or the new state); not durable.
+    - [ ] The TypeScript host: =ctx.repositories.query(url, { branchPrefix })=, =ctx.repositories.compare(...)= and =ctx.repositories.onChanged(handler)=, with the same tenant stamping and refusals as RSF-M3.
+
+*** Verification
+    - test_name: a_prefix_query_lists_only_the_matching_branches
+      file: crates/ah-rest-server/tests/plugin_repositories_read.rs
+      description: Over a real local bare remote fetched by the real fetcher with =main=, =agents=, =agents-to-dev-a= and =agents-to-dev-b=: a query with =branchPrefix: "agents-to-dev-"= lists the two, a prefix matching nothing lists none (still =fetched: true=), and a prefix over 255 bytes is =invalid=.
+      status: pending
+    - test_name: compare_answers_what_git_answers_and_runs_no_plugin_revision
+      file: crates/ah-rest-server/tests/plugin_repositories_read.rs
+      description: Compare =main= with the =agents-to-dev-*= branches by prefix and by a list: =ahead=, =behind= and =committedAt= equal =git rev-list --left-right --count= and =git log -1 --format=%cI= run on the remote; an unknown branch and an expression such as =main~1= answer unknown; both or neither of =heads= and =branchPrefix=, and 65 heads, are =invalid=; another tenant's model, the ungranted plugin and the shared tier are refused.
+      status: pending
+    - test_name: a_push_reaches_the_interested_plugin_once_as_repositories_changed
+      file: crates/ah-rest-server/tests/plugin_repositories_read.rs
+      description: A plugin holding interest in a repository receives one =repositories/changed= naming the moved branch with its old and new tips after a push to the remote and the next round; the same tenant's plugin without interest, and another tenant's plugin with interest in the same URL, receive none.
+      status: pending
+    - test_name: repositories read 1.8 in the host
+      file: js-libs/plugin-host/tests/repositories-read.test.ts
+      description: The host passes =branchPrefix=, round-trips =repositories/compare= with the worker's tenant stamped and fields reduced to the capability's, delivers =repositories/changed= to the right tenant's worker only, and a plugin without the grant gets no notices.
+      status: pending
+    - test_name: test_minor_1_8_is_additive_over_every_recorded_minor
+      file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
+      description: 1.8 is additive over every recorded minor, 1.7 among them; its goldens are accepted by every recorded host mock.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Repository-State-Fetcher.md, specs/Plugin-Framework.md
+      sections: Repository-State-Fetcher.md § "Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)"; Plugin-Framework.md § "Repositories read" (the protocol 1.8 bullet) and § "Plugin Protocol" (the 1.8 paragraph)
+      summary: The three facts the promotion monitor's decision 3 (2026-11-26) expects and RSF-M3 lacks: a branch-prefix filter, =repositories/compare= (per head: commits the base lacks, the reverse, the tip's committer date) and the =repositories/changed= notification for the repositories a plugin holds interest in, as protocol 1.8.
+      commits: the commit "docs(rsf): plan RSF-M4" on badges-launchers
+      approval: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ The details (limits, message shapes, which plugins receive notices): approval: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - Build test-first.

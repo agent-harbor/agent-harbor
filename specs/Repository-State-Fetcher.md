@@ -1355,6 +1355,60 @@ RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
   registered is kept in memory: after a restart the stored ones lapse within
   the hour unless the plugin registers them again.
 
+### Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)
+
+☐ Planned (RSF-M4, plugin protocol 1.8). The direction (a branch-prefix
+filter, a comparison call and a change notification, as the promotion
+monitor's decision 3 of 2026-11-26 asked):
+_Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._
+The details below are approval: pending.
+
+RSF-M3 answers one repository's branches and named relations. A monitor
+that shows the state of a promotion needs three more Git-visible facts
+without running Git or polling: the branches whose names start with a
+prefix (for example the `agents-to-dev-*` branches), for each of them how
+many commits the base branch lacks and when its tip was committed, and a
+notice when one of a repository's branches moves. RSF-M4 adds them to
+`repositories.read`, with the same grant, tenant scope and refusals; no new
+capability and no new grant.
+
+- **Branch prefix.** `repositories/query` takes an optional `branchPrefix`
+  (at most 255 bytes). With it, `branches` holds only the branches whose
+  names start with it, at most 1000 by name, with `branchesTruncated` when
+  more match. Without it the answer is RSF-M3's.
+- **Compare.** `repositories/compare` names a repository by forge URL, a
+  `base` revision, and the heads to compare with it: a list of revisions
+  (at most 64) or a `branchPrefix` (the matching branches, at most 1000 by
+  name, `truncated` when more match), not both. Revisions resolve as
+  RSF-M3's relations do: a branch of that remote as the model names it or a
+  full commit id; anything else answers unknown and never reaches Git. It is
+  answered by one `repositories/compare-result` per request: for each remote
+  of the canonical form, the base's resolved tip and, per head, `known`,
+  `ahead` (commits the head has and the base lacks), `behind` (commits the
+  base has and the head lacks) and `committedAt` (the head tip's committer
+  date). The server computes these through `MirrorReader` (`rev-list
+--left-right --count`, `log -1 --format=%cI`) with only model tips or full
+  commit ids passed; the plugin runs no Git, and nothing of a commit beyond
+  its committer date is returned (no author, message or content).
+- **Change notices.** `repositories/changed` is a notification from the core
+  through the host to the plugin's worker (`ctx.repositories.onChanged`),
+  sent for each `RepositoryEvent` of a remote whose canonical form the
+  plugin holds a live interest in for that tenant: the canonical form, the
+  model's `generation`, the names of the branches created, moved or deleted
+  (with their old and new tips), whether the default branch or its tip
+  changed, and the remote's `state` when only the state changed. It goes
+  only to the worker of the tenant whose organization's model changed. It
+  is not durable: a notice the host could not deliver (no worker running,
+  a full queue) is dropped, so a plugin reads again when it starts and
+  whenever it suspects a gap; a notice is a hint to re-read, never the
+  state itself.
+- **Refusals** are RSF-M3's (`not-granted`, `shared-tier`, `invalid`,
+  `unavailable`, `failed`); `invalid` also covers a compare with both or
+  neither of `heads` and `branchPrefix`, more than 64 heads, or a prefix
+  over 255 bytes. A core of protocol 1.7 or older drops `repositories/compare`
+  as an unknown method (the host answers `unavailable` at its timeout) and
+  sends no notices.
+
 ### Later consumers (not in the first milestones)
 
 Named starting point staleness (`GitLsRemote` in
