@@ -6516,6 +6516,27 @@ Reports carry short status/findings/blocker summaries and may persist context
 updates. Interventions record consent-aware proposed actions; consented
 `pauseTask` interventions call the task pause lifecycle.
 
+##### Push subscriptions
+
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M2, for notif-routing's review), approval pending._
+The routes a phone uses to receive Web Push. They are specified, with their
+authentication, errors and storage, in
+[Notification-Routing.md § Push subscriptions](../Notification-Routing.md#push-subscriptions);
+this list only names them, so that a client can find them here.
+
+- `GET /api/v1/push/vapid-public-key` — the hub's VAPID public key
+  ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)), which the browser's
+  `PushManager.subscribe` takes as `applicationServerKey`.
+- `POST /api/v1/push/subscriptions` — register the browser's subscription
+  (`{ endpoint, keys: { p256dh, auth }, device_id, device_label, platform }`)
+  for the caller; `201 { id }`, or `200` with the same id for an endpoint
+  already registered.
+- `GET /api/v1/push/subscriptions` — the caller's subscribed devices, keys never
+  included.
+- `DELETE /api/v1/push/subscriptions/{id}` — unsubscribe a device; `204`.
+- `POST /api/v1/push/subscriptions/{id}/test` — send that device a test push;
+  `202 { status }`.
+
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
