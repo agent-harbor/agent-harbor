@@ -170,8 +170,15 @@ impl Env {
             .env("CODEX_HOME", &self.codex_home)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        // `AH_LAUNCH_DB_WAIT_SECS` is the suite's backstop for the launch's
+        // five-second database bound (`scripts/run-test-suite.sh`,
+        // `run_sessions::launch_database_lock_wait`). The seeded launch is the
+        // first to create and migrate this test's own `daemon.sqlite`, which
+        // on a loaded host takes about five seconds on its own; without the
+        // backstop that `env_clear` would drop, the launch goes on without its
+        // row and the test fails on host load, not on the seed.
         for (name, value) in std::env::vars() {
-            if name.starts_with("AH_TEST_SUITE_") {
+            if name.starts_with("AH_TEST_SUITE_") || name == "AH_LAUNCH_DB_WAIT_SECS" {
                 command.env(name, value);
             }
         }
