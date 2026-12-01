@@ -1014,7 +1014,7 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   first, and the draft is typed after that turn ends.
 - **Failure.** A draft whose comparison fails is not lost: every viewer
   shows `Unsent input could not be restored: ah session restart-capture <id>
-  --draft`, the command that prints the captured text. A draft that could not
+--draft`, the command that prints the captured text. A draft that could not
   be read whole was never captured, so no command can print it: an upgrade
   leaves it in the running agent (it aborts with `draft-unreadable` before any
   key is typed, § Stop and resume), and a recovery, whose agent is already
