@@ -4190,7 +4190,9 @@ An `approval` effect means a person decides **each call**, and every
 existing entry keeps that meaning. A workspace entry whose effect is
 `approval` may add `approvalScope = "grant"`; absent, it is `"call"`.
 
-- **`"call"`**: as today. Each held call is a proposal a person decides.
+- **`"call"`**: as today. Each held call is a proposal a person decides, unless
+  the approver chooses wider within the entry's ceiling ([The approver chooses
+  the scope](#the-approver-chooses-the-scope)).
 - **`"grant"`**: a person may answer a held call, or an access request of the
   agent (Drop-In Gated Executors (a section approved 2026-12-01), the session
   grant), with a **session capability grant** (APR-AREQ4, APR-AREQ9 item 4)
@@ -4205,11 +4207,13 @@ The value is a property of the entry, not a fourth effect, because the
 effect a call resolves to is still `approval`, and `resolve_effect`, the
 strictest-effect rule, the organization cap and the gateway's copy do not
 change. A session grant can already cover a held call today; the value
-decides whether a person is offered that answer for the capability and whether
+is the **default answer** a person is offered for the capability and whether
 an access request may ask for it. With `"call"`, an access request that reaches
-the capability is answered by holding its calls one by one.
+the capability is answered by holding its calls one by one, unless the approver
+chooses a wider answer within the ceiling.
 
-- **The ceiling** ([The approver chooses the scope](#the-approver-chooses-the-scope)) is a second key, `approvalCeiling`, that the cap lowers in the same way.
+- **The ceiling** ([The approver chooses the scope](#the-approver-chooses-the-scope)) is a second key, `approvalCeiling`; the organization cap lowers it, as the
+  next item says for `approvalScope`.
 - **The organization cap** may state `approvalScope = "call"` on a key, and a
   workspace entry under it may then not state `"grant"` (`400`).
 - **No existing setting changes.** `standard` and the other presets state no
@@ -4226,7 +4230,8 @@ the capability is answered by holding its calls one by one.
 ### The approver chooses the scope
 
 > **Status:** ✓ Amendment to decision DI7, on the operator's ruling of
-> 2026-12-01 (relayed by fm-mgr). _Approved 2026-12-01 by ZK (DI9)._
+> 2026-12-01 (relayed by fm-mgr). _Approved 2026-12-01 by ZK (DI9)._ The
+> execution-profile route of **Always** is an open item (below).
 
 The approval screen offers these answers to a held call or an access request:
 
@@ -4245,7 +4250,9 @@ the widest answer the approver may choose.
 - **Absent, the ceiling is the default**, so no existing setting changes: a
   capability that is per call today offers only **Approve**. An entry that states
   a ceiling narrower than its default (`approvalScope = "grant"` with
-  `approvalCeiling = "call"`) is refused with `400`.
+  `approvalCeiling = "call"`, both stated) is refused with `400`. A ceiling set by
+  the cap on an entry that states no default lowers the default with it: the
+  effective default is the narrower of the two.
 - The approver may always choose **narrower** than the default. Choosing wider
   than the default (an entry that is per call by default with
   `approvalCeiling = "grant"`) is the approver's decision for that one answer and
@@ -4254,12 +4261,13 @@ the widest answer the approver may choose.
   `approvalCeiling = "call"` on a key makes the ceiling of every entry under it
   `"call"`, whether or not the entry states one, and an entry under it may not
   state `"grant"` for either key (`400`). The strictest of the layers wins.
-- **A new setting's ceiling is its default** (DI7): per scope for `read` and
-  `write`, per call for `money`, `send`, `publish`, `delete` and (agent-proposed)
-  `admin`. So until an administrator writes `approvalCeiling = "grant"`, an
+- **A new setting's ceiling is its default** (DI7, the more restrictive of the
+  action's tag and the capability's class): per scope for `read` and `write`,
+  per call for `money`, `send`, `publish`, `delete`, `admin`, and the classes
+  `outward`, `spend` and `binding`. So until an administrator writes `approvalCeiling = "grant"`, an
   approver cannot widen a `send` capability to a session. This restricts the
-  ruling's "may choose a wider scope" to what the policy opens, and is
-  agent-proposed. Writing the ceiling is a policy edit that needs `org.change`.
+  ruling's "may choose a wider scope" to what the policy opens (agent-proposed,
+  approved with DI9). Writing the ceiling is a policy edit that needs `org.change`.
 - On Path B the chosen answer decides the entry the broker issues: **Approve**
   releases the one held call, **Approve during session** issues the `allow`
   entries of the grant, with the cancel window of the grant. The audit trail
@@ -4293,10 +4301,13 @@ approver may write there:
 
 An approver without the right sees the option disabled with the reason. A standing
 approval is audited like every policy change, with the capabilities whose effective
-effect it moved. **Always is not offered** for an action tagged `money`, `send`,
-`publish`, `delete` or `admin`, or for a `hold` entry, as `AllowPersist{User}`
-is not (agent-proposed, not in the ruling): for those the administrator edits the
-policy deliberately in Settings → Capability policy. A tightening ends a standing
+effect it moved. **Always is not offered** for an action tagged `money`, `send`, `publish`,
+`delete` or `admin`, for a capability of class `outward`, `spend` or `binding`,
+or for a `hold` entry, as `AllowPersist{User}` is not (approved with DI9). It is
+refused when **any** action or scope entry the standing approval would store
+carries one of those tags, so a bundle that mixes a `read` with a `send` gets
+none, and the check runs again at each launch. For those the administrator edits
+the policy deliberately in Settings → Capability policy. A tightening ends a standing
 approval at once, as "Approval per scope" says.
 
 ### Every connector call has a session
@@ -5914,7 +5925,7 @@ proposal store, the approver chain and the approval bus; the request shows the a
 the resources, the limits and the lifetime in structured form, and the agent's reason
 as its claim.
 
-**Approval has two granularities.** Today an `approval` effect means a person decides
+**Approval has two granularities and a standing answer.** Today an `approval` effect means a person decides
 **each call**, and every existing setting keeps that meaning. **Per scope** is a new,
 explicit value (decision DI7, approved by the operator; text in [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
 per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The default of a new setting is the more restrictive of its tag's and its capability class's default (per scope for the classes `read`, `local`, `draft` and `record`; per call for `outward`, `spend` and `binding`). The approver may choose a different scope on the screen, within the entry's ceiling ([The approver chooses the scope](#the-approver-chooses-the-scope)). **Per scope is the `approvalScope = "grant"` value of [Approval per scope](#approval-per-scope)**: approving an access request for such a capability issues the session capability grant and, on Path B, the `allow` entries derived from it, with the cancel window of the grant (the capability's by default); a capability set to `"call"` yields `hold` entries. The approver of an access request must hold the right to
@@ -6065,8 +6076,10 @@ milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-
   policy-edit right. Policy sets the default and the ceiling (`approvalScope`,
   `approvalCeiling`); the approver may choose wider within the ceiling. Text:
   [The approver chooses the scope](#the-approver-chooses-the-scope). The ceiling key,
-  the exclusion of **Always** for the high-risk tags, the new setting's ceiling
-  default and the `standing-approvals` profile field are agent-proposed within this ruling.
+  the exclusion of **Always** for the high-risk tags and `hold` entries, and
+  ceiling widening as an `org.change` edit were proposed by the agent and are
+  approved; the new setting's ceiling default and the `standing-approvals`
+  profile field are agent-proposed within this ruling.
   _Approved 2026-12-01 by ZK (DI9)._ The operator approved the three proposals named in
   the ruling (the key `approvalCeiling`; no **Always** for `money`, `send`, `publish`,
   `delete`, `admin` or `hold` entries; widening a ceiling is an `org.change` edit). The
