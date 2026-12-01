@@ -6,7 +6,7 @@
   :current_milestone: FHA-M0
   :manager: @agent-upgrades
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
-  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and FHA-AREQ14, and answers FHA-Q7 (which hosts become dedicated database hosts). FHA-Q1..Q6 were decided on 2026-12-01, and FHA-AREQ13 is withdrawn. Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
+  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12, FHA-AREQ14 and the optional FHA-AREQ15, and answers FHA-Q7 (which hosts become dedicated database hosts). FHA-Q1..Q6 were decided on 2026-12-01, and FHA-AREQ13 is withdrawn. Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
   :executive_summary: The fleet hub becomes two active-active replicas of the public server on PostgreSQL, a primary plus a streaming standby on separate hosts, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy becomes a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL) and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files. The planner and admission state MRP9 gates on does not exist yet and must be built database-first. The path cuts the database over first, with the hub still on one host. A second replica follows only when FHA-AG1..AG3 pass.
   :END:
 
@@ -236,6 +236,44 @@
      before FHA-M7 is scheduled. SDS30 continues for every daemon's per-host
      database and for single-node hubs.
 
+*** Optional: storage-level encryption, the SQLCipher analogue (FHA-AREQ15)
+
+   Operator, 2026-12-01: "If there is a solution, we should offer it as an
+   option." It is not on the default path and does not gate the cutover.
+
+   The analogue of SQLCipher: pages are encrypted on disk, and the keyed
+   server reads plaintext. A client holding database credentials reads
+   plaintext too, which is the same as SQLCipher giving plaintext to any
+   client holding its key. Another process that reads the files without the
+   key gets ciphertext. Surveyed on 2026-12-01:
+
+   | Candidate | What is encrypted | Patroni / streaming | pgBackRest | PostgreSQL FTS | Licence, packaging | Verdict |
+   |-----------+-------------------+---------------------+------------+----------------+--------------------+---------|
+   | Percona Server for PostgreSQL 17/18 with =pg_tde= | Tables using the =tde_heap= access method, with their indexes; the WAL (GA in 17.5.3). *Not* encrypted: system catalogs and temporary files that spill past =work_mem= (limitations page, pg_tde 2.2.2). | Patroni supported, with a Percona-tested configuration; a streaming replica reads the encrypted WAL. =pg_receivewal= and Barman are not supported. | Supported with =pg_tde_archive_decrypt= / =pg_tde_restore_encrypt= and =archive-async=, =archive-header-check= and =checksum-page= off. The archived WAL reaches pgBackRest decrypted, so =repo-cipher= is required (we use it anyway). | Unchanged: transparent | Open source, no licence fee. A patched server (=github.com/percona/postgres=, which adds the SMGR and WAL hooks) plus the extension. Not in nixpkgs: we would build both and follow Percona's releases, which trail upstream minors. | *Recommended option* |
+   | Cybertec PostgreSQL TDE | Whole cluster: data, WAL, temp | — | — | unchanged | Now part of the commercial CYBERTEC PostgreSQL Enterprise Edition; the open patches covered PostgreSQL 12-13 only | Out: needs a subscription |
+   | EDB TDE (EDB Postgres Advanced Server / Extended 15+) | Whole cluster: data files, WAL (CTR), temporary files | A physical replica uses the primary's keys | — | unchanged | Commercial EDB distributions | Out: needs a subscription |
+   | fscrypt (v2 policy) on the data directory | File contents and names, not metadata | transparent | transparent | unchanged | In the kernel; ext4/F2FS only (not ZFS or btrfs) | Out: per the kernel docs, once the key is added the plaintext is visible to every process that passes the permission checks, including root. Against running software it adds nothing to the 0700 data directory plus LUKS. |
+   | gocryptfs (or eCryptfs) per-user mount | File contents | — | — | — | FUSE; eCryptfs is obsolete | Out: PostgreSQL on FUSE costs fsync and I/O performance and is an unsupported configuration. Root can still read through the postgres user. |
+
+   *Recommendation for the option:* Percona Server for PostgreSQL 17 with
+   =pg_tde=.
+   - Every table encrypted: =default_table_access_method = tde_heap=, with
+     =pg_tde.enforce_encryption= on. WAL encryption on.
+   - pgBackRest uses Percona's archive wrappers, plus =repo-cipher=.
+   - The key provider. Percona labels its keyring /file/ provider for
+     development only and recommends Vault, OpenBao or KMIP for production.
+     The option starts with the file provider, keyed from agenix and
+     readable only by the =postgres= user. That matches SQLCipher, whose key
+     also lives on the same machine. OpenBao is a follow-up only if the
+     operator wants keys off the host: it is another service that must be
+     up for PostgreSQL to start.
+   - Gaps that remain: the system catalogs (schema names, statistics) and
+     spilled temporary files stay plaintext. They are covered by LUKS when
+     offline. =temp_tablespaces= can point at a tablespace on tmpfs to keep
+     spills off the disk.
+   - Cost: we build and track a patched server and stay on Percona's
+     release cadence. Citus and TimescaleDB are unavailable (we use neither).
+
 * Hosts
 
   Constraints taken from the infra dossiers (=docs/dossiers/=, origin/live
@@ -308,6 +346,7 @@
   - *FHA-AREQ12* [status:proposed]: The hub's database is backed up off-host continuously (base backups plus WAL archive) and supports point-in-time recovery. A restore drill runs monthly, and the restore barrier of HA M20 keeps restored replicas from acting on stale leases.
   - *FHA-AREQ13* [withdrawn 2026-12-01]: Search over sealed content. Withdrawn with the sealing design; search is PostgreSQL's own full-text search.
   - *FHA-AREQ14* [status:proposed, new 2026-12-01]: The PostgreSQL primary and standby run on dedicated hosts: no GitHub runners, no =vm-harness=, no agent campaigns and no other user software. Only the database, Patroni, etcd, pgBackRest, monitoring agents and the host's own management run there. infra enforces this with a host role that refuses the runner and campaign modules, and with a check.
+  - *FHA-AREQ15* [status:proposed, new 2026-12-01; an OPTION, not the default]: The HA setup can run with storage-level encryption, the SQLCipher analogue: Percona Server for PostgreSQL with =pg_tde=, every table =tde_heap=, WAL encryption on. The key comes from agenix through pg_tde's file provider, readable only by the =postgres= user. pgBackRest runs with Percona's archive wrappers and =repo-cipher=. Patroni streaming replication and PostgreSQL's FTS are unchanged. The option is offered as an infra and NixOS module switch, covered by its own tests. It does not gate the cutover, and the default stays FHA-AREQ6.
 
 ** Open questions (FHA-Q)
 
@@ -342,6 +381,7 @@
    | FHA-M10 | Cross-replica fan-out and brokers | =hub-ha-fanout= (to launch) | after HHP-M4 lands | FHA-M9 | hub-perf-lead, hub-perf-fanout (ActiveSession), mgr-substrate@fm-mgr (inbox) |
    | FHA-M11 | MRP9 for the planning state | MRP campaign executor, with the lead | with MRP8 | FHA-M9, FHA-M10 | MRP campaign owner |
    | FHA-M12 | LLM proxy pair and client failover | =llm-ha@main-manager= if still live; else =hub-ha-proxy= (to launch) | after FHA-M0 | FHA-M3..M11 | ABG-M1 executor (binding crash consistency) |
+   | FHA-M15 (optional) | Percona pg_tde option | =hub-ha-tde= (to launch, infra plus agent-harbor) | after FHA-AREQ15 is approved and FHA-M6 | anything; it gates nothing | hub-ha-infra |
    | FHA-M13 | Second replica, rolling upgrades, the gates | lead + hub-ha-infra + agent-upgrades | after FHA-M7..M12 | — | hub-perf-lead (harness) |
 
 ** Acceptance gates
@@ -395,7 +435,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The operator approves, amends or rejects FHA-AREQ1..12 and FHA-AREQ14, relayed by agent-upgrades. FHA-AREQ13 was withdrawn on 2026-12-01.
+    - [ ] The operator approves, amends or rejects FHA-AREQ1..12, FHA-AREQ14 and the optional FHA-AREQ15, relayed by agent-upgrades. FHA-AREQ13 was withdrawn on 2026-12-01.
     - [ ] Answers to FHA-Q1..Q7. Q1..Q6 were decided on 2026-12-01; Q7 (the dedicated database hosts) is open.
 
 *** Verification
@@ -682,6 +722,36 @@
       description: Under the harness load, draining and restarting each replica in turn fails no request and leaves no stream with a gap.
       status: pending
     - FHA-AG1, FHA-AG2, FHA-AG3, FHA-AG6 on production.
+
+** FHA-M15 (optional): Storage-level encryption with Percona pg_tde
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-AREQ15 approved, FHA-M6
+   :complexity: large
+   :optional: t
+   :END:
+
+   Not on the default path; FHA-M7 and FHA-M13 do not wait for it.
+
+*** Deliverables
+    - [ ] Nix packages for Percona Server for PostgreSQL 17 (from =github.com/percona/postgres= at a release tag) and =pg_tde=. Their licences checked and recorded. A pin updated with each Percona release, with an alert when it lags the upstream minor by more than 30 days.
+    - [ ] A NixOS module switch (=services.agent-harbor.database.tde.enable=): the server package swapped in; =shared_preload_libraries= with =pg_tde=; =default_table_access_method = tde_heap=, =pg_tde.enforce_encryption= on, WAL encryption on; the file key provider keyed from agenix (=postgres=-only, 0400); a =temp_tablespaces= tablespace on tmpfs.
+    - [ ] Patroni settings from Percona's tested configuration; pgBackRest with =pg_tde_archive_decrypt= / =pg_tde_restore_encrypt=, =archive-async=, =archive-header-check= and =checksum-page= off, and =repo-cipher=.
+    - [ ] The copy tool (FHA-M5) writing into =tde_heap= tables, so a cutover can go straight to the option. A conversion path for an existing unencrypted cluster (=ALTER TABLE ... SET ACCESS METHOD tde_heap=, a rewrite) with its downtime measured.
+
+*** Verification
+    - test_name: t_fleet_hub_pg_tde_failover (NixOS VM test)
+      description: Two Percona pg_tde nodes under Patroni with etcd. Killing the primary promotes the standby, and a write committed before the kill is present after it.
+      status: pending
+    - test_name: t_fleet_hub_pg_tde_backup_restore (NixOS VM test)
+      description: A pgBackRest full backup plus WAL archive of an encrypted cluster restores to a point in time on a fresh node holding the key, and the restored data matches.
+      status: pending
+    - test_name: tde_files_hold_no_plaintext
+      description: After the server e2e suite with marker strings in prompts, events, history and recordings, no marker appears in any file under the data directory or in pg_wal, except for the documented gaps (catalogs, temp files), which are listed.
+      status: pending
+    - test_name: history_store_conformance_on_pg_tde
+      description: The history store's conformance suite, full-text search included, passes on the Percona server with every table tde_heap.
+      status: pending
 
 * Coordination
 
