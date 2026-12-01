@@ -1010,3 +1010,266 @@ async fn test_hub_takes_the_postgres_password_from_pgpassfile() -> Result<()> {
     );
     Ok(())
 }
+
+/// Every file under `dir` whose name starts with `history.sqlite` (the SDS3
+/// store and its `-wal`, `-shm`, `.migrating` and `.lock` companions).
+fn history_sqlite_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(ah_local_db::history::HISTORY_DATABASE_FILE_NAME)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The titles of the hits of a `GET /api/v1/history/search` answer.
+fn hit_titles(body: &Value) -> Vec<String> {
+    let mut titles: Vec<String> = body["hits"]
+        .as_array()
+        .map(|hits| {
+            hits.iter()
+                .filter_map(|hit| hit["conversation"]["title"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    titles.sort();
+    titles
+}
+
+/// FHA-M3 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`,
+/// verification `postgres_mode_opens_no_sqlite_history`): a hub started with
+/// `AH_HUB_POSTGRES_URL` serves the history and its search from the
+/// PostgreSQL content store, and no `history.sqlite` (nor any companion file
+/// of it) is created anywhere under its state, home or runtime directories.
+///
+/// The history is written into the hub's PostgreSQL database through the
+/// content store (`PgContentStore`, the scope of the single owner), as the
+/// hub's own writers do; the routes read it back. Only the `session-history`
+/// source is read through the routes, the one an owner credential reads with
+/// no data-source grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
+    use ah_local_db::chat_history::HistoryScope;
+    use ah_local_db::history::conversation::{
+        Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
+        InboundMessage, SESSION_HISTORY_SOURCE,
+    };
+    use ah_local_db::history::{HistoryStore as _, PgContentStore, SyncPage};
+
+    let mut log = TestLog::create(SUITE, "postgres_mode_opens_no_sqlite_history")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+    log.record(format!("hub database {}", database.name));
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[])?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+    let http = reqwest::Client::new();
+    let redeemed: Value = redeem(&http, &platform.rest_base, &token).await?.json().await?;
+    let api_key = redeemed["api_key"].as_str().context("api_key")?.to_string();
+    let auth = format!("ApiKey {api_key}");
+
+    // The history, written into the hub's PostgreSQL database (the hub has
+    // migrated it by now) through the content store of the single owner.
+    let db = ah_local_db::Database::open_single_owner_postgres(
+        &database.url,
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await
+    .context("open the hub's database in single-owner mode")?;
+    let store = PgContentStore::new(db.clone(), HistoryScope::single_user())
+        .context("the PostgreSQL content store")?;
+    let session = |id: &str, title: &str, body: &str, hour: u32| ConversationTranscript {
+        conversation: Conversation {
+            id: format!("claude-code:{id}"),
+            source: SESSION_HISTORY_SOURCE.to_string(),
+            partition: None,
+            platform: "claude-code".to_string(),
+            platform_conversation_id: Some(id.to_string()),
+            unit: ConversationUnit::SlidingWindow,
+            title: title.to_string(),
+            participants: vec!["self".to_string(), "claude-code".to_string()],
+            first_activity: Some(format!("2026-11-30T{hour:02}:00:00.000Z")),
+            last_activity: Some(format!("2026-11-30T{hour:02}:30:00.000Z")),
+            message_count: 1,
+            url: None,
+        },
+        messages: vec![HistoryMessage {
+            message: InboundMessage {
+                channel_type: "fixture".to_string(),
+                platform_message_id: "1.0".to_string(),
+                platform_chat_id: id.to_string(),
+                platform_user_id: "self".to_string(),
+                author_display: Some("self".to_string()),
+                body: body.to_string(),
+                timestamp: 1_796_000_000 + i64::from(hour) * 3600,
+                thread_ref: None,
+            },
+            role: HistoryAuthorRole::SelfUser,
+            platform_time: None,
+            edited_at: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            model: None,
+        }],
+    };
+    store
+        .write_sync_page(SyncPage {
+            source: SESSION_HISTORY_SOURCE.to_string(),
+            partition: None,
+            account: None,
+            conversations: vec![
+                session(
+                    "fha-m3-heron",
+                    "Heron detector training",
+                    "train the heron detector on the pond photos",
+                    9,
+                ),
+                session(
+                    "fha-m3-lantern",
+                    "Lantern renderer fix",
+                    "the lantern shader flickers on resize",
+                    10,
+                ),
+            ],
+            position: None,
+            complete: true,
+        })
+        .await
+        .context("write the history into PostgreSQL")?;
+
+    let get = |path: String| {
+        let http = http.clone();
+        let auth = auth.clone();
+        let url = format!("{}{path}", platform.rest_base);
+        async move {
+            let response = http
+                .get(&url)
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .send()
+                .await
+                .with_context(|| format!("GET {url}"))?;
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            anyhow::Ok((status, body))
+        }
+    };
+
+    // The routes serve it: the sources, the listing, the search.
+    let (status, sources) = get("/api/v1/history/sources?source=session-history".into()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sources: {sources} {}",
+        log.context()
+    );
+    let (status, listing) =
+        get("/api/v1/history/conversations?source=session-history".into()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing: {listing} {}",
+        log.context()
+    );
+    let listed: Vec<&str> = listing["conversations"]
+        .as_array()
+        .context("the listing's conversations")?
+        .iter()
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["Lantern renderer fix", "Heron detector training"],
+        "the listing comes from PostgreSQL, newest first"
+    );
+    for (q, expected) in [
+        ("heron", vec!["Heron detector training".to_string()]),
+        ("lant*", vec!["Lantern renderer fix".to_string()]),
+        // A substring inside a word: FTS5's trigram table on SQLite,
+        // `pg_trgm` here.
+        ("hader", vec!["Lantern renderer fix".to_string()]),
+        ("absent-word", Vec::new()),
+    ] {
+        let (status, body) = get(format!(
+            "/api/v1/history/search?source=session-history&q={q}"
+        ))
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "search {q}: {body} {}",
+            log.context()
+        );
+        assert_eq!(hit_titles(&body), expected, "search {q:?} on PostgreSQL");
+    }
+    let lantern = listing["conversations"][0]["id"].as_str().context("an id")?.to_string();
+    let (status, transcript) = get(format!(
+        "/api/v1/history/conversations/{lantern}?source=session-history"
+    ))
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "transcript: {transcript} {}",
+        log.context()
+    );
+
+    // And no `history.sqlite` exists anywhere the hub keeps files: its state
+    // directory, its home (beside the per-host SQLite file) or its runtime
+    // directory.
+    let stray = history_sqlite_files(&root);
+    assert!(
+        stray.is_empty(),
+        "a hub in PostgreSQL mode must open no history.sqlite; found {stray:?} {}",
+        log.context()
+    );
+    assert!(
+        platform.db_path.exists(),
+        "the per-host SQLite file is still there (the check looked in the right place): {}",
+        platform.db_path.display()
+    );
+
+    db.pool().close().await;
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}
