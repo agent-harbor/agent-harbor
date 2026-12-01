@@ -6,7 +6,7 @@
   :current_milestone: FHA-M0
   :manager: @agent-upgrades
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
-  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and answers the open questions (FHA-Q1..6; Q2 and Q3 decided 2026-12-01, Q1 and Q4 with agent-upgrades, Q5 and Q6 open). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
+  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and answers the open questions (FHA-Q1..6; Q2, Q3 and Q6 decided 2026-12-01; Q1, Q4 and Q5 with agent-upgrades). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
   :executive_summary: The fleet hub becomes two active-active replicas of the public server on PostgreSQL, a primary plus a streaming standby on separate hosts, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy becomes a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL) and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files. The planner and admission state MRP9 gates on does not exist yet and must be built database-first. The path cuts the database over first, with the hub still on one host. A second replica follows only when FHA-AG1..AG3 pass.
   :END:
 
@@ -284,7 +284,7 @@
    - *FHA-Q3* [decided 2026-12-01]: Recordings (44 GB, ~100 new per hour) are stored *in PostgreSQL, chunked*, so one replication and one backup cover everything (the operator, relayed by agent-upgrades). Rejected: an S3-compatible object store. Retention applies, and the reserved database volumes are sized for it in FHA-M6.
    - *FHA-Q4*: The LUKS unlock key: agenix (the hosts already decrypt agenix secrets at boot) or TPM2? Is either acceptable in place of SQLCipher for the hub's at-rest requirement?
    - *FHA-Q5*: The off-host backup target: high-mem-server (ZFS, QLC; it already holds the attic database), or an external store?
-   - *FHA-Q6*: The hub's public names. Keep =macbook-2012.home.arpa= as a client-side alias during the transition, then move clients to a role name (=hub.home.arpa= with both replicas, plus each replica's own name in =fallback_urls=)?
+   - *FHA-Q6* [decided 2026-12-01]: Role name plus alias (the operator, relayed by agent-upgrades). Clients move to the role name =hub.home.arpa=, which covers both replicas, and list each replica's own name as a fallback (=fallback_urls=). =macbook-2012.home.arpa= stays as a client-side alias during the transition.
 
 * Plan
 
@@ -361,7 +361,7 @@
 
 *** Deliverables
     - [ ] The operator approves, amends or rejects FHA-AREQ1..12, relayed by agent-upgrades.
-    - [ ] Answers to FHA-Q1..Q6. Q2 (Patroni + etcd, automatic failover) and Q3 (recordings chunked in PostgreSQL) were decided on 2026-12-01. Q1 (the failure domain of nixos-ci-bare-001..004) and Q4 (the LUKS key source) are with agent-upgrades. Q5 and Q6 are still open.
+    - [ ] Answers to FHA-Q1..Q6. Q2 (Patroni + etcd, automatic failover) and Q3 (recordings chunked in PostgreSQL) were decided on 2026-12-01, and so was Q6 (the role name =hub.home.arpa=, with each replica's name as a fallback and =macbook-2012.home.arpa= as a transition alias). Q1 (the failure domain of nixos-ci-bare-001..004) and Q4 (the LUKS key source) are with agent-upgrades. Q5 (the off-host backup target) is with agent-upgrades too.
 
 *** Verification
     - test_name: fha_areqs_carry_the_operators_decision
@@ -634,7 +634,7 @@
 
 *** Deliverables
     - [ ] G9: the drain protocol. A draining replica stops accepting, answers readiness =false=, hands off its daemon streams and topics (clients reconnect to the other replica), releases its leases and exits. Migrations are expand/contract, enforced by a test that runs the previous release against the new schema.
-    - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader); nginx with TLS on both replica hosts; DNS per FHA-Q6.
+    - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader); nginx with TLS on both replica hosts. DNS per FHA-Q6: =hub.home.arpa= resolves to both replicas; each client config lists =hub.home.arpa= first and each replica's own name as a fallback; =macbook-2012.home.arpa= stays as a client-side alias until every client config has moved. The hub's TLS certificates (nginx) carry =hub.home.arpa=, each replica's name and the alias.
     - [ ] Infra: replicas on nixos-ci-bare-003 and nixos-ci-bare-004 in reserved slices; a deploy that upgrades one replica at a time and waits for readiness; macbook-2012 keeps the primary proxy and an etcd member.
     - [ ] FHA-AG1, AG2, AG3 and AG6 run on production hosts and are recorded here. After that, the SQLite files are archived and the rollback window closes.
 
