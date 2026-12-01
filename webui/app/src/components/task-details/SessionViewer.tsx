@@ -38,7 +38,7 @@ const HOST_CLASS: Record<SessionViewKind, string> = {
   terminal: 'relative min-h-0 min-w-0 flex-1 overflow-auto',
 };
 
-/** The centre column's test ids, kept from before the viewer was one component. */
+/** Each view host's test id (the centre column's, from before the viewer was one component). */
 const COLUMN_TEST_ID: Record<SessionViewKind, string> = {
   activity: 'center-view-activity-host',
   'raw-llm': 'center-view-raw-llm',
@@ -49,8 +49,8 @@ export interface SessionViewerProps {
   /** The view shown. */
   view: SessionViewKind;
   /**
-   * `column`: the centre column's viewer, as tall as the column. `embedded`:
-   * inside a question's form, as tall as its box (the box sets the height).
+   * `column`: in the centre column, as tall as the column. `embedded`: moved
+   * into a question's form, as tall as its box (the box sets the height).
    */
   size?: 'column' | 'embedded';
   /** The GUI feed. */
@@ -66,7 +66,6 @@ export interface SessionViewerProps {
 }
 
 export function SessionViewer(props: SessionViewerProps): JSX.Element {
-  const embedded = () => props.size === 'embedded';
   const host = (kind: SessionViewKind, children: () => JSX.Element) => (
     <div
       class={HOST_CLASS[kind]}
@@ -76,8 +75,9 @@ export function SessionViewer(props: SessionViewerProps): JSX.Element {
         props.hostRef?.(kind, element);
       }}
       aria-hidden={props.view !== kind ? 'true' : undefined}
-      data-testid={embedded() ? `embedded-session-view-${kind}` : COLUMN_TEST_ID[kind]}
+      data-testid={COLUMN_TEST_ID[kind]}
       data-session-view={kind}
+      data-size={props.size ?? 'column'}
     >
       {children()}
     </div>

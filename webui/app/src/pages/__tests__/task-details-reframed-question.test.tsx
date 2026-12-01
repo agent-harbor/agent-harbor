@@ -75,7 +75,6 @@ import {
   managerChipKind,
   originalQuestionOf,
   shownTranscript,
-  terminalPlace,
 } from '../../viewmodel/reframed-question-vm';
 
 afterEach(cleanup);
@@ -162,9 +161,6 @@ describe('the reframed question rules (TDP-AREQ26)', () => {
     expect(shownTranscript({ embeddedViewOpen: true, choice: null })).toBe('manager');
     expect(shownTranscript({ embeddedViewOpen: false, choice: null })).toBe('asker');
     expect(shownTranscript({ embeddedViewOpen: true, choice: 'asker' })).toBe('asker');
-    expect(terminalPlace({ embeddedViewOpen: true, embeddedView: 'terminal' })).toBe('form');
-    expect(terminalPlace({ embeddedViewOpen: true, embeddedView: 'activity' })).toBe('column');
-    expect(terminalPlace({ embeddedViewOpen: false, embeddedView: 'terminal' })).toBe('column');
   });
 
   it('finds the original by its request, else by its session; chips say what the Manager did', () => {
@@ -242,12 +238,20 @@ describe('a reframed question on the task page', () => {
     );
   });
 
-  it('the embedded view switches GUI / TUI / LLM without a second terminal; the xterm moves into the form and back', async () => {
+  it("the page's own viewer moves into the form and back: one feed, one terminal, GUI / TUI / LLM", async () => {
     const fixture = reframedFixture();
     renderPage({ ...fixture, centerView: 'terminal' }, { openFeedbackId: REFRAMED });
+    const slot = await screen.findByTestId('embedded-session-viewer-slot');
     const panel = await screen.findByTestId('terminal-panel');
-    const column = screen.getByTestId('center-view-terminal');
-    expect(column.contains(panel)).toBe(true);
+    const feed = screen.getByTestId('center-view-activity-host');
+    // The form shows the asker: the column's viewer is in it, not a copy.
+    await waitFor(() => expect(slot.contains(feed)).toBe(true));
+    expect(slot.contains(panel)).toBe(true);
+    // Two feeds on the page: the asker's (moved) and the Manager's in the column.
+    expect(document.querySelectorAll('[data-testid="activity-timeline"]')).toHaveLength(2);
+    expect([...document.querySelectorAll('[data-testid="center-view-activity-host"]')].length).toBe(
+      1,
+    );
     const created = terminals.created;
     const tabs = await screen.findByTestId('embedded-session-view-tabs');
     // The column's own switch, shared: the segmented tabs, the GUI style
@@ -257,26 +261,27 @@ describe('a reframed question on the task page', () => {
     );
     expect(within(tabs).getByTestId('activity-verbosity')).toBeTruthy();
     expect(within(tabs).getByTestId('embedded-session-view-tab-raw-llm')).toBeTruthy();
-    // Opens on the GUI feed at first.
+    // Opens on the GUI feed at first, whatever the column showed.
     expect(
       within(tabs).getByTestId('embedded-session-view-tab-activity').getAttribute('aria-selected'),
     ).toBe('true');
-    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-terminal'));
-    const slot = await screen.findByTestId('embedded-terminal-slot');
-    await waitFor(() => expect(slot.contains(panel)).toBe(true));
-    expect(within(column).getByTestId('terminal-shown-in-question')).toBeTruthy();
-    // Round trips: GUI, LLM, TUI again — the same panel, no new terminal.
-    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-activity'));
-    await waitFor(() => expect(column.contains(panel)).toBe(true));
-    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-raw-llm'));
-    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-terminal'));
-    await waitFor(() => expect(slot.contains(panel)).toBe(true));
+    expect(feed.hasAttribute('inert')).toBe(false);
+    // Round trips: TUI, LLM, GUI, TUI — the same feed and panel, no new terminal.
+    for (const view of ['terminal', 'raw-llm', 'activity', 'terminal'] as const) {
+      fireEvent.click(within(tabs).getByTestId(`embedded-session-view-tab-${view}`));
+      const host = slot.querySelector(`[data-session-view="${view}"]`)!;
+      await waitFor(() => expect(host.hasAttribute('inert')).toBe(false));
+    }
+    expect(slot.contains(panel)).toBe(true);
     expect(document.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(1);
+    expect(screen.getByTestId('center-view-activity-host')).toBe(feed);
     expect(terminals.created).toBe(created);
-    // The form closes: the terminal goes back to the column.
+    // The form closes: the viewer goes back to the column, on the column's view.
     fireEvent.click(screen.getByTestId(`feedback-request-${REFRAMED}`));
-    await waitFor(() => expect(column.contains(panel)).toBe(true));
-    expect(screen.queryByTestId('terminal-shown-in-question')).toBeNull();
+    const home = screen.getByTestId('session-viewer-home');
+    await waitFor(() => expect(home.contains(panel)).toBe(true));
+    expect(home.contains(feed)).toBe(true);
+    expect(screen.getByTestId('center-view-terminal').hasAttribute('inert')).toBe(false);
     expect(screen.getByTestId('terminal-panel')).toBe(panel);
     expect(terminals.created).toBe(created);
   });
@@ -316,14 +321,14 @@ describe('a reframed question on the task page', () => {
   it('full screen and back with Esc, the view never remounted', async () => {
     renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
     const view = await screen.findByTestId('embedded-session-view');
-    const feed = within(view).getByTestId('embedded-session-view-activity');
+    const feed = await within(view).findByTestId('center-view-activity-host');
     fireEvent.click(within(view).getByTestId('embedded-session-view-fullscreen'));
     expect(view.getAttribute('data-size')).toBe('fullscreen');
     fireEvent.keyDown(within(view).getByTestId('embedded-session-view-region'), {
       key: 'Escape',
     });
     expect(view.getAttribute('data-size')).toBe('fixed');
-    expect(within(view).getByTestId('embedded-session-view-activity')).toBe(feed);
+    expect(within(view).getByTestId('center-view-activity-host')).toBe(feed);
   });
 
   it('below 600 px the view starts collapsed to a "Show <session>" row', async () => {
@@ -342,9 +347,11 @@ describe('a reframed question on the task page', () => {
     renderPage(fixture, { openFeedbackId: REFRAMED }, inboxFor(fixture, 'async_feedback'));
     const from = await screen.findByTestId('embedded-history-from');
     expect(from.textContent).toContain('history from');
-    fireEvent.click(screen.getByTestId('embedded-session-view-tab-terminal'));
-    // No live terminal moves into the form: its history is drawn there instead.
-    expect(screen.queryByTestId('embedded-terminal-slot')).toBeNull();
+    // The viewer in the form starts at the request's creation.
+    const slot = screen.getByTestId('embedded-session-viewer-slot');
+    await waitFor(() =>
+      expect(slot.querySelector('[data-testid="center-view-activity-host"]')).not.toBeNull(),
+    );
   });
 });
 

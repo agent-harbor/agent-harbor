@@ -608,24 +608,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   };
 
   // A Manager's reframed question (TDP-AREQ26): the page VM's state; the View
-  // keeps only the DOM element the asking session's terminal moves into.
-  const [embeddedTerminalSlot, setEmbeddedTerminalSlot] = createSignal<HTMLElement>();
+  // keeps only the DOM element its own session viewer moves into.
+  const [embeddedViewerSlot, setEmbeddedViewerSlot] = createSignal<HTMLElement>();
+  // The terminal's moment shown over the live one: a seek (TDP-AREQ7), or an
+  // async request's creation while the viewer is in its form.
+  const terminalMoment = () => reframedState.viewerTerminalMoment() ?? viewMoment();
   // The asking session's view inside the reframed question's form. Built once
   // per form (the caller does not track it): what it shows follows the
   // question through its own reactive props, so a refresh of the question
   // list never remounts the feed or the terminal's slot.
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
     const askerId = () => reframedState.askerId(reframed());
-    const asked = () => reframedState.askedAt(reframed());
-    const momentMs = () => {
-      const at = Date.parse(asked());
-      return Number.isFinite(at) ? at : undefined;
-    };
-    const isAsync = () => reframedState.isAsync(reframed());
-    const ownSession = () => askerId() === focusedSessionId();
+    const label = () => reframedState.askerLabel(reframed());
     return (
       <EmbeddedSessionView
-        sessionLabel={reframedState.askerLabel(reframed())}
+        sessionLabel={label()}
         view={reframedState.embeddedView()}
         viewSwitch={
           <SessionViewSwitch
@@ -634,60 +631,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             sessionId={askerId()}
             loadLlmTrafficAvailability={loadLlmTrafficAvailability}
             guiStyle={guiStyle}
-            label={`${reframedState.askerLabel(reframed())}: view`}
+            label={`${label()}: view`}
             testIdPrefix="embedded-session-view"
           />
         }
         onShownChange={reframedState.setEmbeddedShown}
-        historyFrom={isAsync() ? asked() : undefined}
-        activity={
-          <ActivityFeed
-            agentName={ownSession() ? agentName() : reframedState.askerLabel(reframed())}
-            sessionId={askerId()}
-            subscribeToSessionEvents={events}
-            sessionStatus={reframedState.sessionStatusOf(askerId())}
-            initialEvents={() => (ownSession() ? initialActivityEvents() : [])}
-            initialEventsOwnerSessionId={() =>
-              ownSession() ? initialActivityEventsOwnerSessionId() : undefined
-            }
-            class="min-h-0 flex-1"
-            onOpenFileLink={handleOpenFileLink}
-            verbosity={verbosity()}
-            // Scrolled to the asking question; an async request's history
-            // starts there.
-            focusTimestampMs={momentMs()}
-          />
+        historyFrom={
+          reframedState.isAsync(reframed()) ? reframedState.askedAt(reframed()) : undefined
         }
-        terminal={
-          <Show
-            when={isAsync()}
-            fallback={
-              <div
-                ref={setEmbeddedTerminalSlot}
-                class="h-full min-h-0"
-                data-testid="embedded-terminal-slot"
-              />
-            }
-          >
-            {/* An async request: the terminal as it was when it was asked. */}
-            <Show
-              when={momentMs() !== undefined && terminalKeyframes()}
-              fallback={
-                <p class="m-0 px-3 py-2 text-xs text-secondary">
-                  No terminal history for this session.
-                </p>
-              }
-            >
-              {client => <TerminalSeekPreview atMs={momentMs()!} load={ms => client().at(ms)} />}
-            </Show>
-          </Show>
-        }
-        llm={
-          <LlmTrafficPanel
-            vm={rawLlm}
-            onGui={() => reframedState.setEmbeddedView('activity')}
-            onTui={() => reframedState.setEmbeddedView('terminal')}
-          />
+        slot={setEmbeddedViewerSlot}
+        holdsViewer={reframedState.viewerInForm()}
+        elsewhere={
+          <p class="m-0 px-3 py-2 text-xs text-secondary" data-testid="embedded-viewer-elsewhere">
+            {label()} is shown in the centre column.
+          </p>
         }
       />
     );
@@ -1525,110 +1482,106 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     aria-hidden={reframedState.managerTranscriptShown() ? 'true' : undefined}
                     data-testid="center-session-viewer"
                   >
-                    <SessionViewer
-                      view={centerView()}
-                      hostRef={(kind, element) => {
-                        if (kind !== 'terminal') return;
-                        terminalHost = element;
-                        createEffect(() => {
-                          const layout = terminalViewLayout();
-                          element.setAttribute(
-                            'data-terminal-grid-cols',
-                            String(terminalGrid().cols),
-                          );
-                          element.setAttribute(
-                            'data-terminal-grid-rows',
-                            String(terminalGrid().rows),
-                          );
-                          element.setAttribute('data-terminal-scroll', String(layout.scroll));
-                          element.setAttribute('data-terminal-letterbox', String(layout.letterbox));
-                        });
-                      }}
-                      activity={
-                        <Show when={focusedSessionId()} keyed>
-                          {ownerSessionId => (
-                            <ActivityFeed
-                              agentName={agentName()}
-                              agentModel={agentModel()}
-                              sessionId={ownerSessionId}
-                              subscribeToSessionEvents={events}
-                              sessionStatus={focusedSessionStatus()!}
-                              initialEvents={initialActivityEvents}
-                              initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                              leading={
-                                <>
-                                  <Present when={startingPointEvent()}>
-                                    {event => <StartingPointCard event={event()} />}
-                                  </Present>
-                                  <Present when={contractionPanel()}>
-                                    {panel => <ContractionPanel panel={panel()} />}
-                                  </Present>
-                                </>
-                              }
-                              class="min-h-0 flex-1"
-                              onAnswerQuestion={answerOwnedQuestion(
-                                ownerSessionId,
-                                focusedSessionId,
-                                // Only `cancelled` and `reclaimed` close a
-                                // question; after any other final status it is
-                                // still answered here, and answering resumes the
-                                // session (NI-OD5, § A question outlives its
-                                // agent).
-                                () =>
-                                  sessionClosedToAnswers(
-                                    focusedSessionIsTerminal(),
-                                    focusedSessionStatus(),
-                                  ),
-                                answerQuestion,
-                              )}
-                              onHeroStop={handleStopFocusedSession}
-                              onSessionTerminal={() =>
-                                setStreamTerminalSessionId(focusedSessionId() ?? null)
-                              }
-                              onBranch={handleTimelineBranch}
-                              forkCardId={pendingForkCardId()}
-                              onForkSlot={setForkSlot}
-                              onOpenFileLink={handleOpenFileLink}
-                              onOpenInRawLlm={openInRawLlm}
-                              verbosity={verbosity()}
-                              focusTimestampMs={viewMoment()}
-                            />
-                          )}
-                        </Show>
-                      }
-                      llmOpened={rawLlmOpened()}
-                      llm={
-                        <LlmTrafficPanel
-                          vm={rawLlm}
-                          onGui={ms => showMomentIn('activity', ms)}
-                          onTui={ms => showMomentIn('terminal', ms)}
-                        />
-                      }
-                      terminalOpened={terminalOpened()}
-                      terminal={
-                        <>
-                          {/* One xterm per session (TDP-AREQ26): while a reframed
-                              question's form shows this session's TUI, the
-                              terminal moves into the form and back, never
-                              remounted. */}
-                          <Show when={reframedState.terminalInForm()}>
-                            <p
-                              class="m-0 px-3 py-2 text-xs text-secondary"
-                              data-testid="terminal-shown-in-question"
-                            >
-                              Terminal shown in the question
-                            </p>
+                    {/* The asking session's viewer moves into a reframed
+                        question's form and back, never remounted (TDP-AREQ26). */}
+                    <Relocatable
+                      to={reframedState.viewerInForm() ? embeddedViewerSlot() : null}
+                      class="contents"
+                      nodeClass="flex min-h-0 flex-1 flex-col"
+                      testId="session-viewer-home"
+                    >
+                      <SessionViewer
+                        view={
+                          reframedState.viewerInForm() ? reframedState.embeddedView() : centerView()
+                        }
+                        size={reframedState.viewerInForm() ? 'embedded' : 'column'}
+                        hostRef={(kind, element) => {
+                          if (kind !== 'terminal') return;
+                          terminalHost = element;
+                          createEffect(() => {
+                            const layout = terminalViewLayout();
+                            element.setAttribute(
+                              'data-terminal-grid-cols',
+                              String(terminalGrid().cols),
+                            );
+                            element.setAttribute(
+                              'data-terminal-grid-rows',
+                              String(terminalGrid().rows),
+                            );
+                            element.setAttribute('data-terminal-scroll', String(layout.scroll));
+                            element.setAttribute(
+                              'data-terminal-letterbox',
+                              String(layout.letterbox),
+                            );
+                          });
+                        }}
+                        activity={
+                          <Show when={focusedSessionId()} keyed>
+                            {ownerSessionId => (
+                              <ActivityFeed
+                                agentName={agentName()}
+                                agentModel={agentModel()}
+                                sessionId={ownerSessionId}
+                                subscribeToSessionEvents={events}
+                                sessionStatus={focusedSessionStatus()!}
+                                initialEvents={initialActivityEvents}
+                                initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                                leading={
+                                  <>
+                                    <Present when={startingPointEvent()}>
+                                      {event => <StartingPointCard event={event()} />}
+                                    </Present>
+                                    <Present when={contractionPanel()}>
+                                      {panel => <ContractionPanel panel={panel()} />}
+                                    </Present>
+                                  </>
+                                }
+                                class="min-h-0 flex-1"
+                                onAnswerQuestion={answerOwnedQuestion(
+                                  ownerSessionId,
+                                  focusedSessionId,
+                                  // Only `cancelled` and `reclaimed` close a
+                                  // question; after any other final status it is
+                                  // still answered here, and answering resumes the
+                                  // session (NI-OD5, § A question outlives its
+                                  // agent).
+                                  () =>
+                                    sessionClosedToAnswers(
+                                      focusedSessionIsTerminal(),
+                                      focusedSessionStatus(),
+                                    ),
+                                  answerQuestion,
+                                )}
+                                onHeroStop={handleStopFocusedSession}
+                                onSessionTerminal={() =>
+                                  setStreamTerminalSessionId(focusedSessionId() ?? null)
+                                }
+                                onBranch={handleTimelineBranch}
+                                forkCardId={pendingForkCardId()}
+                                onForkSlot={setForkSlot}
+                                onOpenFileLink={handleOpenFileLink}
+                                onOpenInRawLlm={openInRawLlm}
+                                verbosity={verbosity()}
+                                focusTimestampMs={reframedState.viewerMoment() ?? viewMoment()}
+                              />
+                            )}
                           </Show>
-                          <Relocatable
-                            to={reframedState.terminalInForm() ? embeddedTerminalSlot() : null}
-                            class="contents"
-                            nodeClass="h-full"
-                            testId="terminal-home"
-                          >
+                        }
+                        llmOpened={rawLlmOpened()}
+                        llm={
+                          <LlmTrafficPanel
+                            vm={rawLlm}
+                            onGui={ms => showMomentIn('activity', ms)}
+                            onTui={ms => showMomentIn('terminal', ms)}
+                          />
+                        }
+                        terminalOpened={terminalOpened()}
+                        terminal={
+                          <>
                             {/* Remounted when the session ends while it is shown (the
-                              live socket is replaced by the recording playback) and
-                              when the viewer switches to watching only (the socket is
-                              reopened as an observer). */}
+                                live socket is replaced by the recording playback) and
+                                when the viewer switches to watching only (the socket is
+                                reopened as an observer). */}
                             <Show
                               when={
                                 terminalRecordingUrl()
@@ -1676,21 +1629,24 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                               />
                             </Show>
                             {/* TDP-AREQ7: the terminal at the strip's moment (a hover
-                                preview or a committed seek), over the live one. */}
-                            <Show when={viewMoment() !== undefined && terminalKeyframes()}>
+                                  preview or a committed seek), over the live one. */}
+                            <Show when={terminalMoment() !== undefined && terminalKeyframes()}>
                               {client => (
                                 <TerminalSeekPreview
-                                  atMs={viewMoment()!}
+                                  atMs={terminalMoment()!}
                                   load={ms => client().at(ms)}
-                                  committed={timelineFocusMoment() !== undefined}
+                                  committed={
+                                    reframedState.viewerTerminalMoment() === undefined &&
+                                    timelineFocusMoment() !== undefined
+                                  }
                                   onBackToLive={backToLive}
                                 />
                               )}
                             </Show>
-                          </Relocatable>
-                        </>
-                      }
-                    />
+                          </>
+                        }
+                      />
+                    </Relocatable>
                   </div>
                 </Show>
                 {/* The bottom dock (the request cards and the composer): an open

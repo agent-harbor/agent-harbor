@@ -22,7 +22,6 @@ import {
   inboxItemForQuestion,
   originalQuestionOf,
   shownTranscript,
-  terminalPlace,
   type ManagerQuestionState,
   type PairedTranscript,
   type SessionViewKind,
@@ -127,18 +126,6 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     if (embeddedView() === 'raw-llm') deps.openRawLlm();
   });
 
-  // The asking session's one terminal moves into the form while its embedded
-  // view shows the live TUI of the session the centre column holds.
-  const terminalInForm = () => {
-    const reframed = reframedShown();
-    return (
-      !!reframed &&
-      !isAsync(reframed) &&
-      askerId(reframed) === deps.focusedSessionId() &&
-      terminalPlace({ embeddedViewOpen: embeddedOpen(), embeddedView: embeddedView() }) === 'form'
-    );
-  };
-
   // The top bar's pair: the operator's pick, until the form opens or closes.
   const [transcriptChoice, setTranscriptChoice] = createSignal<PairedTranscript | null>(null);
   createEffect(
@@ -151,6 +138,34 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
   const pairedTranscript = () =>
     shownTranscript({ embeddedViewOpen: embeddedOpen(), choice: transcriptChoice() });
   const managerTranscriptShown = () => !!reframedShown() && pairedTranscript() === 'manager';
+
+  // The page's own viewer of the asking session (its one feed, terminal and
+  // LLM view) moves into the form while the form shows the asker and the
+  // column the Manager; it moves back when the form closes or the operator
+  // picks the asker's transcript. Never a second viewer of the same session.
+  const viewerInForm = () => {
+    const reframed = reframedShown();
+    return (
+      !!reframed &&
+      askerId(reframed) === deps.focusedSessionId() &&
+      embeddedOpen() &&
+      pairedTranscript() === 'manager'
+    );
+  };
+  const askedAtMs = (reframed: FeedbackResponseItem): number | undefined => {
+    const at = Date.parse(askedAt(reframed));
+    return Number.isFinite(at) ? at : undefined;
+  };
+  // In the form the viewer is scrolled to the asking question; an async
+  // request's terminal is shown as it was then (its agent has moved on).
+  const viewerMoment = () => {
+    const reframed = reframedShown();
+    return reframed && viewerInForm() ? askedAtMs(reframed) : undefined;
+  };
+  const viewerTerminalMoment = () => {
+    const reframed = reframedShown();
+    return reframed && viewerInForm() && isAsync(reframed) ? askedAtMs(reframed) : undefined;
+  };
   // The top bar's pair while a reframed question is shown.
   const pair = () => {
     const reframed = reframedShown();
@@ -210,7 +225,9 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     embeddedView,
     setEmbeddedView,
     managerTranscriptShown,
-    terminalInForm,
+    viewerInForm,
+    viewerMoment,
+    viewerTerminalMoment,
     pair,
     managerState,
     askOriginal,

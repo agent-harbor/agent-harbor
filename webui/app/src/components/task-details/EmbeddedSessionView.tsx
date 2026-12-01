@@ -29,7 +29,6 @@ import {
   type EmbeddedViewSize,
   type SessionViewKind,
 } from '../../viewmodel/reframed-question-vm';
-import { SessionViewer } from './SessionViewer';
 import { TERMINAL_LEAVE_EVENT } from './TerminalPanel';
 
 /** What can take the keyboard focus, in document order. */
@@ -43,12 +42,16 @@ export interface EmbeddedSessionViewProps {
   view: SessionViewKind;
   /** The view switch: the page's one `SessionViewSwitch`, pointed at this view. */
   viewSwitch: JSX.Element;
-  /** The GUI feed, scrolled to the asking question. */
-  activity: JSX.Element;
-  /** The terminal (the page's one xterm moves in here) or the session's history in it. */
-  terminal: JSX.Element;
-  /** The LLM view. */
-  llm: JSX.Element;
+  /**
+   * The element the page's own session viewer moves into (the centre
+   * column's, with its one feed, terminal and LLM view; TDP-AREQ26): never a
+   * second viewer for the same session.
+   */
+  slot: (element: HTMLDivElement) => void;
+  /** Whether the page's viewer is in the slot now. */
+  holdsViewer: boolean;
+  /** What the box says while the viewer is elsewhere (shown in the column). */
+  elsewhere: JSX.Element;
   /**
    * For an async request: the moment the history starts from (the request's
    * creation), shown in the bar. Absent: the session live.
@@ -78,12 +81,6 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
   const [size, setSize] = createSignal<EmbeddedViewSize>('fixed');
   const [entered, setEntered] = createSignal(false);
   const [formHeight, setFormHeight] = createSignal(props.fallbackFormHeight ?? 0);
-  // The terminal and the LLM view mount the first time they are shown.
-  const [opened, setOpened] = createSignal<ReadonlySet<SessionViewKind>>(new Set([props.view]));
-  createEffect(() => {
-    const view = props.view;
-    if (!opened().has(view)) setOpened(previous => new Set([...previous, view]));
-  });
   createEffect(on(shown, value => props.onShownChange?.(value)));
   onCleanup(() => props.onShownChange?.(false));
 
@@ -295,14 +292,11 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 if (event.target !== region) setEntered(true);
               }}
             >
-              <SessionViewer
-                size="embedded"
-                view={props.view}
-                activity={props.activity}
-                terminalOpened={opened().has('terminal')}
-                terminal={props.terminal}
-                llmOpened={opened().has('raw-llm')}
-                llm={props.llm}
+              <Show when={!props.holdsViewer}>{props.elsewhere}</Show>
+              <div
+                ref={props.slot}
+                class="flex min-h-0 flex-1 flex-col"
+                data-testid="embedded-session-viewer-slot"
               />
             </div>
           </div>

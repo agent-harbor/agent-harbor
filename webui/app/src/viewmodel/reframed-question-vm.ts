@@ -128,15 +128,3 @@ export function shownTranscript(input: {
 }): PairedTranscript {
   return input.choice ?? (input.embeddedViewOpen ? 'manager' : 'asker');
 }
-
-/**
- * Where the asking session's one terminal is drawn: in the form's embedded
- * view while it shows the TUI of the session the centre column also holds,
- * else in the centre column. One xterm per session on the page (TDP-AREQ26).
- */
-export function terminalPlace(input: {
-  embeddedViewOpen: boolean;
-  embeddedView: SessionViewKind;
-}): 'form' | 'column' {
-  return input.embeddedViewOpen && input.embeddedView === 'terminal' ? 'form' : 'column';
-}
