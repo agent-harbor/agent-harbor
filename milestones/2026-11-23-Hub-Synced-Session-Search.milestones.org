@@ -101,11 +101,14 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
-- [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
-  where the language lacks them and the search store supports them. The
-  store today is the FTS5 index inside the page-encrypted =history.sqlite=;
-  the supported operators are those SDS30 documents in
-  Encrypted-Chat-History-Database.md. PostgreSQL with =pg_trgm= is the hosted
+- [ ] The text operators are those the FTS5 store supports (SDS30,
+  Encrypted-Chat-History-Database.md): phrases, =prefix*=, and substring
+  match through trigrams. There is NO regular-expression operator; the
+  grammar does not define one, and a query that uses one gets the HSS2
+  error naming the operator. Typo tolerance appears only as suggestions
+  ("did you mean"), never as matches. Boolean =OR=, =-term= negation and
+  grouping are kept only if the store runs them natively; SDS30's spec
+  decides, and this plan follows it. PostgreSQL with =pg_trgm= is the hosted
   platform's direction (FSA12), not today's hub.
 - [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
   compiled to WASM for completion, or a served key catalogue); the key
