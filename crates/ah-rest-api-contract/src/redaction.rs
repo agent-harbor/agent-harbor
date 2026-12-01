@@ -158,6 +158,21 @@ const TOKEN_PATTERNS: &[(&str, &str)] = &[
     // Stripe keys.
     (r"sk_live_[A-Za-z0-9]{24,}", "[STRIPE_KEY_REDACTED]"),
     (r"sk_test_[A-Za-z0-9]{24,}", "[STRIPE_TEST_KEY_REDACTED]"),
+    // The value of any `PRAGMA [schema.]key/rekey/hexkey/hexrekey`, as it
+    // carries the daemon key and the history keys (`ah_local_db::sqlcipher`)
+    // wherever the statement text reaches a record (0.6.18 HF-keyredact):
+    // quoted (single, double or a JSON-escaped double quote), a blob literal,
+    // or up to the next delimiter, so a JSON record keeps its structure. `key`
+    // must end the word: `PRAGMA key_count` is not one. Before the bare key
+    // literal below, which it would otherwise leave half-replaced.
+    (
+        r#"(?i)(\bPRAGMA\s+(?:\w+\.)?(?:hex)?(?:re)?key\b\s*=?\s*)(?:'[^']*'|x'[^']*'|\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s"',;)\]}]+)"#,
+        "${1}[REDACTED]",
+    ),
+    // A SQLCipher raw key literal (`x'<hex>'`, 256 bits or more) anywhere
+    // else, such as SQLite's `near "…"` syntax-error echo. A shorter blob
+    // literal is ordinary data and passes.
+    (r"(?i)x'[0-9a-f]{64,}'", "[SQLCIPHER_KEY_REDACTED]"),
 ];
 
 /// Secrets recognised by what precedes them (a key, a header, a scheme). They
@@ -828,5 +843,59 @@ mod tests {
         }
         // A word that merely starts like one is left alone.
         assert_eq!(redact_secrets("the ahpx prefix"), "the ahpx prefix");
+    }
+
+    /// 0.6.18 HF-keyredact: a SQLCipher key literal and the value of any
+    /// `PRAGMA key`-family statement are scrubbed by shape, in plain text and
+    /// in a JSON-escaped record, while ordinary blobs and look-alike words
+    /// pass.
+    #[test]
+    fn sqlcipher_key_material_is_redacted_by_shape() {
+        let hex64 = "0123456789abcdef".repeat(4);
+        let hex128 = "FEDCBA9876543210".repeat(8);
+        for (input, gone) in [
+            (format!("PRAGMA key = \"x'{hex64}'\""), hex64.clone()),
+            (format!("near \"x'{hex64}'\": syntax error"), hex64.clone()),
+            (format!("pragma REKEY = X'{hex128}'"), hex128.clone()),
+            (format!("PRAGMA main.key=x'{hex64}'"), hex64.clone()),
+            (
+                "PRAGMA key = 'correct horse battery staple'".to_string(),
+                "horse".to_string(),
+            ),
+            (
+                "PRAGMA hexkey = 'abcd1234'".to_string(),
+                "abcd1234".to_string(),
+            ),
+            (
+                "Pragma Key = passphrase123".to_string(),
+                "passphrase123".to_string(),
+            ),
+            (
+                format!(r#"{{"fields":{{"statement":"PRAGMA key = \"x'{hex64}'\""}}}}"#),
+                hex64.clone(),
+            ),
+        ] {
+            let out = redact_secret_tokens(&input);
+            assert!(!out.contains(gone.as_str()), "{input} -> {out}");
+            assert!(
+                out.contains("REDACTED"),
+                "{input} -> {out}: the scrub says what it removed"
+            );
+        }
+        // The JSON record is still JSON.
+        let record =
+            format!(r#"{{"fields":{{"statement":"PRAGMA key = \"x'{hex64}'\""}},"level":"WARN"}}"#);
+        let scrubbed = redact_secret_tokens(&record);
+        let parsed: serde_json::Value = serde_json::from_str(&scrubbed).expect("still JSON");
+        assert_eq!(parsed["level"], "WARN", "{scrubbed}");
+        // Ordinary data passes.
+        for unchanged in [
+            "INSERT INTO t VALUES (x'deadbeef')",
+            "SELECT hex(x'0123456789abcdef0123456789abcdef')",
+            "PRAGMA key_count; PRAGMA keyword_list",
+            "the monkey = happy",
+        ] {
+            assert_eq!(redact_secret_tokens(unchanged), unchanged);
+        }
     }
 }

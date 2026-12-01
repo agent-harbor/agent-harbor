@@ -134,16 +134,18 @@ fn state_history(state: &AppState) -> HistoryReader {
                 let mut held = paging.lock().await;
                 if held.is_none() {
                     let source = match numbering {
-                        Numbering::Store => {
-                            store_gap_source(&state, &session_id, range.high_water).await
-                        }
+                        Numbering::Store => resume_source(
+                            store_gap_source(&state, &session_id, range.high_water).await,
+                            range.after,
+                            state.session_store.pages_store_events(),
+                        ),
                         Numbering::Producer => GapSource::Whole,
                     };
                     *held = Some(match source {
                         GapSource::Ranged => GapPaging::Ranged,
                         GapSource::Unnumbered => return None,
                         GapSource::Whole => GapPaging::Whole(Arc::new(
-                            whole_history(&state, &session_id, numbering).await?,
+                            whole_history_off_worker(&state, &session_id, numbering).await?,
                         )),
                     });
                 }
@@ -153,8 +155,9 @@ fn state_history(state: &AppState) -> HistoryReader {
                         Some(page) => page,
                         // The key read failed: read the gap whole instead.
                         None => {
-                            let whole =
-                                Arc::new(whole_history(&state, &session_id, numbering).await?);
+                            let whole = Arc::new(
+                                whole_history_off_worker(&state, &session_id, numbering).await?,
+                            );
                             let page = page_of(&whole, range);
                             *held = Some(GapPaging::Whole(whole));
                             page
@@ -229,6 +232,28 @@ pub(crate) fn gap_source_of(evidence: GapEvidence) -> GapSource {
         std::cmp::Ordering::Equal => GapSource::Ranged,
         std::cmp::Ordering::Greater => GapSource::Unnumbered,
         std::cmp::Ordering::Less => GapSource::Whole,
+    }
+}
+
+/// Where a store-numbered gap is read from, given its evidence's `source`
+/// (production hotfix HF-sse-resume, 0.6.18). A gap AFTER A CURSOR (a lagged
+/// follower's resume, a client's reconnect with its last id) is paged from
+/// the store's key unless the evidence is conclusive that the topic cannot
+/// be served (`Unnumbered`): a store-numbered topic publishes each event at
+/// its `session_events.seq` only after storing it (`DatabaseSessionStore::
+/// append_and_broadcast_event`: `persist_event_to_sqlite_anchored`, then
+/// `topic.publish_as(seq, …)`), so every event a follower of the topic can
+/// have missed after an id it was sent is a stored row `(after, floor]` by
+/// seq, whatever else the session's recording holds. The append path must
+/// keep that order. Before (production 0.6.18), evidence that was merely
+/// unproven (a busy session's summary behind its live file) read the whole
+/// history (~250k events a load) for every lag. A follow from the start
+/// keeps the evidence's source; a store that keeps no payloads by seq
+/// cannot be paged.
+pub(crate) fn resume_source(source: GapSource, after: Option<EventId>, pages: bool) -> GapSource {
+    match source {
+        GapSource::Whole if after.is_some() && pages => GapSource::Ranged,
+        source => source,
     }
 }
 
@@ -310,6 +335,83 @@ async fn ranged_page(
     Some(HistoryPage { events, more })
 }
 
+/// At most this many whole-history reads of event streams run at once
+/// (production hotfix HF-sse-body, 0.6.18): each holds a blocking thread, and
+/// database connections, for as long as it takes, so a storm of reconnects
+/// cannot take every one of them.
+const WHOLE_HISTORY_READS: usize = 2;
+
+static WHOLE_HISTORY_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(WHOLE_HISTORY_READS));
+
+/// A history read whole this long is named in the journal (`ah_hub_perf`).
+const LARGE_HISTORY_EVENTS: usize = 10_000;
+
+/// Run `read`, a read of a session's whole history, on the blocking pool
+/// (HF-sse-body). Such a read is async I/O followed by synchronous work
+/// linear in the history: the rows' JSON decode, a serialized key per event
+/// to merge or number the sources, a sort. On an async worker that work ran
+/// inside one poll of a stream (a follower's catch-up, its resume after a
+/// lag) and held the worker for up to 35 s on production; on a blocking
+/// thread the stream only waits for it. `None` when the read panicked.
+async fn on_blocking_pool<T: Send + 'static>(
+    read: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let permit = WHOLE_HISTORY_PERMITS.acquire().await.ok()?;
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        // Held until the read ends, even when the follower is gone.
+        let _permit = permit;
+        handle.block_on(read)
+    })
+    .await
+    .ok()
+}
+
+/// [`whole_history`] on the blocking pool ([`on_blocking_pool`]).
+async fn whole_history_off_worker(
+    state: &AppState,
+    session_id: &str,
+    numbering: Numbering,
+) -> Option<Vec<(EventId, SessionEvent)>> {
+    let (state, session_id) = (state.clone(), session_id.to_string());
+    on_blocking_pool(async move {
+        let started = std::time::Instant::now();
+        let history = whole_history(&state, &session_id, numbering).await;
+        let events = history.as_ref().map_or(0, Vec::len);
+        note_large_history(&session_id, "topic_history", numbering, events, started);
+        history
+    })
+    .await
+    .flatten()
+}
+
+/// Name a large history a stream read whole: the session, its size and the
+/// read's time, under `ah_hub_perf` (kept by production's journal).
+fn note_large_history(
+    session_id: &str,
+    read: &'static str,
+    numbering: Numbering,
+    events: usize,
+    started: std::time::Instant,
+) {
+    if events > LARGE_HISTORY_EVENTS {
+        let numbering = match numbering {
+            Numbering::Store => "store",
+            Numbering::Producer => "producer",
+        };
+        tracing::info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            session_id,
+            read,
+            numbering,
+            events,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "an event stream read a session's whole history (on the blocking pool, HF-sse-body)"
+        );
+    }
+}
+
 /// A session's whole history numbered as its topic numbers it ([`state_history`]).
 async fn whole_history(
     state: &AppState,
@@ -347,20 +449,32 @@ fn state_positions(state: &AppState) -> PositionReader {
         move |session_id: String, numbering: Numbering, id: EventId| {
             let state = state.clone();
             Box::pin(async move {
-                let numbered: Vec<(EventId, SessionEvent)> = match numbering {
-                    Numbering::Store => {
-                        let events =
-                            state.session_store.get_session_events(&session_id).await.ok()?;
-                        (1..).map(EventId::from).zip(events).collect()
-                    }
-                    Numbering::Producer => {
-                        producer_history(&state, &session_id, "topic_state_positions").await
-                    }
-                };
-                let LoadedSessionEvents { events: merged, .. } =
-                    load_session_events_with_ahr(&state, &session_id, "topic_state_positions")
-                        .await;
-                legacy_position(&numbered, &merged, id)
+                on_blocking_pool(async move {
+                    let started = std::time::Instant::now();
+                    let numbered: Vec<(EventId, SessionEvent)> = match numbering {
+                        Numbering::Store => {
+                            let events =
+                                state.session_store.get_session_events(&session_id).await.ok()?;
+                            (1..).map(EventId::from).zip(events).collect()
+                        }
+                        Numbering::Producer => {
+                            producer_history(&state, &session_id, "topic_state_positions").await
+                        }
+                    };
+                    let LoadedSessionEvents { events: merged, .. } =
+                        load_session_events_with_ahr(&state, &session_id, "topic_state_positions")
+                            .await;
+                    note_large_history(
+                        &session_id,
+                        "topic_state_positions",
+                        numbering,
+                        merged.len(),
+                        started,
+                    );
+                    legacy_position(&numbered, &merged, id)
+                })
+                .await
+                .flatten()
             })
         },
     )

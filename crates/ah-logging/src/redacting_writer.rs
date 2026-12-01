@@ -155,6 +155,72 @@ mod tests {
         assert_eq!(record["level"], "WARN", "{written}");
     }
 
+    /// 0.6.18 HF-keyredact: SQLCipher key material never reaches either
+    /// written sink. The daemon's log file (JSON records) and the
+    /// `ah_hub_perf` journal sink (plain text, no ANSI) both write through
+    /// this writer, and the same key-bearing event goes to each. Revert
+    /// check: without the key shapes in `redact_secret_tokens`, the key's hex
+    /// is in both.
+    #[test]
+    fn sqlcipher_key_material_reaches_neither_written_sink() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("capture lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let key_hex = "5c".repeat(32);
+        let emit = |key_hex: &str| {
+            let statement = format!("PRAGMA key = \"x'{key_hex}'\"");
+            tracing::warn!(target: "ah_hub_perf", statement = %statement, "slow statement");
+            tracing::error!(
+                error = %format!("near \"x'{key_hex}'\": syntax error"),
+                "keying failed"
+            );
+        };
+
+        // The log file: JSON records.
+        let file = Capture::default();
+        let sink = file.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(RedactingMakeWriter::new(move || sink.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || emit(&key_hex));
+        let written = String::from_utf8(file.0.lock().expect("lock").clone()).expect("utf-8");
+        assert_eq!(written.lines().count(), 2, "{written}");
+        assert!(
+            !written.contains(&key_hex),
+            "the log file carries the key: {written}"
+        );
+        for line in written.lines() {
+            serde_json::from_str::<serde_json::Value>(line).expect("each record is still JSON");
+        }
+
+        // The journal: the `ah_hub_perf` sink's plain text.
+        let journal = Capture::default();
+        let sink = journal.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(RedactingMakeWriter::new(move || sink.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || emit(&key_hex));
+        let written = String::from_utf8(journal.0.lock().expect("lock").clone()).expect("utf-8");
+        assert!(written.contains("slow statement"), "{written}");
+        assert!(
+            !written.contains(&key_hex),
+            "the journal carries the key: {written}"
+        );
+        assert!(written.contains("REDACTED"), "{written}");
+    }
+
     #[test]
     fn text_without_a_secret_passes_unchanged() {
         let mut out = Vec::new();

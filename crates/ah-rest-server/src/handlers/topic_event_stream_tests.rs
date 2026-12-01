@@ -603,3 +603,255 @@ fn the_legacy_position_of_a_topic_event_walks_both_histories_in_step() {
     );
     assert_eq!(legacy_position(&numbered, &[], EventId::from(1)), None);
 }
+
+/// HF-sse-body: the events of the large session the stall test streams.
+const LARGE_HISTORY: u64 = 20_000;
+
+/// The longest a single poll may hold the async worker (HF-sse-body).
+const MAX_HOLD: Duration = Duration::from_millis(50);
+
+/// A hub over a file database whose session store keeps topics, with a
+/// session of [`LARGE_HISTORY`] durable events and a topic for it that has
+/// published nothing (so a follower's gap is the whole history, read whole).
+async fn large_session_state(dir: &std::path::Path, id: &str) -> AppState {
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    let url = format!("sqlite:{}", dir.join("hub.sqlite").display());
+    state.db = Arc::new(
+        ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("a file database"),
+    );
+    state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+        &state.db,
+    )));
+    store_rows(&state, id, (1..=LARGE_HISTORY).map(|n| (n, log(n)))).await;
+    state
+        .session_store
+        .active_sessions()
+        .expect("the store keeps topics")
+        .get_or_enter(id, || {
+            (
+                ActiveSessionMeta::new(session(id, SessionStatus::Running)),
+                SEQ_UNKNOWN,
+            )
+        });
+    state
+}
+
+/// The longest any poll held the runtime's only worker while `work` ran on
+/// it: a 5 ms ticker on the same worker measures how late it wakes.
+async fn longest_hold<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> (T, Duration) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker = tokio::spawn({
+        let done = Arc::clone(&done);
+        async move {
+            let mut worst = Duration::ZERO;
+            while !done.load(Ordering::Relaxed) {
+                let asleep = Instant::now();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                worst = worst.max(asleep.elapsed().saturating_sub(Duration::from_millis(5)));
+            }
+            worst
+        }
+    });
+    // Spawned, so it runs on the worker (the test's own future does not).
+    let result = tokio::spawn(work).await.expect("the work");
+    done.store(true, Ordering::Relaxed);
+    (result, ticker.await.expect("the ticker"))
+}
+
+/// HF-sse-body: a follower whose gap is a large session's whole history (a
+/// source read whole, as a direct session's always is) catches up from it,
+/// and a lag that cannot resume places its id in the legacy numbering from
+/// it, without any single poll holding the async worker for more than
+/// [`MAX_HOLD`]: the read and its decode, merge and numbering run on the
+/// blocking pool. Production 0.6.18: such polls held a worker 7-35 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reading_a_large_history_whole_never_holds_the_async_worker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let id = "hf-sse-body-large";
+    let state = large_session_state(tmp.path(), id).await;
+
+    let follow_state = state.clone();
+    let (received, held) = longest_hold(async move {
+        let streams = topic_event_stream(
+            &follow_state,
+            id,
+            StreamCursor::default(),
+            RedactionPolicy::None,
+        )
+        .await
+        .expect("the session is served from its topic");
+        let mut timeline = streams.timeline;
+        let mut received = 0u64;
+        while received < LARGE_HISTORY {
+            match tokio::time::timeout(Duration::from_secs(120), timeline.next()).await {
+                Ok(Some(Ok(_))) => {
+                    received += 1;
+                    // A response body hands each frame to the connection,
+                    // whose write yields; the stall measured is the
+                    // stream's own, not this loop's.
+                    tokio::task::yield_now().await;
+                }
+                other => panic!("the catch-up ended early after {received}: {other:?}"),
+            }
+        }
+        received
+    })
+    .await;
+    assert_eq!(
+        received, LARGE_HISTORY,
+        "the whole history is replayed, in order"
+    );
+    assert!(
+        held < MAX_HOLD,
+        "a catch-up poll held the async worker for {held:?}"
+    );
+
+    let positions = state_positions(&state);
+    let (position, held) = longest_hold(async move {
+        positions(
+            id.to_string(),
+            Numbering::Store,
+            EventId::from(LARGE_HISTORY - 1),
+        )
+        .await
+    })
+    .await;
+    assert_eq!(
+        position,
+        Some(EventId::from(LARGE_HISTORY - 1)),
+        "the same legacy position"
+    );
+    assert!(
+        held < MAX_HOLD,
+        "placing a lag in the legacy numbering held the worker for {held:?}"
+    );
+}
+
+/// HF-sse-resume: the stored events of the large session the resume gate
+/// follows (production: ~250k events re-read whole on every lag).
+const RESUME_HISTORY: u64 = 250_000;
+/// The events published while its follower does not read: more than the
+/// topic's channel and ring hold, so the follower lags past the ring.
+const RESUME_MISSED: u64 = 3_000;
+/// The ring budget each published event takes in the gate, so the ring
+/// (4 MiB) keeps about 2,000 of them.
+const RESUME_EVENT_BYTES: usize = 2_048;
+
+/// Store `events` for `id` as rows `seq` (one transaction).
+async fn store_rows(
+    state: &AppState,
+    id: &str,
+    events: impl IntoIterator<Item = (u64, SessionEvent)>,
+) {
+    let mut tx = state.db.pool().begin().await.expect("a transaction");
+    for (seq, event) in events {
+        let (kind, payload) =
+            ah_rest_api_contract::durable_session_event(&event).expect("a durable event");
+        sqlx::query(
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(i64::try_from(seq).expect("a seq"))
+        .bind(kind)
+        .bind(payload)
+        .bind("2026-12-01T00:00:00Z")
+        .execute(&mut *tx)
+        .await
+        .expect("an event row");
+    }
+    tx.commit().await.expect("commit");
+}
+
+/// HF-sse-resume: a follower of a 250,000-event store-numbered session that
+/// lags past the topic's ring resumes from the store at its cursor: it reads
+/// about the events it missed (plus a page), never the whole history, and
+/// still gets every event once, in order. Production 0.6.18: each such lag
+/// re-read ~250k events whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagged_follower_resumes_from_the_store_at_its_cursor() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let id = "hf-sse-resume-large";
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    let url = format!("sqlite:{}", tmp.path().join("hub.sqlite").display());
+    state.db = Arc::new(
+        ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("a file database"),
+    );
+    state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+        &state.db,
+    )));
+    store_rows(&state, id, (1..=RESUME_HISTORY).map(|n| (n, log(n)))).await;
+
+    // A topic sequenced at the stored history's end, and a follower caught
+    // up to it: its catch-up reads nothing.
+    let topic = state
+        .session_store
+        .active_sessions()
+        .expect("the store keeps topics")
+        .get_or_enter(id, || {
+            (
+                ActiveSessionMeta::new(session(id, SessionStatus::Running)),
+                RESUME_HISTORY + 1,
+            )
+        });
+    topic.fix_numbering(Numbering::Store);
+    let loads_before = crate::handlers::sessions::history_loads_of(id);
+    let gap_rows = || ah_hub_metrics::hub().history_gap_read_events_total.with(&[]).get();
+    let mut follower = follow_topic(
+        Arc::clone(&topic),
+        state_history(&state),
+        state_positions(&state),
+        cursor(Some(RESUME_HISTORY), None),
+        RedactionPolicy::None,
+    )
+    .await
+    .expect("the session is served from its topic");
+    let rows_before = gap_rows();
+
+    // Events stored, then published at their seq (the append path's order),
+    // while the follower does not read: it falls behind the channel and the
+    // ring.
+    let missed = RESUME_HISTORY + 1..=RESUME_HISTORY + RESUME_MISSED;
+    store_rows(&state, id, missed.clone().map(|n| (n, log(n)))).await;
+    for n in missed.clone() {
+        topic.publish_as(n, log(n), RESUME_EVENT_BYTES);
+    }
+
+    let mut received = ids(&mut follower, 1).await;
+    assert_eq!(
+        received,
+        vec!["lagged".to_string()],
+        "the follower is told it lagged"
+    );
+    received = ids(&mut follower, RESUME_MISSED as usize).await;
+    assert_eq!(
+        received,
+        strings(missed),
+        "every missed event once, in order"
+    );
+
+    let rows = gap_rows() - rows_before;
+    assert!(
+        rows <= RESUME_MISSED + HISTORY_PAGE as u64,
+        "the resume read {rows} rows for {RESUME_MISSED} missed events"
+    );
+    assert_eq!(
+        crate::handlers::sessions::history_loads_of(id),
+        loads_before,
+        "no whole-history load for a lag"
+    );
+}
