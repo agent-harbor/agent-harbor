@@ -2949,6 +2949,11 @@ and FSA8's import code are changed only after asking fsa-mgr.
   is missing, inside the database's directory, or holding another key. The
   infra side (agenix secret for the hub's =daemon-db.key=, the hub module
   installing it) is agent-upgrades' deploy lane, not this milestone.
+- [ ] Workstation key escrow (SDS-AREQ15, operator decision 2026-12-01):
+  =ah server export-key --age <recipients> --out <file>= writes the daemon
+  key age-encrypted plus its fingerprint, and =encrypt-database
+  --key-escrow-declared <file>= accepts that secret once it is committed and
+  published in its repository.
 - [ ] Remove =build_session_blind_index=, the HMAC blind-index tables
   (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
   ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
@@ -2971,11 +2976,9 @@ and FSA8's import code are changed only after asking fsa-mgr.
   PostgreSQL schema) is dropped only with FSA12's per-tenant PostgreSQL
   search design over =pg_trgm=; SDS30 depends on FSA12 for that part and
   removes the SQLite side only.
-- Escrow for an OS-keystore key: a workstation whose daemon key is in the
-  Secret Service, the Keychain or the Windows credential store has no escrow
-  file. How the escrow is made there (an export command, a second keystore
-  entry, a remote holder) is open; until it is decided such a workstation's
-  plaintext =daemon.sqlite= is not converted.
+- Escrow for an OS-keystore key: decided 2026-12-01 (operator, relayed by
+  fsa-mgr): an agenix secret in infra, as for the hub; see the deliverable
+  below.
 
 *** Verification
 
@@ -2994,6 +2997,14 @@ and FSA8's import code are changed only after asking fsa-mgr.
 - test_name: the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it
   file: crates/ah-cli/tests/sds3_daemon_db_keying.rs
   description: =ah server start= with keying on leaves a plaintext =daemon.sqlite= plaintext and serves; =ah server encrypt-database= with the daemon stopped converts it, after which a start serves it keyed.
+  status: pending
+- test_name: a_declared_escrow_is_accepted_only_when_committed_published_and_of_this_key
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: A declared escrow (an age file and its fingerprint) is refused when its fingerprint is another key's, when it is untracked, modified, or committed but on no remote-tracking branch, and when it lies inside the database's directory; committed and pushed to a fixture remote, the conversion runs.
+  status: pending
+- test_name: export_key_writes_an_age_secret_that_decrypts_to_the_key
+  file: crates/ah-cli/tests/sds30_export_key.rs
+  description: ah server export-key encrypts the daemon key to an X25519 and an ssh-ed25519 recipient; each identity decrypts it to the 32 key bytes; the fingerprint file matches; the key appears in neither file nor the output; existing outputs are refused.
   status: pending
 - test_name: dropped_blind_index_tables_are_gone_after_migration
   description: A database migrated from one with the blind-index tables holds none of them, and searches through CLI, REST, MCP and =ah chat-history search= answer from FTS5.

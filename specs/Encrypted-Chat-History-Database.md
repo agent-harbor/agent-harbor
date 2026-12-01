@@ -109,6 +109,18 @@ escrow is missing, when it lies inside the database's directory, and when it
 holds another key; with a matching escrow outside the directory it runs.
 _Approved 2026-12-01 by ZK (key custody; relayed by agent-upgrades)._
 
+**Workstations.** A workstation's daemon key is escrowed the same way as the
+hub's: as an agenix secret in the infra repository, encrypted to the host's
+and the devops keys, never in dotfiles. `ah` exports the key age-encrypted to
+given recipients, and the conversion accepts a _declared_ escrow (the
+committed agenix secret, which the workstation cannot decrypt), so a
+workstation converts only after its key has been committed to infra.
+Observed: the export writes nothing but ciphertext and a fingerprint; the
+conversion refuses a declared escrow whose fingerprint is another key's, or
+that is not committed and published in its repository.
+_Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
+infra)._
+
 ---
 
 ## 1. Executive Summary & Goals
@@ -3755,8 +3767,37 @@ operator runs.
   `/run/agenix/…`) serves. For the fleet hub, infra escrows `daemon-db.key`
   as an agenix secret encrypted to the host's and the devops keys, and the
   hub module installs the key from that secret (agent-upgrades' deploy
-  lane). A workstation whose key is in the OS keystore has no escrow file
-  yet; how one is made for it is an open question of SDS30.
+  lane).
+- **Workstation escrow: export, then declare (SDS-AREQ15, operator decision
+  2026-12-01).** A workstation's key lives in the OS keystore (or its
+  `daemon-db.key`), and its escrow is an agenix secret in the infra
+  repository, encrypted to the host's and the devops keys; it is never kept
+  in dotfiles.
+  - `ah server export-key --db-path <daemon.sqlite> --age <recipient>
+[--age <recipient>…] --out <file>` loads the daemon key as the daemon
+    does and writes it age-encrypted (<https://age-encryption.org/v1>) to
+    the recipients, X25519 (`age1…`) or SSH (`ssh-ed25519 …`, `ssh-rsa …`,
+    the keys agenix encrypts to), as the 32 raw bytes a `daemon-db.key`
+    holds, so the secret agenix installs is a key file. It writes
+    `<file>.fingerprint` beside it: `ah-daemon-key-v1:` and the hexadecimal
+    SHA-256 of the label `AH/daemon-db/escrow-fingerprint/v1` followed by
+    the key. The fingerprint names the key without revealing it (the key is
+    256 random bits). Neither file may exist. The key itself is never
+    printed or written in the clear.
+  - The operator commits both files to infra (the agenix secret and its
+    `secrets.nix` entry) and pushes them.
+  - `ah server encrypt-database … --key-escrow-declared <file>` (instead of
+    `--key-escrow`) accepts that secret without decrypting it. It refuses
+    unless the file lies outside the database's directory (resolved), is an
+    age file (its first line is `age-encryption.org/v1`), its
+    `<file>.fingerprint` is the fingerprint of the key the conversion uses,
+    and both files are tracked, unmodified, and in a commit that a
+    remote-tracking branch of their git checkout contains (committed and
+    published). The fingerprint is the export's claim about the
+    ciphertext, which the workstation cannot check; both are written by
+    the one export, and the commit is the review point.
+  - `ConversionRequest::key_escrow` is a `KeyEscrow`: `File` (the escrowed
+    key, compared) or `Declared` (the export, checked as above).
 - **Library form.** The step is `ah_local_db::daemon_db_conversion::convert_database`
   (`ConversionRequest`: database, backup, escrow, key, progress sink); the
   command is a thin wrapper, so a hub module or a test drives the same code.
