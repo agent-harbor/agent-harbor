@@ -39,9 +39,9 @@ use crate::{
     LaunchRequest, PrivilegeFacts, STUBBED_COMMANDS, SafetyHarness, SafetyHarnessConfig,
     SafetyHarnessError, SafetyLayer, SandboxLauncher, StubPolicy,
 };
-// Only the Linux launcher that breaks layer 2 names these.
+// Only the Linux launcher that breaks layer 2 names this.
 #[cfg(target_os = "linux")]
-use crate::{SbxHelperLauncher, resolve_sbx_helper};
+use crate::resolve_sbx_helper;
 
 /// The uid the stand-in layer-1 checks run as: anything but the uid owning
 /// the stand-in marker (the test user) and root. `nobody`.
