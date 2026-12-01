@@ -34,6 +34,7 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
+import { A } from '@solidjs/router';
 import { Relocatable } from './Relocatable';
 import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
 import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
@@ -619,17 +620,19 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // list never remounts the feed or the terminal's slot.
   // A view of a session the page does not read (its terminal or LLM
   // traffic): a way to its own page, where it is (TDP-AREQ26).
+  // A real link (the router's `A`: a click routes in the page, and it opens
+  // in a new tab like any link) to the session's own task page, the route
+  // every session link here uses. It shows nothing of that session itself.
   const openSessionNotice = (sessionId: string, name: string) => (
     <div class="flex items-center gap-2 px-3 py-2 text-xs text-secondary">
       <span>This view of {name} is on its own page.</span>
-      <button
-        type="button"
+      <A
+        href={`/tasks/${encodeURIComponent(sessionId)}`}
         class="btn btn-secondary btn-sm"
         data-testid="open-session-page"
-        onClick={() => navigate(`/tasks/${encodeURIComponent(sessionId)}`)}
       >
         Open {name}
-      </button>
+      </A>
     </div>
   );
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {

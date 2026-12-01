@@ -245,6 +245,21 @@ describe('a reframed question on the task page', () => {
     expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).not.toBe(
       'Message the Manager',
     );
+    // The Manager's TUI and LLM views (the page reads only the focused
+    // session's terminal and traffic): a link to the fork's own task page,
+    // and none of another session's content.
+    fireEvent.click(manager());
+    for (const view of ['terminal', 'raw-llm'] as const) {
+      const host = transcript.querySelector<HTMLElement>(`[data-session-view="${view}"]`)!;
+      const link = within(host).getByTestId('open-session-page') as HTMLAnchorElement;
+      expect(link.tagName).toBe('A');
+      expect(link.getAttribute('href')).toBe(`/tasks/${STAND_IN_MANAGER_SESSION}`);
+      expect(link.textContent).toBe('Open the Manager');
+      expect(host.querySelector('[data-testid="terminal-panel"]')).toBeNull();
+      expect(host.querySelector('.xterm, [data-exchange-id]')).toBeNull();
+      expect(host.textContent).toBe('This view of the Manager is on its own page.Open the Manager');
+    }
+    fireEvent.click(asker());
     // Switching back shows the same Manager viewer, not a new one.
     fireEvent.click(manager());
     expect(manager().getAttribute('aria-pressed')).toBe('true');
