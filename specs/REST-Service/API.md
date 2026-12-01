@@ -6516,6 +6516,27 @@ Reports carry short status/findings/blocker summaries and may persist context
 updates. Interventions record consent-aware proposed actions; consented
 `pauseTask` interventions call the task pause lifecycle.
 
+##### Push subscriptions
+
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M2, for notif-routing's review), approval pending._
+The routes a phone uses to receive Web Push. They are specified, with their
+authentication, errors and storage, in
+[Notification-Routing.md § Push subscriptions](../Notification-Routing.md#push-subscriptions);
+this list only names them, so that a client can find them here.
+
+- `GET /api/v1/push/vapid-public-key` — the hub's VAPID public key
+  ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)), which the browser's
+  `PushManager.subscribe` takes as `applicationServerKey`.
+- `POST /api/v1/push/subscriptions` — register the browser's subscription
+  (`{ endpoint, keys: { p256dh, auth }, device_id, device_label, platform }`)
+  for the caller; `201 { id }`, or `200` with the same id for an endpoint
+  already registered.
+- `GET /api/v1/push/subscriptions` — the caller's subscribed devices, keys never
+  included.
+- `DELETE /api/v1/push/subscriptions/{id}` — unsubscribe a device; `204`.
+- `POST /api/v1/push/subscriptions/{id}/test` — send that device a test push;
+  `202 { status }`.
+
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
@@ -6532,7 +6553,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement.
-- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: ☐ proposed 2026-11-29 (PHN-M4), approval pending._
+- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
@@ -9387,7 +9408,13 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
   client moves:
   - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
     for the deployed agent-harbor.com website, whose marketplace browser calls
-    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+    it. This alias is temporary: the website's source calls the new route, and
+    the alias is removed once that build is deployed (M9g of the Status Row
+    plan;
+    issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
+    Until then the browse response also carries its catalog under the old
+    field name, `extras`, beside `extensions`; clients read `extensions`, and
+    the old field goes with the alias;
   - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
     platform serves (the `platform` workspace), keeps its name for the deployed
     platform clients

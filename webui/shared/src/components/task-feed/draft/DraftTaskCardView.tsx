@@ -285,7 +285,7 @@ export const DraftTaskCardView = (
       <LaunchOptionsModal
         isOpen={showOptions()}
         onClose={() => setShowOptions(false)}
-        extras={props.launchExtras}
+        extensions={props.launchExtensions}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
         {...(props.launchScheduling !== undefined

@@ -11386,16 +11386,35 @@ pub struct MarketplaceExtensionSummary {
 }
 
 /// Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
-/// plus the published-Extra catalog (already filtered by any `q` search term).
+/// plus the published-Extension catalog (already filtered by any `q` search term).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceBrowseResponse {
     /// The registry root that was enumerated.
     pub registry: String,
-    /// The published Extras, sorted by name (matching `q` when provided).
+    /// The published Extensions, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<MarketplaceExtensionSummary>,
+    // Kept only for the deployed agent-harbor.com website, which reads it until
+    // its build that reads `extensions` is deployed; every client in this
+    // repository reads `extensions` (REST-Service/API.md § Marketplace, M9g
+    // deliverable 3). A plain comment, so the public OpenAPI does not cite them.
+    /// Deprecated: the same catalog under its old name, sent for clients that
+    /// still read it and removed once they have moved. Read `extensions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<MarketplaceExtensionSummary>,
+}
+
+impl MarketplaceBrowseResponse {
+    /// A browse response carrying `catalog` under both names (see `extras`).
+    pub fn new(registry: String, catalog: Vec<MarketplaceExtensionSummary>) -> Self {
+        Self {
+            registry,
+            extras: catalog.clone(),
+            extensions: catalog,
+        }
+    }
 }
 
 // =============================================================================

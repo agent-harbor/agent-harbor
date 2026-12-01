@@ -1,0 +1,166 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* cov-codetracer-specs-spec-recording-backends-s2: architecture and operational contracts
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/architecture and operational contracts
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: architecture and operational contracts
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: deterministic recording and replay
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/deterministic recording and replay
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: deterministic recording and replay
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: executable memory and shared memory handling
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/executable memory and shared memory handling
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: executable memory and shared memory handling
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high cross process synchronization is not fully covered by the per process ordering model
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high cross process synchronization is not fully covered by the per process ordering model
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high cross process synchronization is not fully covered by the per process ordering model
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high elf instruction boundary inference still has cases that can corrupt code or silently miss instrumentation
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high elf instruction boundary inference still has cases that can corrupt code or silently miss instrumentation
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high elf instruction boundary inference still has cases that can corrupt code or silently miss instrumentation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high following a child process does not yet imply that its recording is replayable
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high following a child process does not yet imply that its recording is replayable
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high following a child process does not yet imply that its recording is replayable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high recorder descriptor isolation has two explicitly unhandled bypasses
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high recorder descriptor isolation has two explicitly unhandled bypasses
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high recorder descriptor isolation has two explicitly unhandled bypasses
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high the executable range pipeline cannot guarantee capture of code written through aliases
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high the executable range pipeline cannot guarantee capture of code written through aliases
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high the executable range pipeline cannot guarantee capture of code written through aliases
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high the recorder has no specified adversarial isolation boundary
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/high the recorder has no specified adversarial isolation boundary
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high the recorder has no specified adversarial isolation boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: implementation and milestone artifacts
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/implementation and milestone artifacts
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: implementation and milestone artifacts
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: learned synchronization and race detection
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/learned synchronization and race detection
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: learned synchronization and race detection
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium compiler tick semantics differ between the root executable and exec d children
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/medium compiler tick semantics differ between the root executable and exec d children
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium compiler tick semantics differ between the root executable and exec d children
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium coreclr runtime generated stubs are not covered by the profiler publication contract
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/medium coreclr runtime generated stubs are not covered by the profiler publication contract
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium coreclr runtime generated stubs are not covered by the profiler publication contract
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium signal deferral has an unresolved interaction with coreclr s gc suspension protocol
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/medium signal deferral has an unresolved interaction with coreclr s gc suspension protocol
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium signal deferral has an unresolved interaction with coreclr s gc suspension protocol
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium the thread hook stack table still has a process lifetime exhaustion condition
+:PROPERTIES:
+:ID: r8/cov-codetracer-specs-spec-recording-backends-s2/medium the thread hook stack table still has a process lifetime exhaustion condition
+:ROUND: r8
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium the thread hook stack table still has a process lifetime exhaustion condition
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
