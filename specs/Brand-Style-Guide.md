@@ -70,7 +70,7 @@ the pre-R29 icon.
 
 ## Logo
 
-The logo is a diamond-shaped pattern of filled circles arranged in six rows with
+The logo is a diamond-shaped pattern of filled circles arranged in five rows with
 the words "agent" and "harbor" to the right:
 
 ```
