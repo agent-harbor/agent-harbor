@@ -1597,11 +1597,76 @@ read` and the chrome title `No known input required`." For `control-center-error
 
   This finding is waiting in the ledger (F13).
 
-### Q-1082 — block suggestions check coverage; name search gets prefix postings (2026-12-01)
+### Q-1082 — block suggestions check coverage; name search gets edge-prefix postings (2026-12-01)
 
-- Decision: options a1 and b2. Block suggestions offer only blocks within published coverage; name search gets prefix
-  postings, so as-you-type autocomplete works.
-- **Wording pending:** the operator asked "but doesn't the spec already define how the prefix postings should be done?". A fork is checking the spec; if it already defines prefix postings,
-  the drafted wording cites that definition instead of restating it. Do not apply the draft in `Q-1082.md` until the
-  fork's result is recorded here.
-- Applies to: Inbox entry `re050/new:14` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Decision: options a1 and b2. Block suggestions offer only blocks inside a published coverage window, read from the
+  coverage metadata the client already holds; name search gets edge-prefix postings so as-you-type autocomplete
+  works. The operator asked whether the spec already defined prefix postings; it does not (§ 5.0a covers hash
+  prefixes only), so the decision adds them, with `minPrefix` 2 and `prefixTopN` 20 published in `meta.json`.
+- Applies to: codetracer-pm `Search-And-Routing.md` § 3 (block suggestions), § 6 (after the shard layout), § 7 and § 8
+  (`prefixName` and `exactName` scores), Page-Descriptions § 9 and § 11, inbox re050 new:14 and d069 Q5.
+- Drafted wording (`Search-And-Routing.md` § 6, from the "Wording for the decision" section of `Q-1082.md`):
+
+  > **Prefix postings.** At build time each normalised term also contributes postings under every prefix of it from
+  > `minPrefix` characters (default 2, published in `meta.json`) up to the full term. A prefix's key is hashed and
+  > sharded exactly like a term, so a query for a typed fragment fetches the one shard its fragment hashes to. Each prefix
+  > keeps only its `prefixTopN` highest-weight postings (default 20, in `meta.json`), with curated labels outranking
+  > self-declared names (§ 6.2), so short prefixes stay bounded. A prefix posting is marked as such, and § 8's
+  > `prefixName` score applies to it; an exact term posting scores `exactName`. A fragment shorter than `minPrefix`
+  > fetches nothing and is shown as not attempted (§ 7, Page-Descriptions § 11's fourth outcome).
+
+  Prior art: edge n-gram indexing
+  (<https://www.elastic.co/guide/en/elasticsearch/reference/current/analysis-edgengram-tokenizer.html>).
+
+### Q-1078 — a truncated comparison says what it saw; the user can ask for the full one (2026-12-01)
+
+- Decision (operator: "OK, but why are we comparing only a prefix here? I think these UI decisions are not particular ly hard. The UI must be honest (it should state what is known - there is a match up to a certain bytes). If the limits are safety measures and a way to produce an useful result faster, the user should be given the option to invoke the full comparison by paying the price for waiting the result."): a project-definition module's "equal" over truncated input is shown as "equal over the
+  first N bytes", never as "equal"; a "different" found inside the prefix is shown as "different". The scratchpad
+  offers "compare in full", which runs the module on the whole values, with the wait shown.
+- Why only a prefix (the operator's question): `MaxExecutableInputBytes` (4096 bytes) and the depth bound 8 are a
+  sandbox safety and latency cap on the tree the host encodes into the module's memory (§ 7.1). The full comparison
+  lifts that cap at the user's request; whether a hard ceiling remains (memory, time) is for the session to state.
+- Applies to: codetracer-pm `spec/Architecture/Project-Definitions.md` § 7 and § 7.1 (and § 8, which gains the case),
+  codetracer `value_comparison.compareWithDefinition` (today it maps a truncated `0` to `cvEqual`), and the inbox
+  entries named in `Q-1078.md`.
+- Drafted wording (§ 7.1, after the truncation sentence):
+
+  > When the host truncated either value, a module's `0` means "equal over what was passed": the scratchpad shows
+  > "equal over the first N bytes", never "equal", and a non-zero result is shown as "different". The scratchpad then
+  > offers "Compare in full", which encodes both whole values, lifting `MaxExecutableInputBytes` and the depth bound
+  > for that one call, and shows the comparison as running until the module answers. A hard ceiling on memory and run
+  > time still applies to the full call; a value beyond it is reported as too large to compare in full.
+
+### Q-1084 — `--range` counts positions in the file by default; a flag selects GEIDs (2026-12-01)
+
+- Decision (operator: "Both can be supported. I think position in file makes more sense as a default because it's going to be faster and these are tools for dumping data primarily"): `--range S:E` selects by position in the file by default, the fastest form for a dumping
+  tool; a flag switches it to GEIDs, with threads merged by the recorded synchronization edges, then by GEID.
+  **The flag name `--range-by geid` (values `position`, the default, and `geid`) is the drafter's proposal.**
+- Applies to: codetracer-pm `spec/CLI/ct-mcr/trace/events.md` High-Level Rules and Options, codetracer-native-recorder
+  `ct_cli/src/ct_cli/trace_cmd.nim` `runTraceEvents` (which must state its position order), inbox re050 new:16 and
+  d069 Q7.
+- Drafted wording (events.md High-Level Rules and the Options table):
+
+  > **What `--range` counts.** By default `--range S:E` selects events by their position in the trace file: the
+  > order in which the file stores them, thread by thread, before any `--thread` filter. With `--range-by geid` it
+  > selects the events whose GEID is in `[S, E)`, merging threads by the recorded synchronization order and ordering
+  > events that no synchronization orders by GEID; every printed line then carries its GEID.
+
+  and a new Options row: `--range-by <position|geid>`, environment `CT_RANGE_BY`, default `position`, "What `--range`
+  counts".
+
+### Q-1086 — Refuse rr/mcr/ttd (2026-12-01)
+
+- Decision: a language with a dedicated recorder takes `db` or `materialized` as its backend; `ct record --backend rr|mcr|ttd` is refused for such a target.
+- Applies to: Inbox entry `re050/new:18` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1086.md`:
+
+  **Drafted wording for option 1** (replacing the ⚠ paragraph in Backend Selection): "**A language with a dedicated recorder takes `db` or `materialized`, and nothing else.** Both name that language's own recorder, which is what the desktop welcome screen sends. A native value (`rr`, `mcr`, `ttd`) names a mechanism that recorder does not have, and is refused by name, as on the native path." The code change goes to a new issue record or to the Native-Target-Recognition milestones file.
+
+### Q-1087 — One rule in §3.14 (2026-12-01)
+
+- Decision: Build-Output-Pane §3.14 owns the rule for which file declares build tasks; Edit-Mode-Toolbar §3.1 and §3.2 point to it.
+- Applies to: Inbox entry `re050/new:19` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1087.md`:
+
+  **Recommendation.** Option 3 states one rule in one place and strands nothing: Build-Output-Pane §3.14 owns the task sources; Edit-Mode-Toolbar §3.1/§3.2 points to it. Drafted wording for §3.14: "The task list lives in the PROJECT: a `tasks.json` (`.vscode/tasks.json`, then a root `tasks.json`) task with `group.kind == "build"` and `package.json` `scripts.build` first, then `.codetracer/build.yaml` under the folder Edit mode opened; with none of them there is no task, and the picker says how to add one." `NoBuildTasksText` then names `tasks.json` first. The finding as written (that the message misleads users today) does not hold: the message matches the reader in use.

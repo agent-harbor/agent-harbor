@@ -1,3 +1,5 @@
+<!-- cspell:ignore GEID GEIDs -->
+
 <!-- cspell:words capchas -->
 
 <!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess uncapturable -->
@@ -267,3 +269,13 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1073: the DPA governs a new LLM sub-processor, and a new provider serves no existing SKU configuration until the Partner enables it.
 - 2026-12-01 — Q-1082: block suggestions check published coverage; name search gets prefix postings (wording pending a check of the existing spec).
 - 2026-12-01 — Q-1083: the anonymous job `GET` returns state only; `acceptedAt` comes in the `POST` response.
+- 2026-12-01 — Q-1082 (wording): name search gets edge-prefix postings (`minPrefix` 2, `prefixTopN` 20, in `meta.json`); the spec had none.
+- 2026-12-01 — Q-1078: a comparison over truncated input says "equal over the first N bytes", never "equal"; the user can ask for the full comparison and wait for it.
+- 2026-12-01 — Q-1084: `--range` defaults to positions in the file; a flag (name proposed) selects GEIDs, merged by synchronization, then GEID.
+- 2026-12-01 — Q-1086: `ct record --backend rr|mcr|ttd` is refused for a language with a dedicated recorder.
+- 2026-12-01 — Q-1087: Build-Output-Pane §3.14 owns the build-task source rule.
+- 2026-12-01 — Q-1082 (wording): name search gets edge-prefix postings (`minPrefix` 2, `prefixTopN` 20, in `meta.json`); the spec had none.
+- 2026-12-01 — Q-1078: a comparison over truncated input says "equal over the first N bytes", never "equal"; the user can ask for the full comparison and wait for it.
+- 2026-12-01 — Q-1084: `--range` defaults to positions in the file; a flag (name proposed) selects GEIDs, merged by synchronization, then GEID.
+- 2026-12-01 — Q-1086: `ct record --backend rr|mcr|ttd` is refused for a language with a dedicated recorder.
+- 2026-12-01 — Q-1087: Build-Output-Pane §3.14 owns the build-task source rule.
