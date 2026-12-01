@@ -51,6 +51,17 @@ pub struct HubMetrics {
     pub db_admission_shed_total: Family<Counter>,
     pub db_commit_duration_seconds: Family<Histogram>,
     pub db_checkpoint_duration_seconds: Family<Histogram>,
+    /// HF10: the WAL file's size after each checkpoint, by pool.
+    pub db_wal_bytes: Family<Gauge>,
+    /// HF10: the last checkpoint's frames, by pool, mode and `frames`
+    /// (`log`: in the WAL; `checkpointed`: copied back).
+    pub db_checkpoint_frames: Family<Gauge>,
+    /// HF10: checkpoints that could not complete (`busy`), by pool and mode.
+    pub db_checkpoint_busy_total: Family<Counter>,
+    /// HF10: WAL resets, by pool and outcome (`ok`, `busy`, `error`).
+    pub db_wal_resets_total: Family<Counter>,
+    /// HF10: when the WAL was last reset, Unix seconds, by pool.
+    pub db_wal_last_reset_seconds: Family<Gauge>,
     // Recording appends (HHP-M5).
     pub append_step_duration_seconds: Family<Histogram>,
     // The recording-summary fold writer, SQLite's other writer beside the
@@ -229,6 +240,36 @@ impl HubMetrics {
                 "Time of a WAL checkpoint, by mode.",
                 &["pool", "mode"],
                 || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            db_wal_bytes: Family::new(
+                "ah_hub_db_wal_bytes",
+                "Size of the database's WAL file after the last checkpoint, bytes.",
+                &["pool"],
+                Gauge::default,
+            ),
+            db_checkpoint_frames: Family::new(
+                "ah_hub_db_checkpoint_frames",
+                "The last WAL checkpoint's frames: log (in the WAL) and checkpointed (copied back).",
+                &["pool", "mode", "frames"],
+                Gauge::default,
+            ),
+            db_checkpoint_busy_total: Family::new(
+                "ah_hub_db_checkpoint_busy_total",
+                "WAL checkpoints that could not complete because a reader or writer was in the way.",
+                &["pool", "mode"],
+                Counter::default,
+            ),
+            db_wal_resets_total: Family::new(
+                "ah_hub_db_wal_resets_total",
+                "WAL resets (TRUNCATE checkpoints behind the reader gate), by outcome: ok, busy, error.",
+                &["pool", "outcome"],
+                Counter::default,
+            ),
+            db_wal_last_reset_seconds: Family::new(
+                "ah_hub_db_wal_last_reset_seconds",
+                "When the WAL was last reset, Unix seconds.",
+                &["pool"],
+                Gauge::default,
             ),
             runtime_watchdog_lateness_seconds: Family::new(
                 "ah_hub_runtime_watchdog_lateness_seconds",
@@ -440,6 +481,11 @@ impl HubMetrics {
             &self.db_admission_shed_total,
             &self.db_commit_duration_seconds,
             &self.db_checkpoint_duration_seconds,
+            &self.db_wal_bytes,
+            &self.db_checkpoint_frames,
+            &self.db_checkpoint_busy_total,
+            &self.db_wal_resets_total,
+            &self.db_wal_last_reset_seconds,
             &self.append_step_duration_seconds,
             &self.fold_commit_duration_seconds,
             &self.fold_commit_hold_seconds,

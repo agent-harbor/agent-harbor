@@ -191,6 +191,7 @@ pub mod quic_recording_ingest;
 pub mod rate_limit_wake;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
+pub mod recent_recordings;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;

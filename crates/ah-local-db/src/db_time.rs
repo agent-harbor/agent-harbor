@@ -148,7 +148,7 @@ mod tests {
             .ok()
             .filter(|url| url.starts_with("postgres://") || url.starts_with("postgresql://"))
         else {
-            eprintln!("no PostgreSQL DATABASE_URL: skipped");
+            // No PostgreSQL DATABASE_URL (outside the test recipes): nothing to check.
             return;
         };
         sqlx::any::install_default_drivers();

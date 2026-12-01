@@ -84,11 +84,13 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Public so a keyed pool (SDS3) and the SQLCipher spike suite
 /// (`tests/sqlcipher_compat.rs`) apply exactly this sequence after the key,
 /// instead of a copy that could drift. Each entry is `(name, statement)`.
-pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
+pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 5] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
     ("synchronous", "PRAGMA synchronous = FULL"),
     ("fullfsync", "PRAGMA fullfsync = ON"),
     ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
+    // HF10: a WAL reset (`crate::wal_reset`) also shrinks the file to this.
+    ("journal_size_limit", "PRAGMA journal_size_limit = 67108864"),
 ];
 
 /// Install sqlx::any drivers if not already installed.
@@ -1937,6 +1939,19 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
         .connect_lazy_with(connect_options)
 }
 
+/// The WAL file of `pool`'s main database (`<file>-wal`), from
+/// `PRAGMA database_list`; `None` for an in-memory database.
+async fn sqlite_wal_path(pool: &AnyPool) -> Option<std::path::PathBuf> {
+    use sqlx::Row;
+    let rows = sqlx::query("PRAGMA database_list").fetch_all(pool).await.ok()?;
+    let file: String = rows
+        .iter()
+        .find(|row| row.try_get::<String, _>(1).is_ok_and(|name| name == "main"))?
+        .try_get(2)
+        .ok()?;
+    (!file.is_empty()).then(|| std::path::PathBuf::from(format!("{file}-wal")))
+}
+
 /// How [`Database::open_daemon_database`] opened `daemon.sqlite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonDatabaseKeying {
@@ -2766,19 +2781,33 @@ impl Database {
     /// Start a task that runs `PRAGMA wal_checkpoint(PASSIVE)` every
     /// `interval` on a SQLite file database, so the WAL is copied back into
     /// the database off the request path instead of inside whichever commit
-    /// crosses `wal_autocheckpoint` (HHP-M5, audit row X3). A passive
-    /// checkpoint never waits for readers or writers. `None` on PostgreSQL
-    /// and in-memory SQLite, which have no WAL file. The task ends when the
-    /// pool closes; checkpoints slower than a second are logged.
+    /// crosses `wal_autocheckpoint` (HHP-M5, audit row X3), and that RESETS
+    /// the log when it passes [`crate::wal_reset::RESET_THRESHOLD_BYTES`] (or
+    /// every [`crate::wal_reset::RESET_EVERY`]), which a passive checkpoint
+    /// cannot do while readers overlap (HF10, `crate::wal_reset`). `None` on
+    /// PostgreSQL and in-memory SQLite, which have no WAL file. The task ends
+    /// when the pool closes; checkpoints slower than a second are logged.
     pub fn spawn_wal_checkpointer(
         &self,
         interval: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.spawn_wal_checkpointer_with(interval, Some(crate::wal_reset::RESET_THRESHOLD_BYTES))
+    }
+
+    /// [`Self::spawn_wal_checkpointer`] resetting the WAL at `reset_threshold`
+    /// bytes, or never with `None` (passive checkpoints only, as before HF10).
+    pub fn spawn_wal_checkpointer_with(
+        &self,
+        interval: Duration,
+        reset_threshold: Option<u64>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         if self.backend != DatabaseBackend::Sqlite || self.sqlite_read_pool.is_none() {
             return None;
         }
         let pool = self.pool.clone();
         Some(tokio::spawn(async move {
+            let wal_path = sqlite_wal_path(&pool).await;
+            let mut last_reset = std::time::Instant::now();
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticks.tick().await;
@@ -2788,10 +2817,16 @@ impl Database {
                     return;
                 }
                 let started = std::time::Instant::now();
-                let outcome = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&pool).await;
+                let outcome = crate::wal_reset::checkpoint(&pool, "PASSIVE").await;
                 let elapsed = started.elapsed();
-                // Recorded as `ah_hub_db_checkpoint_duration_seconds` by the
-                // subscriber's metrics layer (`crate::group_commit`).
+                let wal_bytes = wal_path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map_or(0, |metadata| metadata.len());
+                let row = outcome.as_ref().copied().unwrap_or_default();
+                // Recorded as `ah_hub_db_checkpoint_duration_seconds`, the
+                // frames, and `ah_hub_db_wal_bytes` by the subscriber's
+                // metrics layer (`crate::group_commit`).
                 tracing::trace!(
                     target: crate::PERF_TARGET,
                     event = crate::group_commit::DB_CHECKPOINT_EVENT,
@@ -2799,15 +2834,60 @@ impl Database {
                     mode = "passive",
                     elapsed_secs = elapsed.as_secs_f64(),
                     ok = outcome.is_ok(),
+                    busy = row.busy,
+                    log = row.log,
+                    checkpointed = row.checkpointed,
+                    wal_bytes,
                     "SQLite WAL checkpoint"
                 );
-                match outcome {
+                match &outcome {
                     Ok(_) if elapsed >= Duration::from_secs(1) => tracing::info!(
                         elapsed_ms = elapsed.as_millis() as u64,
                         "SQLite passive WAL checkpoint was slow"
                     ),
                     Ok(_) => {}
                     Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
+                }
+                let Some(threshold) = reset_threshold else {
+                    continue;
+                };
+                let due = wal_bytes >= threshold
+                    || (wal_bytes > 0 && last_reset.elapsed() >= crate::wal_reset::RESET_EVERY);
+                if !due {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let outcome = crate::wal_reset::reset(&pool).await;
+                let elapsed = started.elapsed();
+                let row = outcome.as_ref().copied().unwrap_or_default();
+                let reset = match &outcome {
+                    Ok(row) if row.reset() => "ok",
+                    Ok(_) => "busy",
+                    Err(_) => "error",
+                };
+                if reset == "ok" {
+                    last_reset = std::time::Instant::now();
+                }
+                let wal_after = wal_path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map_or(0, |metadata| metadata.len());
+                tracing::trace!(
+                    target: crate::PERF_TARGET,
+                    event = crate::group_commit::DB_CHECKPOINT_EVENT,
+                    pool = crate::group_commit::MAIN_POOL,
+                    mode = "truncate",
+                    elapsed_secs = elapsed.as_secs_f64(),
+                    ok = outcome.is_ok(),
+                    busy = row.busy,
+                    log = row.log,
+                    checkpointed = row.checkpointed,
+                    wal_bytes = wal_after,
+                    reset,
+                    "SQLite WAL reset"
+                );
+                if let Err(error) = &outcome {
+                    tracing::debug!(%error, "SQLite WAL reset failed");
                 }
             }
         }))
@@ -4171,6 +4251,7 @@ mod tests {
                 ("synchronous", "PRAGMA synchronous = FULL"),
                 ("fullfsync", "PRAGMA fullfsync = ON"),
                 ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
+                ("journal_size_limit", "PRAGMA journal_size_limit = 67108864"),
             ],
             "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
         );

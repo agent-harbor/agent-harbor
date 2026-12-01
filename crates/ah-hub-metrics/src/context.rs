@@ -240,6 +240,50 @@ pub fn record_db_checkpoint(pool: &str, mode: CheckpointMode, elapsed: Duration)
     }
 }
 
+/// Record a WAL checkpoint's row on `pool` in `mode` (HF10): its frames as
+/// `ah_hub_db_checkpoint_frames{pool,mode,frames}`, a blocked one in
+/// `ah_hub_db_checkpoint_busy_total`, and the WAL's size after it as
+/// `ah_hub_db_wal_bytes{pool}`.
+pub fn record_db_checkpoint_result(
+    pool: &str,
+    mode: CheckpointMode,
+    busy: bool,
+    log_frames: i64,
+    checkpointed_frames: i64,
+    wal_bytes: u64,
+) {
+    let metrics = hub();
+    let mode = mode.as_str();
+    metrics.db_checkpoint_frames.with(&[pool, mode, "log"]).set(log_frames as f64);
+    metrics
+        .db_checkpoint_frames
+        .with(&[pool, mode, "checkpointed"])
+        .set(checkpointed_frames as f64);
+    if busy {
+        metrics.db_checkpoint_busy_total.with(&[pool, mode]).inc();
+    }
+    metrics.db_wal_bytes.with(&[pool]).set(wal_bytes as f64);
+}
+
+/// Record a WAL reset on `pool` (HF10) with its `outcome` (`ok`, `busy`,
+/// `error`) as `ah_hub_db_wal_resets_total{pool,outcome}`; a successful one
+/// also sets `ah_hub_db_wal_last_reset_seconds{pool}` to now.
+pub fn record_wal_reset(pool: &str, outcome: &str) {
+    let metrics = hub();
+    let outcome = match outcome {
+        "ok" => "ok",
+        "busy" => "busy",
+        _ => "error",
+    };
+    metrics.db_wal_resets_total.with(&[pool, outcome]).inc();
+    if outcome == "ok" {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        metrics.db_wal_last_reset_seconds.with(&[pool]).set(now);
+    }
+}
+
 /// The mode of a WAL checkpoint (`PRAGMA wal_checkpoint(<mode>)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointMode {

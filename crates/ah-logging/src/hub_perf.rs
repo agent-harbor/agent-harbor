@@ -110,6 +110,13 @@ struct AcquireFields {
     pool: Option<String>,
     mode: Option<String>,
     elapsed_secs: Option<f64>,
+    /// A checkpoint's row (HF10): `busy`, `log`, `checkpointed` frames, the
+    /// WAL's size after it, and a reset's outcome.
+    busy: Option<i64>,
+    log: Option<i64>,
+    checkpointed: Option<i64>,
+    wal_bytes: Option<u64>,
+    reset: Option<String>,
 }
 
 /// The `event` of `ah-local-db`'s line per committed transaction (HHP-M5's
@@ -153,11 +160,32 @@ impl Visit for AcquireFields {
         }
     }
 
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        match field.name() {
+            "busy" => self.busy = Some(value),
+            "log" => self.log = Some(value),
+            "checkpointed" => self.checkpointed = Some(value),
+            "wal_bytes" => self.wal_bytes = u64::try_from(value).ok(),
+            _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "wal_bytes" => self.wal_bytes = Some(value),
+            "busy" | "log" | "checkpointed" => {
+                self.record_i64(field, i64::try_from(value).unwrap_or(i64::MAX));
+            }
+            _ => {}
+        }
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "event" => self.event = Some(value.to_owned()),
             "pool" => self.pool = Some(value.to_owned()),
             "mode" => self.mode = Some(value.to_owned()),
+            "reset" => self.reset = Some(value.to_owned()),
             _ => {}
         }
     }
@@ -187,11 +215,24 @@ impl<S: Subscriber> Layer<S> for PoolAcquireLayer {
                     ah_hub_metrics::record_db_commit(pool_label(fields.pool.as_deref()), elapsed);
                 }
                 (Some(DB_CHECKPOINT_EVENT), Some(elapsed)) => {
-                    ah_hub_metrics::record_db_checkpoint(
-                        pool_label(fields.pool.as_deref()),
-                        checkpoint_mode(fields.mode.as_deref()),
-                        elapsed,
-                    );
+                    let pool = pool_label(fields.pool.as_deref());
+                    let mode = checkpoint_mode(fields.mode.as_deref());
+                    ah_hub_metrics::record_db_checkpoint(pool, mode, elapsed);
+                    if let (Some(busy), Some(log), Some(checkpointed)) =
+                        (fields.busy, fields.log, fields.checkpointed)
+                    {
+                        ah_hub_metrics::record_db_checkpoint_result(
+                            pool,
+                            mode,
+                            busy != 0,
+                            log,
+                            checkpointed,
+                            fields.wal_bytes.unwrap_or(0),
+                        );
+                    }
+                    if let Some(reset) = fields.reset.as_deref() {
+                        ah_hub_metrics::record_wal_reset(pool, reset);
+                    }
                 }
                 _ => {}
             }
@@ -299,5 +340,37 @@ mod tests {
         });
         assert_eq!(commits(), c + 2);
         assert_eq!(checkpoints(), k + 1);
+    }
+
+    /// HF10: a checkpoint's row and the WAL's size become gauges, a blocked
+    /// checkpoint a count, and a reset its outcome and time.
+    #[test]
+    fn checkpoint_rows_and_wal_resets_are_recorded() {
+        let subscriber = tracing_subscriber::registry().with(pool_acquire_layer());
+        let hub = ah_hub_metrics::hub();
+        let busy = || hub.db_checkpoint_busy_total.get(&["read", "passive"]).map_or(0, |c| c.get());
+        let resets =
+            |outcome: &str| hub.db_wal_resets_total.get(&["read", outcome]).map_or(0, |c| c.get());
+        let (b, ok, blocked) = (busy(), resets("ok"), resets("busy"));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: PERF_TARGET, event = "db_checkpoint", pool = "read", mode = "passive", elapsed_secs = 0.01_f64, ok = true, busy = 1_i64, log = 26_999_i64, checkpointed = 26_531_i64, wal_bytes = 111_000_000_u64);
+            tracing::trace!(target: PERF_TARGET, event = "db_checkpoint", pool = "read", mode = "truncate", elapsed_secs = 0.02_f64, ok = true, busy = 1_i64, log = 10_i64, checkpointed = 10_i64, wal_bytes = 111_000_000_u64, reset = "busy");
+            tracing::trace!(target: PERF_TARGET, event = "db_checkpoint", pool = "read", mode = "truncate", elapsed_secs = 0.02_f64, ok = true, busy = 0_i64, log = 0_i64, checkpointed = 0_i64, wal_bytes = 0_u64, reset = "ok");
+        });
+        assert_eq!(busy(), b + 1);
+        assert_eq!(resets("busy"), blocked + 1);
+        assert_eq!(resets("ok"), ok + 1);
+        let frames =
+            |kind: &str| hub.db_checkpoint_frames.get(&["read", "passive", kind]).unwrap().get();
+        assert_eq!(
+            (frames("log"), frames("checkpointed")),
+            (26_999.0, 26_531.0)
+        );
+        assert_eq!(
+            hub.db_wal_bytes.get(&["read"]).unwrap().get(),
+            0.0,
+            "the size after the reset"
+        );
+        assert!(hub.db_wal_last_reset_seconds.get(&["read"]).unwrap().get() > 1.0e9);
     }
 }

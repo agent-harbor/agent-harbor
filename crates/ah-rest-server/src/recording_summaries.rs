@@ -2332,6 +2332,33 @@ pub(crate) async fn listed_summaries(
     if session_ids.is_empty() {
         return HashMap::new();
     }
+    // The newest recordings' summaries from memory (production 0.6.18 HF7,
+    // [`crate::recent_recordings`]); only the others are read.
+    if let Some(topics) = state.session_store.active_sessions() {
+        if let Some((mut held, missing)) =
+            topics.recent_recordings.summaries(state, session_ids).await
+        {
+            if !missing.is_empty() {
+                held.extend(listed_summaries_from_store(state, &missing).await);
+            }
+            return held;
+        }
+    }
+    listed_summaries_from_store(state, session_ids).await
+}
+
+/// How many times [`listed_summaries`] read the store (tests: each test runs in
+/// its own process under the runner).
+#[cfg(test)]
+static STORE_SUMMARY_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`listed_summaries`] read from the store.
+async fn listed_summaries_from_store(
+    state: &AppState,
+    session_ids: &[String],
+) -> HashMap<String, LegacySessionEventSummary> {
+    #[cfg(test)]
+    STORE_SUMMARY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match RecordingSummaries::listed(state.db.pool(), session_ids).await {
         // Parsed on the blocking pool: a list's page of rows, each fold state
         // parsed one after another, held an async worker for 100-700 ms on
@@ -2383,6 +2410,13 @@ pub(crate) async fn listable_session_ids(
             .and_then(|age| i64::try_from(age.as_millis()).ok())
             .unwrap_or(0)
     });
+    // From memory when the newest recordings answer it (production 0.6.18
+    // HF7, [`crate::recent_recordings`]).
+    if let Some(topics) = state.session_store.active_sessions() {
+        if let Some(ids) = topics.recent_recordings.listable_ids(state, since_ms, limit).await {
+            return ids;
+        }
+    }
     match RecordingSummaries::listable_ids(state.db.pool(), since_ms, limit).await {
         Ok(ids) => ids,
         Err(error) => {
@@ -3570,5 +3604,104 @@ mod tests {
             None,
             "the old recording's row is not left behind"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod recent_recordings_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    fn listable_row(session_id: &str, modified_ms: i64) -> RecordingSummaryRecord {
+        let fold = Fold {
+            agent_events: 3,
+            ..Fold::default()
+        };
+        let position = TailPosition {
+            file_identity: "identity".to_string(),
+            head: vec![0; 16],
+            boundary: vec![0; 16],
+            offset: 16,
+            stalled: false,
+            len: 16,
+        };
+        row_of(session_id, &fold, &position, modified_ms)
+    }
+
+    /// Production 0.6.18 HF7: a session list's recording candidates and their
+    /// summaries come from the newest recordings held in memory. After the
+    /// first, 20 lists of 200 (the sidebar's page) make no store read of the
+    /// summaries and load nothing again. A fold of a new recording (the
+    /// maintainer's commit hook) is the next list's newest candidate, and a
+    /// removed recording leaves the next list at once, neither by a reload.
+    ///
+    /// Revert check: answer nothing from memory (`listable_ids` and
+    /// `summaries` returning `None`), and every list reads the store's
+    /// summaries, with no load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn lists_read_the_newest_recordings_from_memory() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        state.db = Arc::new(
+            ah_local_db::Database::open_sqlite_path(&tmp.path().join("hub.sqlite"), &Default::default())
+                .await
+                .expect("a file database"),
+        );
+        state.session_store =
+            Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let topics = state.session_store.active_sessions().expect("a store with a roster");
+        for index in 0..300_i64 {
+            RecordingSummaries::upsert(
+                state.db.pool(),
+                ah_local_db::DEFAULT_TENANT_ID,
+                &listable_row(&format!("rec-{index:03}"), 1_000 + index),
+            )
+            .await
+            .expect("a row");
+        }
+
+        let first = listable_session_ids(&state, None, Some(200)).await;
+        assert_eq!(first.len(), 200);
+        assert_eq!(first[0], "rec-299", "newest first, as the store orders them");
+        assert_eq!(first[199], "rec-100");
+        let summaries = listed_summaries(&state, &first).await;
+        assert_eq!(summaries.len(), 200, "every candidate's summary");
+        let reads = STORE_SUMMARY_READS.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            let ids = listable_session_ids(&state, None, Some(200)).await;
+            assert_eq!(ids, first);
+            assert_eq!(listed_summaries(&state, &ids).await.len(), 200);
+        }
+        assert_eq!(
+            STORE_SUMMARY_READS.load(Ordering::Relaxed),
+            reads,
+            "20 lists read no summary from the store"
+        );
+        assert_eq!(topics.recent_recordings.loads(), 1, "one load");
+
+        // The maintainer folds a new recording: committed, then its hook.
+        let new_row = listable_row("rec-new", 9_999);
+        RecordingSummaries::upsert(state.db.pool(), ah_local_db::DEFAULT_TENANT_ID, &new_row)
+            .await
+            .expect("the new row");
+        crate::roster::recording_folded(Some(&topics), "rec-new", Some(&new_row));
+        let ids = listable_session_ids(&state, None, Some(200)).await;
+        assert_eq!(ids[0], "rec-new", "the new recording, by the next list");
+        assert!(listed_summaries(&state, &ids).await.contains_key("rec-new"));
+
+        // The maintainer removes a recording's row: it leaves at once.
+        RecordingSummaries::delete(state.db.pool(), "rec-299").await.expect("delete");
+        crate::roster::recording_folded(Some(&topics), "rec-299", None);
+        let ids = listable_session_ids(&state, None, Some(200)).await;
+        assert!(!ids.contains(&"rec-299".to_string()), "a removed recording leaves at once");
+        assert_eq!(topics.recent_recordings.loads(), 1, "no reload for either");
     }
 }

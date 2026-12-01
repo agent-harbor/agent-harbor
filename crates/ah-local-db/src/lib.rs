@@ -114,6 +114,7 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod wal_reset;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
