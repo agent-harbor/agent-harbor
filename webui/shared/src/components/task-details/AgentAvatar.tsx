@@ -14,10 +14,10 @@ export interface AgentAvatarProps {
   /** Highlights the avatar when its session is the current message target. */
   isSelected?: boolean;
   /**
-   * "xs" = 20px, the top bar's live-agents pill, with the role's initial (the
-   * operator, 2026-11-18: "make their graphic a bit simpler and make them a
-   * bit smaller"); "sm" = 24px, "md" = 28px (default), "lg" = 36px, with the
-   * role's 2-letter glyph. Every size is the same flat disc.
+   * "2xs" = 16px, inside a chip; "xs" = 20px, the top bar's live-agents pill
+   * (the operator, 2026-11-18: "make their graphic a bit simpler and make
+   * them a bit smaller"); "sm" = 24px, "md" = 28px (default), "lg" = 36px.
+   * Every size is the same flat disc with the role's glyph (`MG`, `</>`, …).
    */
   size?: '2xs' | 'xs' | 'sm' | 'md' | 'lg';
   /** Hide the status dot. */
@@ -34,12 +34,14 @@ export interface AgentAvatarProps {
   testId?: string;
 }
 
-/** The letter(s) on a role's disc: its initial at the compact size, else its glyph. */
-function roleGlyph(role: string, size: AvatarSize): string {
-  const label = ROLE_LABEL[role as SessionRole] ?? role;
-  return size === 'xs' || size === '2xs'
-    ? label.charAt(0).toUpperCase()
-    : (ROLE_GLYPH[role as SessionRole] ?? '?');
+/**
+ * The text on a role's disc: the role's glyph (`MG`, `</>`, `RV`, …;
+ * WebUI-PRD.md, Session Breadcrumbs), defined once in `ROLE_GLYPH`, at every
+ * size. One glyph per role everywhere: the live-agents pill, the Manager
+ * pair and the chips read the same text (TDP-AREQ26).
+ */
+function roleGlyph(role: string): string {
+  return ROLE_GLYPH[role as SessionRole] ?? '?';
 }
 
 /**
@@ -59,7 +61,7 @@ export function RoleDisc(props: { role: string; size?: AvatarSize }): JSX.Elemen
       data-testid="role-disc"
       data-role={props.role}
     >
-      {roleGlyph(props.role, size())}
+      {roleGlyph(props.role)}
     </span>
   );
 }
@@ -119,8 +121,8 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
   const compact = () => size() === 'xs' || size() === '2xs';
   const color = () => ROLE_COLOR[props.agent.role as SessionRole] ?? 'var(--status-neutral)';
   const label = () => ROLE_LABEL[props.agent.role as SessionRole] ?? props.agent.role;
-  // The compact avatar shows the role's initial; the larger ones its glyph.
-  const glyph = () => roleGlyph(props.agent.role, size());
+  // Every size shows the role's glyph (one definition, `ROLE_GLYPH`).
+  const glyph = () => roleGlyph(props.agent.role);
   const isRunning = () => props.agent.status === 'running';
   // The compact avatar shows liveness only when it says something: running
   // (a slow pulse), failed or paused; a finished or queued one has no dot.

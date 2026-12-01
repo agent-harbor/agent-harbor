@@ -201,7 +201,7 @@ describe('a reframed question on the task page', () => {
     renderPage(reframedFixture());
     const row = await screen.findByTestId(`feedback-request-row-${ORIGINAL}`);
     const chip = within(row).getByTestId('manager-disposition-chip');
-    expect(chip.textContent).toBe('MReframed by the Manager');
+    expect(chip.textContent).toBe('MGReframed by the Manager');
     expect(chip.classList).toContain('chip');
     expect(chip.classList).toContain('chip-manager');
     expect(within(chip).getByTestId('role-disc').getAttribute('data-role')).toBe('manager');
@@ -218,6 +218,10 @@ describe('a reframed question on the task page', () => {
     await waitFor(() => expect(manager().getAttribute('aria-pressed')).toBe('true'));
     expect(asker().getAttribute('aria-pressed')).toBe('false');
     expect(asker().getAttribute('aria-label')).toMatch(/^Show .+'s transcript$/);
+    // The role glyphs, one definition: the Manager reads MG, the asker its
+    // role's glyph (the implementation agent's `</>`).
+    expect(manager().textContent).toBe('MG');
+    expect(asker().textContent).toBe('</>');
     // The pill's own avatars, as toggles: the pair stands in the asker's
     // place, and the Manager's avatar at the end is left out while it shows.
     const row = screen.getByTestId('active-agents-row');
@@ -461,7 +465,7 @@ describe('what the Manager did, on the item', () => {
     );
     const row = await screen.findByTestId(`feedback-request-row-${question.id}`);
     expect(within(row).getByTestId('manager-disposition-chip').textContent).toBe(
-      'MPassed on by the Manager',
+      'MGPassed on by the Manager',
     );
     const note = await within(row).findByTestId('manager-note');
     expect(note.textContent).toContain('the specs name no port');
