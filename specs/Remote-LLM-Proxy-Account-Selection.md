@@ -46,10 +46,12 @@ takes, besides `ah_session_id` and `agent`:
 | `associated_account`       | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint                                                                                                                                                                   |
 | `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
 | `forked_from`              | The parent's AH session id when the session is a fork child (a process fork, an in-place `--btw` fork, an ACP `session/fork`). Optional                                                                                                                                                                        |
+| `bound_account`            | The account the session is bound to on another proxy of the pair, sent by the device relay when it fails over ([§ A binding the client brings to a fallback proxy](#a-binding-the-client-brings-to-a-fallback-proxy)). Optional                                                                                |
 | `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
 `selection_reason`: `named`, `session_affinity`, `native_session_affinity`,
+`adopted`,
 `associated_account`, `only_account`, `policy`, `load_fallback`, or one of the
 reasoned overrides of an interactive opening, `five_hour_override` and
 `weekly_override` (the gate of that window refused every candidate) and
@@ -128,7 +130,11 @@ In order; the first that applies wins:
    ([§ Affinity](#affinity), decision Q119), under the same conditions
    (`native_session_affinity`). After that, for a request that names
    `forked_from`, **the parent's affinity record** for `(agent, forked_from)`,
-   under the same conditions (`session_affinity`).
+   under the same conditions (`session_affinity`). A request that names
+   `bound_account` is answered first by the adoption of
+   [§ A binding the client brings to a fallback proxy](#a-binding-the-client-brings-to-a-fallback-proxy)
+   when it applies (`adopted`); when it does not, the opening goes on through
+   these steps, with the cause recorded.
 3. **The device's `associated_account` hint**, under the same conditions.
 
    A hint of steps 2 and 3 starts a **new** session on its account, except
@@ -457,6 +463,125 @@ does, and outranks the hint for the same session id.
 The account's prompt-cache boundary (RAR1) is the account itself: the proxy
 never presents two accounts within one request, and a switch happens only on
 the conditions below.
+
+## A binding the client brings to a fallback proxy
+
+Serves: FHA-AREQ9 of
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql).
+☐ Proposed 2026-12-01 (FHA-M12); waits for the operator's approval.
+
+The proxy runs as a pair: the device holds an ordered list of proxies, each
+with its own CA (`[llm-proxy] urls`), and the relay moves a running session
+to the next proxy when its proxy stops answering. The binding stays on the
+proxies (§ Affinity); what is new is that the device carries the session's
+current account from one proxy to the other.
+
+**What the relay knows.** A proxy names the capture session's current
+account in its answer to each `CONNECT`
+(`X-Agent-Harbor-Account: <account>`), so the relay always holds the account
+as of its last tunnel; it is never sent to the agent. A switch between two
+tunnels is learned at the next one: if the proxy dies in between, the
+fallback receives the account from before the switch, a valid account of
+the session that costs one cold turn.
+
+**Failover.** When the relay counts its proxy as down, it opens a capture
+session on the next proxy of the list with the same `ah_session_id`,
+`agent`, `llm_policy` and named `account`, and with `bound_account` set to
+the account it holds. A named account (`--account`) is sent as `account`
+again and is never switched there.
+
+**Adoption.** The fallback proxy F binds the opening to `bound_account` as a
+_continuing_ binding (`selection_reason: adopted`) only when all of these
+hold; otherwise the opening goes through the steps of
+[§ Which account a session gets](#which-account-a-session-gets) as a new
+session, cap included, and the cause is recorded as an `account_switched`
+event naming the failed adoption (`adoption_refused: <cause>`). The session
+keeps running either way; an adoption that does not apply never refuses an
+opening.
+
+1. **The primary is down.** Either the hub's HA state says the primary proxy
+   P is down and fenced (a _fenced_ adoption), or, while F cannot reach the
+   hub, both of these hold (an _unfenced_ adoption): the relay failed over,
+   and F's own health probe of P (`GET /.well-known/agent-harbor/health` at
+   P's registered origin) has failed `adoption-probe-failures` consecutive
+   times (default 3) at `adoption-probe-interval` (default 5 s), with no
+   success since. One failed probe is not enough: a blip must not move a
+   session.
+2. **The same session.** `bound_account` is adopted only for the
+   `ah_session_id` of the opening. F's own affinity record, when F has one
+   for that AH session on a **different** account, wins: the opening is
+   answered from it (step 2, `session_affinity`), with the cause
+   `bound_account_differs` — one binding authority on each proxy.
+3. **An account F may use.** The account is active and servable in F's own
+   registry, permitted by the session's policy as F evaluates it, and F's
+   own five-hour and weekly gate state does not refuse it (`MAS-INV2`,
+   `MAS-INV32`). F's view decides, never the device's claim.
+
+An adopted session is no new session (`MAS-INV5`): it is honoured at any
+load and counts in F's live load from the moment it is issued. It is the
+**only** exemption: every new binding at F, through any step, is still held
+to the account's concurrency bound (`max-concurrent-per-account`, 25 in the
+fleet's configuration), counting the adopted sessions. A hard bound on
+adopted load, `max-adopted-per-account`, is a setting, off by default; set,
+an adoption beyond it goes through the steps as above, with the cause
+`adoption_bound`.
+
+**Counted in one proxy at a time.** The concurrency bound counts live load
+fleet-wide, but each proxy counts it in its own memory, so a session must
+count at exactly one proxy:
+
+- A proxy's live load is its capture sessions with an **open client stream**
+  there: used within the live window of step 4 **and** with the relay of the
+  session present at that proxy within `stream-grace` (default 120 s). The
+  relay is present while a tunnel of the session is open there, and while it
+  idles it renews its presence every 30 s (`GET
+/.well-known/agent-harbor/capture-sessions/<id>`). A persisted record never
+  counts by itself: a session reloaded from disk counts only once its client
+  is present again.
+- So on a real failover nothing counts twice: P is dead, or P stops counting
+  each moved session `stream-grace` after its relay left, which bounds a
+  double count during a split brain to that grace.
+- **P starting alone.** A P that starts while the hub is unreachable works
+  on its own (FHA-AREQ9) and reopens no capture session for an AH session
+  whose client is not connected to it; sessions its clients have moved to F
+  count zero at P.
+- **When the hub returns,** the adoptions F made are known to it. P is fenced
+  from new bindings of each adopted AH session until F has handed it back or
+  the session has ended; the hand-back moves the session's affinity record and
+  its live load in one step, so the session counts at exactly one proxy before
+  and after it. F keeps what it adopted until then.
+
+**Visible, never silent.** Every adoption writes an audit event
+(`account_adopted`, naming the AH session, the account, the proxy it came
+from, and `fenced` or `unfenced`) to the capture session's `events.jsonl`
+and the proxy's log. Adoptions are counted apart from admitted bindings:
+`account_adoptions_total{agent, kind="fenced"|"unfenced",
+outcome="adopted"|"refused"}`, and a refused adoption names its cause in the
+event. An account whose live load passes its bound because of adoptions is
+counted by `account_over_cap_bindings_total` with `reason="adopted"`, and
+the over-cap alarm names unfenced adoptions. New label values: the binding
+reason `adopted` (exported at `0`, like every reason, on
+`account_bindings_total` and `account_over_cap_bindings_total`), and the new
+counter `account_adoptions_total{agent,kind,outcome}` with `kind` in
+`fenced`, `unfenced` and `outcome` in `adopted`, `refused`. They change the
+series counts of these metrics ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface));
+the monitoring rules and fixtures that enumerate them are updated with this
+change. `admission_decisions_total` gains no value: an adoption is no
+admission decision.
+
+**Settings** (`[credentials.selection]` of the proxy host):
+`adoption-probe-failures` (3), `adoption-probe-interval` (5 s),
+`stream-grace` (120 s), `max-adopted-per-account` (unset: no bound).
+
+**Verification** (FHA-M12): `fallback_proxy_adopts_the_bound_account`;
+`an_adoption_needs_the_failover_and_the_failed_probes` (one failed probe
+does not adopt); `an_adoption_for_another_ah_session_is_not_exempt`;
+`a_bound_account_that_differs_from_the_fallbacks_record_is_not_adopted`;
+`an_account_the_fallback_refuses_gets_a_new_selection_with_its_cause`;
+`adopted_sessions_may_pass_the_bound_but_the_next_new_binding_is_refused`;
+`a_moved_session_stops_counting_at_the_primary_after_the_stream_grace`;
+`a_primary_starting_alone_counts_no_moved_session`;
+`the_hand_back_counts_each_session_in_exactly_one_proxy`.
 
 ## The portable policy
 
