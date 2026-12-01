@@ -97,12 +97,32 @@ const statusColor = (status: ActiveAgent['status']) =>
 export const AVATAR_DISC_CLASS =
   'relative inline-flex flex-none items-center justify-center rounded-full font-sans font-semibold text-inverse';
 
+/**
+ * The sizes whose disc is a capsule: the role's glyph at 11 px semibold (the
+ * type floor, WUI-HF-2) is about 15-16 px wide for `MG` and 18-20 px for
+ * `</>`, more than a 16 or 20 px circle holds. Their disc is at least as wide
+ * as it is tall, with 3 px of side padding, so a long glyph widens it into a
+ * capsule (fully rounded ends) instead of clipping; the height is unchanged.
+ */
+const CAPSULE_SIZES: ReadonlySet<AvatarSize> = new Set<AvatarSize>(['2xs', 'xs']);
+
+/** The horizontal padding of a capsule disc, each side. */
+export const CAPSULE_PADDING_PX = 3;
+
 /** The disc's size and colour, for {@link AVATAR_DISC_CLASS}. */
 export function avatarDiscStyle(color: string, size: AvatarSize): JSX.CSSProperties {
   const metrics = SIZE_PX[size];
+  const box = `${metrics.box}px`;
   return {
-    width: `${metrics.box}px`,
-    height: `${metrics.box}px`,
+    ...(CAPSULE_SIZES.has(size)
+      ? {
+          'min-width': box,
+          padding: `0 ${CAPSULE_PADDING_PX}px`,
+          'box-sizing': 'border-box',
+        }
+      : { width: box }),
+    height: box,
+    'white-space': 'nowrap',
     'background-color': color,
     'font-size': `${metrics.text}px`,
     'line-height': '1',
