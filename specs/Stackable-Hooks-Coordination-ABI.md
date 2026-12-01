@@ -4,7 +4,7 @@ status: Proposed
 last_updated: 2026-12-01
 ---
 
-<!-- cspell:words dlsym dladdr linkonce interposer interposers replacee NODELETE NOLOAD Bsymbolic vDSO -->
+<!-- cspell:words dlsym dladdr linkonce interposer interposers replacee NODELETE NOLOAD Bsymbolic vDSO pclose ptid ctid getspecific setspecific LINKMAP -->
 
 # Stackable Hooks Coordination ABI (version 1)
 
@@ -55,13 +55,13 @@ example one written in Nim, can take part by implementing what is written here.
 
 ## Terms
 
-| Term | Meaning |
-| ---- | ------- |
-| Participant | A shared library that registers hooks through this ABI. It must be preloaded **by absolute path**, or loaded with `dlopen` by absolute path. |
-| Identity | A participant's file name on Linux. Its install name (`LC_ID_DYLIB`) file name on macOS. Two loaded participants with one identity are **copies** of each other. |
-| `F` | A hooked C library function, named by its C symbol. |
-| Registry of `F` | The `Shared_F` instance that all participants use (§ 1). |
-| Dispatcher of `F` | The code the loader routes calls of `F` to (§ 3). |
+| Term              | Meaning                                                                                                                                                          |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Participant       | A shared library that registers hooks through this ABI. It must be preloaded **by absolute path**, or loaded with `dlopen` by absolute path.                     |
+| Identity          | A participant's file name on Linux. Its install name (`LC_ID_DYLIB`) file name on macOS. Two loaded participants with one identity are **copies** of each other. |
+| `F`               | A hooked C library function, named by its C symbol.                                                                                                              |
+| Registry of `F`   | The `Shared_F` instance that all participants use (§ 1).                                                                                                         |
+| Dispatcher of `F` | The code the loader routes calls of `F` to (§ 3).                                                                                                                |
 
 ## 1. The registry of a hooked function
 
@@ -104,10 +104,10 @@ later runs **before** the ones already there.
 
 The following priorities are reserved:
 
-| Priority | Reserved for |
-| -------- | ------------ |
-| `0` | the default |
-| `1000` | the propagation hooks (§ 5) |
+| Priority    | Reserved for                                                                             |
+| ----------- | ---------------------------------------------------------------------------------------- |
+| `0`         | the default                                                                              |
+| `1000`      | the propagation hooks (§ 5)                                                              |
 | `INT32_MAX` | the pass-through stub nodes that every Agent Harbor participant registers on Linux (§ 6) |
 
 **Publication (new).** Dispatchers walk the list without taking `lock`.
@@ -144,12 +144,12 @@ one list.
 
 A variadic `F` takes the fixed prototype below instead:
 
-| `F` | Fixed prototype (after `Node_F *self`) | Note |
-| --- | -------------------------------------- | ---- |
-| `open`, `open64` | `const char *path, int flags, int mode` | `mode_t` is promoted to `int` through `...` |
-| `openat`, `openat64` | `int dirfd, const char *path, int flags, int mode` | as above |
-| `fcntl` | `int fd, int cmd, unsigned long arg` | the argument is an `int` or a pointer, and `int` would truncate a pointer |
-| `clone` (Linux) | `int (*fn)(void *), void *stack, int flags, void *arg, pid_t *ptid, void *tls, pid_t *ctid` | glibc's full argument list |
+| `F`                  | Fixed prototype (after `Node_F *self`)                                                      | Note                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `open`, `open64`     | `const char *path, int flags, int mode`                                                     | `mode_t` is promoted to `int` through `...`                               |
+| `openat`, `openat64` | `int dirfd, const char *path, int flags, int mode`                                          | as above                                                                  |
+| `fcntl`              | `int fd, int cmd, unsigned long arg`                                                        | the argument is an `int` or a pointer, and `int` would truncate a pointer |
+| `clone` (Linux)      | `int (*fn)(void *), void *stack, int flags, void *arg, pid_t *ptid, void *tls, pid_t *ctid` | glibc's full argument list                                                |
 
 A variadic function that version 1 does not list cannot be hooked through this
 ABI.
@@ -217,6 +217,107 @@ Two consequences follow, and every participant must handle them:
 release builds use `panic = "abort"`, so a failing Agent Harbor hook ends the
 process. Its source has a `catch_unwind` fallback to the real function, but
 that runs only in unwinding builds.
+
+## 3a. The participant-busy depth (new)
+
+A monitor must tell a participant's **own** work from the calls that the
+participant **forwards** for the code it hooks. Checking whether "the
+immediate caller is that participant's image" does not work: a hook forwards
+the application's `write` from inside the participant's image. A stack walk
+on every call costs too much.
+
+The end state is a monitor that participates through this ABI and runs above
+the other participants in the chain. Until then, version 1 defines one
+per-thread depth that every participant raises around its own work, and
+lowers to zero across each forward. While the depth is non-zero, the thread
+is doing a participant's own work.
+
+**The depth (shared).** Every participant exports a data symbol named
+`__STACKABLE_BUSY`, laid out as:
+
+```c
+typedef struct {
+    pthread_once_t once;  /* PTHREAD_ONCE_INIT */
+    pthread_key_t  key;   /* created once; the value is a uintptr_t depth */
+} StackableBusy;
+```
+
+- **The canonical instance** is the one `dlsym(RTLD_DEFAULT, …)` returns, as in
+  § 1. All participants and monitors use its `key` after
+  `pthread_once(&busy->once, create_key)`, which creates the key with no
+  destructor.
+- **The depth** of the current thread is
+  `(uintptr_t) pthread_getspecific(key)`.
+- **Why not a plain exported thread-local variable:** on Linux every reference
+  to one would bind to the first-loaded participant's copy, while each
+  participant's own code may write its own. On macOS, `dlsym` of a
+  thread-local returns its descriptor, not an address.
+
+**Where a participant raises the depth by one,** and lowers it again on
+every exit path:
+
+- around each hook's own work, from entry until it forwards or returns;
+- around its constructors and destructors;
+- for the whole life of each thread it starts for itself;
+- around any other code of its own that runs on an application thread.
+
+**Forwarding (`call_next`, `call_real`, or a direct call that forwards).**
+The participant saves the depth, sets it to **zero**, makes the call, and
+restores the saved depth on return. The forwarded call is the application's
+call, even when the participant changed its arguments.
+
+- **What the stackable-hooks crate does:** its `call_next!` and `call_real!`
+  macros do this, where they already adjust the re-entry guard (§ 3).
+- **Direct forwards:** a hook that forwards by calling the function directly
+  wraps that call the same way.
+- **The exec case:** a successful `exec*` does not return, so it is forwarded
+  at depth zero. A `vfork` child therefore never leaves its parent's thread
+  with a raised depth.
+
+**Rewrites.** When a hook replaces the application's call with a different
+one, such as an `exec` of Agent Harbor's command relay instead of the target,
+the replacement is still the application's call. The files it names that
+belong to the participant are listed as `client` paths in the blessing below.
+
+**Nesting.** The depth counts levels. Three things can stack on one thread:
+
+- a participant's own call reaching another participant's hook;
+- a participant's hook reached from its own work;
+- a constructor that calls a hooked function.
+
+Each raises and lowers it once. Only a forward sets it to zero.
+
+**Signals.** An application signal handler can run while a participant is
+busy. Its calls are the application's, so the participant that hooks
+`sigaction` and `signal` installs each application handler behind a wrapper
+that:
+
+1. saves the depth;
+2. sets the depth to zero;
+3. calls the handler;
+4. restores the depth.
+
+- **Handlers installed before the participant loaded** are wrapped by its
+  constructor.
+- **What the wrapper may do:** it calls only `pthread_getspecific` and
+  `pthread_setspecific`, which glibc and libSystem implement without locks or
+  allocation once the key and the thread's slot exist. A participant touches
+  the slot in each thread it hooks before it raises the depth there.
+- **`SIG_DFL` and `SIG_IGN`** are not wrapped.
+- **Reading back:** `sigaction`'s old-action output reports the application's
+  handler, not the wrapper.
+
+**What the depth cannot cover.** The loader maps a participant and the
+libraries it needs (`libgcc_s`, for example) before any of the participant's
+code runs. A monitor attributes those loads through the participant's paths
+in the blessing ("Interaction with build-tool monitors") and those
+libraries' `DT_NEEDED` (Linux) or `LC_LOAD_DYLIB` (macOS) dependencies, not
+through the depth.
+
+**For monitors.** An event raised while the depth is non-zero belongs to
+whichever participant is busy. A monitor that needs to know which one
+compares the call's target with the blessing's `client` paths and endpoint.
+The depth only answers whether the call is the application's.
 
 ## 4. Resolving the real function
 
@@ -332,15 +433,15 @@ known gap (DESIGN.md "`vfork` Considerations").
 For each hooked `F`, a participant exports these symbols with default
 visibility:
 
-| Symbol | Meaning |
-| ------ | ------- |
-| `F` | its definition of `F`; it calls `__stackable_dispatch_F` |
-| `__STACKABLE_SHARED_F` | its registry instance (§ 1) |
-| `__stackable_dispatch_F(args…)` | the dispatcher (§ 3) |
-| `__stackable_get_shared_F(void) → Shared_F *` | the canonical registry |
-| `__stackable_call_real_F(Shared_F *, args…)` | resolves `real` if it is `NULL` (§ 4), then calls it |
-| `__stackable_call_next_F(Node_F *self, args…)` | runs `self->next`, or `head` when `self` is `NULL`, or the real `F` past the end |
-| `__stackable_register_dynamic_F(int32_t priority, hook) → Node_F *` | allocates a node and registers it (§ 1) |
+| Symbol                                                              | Meaning                                                                          |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `F`                                                                 | its definition of `F`; it calls `__stackable_dispatch_F`                         |
+| `__STACKABLE_SHARED_F`                                              | its registry instance (§ 1)                                                      |
+| `__stackable_dispatch_F(args…)`                                     | the dispatcher (§ 3)                                                             |
+| `__stackable_get_shared_F(void) → Shared_F *`                       | the canonical registry                                                           |
+| `__stackable_call_real_F(Shared_F *, args…)`                        | resolves `real` if it is `NULL` (§ 4), then calls it                             |
+| `__stackable_call_next_F(Node_F *self, args…)`                      | runs `self->next`, or `head` when `self` is `NULL`, or the real `F` past the end |
+| `__stackable_register_dynamic_F(int32_t priority, hook) → Node_F *` | allocates a node and registers it (§ 1)                                          |
 
 **Which participant's helper runs is not guaranteed.**
 
@@ -458,21 +559,23 @@ that the `STACKABLE_CONFORMANCE_*` variables set.
 `ref-a`, loaded after it, and loaded with `dlopen`. The suite prints one line
 per check per load order.
 
-| Check | Passes when |
-| ----- | ----------- |
-| C1 one registry | `ref-a` and the `LUT` use the same `Shared_F` for each function in the set |
-| C2 order | with priorities −1, 0, 0 and 1 interleaved across the two libraries, each hook runs exactly once per call, in § 1's order |
-| C3 chain across libraries | a `LUT` hook's continuation reaches `ref-a`'s next node, and the reverse |
-| C4 real once | the real function runs exactly once per call, and `real` names neither participant (on macOS this fails today, § 4) |
-| C5 own re-entry | a hook that calls its own function internally neither recurses nor observes its own call |
-| C6 foreign re-entry | `ref-a`'s internal call from its hook reaches the `LUT`'s hook at most once, and never recurses (§ 3) |
-| C7 lifetime | a `LUT` loaded with `dlopen` stays mapped after `dlclose`, and its nodes stay valid (fails today, § 1) |
-| C8 propagation | a child started with `execve` or `posix_spawn` loads each enabled participant exactly once, with the parent's other preload entries kept in order; a participant that links no node is not stripped |
-| C9 vfork child | `vfork` followed by `execve`, with both participants' exec hooks, completes and propagates, under an allocator that aborts if called in the child |
-| C10 threads | eight threads calling the set while a `LUT` is loaded with `dlopen`: no lost node and no crash, and each hook runs once per call after it is linked |
-| C11 version | `ref-v2` beside `ref-a`, in both orders: `ref-v2` refuses (one diagnostic line, none of its hooks runs) and `ref-a`'s hooks still run once per call |
+| Check                     | Passes when                                                                                                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1 one registry           | `ref-a` and the `LUT` use the same `Shared_F` for each function in the set                                                                                                                          |
+| C2 order                  | with priorities −1, 0, 0 and 1 interleaved across the two libraries, each hook runs exactly once per call, in § 1's order                                                                           |
+| C3 chain across libraries | a `LUT` hook's continuation reaches `ref-a`'s next node, and the reverse                                                                                                                            |
+| C4 real once              | the real function runs exactly once per call, and `real` names neither participant (on macOS this fails today, § 4)                                                                                 |
+| C5 own re-entry           | a hook that calls its own function internally neither recurses nor observes its own call                                                                                                            |
+| C6 foreign re-entry       | `ref-a`'s internal call from its hook reaches the `LUT`'s hook at most once, and never recurses (§ 3)                                                                                               |
+| C7 lifetime               | a `LUT` loaded with `dlopen` stays mapped after `dlclose`, and its nodes stay valid (fails today, § 1)                                                                                              |
+| C8 propagation            | a child started with `execve` or `posix_spawn` loads each enabled participant exactly once, with the parent's other preload entries kept in order; a participant that links no node is not stripped |
+| C9 vfork child            | `vfork` followed by `execve`, with both participants' exec hooks, completes and propagates, under an allocator that aborts if called in the child                                                   |
+| C10 threads               | eight threads calling the set while a `LUT` is loaded with `dlopen`: no lost node and no crash, and each hook runs once per call after it is linked                                                 |
+| C11 version               | `ref-v2` beside `ref-a`, in both orders: `ref-v2` refuses (one diagnostic line, none of its hooks runs) and `ref-a`'s hooks still run once per call                                                 |
 
-**Expected results today.** C4 (macOS), C7 and C11 fail on today's crate. C10
+| C12 busy depth | the `LUT` reads the shared depth in its hooks. While `ref-a` is doing its own work (a hook's internal `open`, its constructor's `getenv`, a thread it starts), the `LUT` sees a non-zero depth. When `ref-a` forwards the application's `write` or `open`, including a rewritten `execve`, it sees zero. An application signal handler that runs while `ref-a` is busy sees zero, and after the handler returns `ref-a`'s depth is what it was. `vfork` + `execve` leaves the parent's depth at zero |
+
+**Expected results today.** C4 (macOS), C7, C11 and C12 fail on today's crate. C10
 may fail on aarch64. Each check fails on a participant that breaks the rule it
 names.
 
