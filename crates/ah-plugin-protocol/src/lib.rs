@@ -36,6 +36,7 @@ pub mod poll;
 pub mod providers;
 pub mod relay;
 pub mod repo_stats;
+pub mod repositories;
 pub mod sanitize;
 pub mod schema;
 pub mod secrets;

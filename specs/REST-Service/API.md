@@ -342,6 +342,57 @@ publishes the table (step summary and artifact) and a `REGRESSION` line, but
 does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
 it blocking.
 
+##### HPA-AREQ4: A steady-state CPU budget, held by continuous profiling `☐ Proposed 2026-11-30`
+
+Asked for by the operator on 2026-11-30 (relayed by agent-upgrades). The hub is
+a chat server: a connected client that does nothing costs almost nothing, and
+the work a request does is proportional to what it returns, not to the hub's
+history. HPA-AREQ2's whole-hub CPU target (≤ 0.5 core at the reference
+workload) is the sum; this budget is its parts, so a regression shows which
+part grew. Each line is CPU time on the reference hardware, measured by the
+load harness of HPA-AREQ3 with only that dimension varied, and checked in
+production from the continuous profiler.
+
+| Budget line                                                                          | Value                         | What a chat server meets it with                                                                  |
+| ------------------------------------------------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Idle floor**: no clients, no sessions running, all timers and background jobs      | ≤ 0.01 core (1 %)             | timers that sleep; background work paced and done once                                            |
+| **Idle followers**: per 1,000 connected SSE followers that receive nothing           | ≤ 0.02 core                   | a parked task per connection; keep-alive frames every ≥ 15 s                                      |
+| **Idle long-lived connections**: per 1,000 daemon/executor channels between messages | ≤ 0.02 core                   | as above                                                                                          |
+| **Append**: per appended event accepted (≤ 4 KB)                                     | ≤ 50 µs                       | one write, one in-memory topic update, no re-read                                                 |
+| **Fan-out**: per event delivered to one live subscriber                              | ≤ 10 µs                       | the frame encoded once per event, written per socket                                              |
+| **List running**: per `GET /sessions` for the running sessions                       | ≤ 0.5 ms                      | served from the roster in memory, `O(running)`                                                    |
+| **List history page**: per page of 50                                                | ≤ 2 ms                        | an indexed keyset page, `O(page)`, never `O(history)`                                             |
+| **Poll**: per account-limits, inbox or registration poll that finds nothing new      | ≤ 0.2 ms                      | answered from memory against a version the client already holds                                   |
+| **Catch-up**: per follower that reconnects already at the head                       | ≤ 0.1 ms                      | the at-head fast path: no read of the store or the recording                                      |
+| **Start-up**: from process start to every budget line above holding                  | ≤ 60 s at the reference shape | no eager rebuild of history; deploy-time work paced, live sessions first, the rest lazily on read |
+
+At the reference workload these sum to well under HPA-AREQ2's 0.5 core.
+Production on 2026-11-30 (0.6.17, about 600 mostly idle clients) ran at
+1.9–2.8 cores, throttled at its CPU quota: one to two orders of magnitude over.
+
+**Process.** One hub-performance lane works from the hub's continuous profile
+(the fleet monitoring host's profiler, the `agent-harbor-profile`
+dashboard) in two phases:
+
+1. _Continuous_, while any budget line is missed: rank the hub's self-time
+   frames over a steady hour, file each unnecessary one as an issue with its
+   frame and its share, fix the largest, re-rank after the fix lands, and
+   repeat until every line holds.
+2. _Scheduled_, once every line holds: a periodic flame-graph review, and one
+   after every hub deploy, expecting new code to bring a regression now and
+   then. Each finding is filed and fixed. A finding that breaks a budget line
+   puts the lane back in phase 1 until the line holds again.
+
+The switch is mechanical: the same harness numbers and production profile
+decide it, not a judgment call.
+
+**Format changes.** A change to a stored, derived format (a fold version, a
+summary or wait-state schema) states which older versions stay readable. Rows
+of those versions are resumed, not rebuilt. When a rebuild is unavoidable, it
+is eager only for live sessions; ended and imported sessions are rebuilt
+lazily, when someone lists or opens them, newest first, so a format change
+costs nothing for the long tail nobody reads (PIN 25.3, 2026-11-30).
+
 #### The enrollment channel (server ⇄ executor)
 
 The bidirectional channel between server and executor is **the
@@ -1466,6 +1517,10 @@ Returns the task records visible to the current tenant. Filters are optional:
 - `workspace_path`: prefix filter for workspace paths.
 - `limit`: maximum records to return, 0 to 10000.
 - `offset`: pagination offset.
+
+The server reads the sessions only of the tasks it returns, or of those a
+filter must examine, never every session of the tenant: an unfiltered page
+costs the same however long the tenant's history is.
 
 Response `200 OK`:
 

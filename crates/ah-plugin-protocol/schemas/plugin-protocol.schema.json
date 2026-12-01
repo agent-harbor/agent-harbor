@@ -113,6 +113,22 @@
     {
       "if": { "properties": { "method": { "const": "service/result" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/register" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesRegisterParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/register-result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesRegisterResultParams" } } }
     }
   ],
   "$defs": {
@@ -666,6 +682,111 @@
           "type": "string",
           "description": "Protocol 1.6: why the call failed, beside error (not-granted, shared-tier, no-provider, invalid, unsupported, not-found, rate-limited, unauthorized, unavailable, failed). Not enumerated: a later minor may add codes, which a reader treats as failed."
         }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesQueryParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Host -> Core: a plugin granted the repositories.read capability (its manifest's capabilities.repositories contains \"read\") asks about one repository, named by forge URL (at most 2048 bytes; the core canonicalizes it), of the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the repositories/result reply. relations, at most 64, asks for ahead/behind counts or containment between two revisions of each remote, each a branch of the remote or a full commit id. Read-only: no write method exists and no object content, diff or Git command is reachable. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationQuery" } }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRelationQuery": {
+      "type": "object",
+      "description": "Protocol 1.7: one relation a repositories/query asks for. kind is ahead-behind (with a and b: the commits reachable from a and not b, and from b and not a) or contains (with tip and commit: whether commit is reachable from tip). Each revision is a branch of the remote or a full commit id; anything else answers unknown. kind is not enumerated here, so a later minor can add kinds; the core refuses one it does not know as invalid.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string" },
+        "a": { "type": "string" },
+        "b": { "type": "string" },
+        "tip": { "type": "string" },
+        "commit": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRelationAnswer": {
+      "type": "object",
+      "description": "Protocol 1.7: one answered relation, echoing kind and its revisions. known is false when the remote's model or mirror does not hold one of the two revisions: unknown, which is neither an error nor false. When known, ahead and behind (ahead-behind) or contains (contains) are set.",
+      "required": ["kind", "known"],
+      "properties": {
+        "kind": { "type": "string" },
+        "a": { "type": "string" },
+        "b": { "type": "string" },
+        "tip": { "type": "string" },
+        "commit": { "type": "string" },
+        "known": { "type": "boolean" },
+        "ahead": { "type": "integer", "minimum": 0 },
+        "behind": { "type": "integer", "minimum": 0 },
+        "contains": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRemote": {
+      "type": "object",
+      "description": "Protocol 1.7: one remote of the asked repository as repositories.read shows it, from the repository state fetcher's model: state (pending, ok, auth_required, not_found, unreachable, timed_out, offline, error; not enumerated, so a later state is not a schema error), the last failure's reason with user info removed, its default branch and tip, confirmedAt (RFC 3339: when a round last succeeded), its branches and their tips (at most 1000, by name, branchesTruncated set when it has more) and the relations asked, in order. Nothing of the mirror's content.",
+      "required": ["state", "branches"],
+      "properties": {
+        "state": { "type": "string" },
+        "error": { "type": "string" },
+        "defaultBranch": { "type": "string" },
+        "defaultTip": { "type": "string" },
+        "confirmedAt": { "type": "string" },
+        "branches": { "type": "object", "additionalProperties": { "type": "string" } },
+        "branchesTruncated": { "type": "boolean" },
+        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationAnswer" } }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesQueryError": {
+      "type": "object",
+      "description": "Protocol 1.7: why a repositories/query was refused or failed. code is not-granted, shared-tier, invalid, unavailable (no repository state fetcher runs there, or the core did not answer) or failed; a later minor may add codes, which a reader treats as failed, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesResultParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Core -> Host: the answer to one repositories/query, echoing its requestId and plugin. Exactly one of remotes and error is set. An answer carries canonical (the URL's canonical host/path form), the tenant's remotes of that form and fetched: false is not fetched yet (no remote of that form in the model, or none fetched successfully), never an empty repository.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "fetched": { "type": "boolean" },
+        "remotes": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRemote" } },
+        "error": { "$ref": "#/$defs/RepositoriesQueryError" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesRegisterParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Host -> Core: a plugin granted repositories.read registers interest in one repository, named by forge URL (at most 2048 bytes), for the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. The core accepts it only when the plugin's current, validated options for that tenant name the repository in a field whose schema carries format repository-url, and holds at most 200 such interests per plugin per tenant; the interest is renewed while the options name the repository and released when they stop. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesRegisterResultParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Core -> Host: the answer to one repositories/register, echoing its requestId and plugin. Exactly one of canonical (the canonical form the interest is held for) and error is set. error.code is not-granted, shared-tier, invalid, not-named (the options do not name the repository), limit (200 live interests for the tenant already), unavailable or failed; not enumerated, so a later minor can add codes, which a reader treats as failed.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "error": { "$ref": "#/$defs/RepositoriesQueryError" }
       },
       "additionalProperties": true
     }

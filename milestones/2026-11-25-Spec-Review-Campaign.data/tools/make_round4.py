@@ -39,6 +39,8 @@ def main(argv: list[str] | None = None) -> int:
     picked: dict[str, dict] = {}  # a later --round overrides an earlier one: its pack is the newer review
     refs = {}
     for root in a.round:
+        if not (root / "changed.json").is_file():  # a round never compared with the current text has nothing to offer
+            continue
         changed = json.loads((root / "changed.json").read_text(encoding="utf-8"))
         table = json.loads((root / "table.json").read_text(encoding="utf-8"))
         refs.update(json.loads((root / "refs.json").read_text(encoding="utf-8")))
