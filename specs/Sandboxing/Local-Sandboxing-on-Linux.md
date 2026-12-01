@@ -740,7 +740,7 @@ networking. Everything else follows §23.2.
 `/dev/kvm` is reachable whenever the host's mode and group allow it, even with
 `--allow-kvm no`. NixOS creates it `0666`. M8's `kvm_device_tester` passes
 whether the device is reachable or not
-([issue](../../issues/2026-12-01-allow-kvm-no-does-not-hide-dev-kvm-in-ah-sandbox.org)).
+([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
 
 **Amended behavior.**
 
