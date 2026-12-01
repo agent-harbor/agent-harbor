@@ -1,0 +1,11 @@
+{
+  "method": "repositories/register-result",
+  "params": {
+    "requestId": "promotion-monitor:t1:6",
+    "plugin": "promotion-monitor",
+    "error": {
+      "code": "limit",
+      "message": "plugin promotion-monitor already holds interest in 200 repositories for tenant t1, the most a plugin may hold per tenant"
+    }
+  }
+}

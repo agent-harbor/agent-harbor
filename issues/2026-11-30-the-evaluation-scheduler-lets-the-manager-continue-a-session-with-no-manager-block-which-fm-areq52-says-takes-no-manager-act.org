@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 34606cce7
   :area: specs/Manager-Agent.md (FM-AREQ52; The evaluation scheduler, "Which boundary" and "Sessions on other servers"), specs/REST-Service/API.md (A Manager's credential and the session's consent), specs/Agent-Question-Automation.md (Mapping onto ConsentBoundary), crates/ah-rest-server/src/evaluation_scheduler.rs
@@ -60,8 +60,13 @@
   approved requirement and the scheduler's boundary is design. Such a
   session takes no Manager act, so the scheduler does not evaluate it.
 
-  For an explicit =none=, the documents do not settle it (see * Decision
-  needed).
+  An explicit =none= consents to nothing either (operator decision,
+  2026-11-30, see * Decision): =consent_boundary_from_categories= leaves
+  =allow_continue= false for =none= and for an empty set, the scheduler does
+  not evaluate a =none= session, and a new category =continue= is the only
+  way to permit a bare =continue= alone. Every category of the boundary
+  (=questions=, =permissions=, =feedback=, =product-decisions=, =all=)
+  implies =continue=; =safety-prompts= does not.
 
 * Evidence
 
@@ -105,7 +110,37 @@
   nothing is evaluated or delivered, with a control session whose stored set
   is =questions=, whose turn end is continued.
 
-* Decision needed
+* Decision
+
+  Operator, 2026-11-30 (question Q-805): "We can have a separate setting
+  level that allows only continue. none consents to nothing". The specs
+  now say so: =specs/Agent-Question-Automation.md= § "Category values" and
+  § "Mapping onto =ConsentBoundary=" (the owner), =specs/REST-Service/API.md=
+  § "A Manager's credential and the session's consent", =specs/Manager-Agent.md=
+  FM-AREQ52 and "Which boundary", and the lists of the knob's values
+  (=Configuration.md=, =configuration-keys-inventory.md=,
+  =Schemas/config.schema.json=, =CLI/task.md=, =CLI/direct-launchers.md=).
+
+  What the fix does:
+
+  1. =ah-domain-types=: add =AutoAnswerCategory::Continue= (=continue=;
+     =Display=, =FromStr=, clap, serde, the OpenAPI schema).
+  2. =ah-manager-agent= =consent_boundary_from_categories=: start with
+     =allow_continue = false=; =Continue= and every category that sets a
+     boundary flag set it; =None= and =SafetyPrompts= do not. Update its doc
+     comment and the =ConsentBoundary::allow_continue= doc ("almost always
+     true").
+  3. =ah-rest-server= =manager_consent::consent_permits=: drop the
+     "any category other than =none=" pre-check and read =allow_continue= for
+     =ActKind::Prompt=, so =safety-prompts= alone no longer consents to a
+     prompt.
+  4. =ah-rest-server= =evaluation_scheduler.rs=: a session with no stored
+     set, or whose compiled boundary allows nothing, is not evaluated (this
+     record's first part).
+  5. =ah-cli= =auto_answer.rs=: the test asserting that the native default
+     =none= keeps =allow_continue= is changed to assert the opposite.
+
+  The question as it was put:
 
   Does an explicit =--auto-answer none= still let the Manager =continue= a
   session?

@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The portal's marketplace page (`/portal/marketplace`, PM2 / EX17,
- * specs/Extras-Marketplace-WebUI.md): the OSS Marketplace framework (browse,
- * install, enable or disable free and OSS Extras, their options and
+ * specs/Extensions-Marketplace-WebUI.md): the OSS Marketplace framework (browse,
+ * install, enable or disable free and OSS Extensions, their options and
  * defaults) always, and below it, behind the platform's `billing`
- * capability (elsewhere, the upgrade card), the platform's paid-Extra
+ * capability (elsewhere, the upgrade card), the platform's paid-Extension
  * purchase and multi-tenant admin for the viewer's organization through the
  * `@agent-harbor/platform-contract/marketplace` seam.
  */
@@ -22,7 +22,7 @@ export function PortalMarketplacePageView(props: { vm: PortalMarketplacePageVM }
   return (
     <>
       <MarketplaceFramework api={props.vm.extras} />
-      <PlatformOnly feature="billing" featureLabel="Paid Extras & multi-tenant admin">
+      <PlatformOnly feature="billing" featureLabel="Paid Extensions & multi-tenant admin">
         <Show
           when={props.vm.orgId()}
           fallback={

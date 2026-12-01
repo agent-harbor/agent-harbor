@@ -761,7 +761,7 @@ upgrade by itself reserves nothing.
    stream if the output exceeds the reserved cap.
 4. **Reconcile on completion:** replace each attempt's reservation with that
    attempt's authoritative usage from the provider, keyed by `(logical-call id,
-   attempt, provider request id)`, so a repeated observation of one attempt
+attempt, provider request id)`, so a repeated observation of one attempt
    reconciles its ledger row exactly once, while two attempts the provider billed
    are two charges of the same logical call.
 

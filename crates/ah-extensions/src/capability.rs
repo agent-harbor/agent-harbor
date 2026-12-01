@@ -6,7 +6,7 @@
 //! These values describe authority; they do not authenticate an approver, verify
 //! a signature, confine a process, or authorize repository configuration. Trusted
 //! adapters must supply the four inputs and enforce the result on every use.
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::BTreeSet;
 
@@ -76,7 +76,7 @@ impl CapabilitySubject {
         Ok(subject)
     }
 
-    /// Extra name, without version (version selection is a separate decision).
+    /// Extension name, without version (version selection is a separate decision).
     pub fn extra(&self) -> &str {
         &self.extra
     }

@@ -361,6 +361,9 @@ them: the history is reachable only through the daemon.
 
 ## Limitations
 
+- Removing an account from `[history-accounts]` stops its syncs only. What it
+  already imported stays in its partition, readable by every session granted
+  the source, and no command deletes it yet.
 - Background syncing on a schedule is not implemented yet; run `ah history
 sync` when you want the history refreshed.
 - Signal has no export the adapters can read yet, and Telegram is read from

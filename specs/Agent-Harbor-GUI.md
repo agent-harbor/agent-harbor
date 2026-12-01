@@ -369,7 +369,7 @@ capabilities, and a menu entry it cannot gate could be a dead link.
 ### Native OS Integration
 
 - System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-background`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running, and passes its own executable (`AH_BACKGROUND_APP_BIN`; the AppImage path for an AppImage) so the tray's "Open Agent Harbor" can start it on Linux and Windows. Tier 1 remembers the path for its login launches; on macOS it opens the bundle by identifier.
-- Native OS notifications for task completion, and for incoming calls ([Incoming Calls](#incoming-calls))
+- Native OS notifications for task completion, and for incoming calls ([Incoming Calls](#incoming-calls-proposed))
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)
 

@@ -39,8 +39,9 @@ reference is the only remote image reference used by this recipe.
 The recipe creates unique generated resources named `ah-incus-rpm-base-*` and
 `ah-incus-rpm-clone-*`, plus a short per-run generated Incus bridge named
 `ahrpm*`. It downloads a small fixed Rocky Linux 9 prerequisite RPM set on the
-host from `https://dl.rockylinux.org/pub/rocky/9/`, verifies the RPM metadata
-with host `rpm`, builds a local repository with host `createrepo_c`, and pushes
+host from `https://dl.rockylinux.org/pub/rocky/9/`, verifies each RPM's
+signature with host `rpmkeys --checksig` against the Rocky Linux 9 key pinned
+in the recipe (as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires), builds a local repository with host `createrepo_c`, and pushes
 that repository into the guest. The guest is configured with only the local
 `file:///opt/agent-harbor-rpm-prereq-repo` dnf repo enabled, so the proof does
 not depend on guest-side remote dnf metadata.

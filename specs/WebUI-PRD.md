@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
 
 ### Product Summary
 
@@ -1474,6 +1474,7 @@ in this section differs from them, they win.
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
+      - ☐ **The Manager paired with an asker** (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): when the shown item is a Manager's reframed question, the Manager's event fork's glyph is drawn directly before the session it asks for, the two on one shared tinted fill with no border of their own, and either glyph, a toggle button, switches the transcript ([WebUI-Task-Details-Page.md → TDP-AREQ26](WebUI-Task-Details-Page.md#tdp-areq26-next-shows-the-questions-form-first-and-the-top-bar-pairs-the-manager-with-the-agent-it-asks-for)).
 
       The popup is anchored to the chevron and:
       - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
@@ -1519,7 +1520,7 @@ in this section differs from them, they win.
     - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **The GUI view's feed** is the activity feed of [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) (2026-11-24: the former chat-style prototype, the one feed in the product): its rows, the GUI styles (Executive, Compact, Detailed, Full; the `[[E] GUI]` control in the view switch), group titles, times, avatars and the cards it keeps (questions, plans, sub-agents, delegations).
-    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
+    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view. The turns are drawn by the agent activity feed of a coding session, not by a viewer of their own (amended 2026-11-26, the operator: one agent activity interface): the user's turns are the feed's own bubbles, the assistant's its agent prose with the turn's model mark and citation chips, a system turn its system divider (`chatHistoryTurns` → `ConversationFeed` → `ActivityFeed`; [activity-feed.md → FEED-41](Design-System/WebUI/activity-feed.md)). An empty chat shows the feed's empty state.
     - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
       - **The knob is remembered.** A click on the switch is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows GUI. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
@@ -2925,8 +2926,14 @@ Design, data source and states:
 
 ### Account Menu
 
-The account menu appears in the upper-right corner of the header. Its structure
-adapts based on whether the app runs in local mode or platform mode.
+☐ To be built (amended 2026-11-26). There is no upper-right account menu
+([top-bar.md → TOP-36](Design-System/WebUI/top-bar.md)): the entries below
+are to be built into the top bar's hamburger menu. The earlier `AccountMenu`
+and `ChannelOnboardingWizard` components, which no route mounted, were
+removed; until the entries exist the WebUI shows the executors in the
+`Navbar`'s executor summary and has no UI for the Manager's chat presence or
+channel onboarding. The entries' structure adapts based on whether the app
+runs in local mode or platform mode.
 
 #### Local Mode (Single User)
 
@@ -3649,7 +3656,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
-| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                       |
+| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                        |
 | `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
 | `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
 | `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |

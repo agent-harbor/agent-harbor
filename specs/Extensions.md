@@ -632,6 +632,13 @@ manifest. Typed part adapters, trusted configuration writes, persisted approval
 provenance, launch projection, and broker enforcement remain EX18 integration
 work; the compatibility `privileged` flag is not an input to this resolver.
 
+A gated executor (a connector that ships route, command or tool maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors))
+requests, besides the names above, `gate.operations`, whose scope is the
+canonical set of operations, tiers and capabilities its maps reach, so that a
+route moved to a more permissive tier changes the envelope that update
+authorization compares. _(Agent-proposed, approval pending.)_
+
 ### Per-plugin update authorization
 
 Update automation is a durable delegation, distinct from install, enablement,
@@ -1480,11 +1487,11 @@ written. An Extension with several packs needs each pack's approval; one
 request per pack.
 
 **Promotion to the organization's set.** The organization's set is the
-signed, versioned registry at `<workspace>/.ah/org/extras` that
-`ah extensions install --marketplace .ah/org/extras` already reads:
+signed, versioned registry at `<workspace>/.ah/org/extensions` that
+`ah extensions install --marketplace .ah/org/extensions` already reads:
 
 ```text
-.ah/org/extras/
+.ah/org/extensions/
 ├── publishers.toml                       # trust anchor (Registry)
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
@@ -1522,7 +1529,7 @@ history file held from the presence check to the history line, so two
 promotions of the same version racing each other write it once: the second
 finds the first one's artifact and adds no second record.
 
-`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extensions/publish`
 with `orgInternal`, which routes a site-pack Extension here) writes the set
 only when a person holding `org.change` approved each pack's exact version for
 that set: an approval request of step kind `site_pack_promotion`, category
@@ -1545,7 +1552,7 @@ person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
 
 **Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
---marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+--marketplace <REGISTRY>` (or `POST /api/v1/extensions/publish` with
 `marketplace`) sends an Extension outward only when both hold:
 
 1. each pack's exact version was **reviewed**: the set holds these bytes and
@@ -1585,7 +1592,7 @@ approval only adds the local decision; no second history line is written).
 
 **What the gates do not cover.** The gates are the paths Agent Harbor
 offers. `.ah/org/` is a directory in the organization's repository, so a
-commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+commit that writes `.ah/org/extensions` by hand, or an org sync pulling one, is an
 `org.change` edit governed by the review of that commit
 ([Organizational-Context → Gated org changes](Organizational-Context.md)),
 not by these approval requests; such a version has no line in
@@ -2168,6 +2175,17 @@ domain-fronting, a shared-CDN edge IP reused by an unintended origin (the
 shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
+
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approval pending.)_
 
 ## Cross-References
 

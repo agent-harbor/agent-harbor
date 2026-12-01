@@ -74,7 +74,9 @@ not because "agentic is wrong" but because the scaffolding is missing.
 2. **External relaunch watchdog / heartbeat.** Never trust a long agentic run's
    self-continuation. Supervise with short externally-driven steps that relaunch
    on stall or exit. _(2026-07: the driver's self-scheduled "waiters" never
-   re-fired; the campaign silently exited.)_
+   re-fired; the campaign silently exited.)_ Agent Harbor's watchdog is
+   specified in
+   [Long-Horizon-Task-Execution.md § Relaunch Watchdog](Long-Horizon-Task-Execution.md#relaunch-watchdog).
 3. **Incremental sub-agent commits.** A sub-agent that dies mid-run should leave
    _committed_ partial progress, not a broken uncommitted tree. _(2026-07: two
    sub-agents died on rate limits — one mid-`git commit` — leaving half-applied

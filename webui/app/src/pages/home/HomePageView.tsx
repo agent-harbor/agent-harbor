@@ -10,8 +10,7 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
-import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
+import { For, Show, createEffect, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import {
@@ -32,17 +31,11 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
-import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { ConversationFeed } from '../../components/task-details/ConversationFeed';
 import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
-import type { Conversation, Turn as TurnRecord } from './types';
-
-const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
-  operator: 'You',
-  manager: 'Manager',
-  system: 'System',
-};
+import type { Conversation } from './types';
 
 /**
  * What Ctrl+Enter (⌘+Enter) fired from the new-conversation page
@@ -164,39 +157,6 @@ function FiredList(props: { vm: HomePageVM }) {
         </ul>
       </section>
     </Show>
-  );
-}
-
-/** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
-function Turn(props: { turn: TurnRecord; index: number }) {
-  return (
-    <div
-      data-turn={props.turn.seq}
-      data-role={props.turn.author}
-      data-pending={props.turn.seq < 0 ? '' : undefined}
-    >
-      <ConversationTurnCard
-        index={props.index}
-        speaker={AUTHOR_LABEL[props.turn.author]}
-        role={props.turn.author}
-        mine={props.turn.author === 'operator'}
-        content={props.turn.text}
-        timestamp={new Date(props.turn.at).toLocaleTimeString()}
-        meta={
-          <Show when={props.turn.forkSessionId}>
-            {fork => (
-              <a
-                class="font-mono hover:text-primary"
-                href={`/tasks/${encodeURIComponent(fork())}`}
-                title="The fork that served this turn"
-              >
-                {fork()}
-              </a>
-            )}
-          </Show>
-        }
-      />
-    </div>
   );
 }
 
@@ -393,21 +353,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
   let input: HTMLTextAreaElement | undefined;
 
-  // Follow new turns only while the reader is stuck to the bottom (the shared
-  // createStickToBottom, the operator 2026-11-19): a scroll up by the reader
-  // stops it at once, the very bottom resumes it, and new turns alone never
-  // stop it.
-  const stick = createStickToBottom();
-  createEffect(
-    on(
-      () => vm.turns().length,
-      (count, previous) => {
-        if (previous === undefined || count > previous) stick.contentChanged();
-      },
-    ),
-  );
-  // A conversation opens at its latest turn.
-  createEffect(on(vm.conversationId, () => stick.resume()));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -578,30 +523,34 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
 
             <div
-              ref={element => onCleanup(stick.attach(element))}
-              class={`flex flex-col overflow-y-auto py-2 ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none'}`}
+              class={`flex min-h-0 flex-col ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none py-2'}`}
               data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
                 <Show when={vm.missing()}>
                   <ConversationNotFound onNewConversation={vm.newConversation} />
                 </Show>
-                {/* The turns as the task page's feed rows: one background, no
-                    cards (WHOME-AREQ7, the operator 2026-11-19). */}
-                <div class="flex w-full flex-col">
-                  <Show when={vm.conversation()}>{c => <OriginEventRow conversation={c()} />}</Show>
-                  <For each={vm.turns()}>
-                    {(turn, index) => <Turn turn={turn} index={index()} />}
-                  </For>
-                  <Show when={vm.awaitingReply()}>
-                    <div
-                      class="px-3 py-2 text-xs text-muted italic"
-                      data-testid="home-awaiting-reply"
-                    >
-                      The Manager is working on it…
-                    </div>
-                  </Show>
-                </div>
+                {/* The turns drawn by the agent activity feed (activity-feed.md,
+                    WHOME-AREQ7): its rows, times, marks, follow-the-bottom and
+                    Jump to latest; the event the conversation started on leads it. */}
+                <Show when={vm.conversation()}>
+                  {c => (
+                    <ConversationFeed
+                      conversationId={c().id}
+                      turns={vm.feedTurns()}
+                      leading={<OriginEventRow conversation={c()} />}
+                      class="min-h-0 flex-1"
+                    />
+                  )}
+                </Show>
+                <Show when={vm.awaitingReply()}>
+                  <div
+                    class="px-3 py-2 text-xs text-muted italic"
+                    data-testid="home-awaiting-reply"
+                  >
+                    The Manager is working on it…
+                  </div>
+                </Show>
               </Show>
             </div>
 

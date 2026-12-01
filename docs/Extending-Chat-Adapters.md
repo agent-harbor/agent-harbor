@@ -352,22 +352,22 @@ export class MyServiceAdapter extends ChatServiceAdapter {
         await sleep(50);
       }
 
-      // Step 4: Poll and yield events until streaming stops
+      // Step 4: Poll and yield events until streaming stops. Each observed
+      // value is a snapshot of the whole answer, so only the part that
+      // extends what was already shown is a delta; a snapshot that rewrites
+      // earlier text is kept, and `completed` carries the final one.
       let lastContent = '';
+      let shown = '';
       for (;;) {
         const isCurrentlyStreaming = await this.isStreaming(frame);
-        const newText = await this.pollStreamingObserver(frame, observerId);
+        const snapshots = await this.pollStreamingObserver(frame, observerId);
 
-        for (const text of newText) {
-          if (text && text !== lastContent) {
-            let delta = text;
-            if (text.startsWith(lastContent)) {
-              delta = text.substring(lastContent.length);
-            }
-            if (delta.trim() || delta.includes(' ')) {
-              yield { event: 'text_delta', content: delta };
-            }
-            lastContent = text;
+        for (const snapshot of snapshots) {
+          if (snapshot.answerIndex < answersBefore) continue; // an earlier answer
+          lastContent = snapshot.text;
+          if (lastContent.startsWith(shown) && lastContent.length > shown.length) {
+            yield { event: 'text_delta', content: lastContent.substring(shown.length) };
+            shown = lastContent;
           }
         }
 
@@ -378,10 +378,11 @@ export class MyServiceAdapter extends ChatServiceAdapter {
         await sleep(50);
       }
 
-      // Step 5: The answer started and finished
+      // Step 5: The answer started and finished; `content` is authoritative
       yield {
         event: 'completed',
         durationMs: Date.now() - startTime,
+        content: lastContent,
       };
     } finally {
       // Runs on success, on a thrown timeout, and when the caller stops iterating
@@ -525,29 +526,20 @@ export class MyServiceAdapter extends ChatServiceAdapter {
           return;
         }
 
-        const events: string[] = [];
+        // One snapshot per change: the whole text of the newest assistant
+        // message and its position among the assistant messages. Fragments
+        // (a single text node) are never recorded.
+        const events: { answerIndex: number; text: string }[] = [];
         store[id] = events;
 
-        const observer = new MutationObserver(mutations => {
-          for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
-              for (const node of mutation.addedNodes) {
-                if (node.nodeType === Node.ELEMENT_NODE) {
-                  const element = node as Element;
-                  if (element.getAttribute('data-message-role') === 'assistant') {
-                    const text = element.textContent || '';
-                    if (text) events.push(text);
-                  }
-                }
-                if (node.nodeType === Node.TEXT_NODE) {
-                  const text = node.textContent || '';
-                  if (text) events.push(text);
-                }
-              }
-            } else if (mutation.type === 'characterData') {
-              const text = mutation.target.textContent || '';
-              if (text) events.push(text);
-            }
+        const observer = new MutationObserver(() => {
+          const answers = container.querySelectorAll('[data-message-role="assistant"]');
+          const newest = answers[answers.length - 1];
+          if (!newest) return;
+          const text = newest.textContent || '';
+          const previous = events[events.length - 1];
+          if (text && (!previous || previous.text !== text)) {
+            events.push({ answerIndex: answers.length - 1, text });
           }
         });
 
@@ -563,13 +555,17 @@ export class MyServiceAdapter extends ChatServiceAdapter {
     );
   }
 
-  private async pollStreamingObserver(frame: Frame, observerId: string): Promise<string[]> {
+  private async pollStreamingObserver(
+    frame: Frame,
+    observerId: string,
+  ): Promise<{ answerIndex: number; text: string }[]> {
     return await frame.evaluate(id => {
-      type ObserverStore = Record<string, string[] | (() => void) | undefined>;
+      type Snapshot = { answerIndex: number; text: string };
+      type ObserverStore = Record<string, Snapshot[] | (() => void) | undefined>;
       const win = window as unknown as { __observerStore?: ObserverStore };
       const store = win.__observerStore;
       if (!store) return [];
-      const arr = store[id] as string[] | undefined;
+      const arr = store[id] as Snapshot[] | undefined;
       if (!arr) return [];
       const result = [...arr];
       arr.length = 0;

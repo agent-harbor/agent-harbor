@@ -66,8 +66,8 @@ fn part(
     .unwrap()
 }
 
-fn revision(version: &str, payload: &str, parts: Vec<PartRevision>) -> ExtraRevision {
-    ExtraRevision::new(
+fn revision(version: &str, payload: &str, parts: Vec<PartRevision>) -> ExtensionRevision {
+    ExtensionRevision::new(
         subject(PartType::Payload, "package"),
         version,
         &if version == "1.0.0" { "a" } else { "b" }.repeat(64),
@@ -355,7 +355,7 @@ fn update_publisher_account_key_and_extra_changes_require_review() {
     logged("publisher-continuity", |log| {
         let installed = revision("1.0.0", "f", vec![]);
         for (name, publisher, key, blocker) in [
-            ("other", "publisher", "ab", UpdateBlocker::ExtraChanged),
+            ("other", "publisher", "ab", UpdateBlocker::ExtensionChanged),
             (
                 "corrections",
                 "other",
@@ -377,7 +377,7 @@ fn update_publisher_account_key_and_extra_changes_require_review() {
                 key.repeat(32),
             )?;
             let candidate =
-                ExtraRevision::new(identity, "2.0.0", &"b".repeat(64), &"f".repeat(64), [])?;
+                ExtensionRevision::new(identity, "2.0.0", &"b".repeat(64), &"f".repeat(64), [])?;
             for policy in POLICIES {
                 let decision = evaluate_update(
                     &installed,
@@ -399,7 +399,7 @@ fn update_publisher_account_key_and_extra_changes_require_review() {
 fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
     logged("snapshot-validation", |log| {
         let pilot = part(PartType::ActiveProxy, "pilot", &["src"], true, "1");
-        let result = ExtraRevision::new(
+        let result = ExtensionRevision::new(
             subject(PartType::Payload, "package"),
             "1.0.0",
             &"a".repeat(64),
@@ -415,7 +415,7 @@ fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
             "publisher",
             "ab".repeat(32),
         )?;
-        let result = ExtraRevision::new(
+        let result = ExtensionRevision::new(
             different,
             "1.0.0",
             &"a".repeat(64),
@@ -440,7 +440,7 @@ fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
         }
         for invalid in ["", " 1.0", "1.0\n"] {
             assert_eq!(
-                ExtraRevision::new(
+                ExtensionRevision::new(
                     subject(PartType::Payload, "package"),
                     invalid,
                     &"a".repeat(64),
@@ -451,7 +451,7 @@ fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
             );
         }
         assert_eq!(
-            ExtraRevision::new(
+            ExtensionRevision::new(
                 subject(PartType::ActiveProxy, "package"),
                 "1.0.0",
                 &"a".repeat(64),
@@ -468,7 +468,7 @@ fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
 fn update_immutable_versions_and_identical_candidates_never_install_automatically() {
     logged("immutable-version", |log| {
         let installed = revision("1.0.0", "f", vec![]);
-        let changed = ExtraRevision::new(
+        let changed = ExtensionRevision::new(
             subject(PartType::Payload, "package"),
             "1.0.0",
             &"b".repeat(64),
@@ -634,7 +634,7 @@ fn update_snapshot_rejects_publisher_account_and_key_mismatch_independently() {
                 publisher,
                 key.repeat(32),
             )?;
-            let result = ExtraRevision::new(
+            let result = ExtensionRevision::new(
                 identity,
                 "1.0.0",
                 &"a".repeat(64),

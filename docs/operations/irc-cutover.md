@@ -241,7 +241,9 @@ failed` errors (typical cause: SASL re-auth failure if the
 
 ## 7. Flood-protection notes
 
-M3 ships a per-target token-bucket flood limiter:
+The flood limiter is a token bucket per connection (per install),
+which every line the bot sends passes, protocol commands such as
+`JOIN` included:
 
 - Default: **2 lines / 2s**, burst 2. Configurable per AH server
   process via `ServerConfig::irc_flood_rate` +
@@ -249,15 +251,17 @@ M3 ships a per-target token-bucket flood limiter:
 - Bursts beyond the limit are **queued**, not dropped. Long replies
   the agent generates are split across multiple PRIVMSGs (IRC has a
   ~510-byte line limit) and the limiter paces them.
-- Per-target means the limiter tracks each `(install_id, target)`
-  pair independently - the bot can be sending a long reply in
-  `#foo` while concurrently PMing a workspace picker to `alice`
-  without the two competing for tokens.
+- Under the connection's bucket, each target (`#foo`, `alice`) has a
+  queue of its own, served in turn, so a long reply in `#foo` does
+  not hold up a workspace picker sent to `alice`. The connection's
+  total stays within the configured rate however many targets are
+  being answered at once.
 
 Operator guidance:
 
 - Libera.Chat tolerates ~4 lines / 4s before its flood-kicker
-  triggers; the AH default of 2/2s leaves headroom.
+  triggers; the AH default of 2/2s, for the whole connection, leaves
+  headroom.
 - Aggressive-flood networks (some legacy Rizon-derived ones)
   enforce 1 line / 3s. For those, set
   `irc_flood_rate=0.33`, `irc_flood_burst=1.0` at the server level.

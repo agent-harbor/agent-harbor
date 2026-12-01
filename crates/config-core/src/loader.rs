@@ -190,9 +190,14 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     let navigation_faults = ah_config_types::multiplexer_navigation::normalize_layer(&mut json);
     flatten_general_section(&mut json);
     unwrap_legacy_default_agents_table(&mut json);
+    // A role's or a profile's retired `extras` key reads as `extensions`;
+    // `ah config` warns of it, naming the file
+    // (`ah_config_types::extensions::retired_extras_keys`).
+    let extras_key_faults = ah_config_types::extensions::rename_retired_extras_keys(&mut json);
 
     let mut faults: Vec<crate::LayerFault> = navigation_faults
         .into_iter()
+        .chain(extras_key_faults)
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect();
     faults.extend(multiplexer_navigation_faults(&json, scope));

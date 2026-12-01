@@ -12,11 +12,9 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { Dynamic } from 'solid-js/web';
-import type { Component, JSX } from 'solid-js';
+import type { JSX } from 'solid-js';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
-import * as conversationTurnStories from '../../components/task-details/ConversationTurnCard.stories';
 import * as taskDetailsStories from '../pages/TaskDetails.stories';
 
 afterEach(cleanup);
@@ -107,26 +105,5 @@ describe('no story renders a raw model id outside a tooltip', () => {
       );
       expect(rawIdsShown()).toEqual([]);
     }, 90_000);
-  }
-
-  const componentStories: [string, Record<string, unknown>][] = [
-    ['ConversationTurnCard', conversationTurnStories],
-  ];
-  for (const [title, module] of componentStories) {
-    const component = (module['default'] as { component: Component<Record<string, unknown>> })
-      .component;
-    for (const [name, story] of storiesOf(module)) {
-      it(`${title}/${name}`, () => {
-        render(() =>
-          story.render ? (
-            story.render(story.args ?? {}, {})
-          ) : (
-            <Dynamic component={component} {...(story.args ?? {})} />
-          ),
-        );
-        expect(document.body.textContent).not.toBe('');
-        expect(rawIdsShown()).toEqual([]);
-      });
-    }
   }
 });

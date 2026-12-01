@@ -228,7 +228,7 @@ pub struct Config {
     /// default is inherited by every workspace including the repo. See
     /// `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
     /// `specs/Configuration.md` §"Security-critical keys and the monotonic
-    /// policy floor", and [`crate::extras_resolve`].
+    /// policy floor", and [`crate::extensions_resolve`].
     pub extensions: Option<ExtensionsConfig>,
 
     /// Branch/workspace lifecycle hooks (`[branch]` section).
@@ -434,7 +434,7 @@ pub struct ConfigResult {
 /// layers select, and an Extension installed in the store under a built-in's
 /// name shadows it.
 fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(String, String)>)> {
-    let ah_lib = crate::extras_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
+    let ah_lib = crate::extensions_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
     let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib);
     for problem in catalog.problems() {
         tracing::warn!(target: "ah::extensions", "{problem}");
@@ -1088,9 +1088,9 @@ impl Config {
     ///
     /// This is the raw layered value (as `name[@version]` reference strings)
     /// that feeds the monotonic-floor composition and the `--with`/`--without`
-    /// launch override in [`crate::extras_resolve`]. For per-scope visibility
+    /// launch override in [`crate::extensions_resolve`]. For per-scope visibility
     /// (needed by the floor, since arrays merge wholesale) use
-    /// [`crate::extras_resolve::layered_default_contributions`] on the
+    /// [`crate::extensions_resolve::layered_default_contributions`] on the
     /// provenance instead.
     pub fn extensions_default(&self) -> Option<Vec<String>> {
         self.extensions.as_ref().and_then(|e| e.default.clone())

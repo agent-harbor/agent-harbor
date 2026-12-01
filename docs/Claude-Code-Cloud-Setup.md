@@ -62,7 +62,7 @@ phases:
 | `get-task --get-setup-env` → `ah_export_setup_env`                  | Hook, every start. Accepted variables are written to `$CLAUDE_ENV_FILE` so Claude's Bash commands see them. The blocklist in `common-setup-env` still applies |
 | `download-internet-resources`                                       | Hook, once per VM                                                                                                                                             |
 | `.agents/<provider>-setup`, `.agents/common-post-setup`             | `.agents/claude-code-setup`, `.agents/common-post-setup`: hook, once per VM                                                                                   |
-| `common-materialize-extras`                                         | Hook, once per VM. Unpacks into `$HOME`, so bundled `.claude/` content lands in `~/.claude`                                                                   |
+| `common-materialize-extensions`                                     | Hook, once per VM. Unpacks into `$HOME`, so bundled `.claude/` content lands in `~/.claude`                                                                   |
 | `get-task` / `start-work` symlinks                                  | Setup links them into `/usr/local/bin`                                                                                                                        |
 | Move the checkout to `$TMPDIR`                                      | Not needed. `/opt/agent-harbor` is outside the workspace, and the hook needs the files in later sessions                                                      |
 
