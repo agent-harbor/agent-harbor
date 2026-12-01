@@ -1577,7 +1577,9 @@ expressions: the hub runs SQLite, and the shared query language has none.
 **PostgreSQL.** The SDS8 PostgreSQL store still keeps blind indices. FSA12's
 direction is a per-tenant PostgreSQL database with `pg_trgm`. Dropping the
 PostgreSQL blind index needs that store's search design, which this section
-does not invent: it is SDS30's open question, decided with fsa-mgr.
+does not invent. Decided 2026-12-01 (fsa-mgr, relaying the operator): it is
+out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
+`pg_trgm`; SDS30 removes the SQLite side.
 
 ### ☐ Page-level encryption of the history database (SDS2, SDS3)
 

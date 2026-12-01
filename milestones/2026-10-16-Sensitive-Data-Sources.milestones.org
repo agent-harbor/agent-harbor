@@ -2966,10 +2966,11 @@ and FSA8's import code are changed only after asking fsa-mgr.
 
 *** Open questions
 
-- PostgreSQL: the SDS8 PostgreSQL store still keeps blind indices. FSA12's
-  direction is a per-tenant PostgreSQL database with =pg_trgm=. Dropping the
-  PostgreSQL blind index needs that store's search design; not invented here,
-  asked of fsa-mgr (2026-12-01).
+- PostgreSQL (decided 2026-12-01, fsa-mgr relaying the operator): out of
+  SDS30's scope. The PostgreSQL blind index (=chat_blind_index= in the
+  PostgreSQL schema) is dropped only with FSA12's per-tenant PostgreSQL
+  search design over =pg_trgm=; SDS30 depends on FSA12 for that part and
+  removes the SQLite side only.
 - Escrow for an OS-keystore key: a workstation whose daemon key is in the
   Secret Service, the Keychain or the Windows credential store has no escrow
   file. How the escrow is made there (an export command, a second keystore
