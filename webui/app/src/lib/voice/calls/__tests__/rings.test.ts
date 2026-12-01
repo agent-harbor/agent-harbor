@@ -38,6 +38,7 @@ const urgent: Ring = {
   firstQuestion: 'Stop it?',
   ringEndsAt: '2026-11-27T12:00:45Z',
   engineReady: true,
+  openingReady: false,
 };
 
 const request: Ring = {

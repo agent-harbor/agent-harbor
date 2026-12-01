@@ -152,7 +152,7 @@ sub-session inherits from the first session in its `parent_session_ids` that
 recorded a snapshot, including the parent's per-task option selections, its
 task request's per-role selections and the virtual files it read; a
 sub-session with no such parent assembles from its own configuration. A REST
-task request's per-role selection (`extras.roles.<role>.with/without`) shapes
+task request's per-role selection (`extensions.roles.<role>.with/without`) shapes
 that role's prompt as it shapes the role's materialized Extensions, its
 options layered over the task's.
 
@@ -473,11 +473,9 @@ rules are:
   land by fast-forward. No gate bypass, no destructive force-push.
 
 ☐ Planned (EP9). For a `product` repository the practice owns one schedule: every
-`promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)
-if `agents` has commits that `dev` lacks or a promotion is unfinished. The
-schedule uses the `Forbid` concurrency policy, so a running promotion is never
-started twice; the workflow itself is idempotent, so a duplicate or missed fire is
-harmless. Other repository classes own no schedule.
+`promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)'s
+reconciliation pass, which owns the concurrency and lifetime rules. Other
+repository classes own no schedule.
 
 ### The reprobuild practice
 

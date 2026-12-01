@@ -297,7 +297,7 @@ dependency (unlike option B).
   materializer directory, and one with an in-memory database only under a
   project materializer directory configured for it, else it runs no fetcher;
   a multi-tenant server runs it in its `NetworkOnly` mode (§ "Credentials";
-  amended in RSF-M2, approval pending operator review), with full mirrors
+  amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._), with full mirrors
   whatever `filter` says.
   Anonymous Git homes go under `repository-fetcher/.scratch`, which no
   organization id can name. An organization id that is not a run of ASCII letters, digits,
@@ -500,8 +500,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    blobs behind; it needs no lazy fetch either, because it asks for a pack
    that is not thin, and what the checkout cannot supply is fetched from
    `origin` blob-less, the filter declared as here (§ "Reading and
-   subscribing", the keep copy, amendment 37, amended in RSF-M1, approval
-   pending operator review). The source's `upload-pack` sets
+   subscribing", the keep copy, amendment 37, amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._). The source's `upload-pack` sets
    `GIT_NO_LAZY_FETCH` to 1 itself unless it is explicitly 0
    (<https://git-scm.com/docs/git-upload-pack#_environment>); the fetcher
    never sets it to 0.
@@ -522,7 +521,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    changes no ref and no configuration. A round's fetch of a blob-less pool
    declares the same option (rule 2, amendment 35), and so does a keep's
    fetch from the upstream of what a checkout could not supply (amendment
-   37, amended in RSF-M1, approval pending operator review). A lazy fetch asks for the
+   37, amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._). A lazy fetch asks for the
    missing objects by id and sends no "have" lines, so its pack has no delta
    against an object the pool lacks. These are objects Reprobuild's own
    refill would add for a reader of the same commits. Such a read is bounded
@@ -626,8 +625,7 @@ Linux) is a filed follow-up
 environment, https/http/git only, host vetting and address pinning,
 `workspace-feed.fetch-allow`;
 [Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)) is the fetcher's
-multi-tenant mode. As implemented (amended in RSF-M2, approval pending
-operator review): **every** Git process of a multi-tenant fetcher is
+multi-tenant mode. As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): **every** Git process of a multi-tenant fetcher is
 anonymous, not only its probes and fetches: its local reads and writes of a
 mirror (a mirror's creation, reading tips back, `keep`, a consumer's
 `MirrorReader`) start from the same empty environment with an isolated home,
@@ -642,9 +640,7 @@ session finalization does not nudge it, since a hosted session's workspace
 path is an executor's, not the server's.
 
 **Per-tenant credentials** (decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; planned wording of 2026-11-26 approval
-pending; implemented in RSF-M2, this description amended in RSF-M2, approval
-pending operator review). A multi-tenant server fetches a tenant's private
+promotions/main-manager/fm-mgr; planned wording of 2026-11-26 _Approved 2026-12-01 by ZK (the 2026-11-26 RSF-M2/M3 wording)._; implemented in RSF-M2, this description amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._). A multi-tenant server fetches a tenant's private
 repositories with that tenant's own credential, so private repositories work
 in `NetworkOnly` mode. It reuses the scoped repository credentials the server
 already keeps, not a second store
@@ -677,7 +673,12 @@ it could not serve followed by "fetched anonymously"; a refusal by the
 remote is `auth_required`. One organization's mirror is never fetched with
 another's credential: mirrors are per organization, and the reference is
 looked up in the remote's own organization's directory. The broker serves
-HTTP(S) Basic credentials only; SSH remotes stay refused.
+HTTP(S) Basic credentials only; SSH remotes stay refused. Any reference the
+store holds in the tenant's own organization may serve that tenant's
+remotes; no release through admission, the step that releases a credential
+to an agent session, is required, because the fetcher only reads branch
+tips and never hands a credential to an agent. _Approved 2026-12-01 by ZK
+(which credentials a tenant's private repository may use)._
 
 ## A round
 
@@ -802,7 +803,7 @@ repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
 current one minute. The workspace feed's commit producer, which since RSF-M2
 consumes the fetcher, records at the same interval (amended in RSF-M2,
-approval pending operator review).
+_Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._).
 
 As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by operator, relayed by fm-mgr):
 
@@ -958,7 +959,7 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   `<N>/keep/<consumer>/<commit>` stays while any key of that consumer holds
   the commit; the ref copied from the checkout is the first of its refs that
   contains the commit, else `HEAD` (as amended in RSF-M1 for the keep copy,
-  approval pending operator review, it is copied without a staging ref; see
+  _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._, it is copied without a staging ref; see
   below); a consumer is named by 1 to 64
   lowercase letters, digits, `-` and `_`; an interest is registered for a
   time-to-live and can be withdrawn (`release_interest`). `keep`, `release`
@@ -971,7 +972,7 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   The keep copy (amendment 37: decided 2026-11-29 by operator, relayed by
   fm-mgr, from
   `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`;
-  the details below amended in RSF-M1, approval pending operator review): a
+  the details below amended in RSF-M1, _Approved 2026-12-01 by ZK (amendment 37, the keep copy)._): a
   keep is as robust as possible, works offline and spends no bandwidth where
   the checkout suffices, in three steps under the mirror's lock.
   1. **The checkout, whole.** `git fetch-pack` without `--thin`, in the
@@ -1025,6 +1026,11 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
      loose (a thin copy's `unpack-objects` wrote it as it went) is treated
      as absent: a keep naming a checkout copies it again, one naming none
      fails, and neither pins it.
+     Two cases stay open by design: a commit missing from both the upstream
+     and the checkout cannot be kept, and the keep reports it; and pins
+     made before this check are not re-verified on their own, only when a
+     later keep names the commit again. _Approved 2026-12-01 by ZK
+     (amendment 37's open cases)._
   4. **Outcome and re-pinning.** The outcome says which step held the
      commit (`Pinned`, already held; `CopiedFromCheckout`;
      `CompletedFromUpstream`). A round's re-pinning (§ "Reprobuild
@@ -1040,9 +1046,8 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
   fetched yet" from "not contained". These are the Git-visible relations that
   badges, the feed and the promotion monitor need, computed once in the
   mirror. No consumer runs Git of its own for them. (Answered 2026-11-26 to
-  the promotion monitor; planned wording approval pending; implemented in
-  RSF-M2.) As implemented (amended in RSF-M2, approval pending operator
-  review): both answer `Ok(None)` for unknown, `Ok(Some(..))` for an answer
+  the promotion monitor; planned wording _Approved 2026-12-01 by ZK (the 2026-11-26 RSF-M2/M3 wording)._; implemented in
+  RSF-M2.) As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): both answer `Ok(None)` for unknown, `Ok(Some(..))` for an answer
   and an error only for a revision that is not one (empty, or starting with
   `-`) or a read that failed otherwise; a commit counts as held when the
   mirror, or the reader's transient checkout alternate, has it; neither
@@ -1195,7 +1200,7 @@ and keeps abandoned tips only while a ref holds them, the feed `keep`s every
 tip it records (the boundaries of its `rev-list --not`), replacing the
 "automatic gc off forever" rule of its own cache.
 
-As implemented (amended in RSF-M2, approval pending operator review):
+As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._):
 
 - **When it records.** The consumer task records every declared repository
   from the model at once, then the repositories of a remote whose
@@ -1228,14 +1233,17 @@ As implemented (amended in RSF-M2, approval pending operator review):
 
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
-☐ Planned. Decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; the wording below is approval pending.
+◐ The read-only query and interest registration are implemented (RSF-M3,
+2026-11-30); the promotion monitor's use of them is planned. Decided
+2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
+amendments below are approval: pending.
 
 The promotion monitor (the Agent Harbor PMON plugin) reads Git-visible facts,
 such as branches, tips, default branch, freshness and ahead/behind, from the
 fetcher's model instead of fetching on its own. It does this through a new host
-capability, `repositories.read`, in plugin protocol 1.6
-([Plugin-Framework.md](Plugin-Framework.md#host-capabilities)).
+capability, `repositories.read`, in plugin protocol 1.7
+([Plugin-Framework.md](Plugin-Framework.md#repositories-read); planned as
+1.6, numbered 1.7 because the core providers took 1.6 first).
 
 - **Tenant-scoped.** The server answers each query from the fetcher's model of
   the calling plugin's tenant. The tenant maps to an organization, and the
@@ -1264,10 +1272,87 @@ capability, `repositories.read`, in plugin protocol 1.6
   A repository the fetcher has not fetched yet answers "not fetched yet", not
   an empty repository.
 
-Open for the operator (approval pending): how a manifest marks which option
-fields name repositories (proposed: a `repository-url` format on the option's
-schema), and whether the 200 cap counts per tenant or across tenants
-(proposed: per tenant, like every other grant).
+As implemented (amended in RSF-M3, approval: pending; the
+details the text above left open):
+
+- **The query** is one `repositories/query` naming the URL (at most 2048
+  bytes) and up to 64 relations, answered by one `repositories/result`
+  (`ah_plugin_protocol::repositories`; the core's side in
+  `ah-rest-server/src/plugin_repositories.rs`). A URL with no canonical form
+  (a local path, `file://`) is refused as `invalid`: the capability names
+  forge repositories, so a local-path remote of the model is never reachable
+  through it.
+- **A relation's revisions** are a branch of that remote as the model names
+  it (resolved to its tip from `repository_remote_branches`) or a full commit
+  id (40 or 64 hexadecimal digits). Only such a commit id or a tip read from
+  the model reaches `MirrorReader::ahead_behind` or `contains`, so a plugin
+  can pass no revision expression and no option to Git; any other revision
+  answers unknown. Each relation is answered per remote, and a remote no
+  round has confirmed answers every relation unknown without opening its
+  mirror.
+- **What a remote shows:** `state`, `error` (the stored error with the user
+  info of every `scheme://user[:password]@host` URL in it removed, the
+  redaction `ah workspace repos` applies, now
+  `ah_git_remote_identity::redact_user_info_in_text`), `confirmedAt`,
+  `defaultBranch`, `defaultTip`, and `branches`, at most 1000 by name with
+  `branchesTruncated` when there are more. Not its URLs, identifier, mirror
+  kind, tier or schedule.
+- **"Not fetched yet"** is `fetched: false` on an answer: no remote of that
+  canonical form in the tenant's model, or none confirmed by a round yet (a
+  remote whose rounds all failed is listed with its state and error).
+  **"Unavailable"** is the `unavailable` refusal where no fetcher runs (it is
+  disabled, or the server has no state directory); since RSF-M2 a
+  multi-tenant server with a state directory runs one.
+- **Codes:** `not-granted`, `shared-tier`, `invalid`, `unavailable`, `failed`
+  (the reason in the server log only).
+
+Decided: an option field names a repository when the option's schema marks
+it with `"format": "repository-url"`. _Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ The 200 cap counts per tenant: per
+plugin per tenant, the consumer `plugin-<id>`'s live interests in that
+tenant's organization's model, so one tenant at 200 does not limit another.
+_Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._
+
+Interest as implemented (amended in RSF-M3, approval: pending; the details the decisions left open):
+
+- **The request** is one `repositories/register` naming the URL, answered
+  by one `repositories/register-result` with the canonical form or an error
+  (`not-granted`, `shared-tier`, `invalid`, `not-named`, `limit`,
+  `unavailable`, `failed`). It needs the `repositories.read` grant; there is
+  no separate grant for interest.
+- **"Named by the options"** is checked by the core against the option
+  values the plugin host was last given for that tenant (the host
+  enablement file: the projection of `extensions.<plugin>.options` plus
+  every `plugin/options` sent since) and the option declarations of the
+  plugin's manifest in that tenant's `hello`: each configured value the
+  option's type accepts (else its default, as the host resolves it), and in
+  it the string values at the places of a `json` option's schema marked
+  `format: repository-url` (through `properties`, `additionalProperties`,
+  `items`, `prefixItems` and `anyOf`/`oneOf`/`allOf`; `$ref` is not
+  followed, and a key `patternProperties` may govern is not read), compared
+  by canonical form. A `string` option has no schema and cannot be marked; a
+  plugin wraps a single URL in a `json` option whose schema is
+  `{ "type": "string", "format": "repository-url" }`. The format is an
+  annotation at option validation (neither the Rust nor the TypeScript
+  validator asserts formats); a URL with no canonical form is refused when
+  registered (`invalid`) and is never named.
+- **Registration** is `register_url(org, canonical key, url)` (the URL as the
+  plugin wrote it; there is no credential reference, so a private
+  repository is fetched only if the tenant's enrolment also names it) and
+  `FetcherService::register_interest` under `plugin-<id>` keyed by the
+  canonical form, for one hour. A plugin id that cannot make a consumer name
+  (1 to 64 lowercase letters, digits, `-` and `_` with the prefix) is
+  `invalid`.
+- **The count** is the consumer's live interests in the tenant's
+  organization (`RepositoryFetcher::live_interests_of`), not counting the
+  repository asked (renewing one held is not a new one); registrations are
+  serialized in the server so two cannot both pass the cap.
+- **Renewal and release** (`reconcile_plugin_interests`): every 15 minutes
+  and after a configuration reload changes a plugin's options, each interest
+  this server registered is renewed for another hour while the options name
+  the repository and released when they stop (also when the plugin is
+  disabled, since its options are then gone). Which interests a server
+  registered is kept in memory: after a restart the stored ones lapse within
+  the hour unless the plugin registers them again.
 
 ### Later consumers (not in the first milestones)
 
@@ -1322,7 +1407,13 @@ per-tenant credentials, `credentials.rs` and the anonymous `base_runner`, the
 reader relations in `reader.rs`, the server's `server_fetcher_parts` and
 `StoreCredentials` in `ah-rest-server/src/repository_fetcher.rs`, and the
 workspace feed's producer on the fetcher in `ah-rest-server/src/workspace_feed.rs`
-and `workspace_feed_sweep.rs`; RSF-M3 planned). Crate `crates/ah-repository-fetcher` (the
+and `workspace_feed_sweep.rs`; RSF-M3 in progress: the `repositories.read`
+query and interest registration in `ah-plugin-protocol/src/repositories.rs`
+(and `repository_url_values` in `plugin_options.rs`) and
+`ah-rest-server/src/plugin_repositories.rs`, answered by the plugin host
+supervisor from the fetcher service `server.rs` registers, with the interest
+renewal task beside it, and the JavaScript host's `ctx.repositories.query`
+and `ctx.repositories.registerInterest`). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned

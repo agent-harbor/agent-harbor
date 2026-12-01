@@ -166,7 +166,10 @@ DESCRIPTION
   overwritten, and .agents/workspace.toml is merged as a format-preserving
   patch that keeps every key and comment the template does not manage. A
   [[org.roles]] entry is matched by id; a role of the same id is updated and
-  the user's other roles stay.
+  the user's other roles stay. Applying a template other than the one the
+  workspace records is refused unless --replace is given; a replacement also
+  removes what the recorded template manages and the new one does not
+  (Workspace-Templates.md, "Replacing a template").
 
   A practice or connector whose Extension is not installed is not enabled
   (a launch refuses a missing Extension). It is recorded in
@@ -178,8 +181,11 @@ OPTIONS
   --list-templates           List the available templates and exit (same as
                              `ah workspace templates list`)
   --dry-run                  Print the plan (configuration keys with
-                             add/update marks, roles, schedules, directories,
-                             setup hints); write nothing
+                             add/update/remove marks, roles, schedules,
+                             directories, setup hints); write nothing
+  --replace                  Replace the template the workspace records with
+                             --template, removing what only the old one
+                             manages
   --set <KEY=VALUE>          Override a template option, or a
                              <practice>.<option> value. Validated against the
                              option schema (int, bool, enum, duration, string)

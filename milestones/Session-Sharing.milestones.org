@@ -1633,6 +1633,40 @@
       network/no-origin errors vs. the local-only refusal) rather than driving the
       interactive viewer.
 
+** M18: A Changed Grant Reaches Open Connections
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M8 M9
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Baseline (enforced by the OSS server)", "Authority is checked per request"]]
+   :END:
+
+*** Goal
+    A grant that is revoked, downgraded or expires, a removed participant, and a
+    session that ends, all take effect on connections a guest opened before the
+    change, not only on the next join.
+
+*** Deliverables
+    - [ ] Every grantee request (steering, suggestion, approval, export, stream
+      subscription) re-resolves the grant through the permalink resolver, and is
+      refused when the grant no longer allows it. The code was not traced for
+      where today's handlers trust the join-time =SharedViewDescriptor=; find
+      each and change it.
+    - [ ] Revoke, downgrade, removal, expiry and session end close the grantee's
+      open SSE streams and command channels with the reasons the spec names;
+      a reconnect is served at the new mode.
+
+*** Verification
+    - test_name: a_guest_connected_before_a_downgrade_cannot_steer_after_it
+      description: A drive guest joins and holds its event stream open; the owner downgrades the link to view; the guest's next steering message is refused and its stream closes with =share_downgraded=. Control: an undowngraded drive guest's steering message is delivered.
+      status: pending
+    - test_name: an_expired_grant_closes_an_open_stream
+      description: A view grant with a short expiry; the guest's open stream closes with =share_expired= at expiry. Control: a no-expiry grant's stream stays open.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; the first is expected to fail on
+      today's code if a handler accepts the join-time descriptor.
+
 * References
   - [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant Sessions]]
   - [[file:../specs/Session-Sharing.md][Session Sharing]]

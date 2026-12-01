@@ -23,7 +23,7 @@
 
 use ah_domain_types::egress_host::{SealedCredentialShape, credential_release_hosts};
 use ah_extensions::builtin::InstalledWithBuiltins;
-use ah_extensions::schema::ExtraManifest;
+use ah_extensions::schema::ExtensionManifest;
 use ah_rest_api_contract::connector_catalog::{
     CredentialOAuthStatus, CredentialVaultState, DeclaredCredentialRole, DeclaredCredentialState,
     DeclaredCredentialStatus, ExtensionCredentialStatusResponse,
@@ -90,7 +90,7 @@ fn sealed_status(
 /// `[[credentials]]` and then the executor's `[[executor_credentials]]`, each
 /// in manifest order (`specs/REST-Service/API.md` §"Extensions", `role`).
 fn declared_credentials(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
 ) -> impl Iterator<Item = (&ah_extensions::schema::Credential, DeclaredCredentialRole)> {
     let session = manifest.credentials.iter().map(|c| (c, DeclaredCredentialRole::Session));
     let executor = manifest
@@ -102,7 +102,7 @@ fn declared_credentials(
 
 /// Whether answering for `manifest` needs the vault: it declares a
 /// credential of either role.
-fn needs_vault_read(manifest: &ExtraManifest) -> bool {
+fn needs_vault_read(manifest: &ExtensionManifest) -> bool {
     declared_credentials(manifest).next().is_some()
 }
 
@@ -112,7 +112,7 @@ fn needs_vault_read(manifest: &ExtraManifest) -> bool {
 /// `expired`.
 pub fn credential_status(
     name: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     facts: Option<&VaultFacts>,
     now_unix: u64,
 ) -> ExtensionCredentialStatusResponse {
@@ -223,7 +223,7 @@ pub async fn extension_credential_status(
     // the vault: both blocking.
     let answer = tokio::task::spawn_blocking(move || {
         let store = InstalledWithBuiltins::with_default_ah_lib(
-            crate::ah_extras::store::extras_store_roots(),
+            ah_extensions::store::extensions_store_roots(),
         );
         let manifest = match store.layered().resolve(&name) {
             Ok(Some((manifest, _))) => manifest,
@@ -261,7 +261,7 @@ mod tests {
     use crate::service_credential_status::SealedOAuthFacts;
     use ah_extensions::builtin::BuiltinCatalog;
 
-    fn builtin(name: &str) -> ExtraManifest {
+    fn builtin(name: &str) -> ExtensionManifest {
         BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded())
             .get(name)
             .unwrap_or_else(|| panic!("built-in {name}"))

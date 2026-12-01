@@ -36,7 +36,13 @@ generated Incus bridge named `ahdeb*`. The bridge gives the prepared Ubuntu
 guest deterministic networking even when the host's default Incus bridge is
 not assigning DHCP leases to new Ubuntu containers. The recipe writes a static
 netplan configuration inside the prepared base and cleans the generated bridge
-with the generated base unless keep mode is requested. When
+with the generated base unless keep mode is requested. Every clone of a base
+inherits that address on that bridge, so one base serves one workload at a
+time: a runner given an externally managed base holds the base's exclusive
+lease (`tests/prepared-guest-leases/with-prepared-guest-lease.sh`, steps 1 and
+2 of the host-side lifecycle in
+[Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing))
+until its clone is deleted. When
 `AH_INCUS_DEB_IMAGE_REF` is supplied, it must name a local cached Incus image
 alias or fingerprint. Otherwise the recipe uses the documented Ubuntu 24.04
 remote image reference `images:ubuntu/24.04`, which lets Incus cache the image

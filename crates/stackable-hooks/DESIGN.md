@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees spawnattr setflags -->
 
 # stackable-hooks Design Document
 
@@ -412,8 +412,15 @@ yet our shim must allocate, log, and potentially open sockets in that window. Th
 result was parent corruption and crashes on Linux. We now:
 
 1. Avoid interposing `vfork` entirely.
-2. Force glibc’s `posix_spawn` implementation to fall back to `fork` by setting
-   `POSIX_SPAWN_USEVFORK=0` when the shim initializes.
+2. Run allocation, logging and socket work only where the caller's memory is
+   its own. glibc's `posix_spawn` always creates its child with
+   `clone(CLONE_VM | CLONE_VFORK)`, and no environment variable changes that
+   (`POSIX_SPAWN_USEVFORK` is a `posix_spawnattr_setflags` flag, not a
+   variable glibc reads), so the shim sets no such variable. The
+   `posix_spawn*` hooks run in the caller, before the clone, and may
+   allocate. A hook that can run in a child sharing its parent's memory (an
+   `exec*` hook called after `vfork`) allocates nothing, takes no lock and
+   makes only async-signal-safe calls.
 3. Continue to interpose every `exec*` and `posix_spawn*` entry point so child
    processes are recorded once they `exec`, even if user code manually calls
    `vfork` first.

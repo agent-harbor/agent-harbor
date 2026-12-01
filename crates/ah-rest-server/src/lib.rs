@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;
@@ -85,6 +84,7 @@ pub mod email_agent_threads;
 pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
+pub(crate) mod ended_cards;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
@@ -92,8 +92,8 @@ pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
-pub mod extras_consume;
-pub mod extras_entitlement;
+pub mod extensions_consume;
+pub mod extensions_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
@@ -178,6 +178,7 @@ pub mod plugin_frames;
 pub mod plugin_host_supervisor;
 pub mod plugin_intent_grants;
 pub mod plugin_intents;
+pub mod plugin_repositories;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;

@@ -7,8 +7,11 @@
 //! TWT-AREQ2).
 //!
 //! The session TUI reaches them as the live recorder's leader followers `t`,
-//! `g` and `e` (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2) and from its
-//! command palette, which also offers "Open another …" for each. It does not
+//! `g` and `e` (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2), from its
+//! command palette, which also offers "Open another …" for each, and from the
+//! status row's `tools` chips in every session viewer
+//! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13), all through
+//! [`open_workspace_tool`]. It does not
 //! know how a tool is started: it hands the request to a [`WorkspaceTools`]
 //! port. The port's implementation builds the tool's command from the
 //! `[workspace-tools]` configuration (`specs/Configuration.md`), runs it
@@ -189,6 +192,26 @@ pub trait WorkspaceTools: Send {
     }
 }
 
+/// Open `tool` through `tools` as `opening` asks, the one way every entry
+/// point of the session TUI does it: the live recorder's followers `t`, `g`,
+/// `e` and its palette, and a click on a `tools` chip of the status row in
+/// any viewer (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13: "a click on
+/// a chip does what its key does"). A tool with no command configured is not
+/// handed to the port: it is reported as [`WorkspaceToolError::NotConfigured`]
+/// (TWT-AREQ2), as is a failure the port reports. The caller says the error
+/// in the status row.
+pub fn open_workspace_tool(
+    tools: &mut dyn WorkspaceTools,
+    tool: WorkspaceTool,
+    opening: ToolOpening,
+) -> Result<(), WorkspaceToolError> {
+    if tools.is_configured(tool) {
+        tools.open(tool, opening)
+    } else {
+        Err(WorkspaceToolError::NotConfigured(tool))
+    }
+}
+
 /// The port with no tool configured: every tool reports
 /// [`WorkspaceToolError::NotConfigured`]. The live recorder runs with it until
 /// the `[workspace-tools]` implementation is injected (the plan's M3).
@@ -246,5 +269,50 @@ mod tests {
             tools.open(WorkspaceTool::Editor, ToolOpening::OpenNew),
             Err(WorkspaceToolError::NotConfigured(WorkspaceTool::Editor))
         );
+    }
+
+    /// A port that configures only the terminal and counts its openings.
+    struct TerminalOnly {
+        opened: Vec<(WorkspaceTool, ToolOpening)>,
+    }
+
+    impl WorkspaceTools for TerminalOnly {
+        fn is_configured(&self, tool: WorkspaceTool) -> bool {
+            tool == WorkspaceTool::Terminal
+        }
+
+        fn open(
+            &mut self,
+            tool: WorkspaceTool,
+            opening: ToolOpening,
+        ) -> Result<(), WorkspaceToolError> {
+            self.opened.push((tool, opening));
+            Ok(())
+        }
+    }
+
+    /// `open_workspace_tool` hands a configured tool to the port with the
+    /// opening asked for, and reports an unconfigured one without calling
+    /// the port (TWT-AREQ2).
+    #[test]
+    fn open_workspace_tool_asks_the_port_only_for_a_configured_tool() {
+        let mut tools = TerminalOnly { opened: Vec::new() };
+        assert_eq!(
+            open_workspace_tool(
+                &mut tools,
+                WorkspaceTool::Terminal,
+                ToolOpening::OpenOrFocus
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            open_workspace_tool(&mut tools, WorkspaceTool::Editor, ToolOpening::OpenOrFocus),
+            Err(WorkspaceToolError::NotConfigured(WorkspaceTool::Editor))
+        );
+        assert_eq!(
+            tools.opened,
+            vec![(WorkspaceTool::Terminal, ToolOpening::OpenOrFocus)]
+        );
+        assert_eq!(tools.configured(), vec![WorkspaceTool::Terminal]);
     }
 }

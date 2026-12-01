@@ -114,29 +114,19 @@ let proxy = orchestrator.spawn_proxy_dynamic(&scenario_file).await?;
 let port = proxy.port(); // discovered from stdout
 ```
 
-Under the hood, `ProxyHandle::spawn()` calls `discover_port()` which reads
-stdout lines and matches against `PORT_ANNOUNCEMENT_PREFIX`:
+The handle that spawns the daemon owns it for its whole life:
 
-```rust
-async fn discover_port(stdout: ChildStdout) -> Result<u16> {
-    let mut reader = BufReader::new(stdout).lines();
-    while let Some(line) = reader.next_line().await? {
-        if let Some(port_str) = line.strip_prefix(PORT_ANNOUNCEMENT_PREFIX) {
-            return Ok(port_str.trim().parse()?);
-        }
-    }
-    bail!("Daemon exited without printing port announcement");
-}
-```
+- It sets `kill_on_drop(true)` on the command before spawning, so a handle that is dropped, or a
+  test that panics, never leaves the daemon running.
+- It reads stdout from the moment the pipe is captured and **keeps draining it** after the
+  announcement. Dropping the reader closes the pipe, and a daemon that keeps logging then fails
+  with `EPIPE`.
+- It tells readiness (the `PORT_ANNOUNCEMENT_PREFIX` line), early exit (stdout closed before the
+  announcement) and timeout apart, and on early exit or timeout it kills and reaps the child
+  before returning the error.
 
-A timeout wraps the discovery to avoid hanging indefinitely if the daemon
-crashes before printing:
-
-```rust
-let port = timeout(Duration::from_secs(10), discover_port(stdout))
-    .await
-    .context("Timeout waiting for port announcement")??;
-```
+`ProxyHandle::spawn_with_log_timeout` and `drain_stdout_and_discover` in
+`tests/e2e-tests/acp-client-runs-scenario/src/proxy_handle.rs` are the reference implementation.
 
 ## When to use nextest serialization instead
 

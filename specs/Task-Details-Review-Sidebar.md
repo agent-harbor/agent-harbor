@@ -419,12 +419,29 @@ as we had in the past."
 - **Renames** become a deletion of the old path and an addition of the new one.
 - **Malformed** `--name-status` lines are an error, never silently dropped.
 
+### Staged updates
+
+A staged update (RS-AREQ16) records the blob of the target file it was made
+against. **Approve & Apply** writes it only while the target still has that
+blob. If the file has changed since, nothing is written: the card says so, and
+the update is distilled again against the current text and staged for a new
+approval.
+
 ### Milestone parsing
 
 The Tests and Implementation Details tabs read the milestone files through the
 shared milestone parser (`crates/ah-rest-server/src/milestone_parser.rs`). The
 Requirements and Specs tabs read the record. Wiring the parser into `ReviewRecord` is
 RS2 in the milestone.
+
+### Reopen Milestone
+
+Reopening a completed milestone sets its `:status:` to `in_progress`, a value
+of the status vocabulary of
+[Milestones-Files.md](../ah-lib/specs/Milestones-Files.md), written as
+`ah milestone` writes a status, so the file still passes `ah lint`. In a
+split layout the root or index row of the milestone changes with its detail
+page. The operator's feedback goes to the plan's campaign (`@<plan-slug>`).
 
 ## Divergences recorded for the operator
 

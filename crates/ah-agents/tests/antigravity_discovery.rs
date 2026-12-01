@@ -145,13 +145,13 @@ fn verify_capability_model_reports_gui_agent_facets() {
     assert!(
         matches!(
             extras.mcp,
-            ah_domain_types::ExtraPieceSupport::Supported { .. }
+            ah_domain_types::ExtensionPieceSupport::Supported { .. }
         ),
         "Antigravity hosts MCP servers via ~/.gemini/config/mcp_config.json"
     );
     assert!(matches!(
         extras.skills,
-        ah_domain_types::ExtraPieceSupport::Unsupported
+        ah_domain_types::ExtensionPieceSupport::Unsupported
     ));
 
     // The CLI and the GUI are distinct agents and must not be conflated.

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ah_extensions::{Extra, ExtraError, OptionType, interpolate_options, load_extra};
+use ah_extensions::{Extension, ExtensionError, OptionType, interpolate_options, load_extension};
 
 /// A full superset manifest carrying every EX10 field, and agent-affecting
 /// (it declares a skill + an MCP server), so `affects_sessions` derives `true`.
@@ -49,7 +49,7 @@ default = "30d"
 label   = "Rollup window"
 "#;
 
-/// A pure `[[ui_plugins]]`-only Extra: no agent-affecting piece, so
+/// A pure `[[ui_plugins]]`-only Extension: no agent-affecting piece, so
 /// `affects_sessions` derives `false`.
 const SUPERSET_UI_ONLY: &str = r#"
 name    = "stats-panel"
@@ -64,7 +64,7 @@ path = "ui/stats-panel"
 #[test]
 fn verify_superset_manifest_parses_and_derives_affects_sessions() {
     // --- Agent-affecting superset parses into the typed model. ---
-    let extra = Extra::from_str(SUPERSET_AGENT_AFFECTING).expect("superset manifest parses");
+    let extra = Extension::from_str(SUPERSET_AGENT_AFFECTING).expect("superset manifest parses");
     let m = &extra.manifest;
 
     assert_eq!(m.name, "repo-stats");
@@ -88,15 +88,15 @@ fn verify_superset_manifest_parses_and_derives_affects_sessions() {
     );
     assert!(
         m.affects_sessions(),
-        "agent-affecting Extra derives affects_sessions = true"
+        "agent-affecting Extension derives affects_sessions = true"
     );
 
-    // --- UI-only Extra derives false. ---
-    let ui_only = Extra::from_str(SUPERSET_UI_ONLY).expect("ui-only manifest parses");
+    // --- UI-only Extension derives false. ---
+    let ui_only = Extension::from_str(SUPERSET_UI_ONLY).expect("ui-only manifest parses");
     assert!(ui_only.manifest.affects_sessions.is_none());
     assert!(
         !ui_only.manifest.affects_sessions(),
-        "a [[ui_plugins]]-only Extra derives affects_sessions = false"
+        "a [[ui_plugins]]-only Extension derives affects_sessions = false"
     );
 
     // --- An explicit declaration overrides the derivation (both directions). ---
@@ -110,7 +110,7 @@ affects_sessions = true
 [[ui_plugins]]
 path = "ui/stats-panel"
 "#;
-    let overridden = Extra::from_str(ui_only_declared_true).expect("parses");
+    let overridden = Extension::from_str(ui_only_declared_true).expect("parses");
     assert_eq!(overridden.manifest.affects_sessions, Some(true));
     assert!(
         overridden.manifest.affects_sessions(),
@@ -127,7 +127,7 @@ affects_sessions = false
 [[skills]]
 path = "skills/query-stats.md"
 "#;
-    let overridden = Extra::from_str(agent_declared_false).expect("parses");
+    let overridden = Extension::from_str(agent_declared_false).expect("parses");
     assert_eq!(overridden.manifest.affects_sessions, Some(false));
     assert!(
         !overridden.manifest.affects_sessions(),
@@ -135,7 +135,7 @@ path = "skills/query-stats.md"
     );
 }
 
-/// Write a self-contained superset Extra (manifest + skill payload + one UI
+/// Write a self-contained superset Extension (manifest + skill payload + one UI
 /// plugin dir) under `dir`, with the given `ah-plugin.json` body.
 fn write_superset_extra(dir: &Path, plugin_json: &str) {
     std::fs::write(
@@ -187,19 +187,19 @@ const PLUGIN_JSON: &str = r#"{
 
 #[test]
 fn verify_ui_plugins_fold_and_options_interpolate() {
-    // --- load_extra validates the referenced ah-plugin.json and folds it. ---
+    // --- load_extension validates the referenced ah-plugin.json and folds it. ---
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_superset_extra(dir, PLUGIN_JSON);
 
-    let extra = load_extra(dir).expect("load_extra folds a valid ui_plugin");
+    let extra = load_extension(dir).expect("load_extension folds a valid ui_plugin");
     let ca_original = extra.content_address().to_string();
 
     // Changing ONLY the ui plugin's ah-plugin.json changes the content address,
     // proving the plugin bytes are folded into the address (not ignored).
     let mutated = PLUGIN_JSON.replace("\"Repo Stats\"", "\"Repository Statistics\"");
     std::fs::write(dir.join("ui/repo-stats/ah-plugin.json"), &mutated).unwrap();
-    let extra2 = load_extra(dir).expect("load_extra still succeeds");
+    let extra2 = load_extension(dir).expect("load_extension still succeeds");
     assert_ne!(
         ca_original,
         extra2.content_address(),
@@ -209,13 +209,16 @@ fn verify_ui_plugins_fold_and_options_interpolate() {
     // A missing ah-plugin.json is a hard error (the manifest promised it).
     std::fs::remove_file(dir.join("ui/repo-stats/ah-plugin.json")).unwrap();
     assert!(matches!(
-        load_extra(dir),
-        Err(ExtraError::MissingPayload { .. })
+        load_extension(dir),
+        Err(ExtensionError::MissingPayload { .. })
     ));
 
     // An unparseable ah-plugin.json is a reported validation error.
     std::fs::write(dir.join("ui/repo-stats/ah-plugin.json"), "{ not json").unwrap();
-    assert!(matches!(load_extra(dir), Err(ExtraError::Validation(_))));
+    assert!(matches!(
+        load_extension(dir),
+        Err(ExtensionError::Validation(_))
+    ));
 
     // An ah-plugin.json without a string `id` is rejected.
     std::fs::write(
@@ -223,11 +226,14 @@ fn verify_ui_plugins_fold_and_options_interpolate() {
         "{\"version\":\"1\"}",
     )
     .unwrap();
-    assert!(matches!(load_extra(dir), Err(ExtraError::Validation(_))));
+    assert!(matches!(
+        load_extension(dir),
+        Err(ExtensionError::Validation(_))
+    ));
 
     // --- ${options.<key>} interpolation into an MCP-server field. ---
     std::fs::write(dir.join("ui/repo-stats/ah-plugin.json"), PLUGIN_JSON).unwrap();
-    let extra = load_extra(dir).expect("reload");
+    let extra = load_extension(dir).expect("reload");
     let m = &extra.manifest;
     let headers = m.mcp_servers[0].headers.as_ref().expect("headers");
     assert_eq!(headers.get("X-Project").unwrap(), "${options.project}");
@@ -250,17 +256,17 @@ fn verify_ui_plugins_fold_and_options_interpolate() {
     let unknown = BTreeMap::from([("nope".to_string(), "x".to_string())]);
     assert!(matches!(
         m.resolve_options(&unknown),
-        Err(ExtraError::Validation(_))
+        Err(ExtensionError::Validation(_))
     ));
     assert!(matches!(
         interpolate_options("${options.nope}", &values),
-        Err(ExtraError::Validation(_))
+        Err(ExtensionError::Validation(_))
     ));
 
     // A missing required option (no override, no default) is a reported error.
     assert!(matches!(
         m.resolve_options(&BTreeMap::new()),
-        Err(ExtraError::Validation(_))
+        Err(ExtensionError::Validation(_))
     ));
 }
 
@@ -273,13 +279,13 @@ titel   = "Repository Stats"
 version = "1.0.0"
 description = "x"
 "#;
-    match Extra::from_str(typo_top) {
-        Err(ExtraError::Parse(_)) => {}
+    match Extension::from_str(typo_top) {
+        Err(ExtensionError::Parse(_)) => {}
         other => panic!("expected an unknown-field parse error, got {other:?}"),
     }
 
     // A typo'd PER-OPTION field fails the same way (deny_unknown_fields on the
-    // ExtraOption struct — no silent drift).
+    // ExtensionOption struct — no silent drift).
     let typo_option = r#"
 name    = "repo-stats"
 version = "1.0.0"
@@ -290,8 +296,8 @@ key  = "project"
 type = "string"
 labl = "Project key"
 "#;
-    match Extra::from_str(typo_option) {
-        Err(ExtraError::Parse(_)) => {}
+    match Extension::from_str(typo_option) {
+        Err(ExtensionError::Parse(_)) => {}
         other => panic!("expected an unknown per-option field parse error, got {other:?}"),
     }
 
@@ -304,8 +310,8 @@ description = "x"
 [[ui_plugins]]
 dir = "ui/repo-stats"
 "#;
-    match Extra::from_str(typo_ui) {
-        Err(ExtraError::Parse(_)) => {}
+    match Extension::from_str(typo_ui) {
+        Err(ExtensionError::Parse(_)) => {}
         other => panic!("expected an unknown per-ui-plugin field parse error, got {other:?}"),
     }
 }

@@ -541,7 +541,7 @@ Many regressions in this repo are _combinatorial_: a feature works for `--workin
 
 ## Gate-Then-Nudge Testing (agent output enforcement)
 
-The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`, `:1914-1920`) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
+The long-horizon spec ([Long-Horizon-Task-Execution.md § Execution & Verification Loop](../../specs/Long-Horizon-Task-Execution.md#execution--verification-loop)) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
 
 **Anatomy of a gate-then-nudge test:**
 
@@ -552,12 +552,13 @@ The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`,
 3. Assert the gate detected the failure (`validateReviewReport` in
    `ah-lib/loops/review-gates.ts` throws).
 4. Assert a SendPrompt was emitted on the prompt subscriber socket whose body
-   contains the documented nudge text (file:line in the spec is the contract).
+   contains the documented nudge text (the spec section is the contract).
 5. Drive the agent through one more turn that produces correct output.
 6. Assert the gate now passes and the orchestrator does NOT emit another nudge.
-7. Re-run with a scripted reviewer that fails three times in a row and assert
-   the retry budget is honored (one nudge per failed turn, then a final
-   infrastructure-failure status).
+7. Re-run with a scripted reviewer that fails four turns in a row (the first
+   turn and the three nudged ones) and assert exactly three nudges, then a
+   final infrastructure-failure status. A reviewer that first succeeds on
+   its fourth turn passes.
 ```
 
 **Where to put these tests:**

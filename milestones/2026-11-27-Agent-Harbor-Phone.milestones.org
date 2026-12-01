@@ -159,6 +159,7 @@
 *** Deliverables
     - [X] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back (9add29fd8b; its page ViewModel, a78de8aafb)
     - [X] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it (uploaded at launch, on reconnect and by the worker's Background Sync)
+    - [ ] Queue durability (Phone-PWA.md § Voice Notes on the Phone): "Noted" only after the queue write commits; =navigator.storage.persist()= requested before the first queued note, with the waiting count and the eviction warning while it is not granted; a failed queue write says the note was not saved and keeps the audio in memory
     - [ ] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention. Built (37f93f5dc7): the routes, the files under =voice-notes/<org>/= (0700/0600), redaction and 30-day audio retention; left: the =[voice.notes] retention_days= setting, since the hub's configuration has no voice section yet
     - [ ] The note's metadata: the time, the surface, and the page in focus, when there is one. The time and the surface are sent and kept; the hub takes the page in focus (=X-AH-Note-Context=), which the capture page does not send yet
 
@@ -166,6 +167,9 @@
     - test_name: phn_m4_note_capture_e2e
       description: Playwright, Pixel 7 emulation, Chromium fake audio from a say -o WAV: a note recorded offline is kept in IndexedDB, uploaded on reconnect, transcribed and listed as a draft; the phone copy is gone after the acknowledgement; the redaction fixture's secret never reaches the stored transcript
       status: passing (2026-11-30 and 2026-12-01, phone-android profile against the PHN-M4 hub, three runs)
+    - test_name: phn_m4_note_queue_write_failure
+      description: Playwright, Pixel 7 emulation: with IndexedDB writes made to fail (quota exceeded), a note recorded offline is not shown "Noted", the page says it was not saved, and the note is uploaded from memory when the network returns; control: the same note with a working IndexedDB is "Noted" and queued
+      status: pending
 
 ** PHN-M5: Notes review and distilling
    :PROPERTIES:

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_extensions::{PublisherIdentity, Registry, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, load_extension};
 use ah_local_db::{Database, ExtensionOwnerGrantsStore, TenantId};
 use ah_rest_api_contract::{
     ExtensionInstallPlanResponse, ExtensionInstallResponse, ExtensionUninstallResponse,
@@ -145,7 +145,7 @@ async fn spawn_server() -> RunningServer {
 fn publish_fixture(registry: &Path, publisher: &PublisherIdentity) {
     Registry::new(registry)
         .publish(
-            &load_extra(fixture_dir()).unwrap(),
+            &load_extension(fixture_dir()).unwrap(),
             &fixture_dir(),
             publisher,
         )
@@ -174,7 +174,7 @@ fn publish_legacy(registry_dir: &Path, publisher: &PublisherIdentity, name: &str
         plugin.replace(PLUGIN_ID, "legacy-live"),
     )
     .unwrap();
-    let extra = load_extra(&source).unwrap();
+    let extra = load_extension(&source).unwrap();
     let registry = Registry::new(registry_dir);
     registry.publish(&extra, &source, publisher).unwrap();
     let artifact = registry.verify(name, "0.1.0").unwrap();

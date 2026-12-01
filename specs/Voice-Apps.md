@@ -6,18 +6,16 @@ last_updated: 2026-11-27
 
 # Voice Apps
 
-<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP -->
+<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP -->
 
-> **Status:** ☐ Planned, not implemented. The model, the trigger pipeline, speaker gating, voice
-> endpoints, Extension packaging with a setup prompt, characters and child audiences were approved
-> 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
-> relayed by voice-mgr). The authority levels (D10), nested triggers (D18) and endpoint health were
-> approved 2026-11-27 by him (voice-apps question 5 answers), and where a phone's endpoint mode lives
-> (D9) the same day (mobile-pwa question 2). The exception to [Child audiences → g](#child-audiences)
-> for nested triggers (D19) was approved 2026-11-29 by him (voice-apps question 3 answers), and what
-> the ambient rule does to the desktop's always-on Manager wake (D4) the same day (voice-apps D4
-> draft). The implementation plan is
-> [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
+> **Status:** ☐ Planned, not implemented. Approved by ZK: the model, the trigger pipeline, speaker
+> gating, voice endpoints, Extension packaging with a setup prompt, characters and child audiences
+> (2026-11-27, voice-apps q2: D1–D3, D5–D7, D11, D13–D17); the authority levels (D10), nested
+> triggers (D18) and endpoint health (2026-11-27, voice-apps q5); where a phone's endpoint mode lives
+> (D9, 2026-11-27, mobile-pwa q2); the child-session exception (D19) and the desktop's always-on
+> Manager wake (D4) (2026-11-29, voice-apps q3); the general display takeover, spoken lines,
+> [Endpoint configuration](#endpoint-configuration) and the endpoint's surface object (2026-11-30).
+> The implementation plan is [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
 
@@ -37,7 +35,7 @@ device is **explicit**.
 - One model for every spoken entry point: Manager names and app triggers alike.
 - A trigger may be an ordinary word spoken mid-sentence, because a verifier, not the word, decides.
 - Audio leaves an endpoint only after a spotter hit, and is discarded unless the trigger is
-  confirmed. The one exception is an endpoint too slow for a spotter, which the household puts in
+  confirmed. The one exception is an endpoint too slow for a spotter, which the user puts in
   [VAD-forward mode](#endpoints-too-slow-for-a-spotter).
 - Ambient input is always restricted; anything more needs the user's deliberate act on a trusted
   device.
@@ -113,7 +111,7 @@ rule that two workspaces may not share a name (MN-Q8).
 
 Each voice app declares how its sessions are operated. The ways the Manager is operated are
 reusable ways to operate any agent session, a context-management strategy and not a role (the
-operator's ruling of 2026-11-27, relayed by fm-mgr):
+operator's ruling of 2026-11-27):
 
 - **`session`:** each trigger starts an ordinary session, as
   [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
@@ -206,11 +204,12 @@ segments it holds, exactly as the endpoint would have.
 - **The hub holds no more than the endpoint would:** the segments go into a per-endpoint ring of
   the same 30 s, under [the rolling buffer's](#the-rolling-buffer) rules (memory only, never on
   disk, overwritten continuously). A segment without a hit is never transcribed, stored or logged.
-- **It is chosen per endpoint by the household,** and the endpoint's registry entry shows it.
+- **It is chosen per endpoint by the user** (`listening = "vad-forward"` in
+  [Endpoint configuration](#endpoint-configuration)), and the endpoint's registry entry shows it.
+  It is never the default: when pairing measures that a device cannot run the spotter in real
+  time, the pairing flow offers this mode with its privacy cost and leaves the choice to the user.
 
-_VAD-forward mode for the living-room Pi (a Raspberry Pi 2: the spotter needs 125 % of one core in
-real time and the VAD 33 %, measured 2026-11-29): chosen 2026-11-29 by Zahary Karadjov (voice-apps
-question 8)._
+_VAD-forward mode approved 2026-11-29 by ZK (voice-apps q8)._
 
 ### The verifier
 
@@ -234,8 +233,11 @@ session the verdict starts, or in the counter row when the verdict is `not`.
 
 One utterance may be heard by several microphones, for example in rooms that share open air. The
 hub treats hits of the same trigger from different endpoints within **1.5 s** of each other as one
-candidate. It verifies the excerpt with the highest spotter score, with signal level as the
-tie-break, and tells the other endpoints to drop theirs.
+candidate. It decides 1.5 s after the first of them reaches it, not 1.5 s after the hit: an endpoint
+reports a hit only once its VAD has closed the segment, so the same utterance can reach the hub from
+another room after the first endpoint's window would have ended. It verifies the excerpt with the
+highest spotter score, with signal level as the tie-break, and tells the other endpoints to drop
+theirs. _Found by VA-P3's arbitration test; approved 2026-11-30 by ZK (voice-apps q9)._
 
 The output endpoint is chosen separately: the app's declared output endpoint if it is online,
 otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or
@@ -251,8 +253,8 @@ triggers that may run there. A second trigger heard during the session is a **ne
    own playback (on Android phones the platform's echo canceller), and a spotter hit during
    playback is dropped unless the cancelled signal shows a person spoke. An endpoint that carries a
    call session must have working echo cancellation, checked on that device before its first
-   session (for the toy room's phone, in VA-P1); a board without one only plays short lines,
-   half duplex ([Device classes](#device-classes)).
+   session; a board without one only plays short lines, half duplex
+   ([Device classes](#device-classes)).
 2. **The running session pauses at once.** Its speech stops at the end of the current word, its
    brain stops receiving audio, so it does not hear the aside, and a short sound marks the switch.
    Spoken output is paused, never ducked under the other voice.
@@ -272,14 +274,13 @@ triggers that may run there. A second trigger heard during the session is a **ne
    own endpoint; the session pauses while it runs there.
 
 **During a child-audience session, only listed apps.** A parent's verified voice (the
-[speaker gate](#speaker-gating) matching an allowed parent) may invoke the apps the household lists
+[speaker gate](#speaker-gating) matching an allowed parent) may invoke the apps a parent lists
 for use during child sessions; the list is empty by default. A listed app runs under its own ambient
 authority, as in rule 3, with the [child-safety output gate](#child-audiences) on its speech on that
 endpoint. Every other trigger stays paused, as [Child audiences → g](#child-audiences) says.
 
-_Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr). The
-8 s auto-resume confirmed, echo cancellation required on call endpoints, and the child-session
-exception (D19 (a)) approved 2026-11-29 by him (voice-apps question 3 answers)._
+_Approved 2026-11-27 by ZK (voice-apps q5); the 8 s auto-resume, echo cancellation on call
+endpoints and the child-session exception (D19 (a)) approved 2026-11-29 by ZK (voice-apps q3)._
 
 ## Authority
 
@@ -316,7 +317,7 @@ Routing's [presence-aware resolution](Notification-Routing.md#presence-aware-res
 to several at once.
 
 A child-audience app never goes above V0 and makes no proposals
-([Child audiences → a](#child-audiences)). _Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr)._
+([Child audiences → a](#child-audiences)). _Approved 2026-11-27 by ZK (voice-apps q5)._
 
 ### The desktop's always-on Manager wake
 
@@ -336,8 +337,7 @@ the person at the device whose microphone heard the wake:
 - **A presence signal never identifies who is speaking:** it allows only the desk's own read-back
   path. The speaker gate and the authority levels apply as everywhere else.
 
-_D4 approved 2026-11-29 by Zahary Karadjov (voice-apps question 3 answers; the text approved as
-written, relayed by voice-mgr)._
+_D4 approved 2026-11-29 by ZK (voice-apps q3; the text as written)._
 
 ### Audit
 
@@ -382,9 +382,13 @@ audio playback, and its screen when it has one. It has:
 
 - an identity: a device key created at pairing and pinned by the hub, a device name and a room
   label;
-- capabilities: `mic`, `speaker`, `screen` (an output-only endpoint has no `mic`);
+- capabilities: the **surface** it declares at pairing, the same object every call surface
+  declares ([Voice Channel → Surface capabilities](Voice-Channel.md#surface-capabilities)), with
+  `kind = "endpoint"`: `mic`, `speaker`, its `screen` class, its `inputs`, and `shared` (an
+  output-only endpoint has no `mic`; an endpoint in a shared room is `shared`). This spec does not
+  redefine the object (call-surfaces Q2-D4; approved 2026-11-30 by ZK);
 - an always-on switch with a visible indicator;
-- an authority: **ambient**, and only ambient for a shared device.
+- an authority: **ambient**, and only ambient for a shared device (`shared = true`).
 
 **Pairing** uses the second-device pattern of
 [Sensitive Store Key Custody → A second device](Sensitive-Store-Key-Custody.md#a-second-device-old-phone-old-laptop-as-key-holder):
@@ -402,15 +406,13 @@ A phone's endpoint mode is a separate endpoint app: the Android terminal app
 shell. A phone placed in a shared room holds no account, only its paired device key. How the
 terminal app meets this contract on a phone (the microphone foreground service, kiosk, starting at
 boot, charging) is Phone PWA's; this section holds what every endpoint must do, whatever the device.
-_D9 decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2, Decision 1; relayed by
-voice-mgr)._
+_D9 decided 2026-11-27 by ZK (mobile-pwa q2, Decision 1)._
 
 ### Health
 
-_Approved 2026-11-27 by Zahary Karadjov, with the outage grouping and the deaf window added
-(voice-apps question 5 answers; relayed by voice-mgr). Worded with mobile-pwa._ An always-on
-endpoint that stops listening fails silently: nobody in the room can tell a deaf phone from a quiet
-one. The hub therefore watches every paired endpoint and says when one stops working.
+_Approved 2026-11-27 by ZK, with the outage grouping and the deaf window (voice-apps q5)._ An
+always-on endpoint that stops listening fails silently: nobody in the room can tell a deaf phone
+from a quiet one. The hub therefore watches every paired endpoint and says when one stops working.
 
 **The heartbeat.** Every endpoint sends a signed heartbeat every 30 s carrying: its uptime; the
 audio frames processed since the last beat and a percentile of their level; the time of the
@@ -442,7 +444,7 @@ and never resumes without its [indicator](#voice-endpoints). An endpoint that ca
 in its heartbeat rather than going quiet. From a trusted device the operator can restart an
 endpoint's listener or reboot the endpoint. Phones stay on their chargers; when power returns
 before the battery drains nothing is needed, and after a full drain the operator switches the phone
-on by hand (mobile-pwa question 2, decisions 4 and 5, approved 2026-11-27 by Zahary Karadjov).
+on by hand (mobile-pwa q2, decisions 4 and 5, approved 2026-11-27 by ZK).
 
 ### Rooms
 
@@ -459,7 +461,7 @@ example the room where a game is played, the kitchen and the bedrooms. Rooms are
 Rooms never decide authority or identity: rooms that share open air hear each other, so the
 [arbitration](#arbitration) rules and the speaker gate apply across rooms, and "the home" in
 [Child audiences → g](#child-audiences) is every endpoint of every room. _Room placement approved
-2026-11-27 by Zahary Karadjov (voice-apps question 4 answers; relayed by voice-mgr)._
+2026-11-27 by ZK (voice-apps q4)._
 
 ### Device classes
 
@@ -475,8 +477,9 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   workloads is measured per device. **Without an echo canceller** such an endpoint is half duplex:
   it does not listen while it plays sound of its own, and the room's other sources (a TV, a
   receiver) reach its microphone unfiltered, so only the trigger and the speaker gate keep that
-  sound from acting. _No echo cancellation on the living-room Pi: accepted 2026-11-29 by Zahary
-  Karadjov (voice-apps question 7)._
+  sound from acting. Echo cancellation is a per-endpoint setting (`echo_cancel`,
+  [Endpoint configuration](#endpoint-configuration)). _Half duplex without echo cancellation on a
+  small board: accepted 2026-11-29 by ZK (voice-apps q7)._
   - **Open alternative: software echo cancellation on the board** (WebRTC AEC in PipeWire's
     echo-cancel module). Its limits: it cancels only what the board itself plays, never a cable box
     or a TV app, whose sound the board never receives as a reference; it needs PipeWire on the board
@@ -490,16 +493,95 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   ([LG developer forum, 2024](https://forum.webostv.developer.lge.com/t/audio-user-input/6711);
   [2025](https://forum.webostv.developer.lge.com/t/webrtc-getusermedia-webos-24/27587)). A
   Developer-Mode web app can show a session and play the hub's audio. Without any app on the TV, a
-  paired controller can show a short **toast** over whatever is on screen: observed over an HDMI
-  input, Netflix and YouTube on an LG OLED65C21LA (2022), 2026-11-28.
-- **Displays behind an AV receiver** (a Pi, the receiver and a TV in a chain) are brought on screen
-  by the endpoint's own HDMI-CEC Active Source, sent through the media centre that holds the CEC
-  adapter (Kodi's `CECActivateSource`): the receiver and the TV both follow it, even out of a TV
-  app. The receiver's network control (Onkyo eISCP) and the TV's input switch (webOS SSAP) are the
-  fallbacks. Returning to the previous source sets the receiver's input explicitly, because after a
-  TV input switch the receiver follows CEC and may pick the endpoint again. A takeover only selects
-  inputs; it never changes a device's settings. _D21 (a) approved 2026-11-27 by Zahary Karadjov
-  (voice-apps question 4 answers); observed in the watched session of 2026-11-28 (D23)._
+  paired controller can show a short **toast** over whatever is on screen, including over an HDMI
+  input and over streaming apps (observed on a 2022 webOS TV, 2026-11-28).
+- **Displays reached through other devices** (for example a media centre, an AV receiver and a TV
+  in one HDMI chain). The endpoint brings itself on screen with the takeover methods its
+  configuration lists, tried in order (`takeover`, [Endpoint configuration](#endpoint-configuration)):
+  - `cec`: the endpoint's own HDMI-CEC Active Source, which the devices downstream follow, even out
+    of a TV app. It is the default wherever the endpoint has a CEC adapter.
+  - `receiver`: the AV receiver's network control selects the endpoint's input (for example Onkyo's
+    eISCP).
+  - `tv`: the TV's network control selects its input (for example LG webOS's SSAP).
+
+  Returning to the previous source sets that input explicitly on each device the takeover changed,
+  because a device that follows CEC may otherwise pick the endpoint again. A takeover only selects
+  inputs; it never changes a device's settings. _D21 (a) approved 2026-11-27 by ZK (voice-apps q4);
+  made general 2026-11-30 by ZK._
+
+- **Spoken lines on an output that cannot mix.** A device that plays one source at a time (an AV
+  receiver, a TV's speakers while an HDMI input plays) cannot put a short line over what is
+  playing, and switching its input to say one line would interrupt the room. The endpoint
+  therefore uses one of these strategies (`spoken_line`, [Endpoint configuration](#endpoint-configuration)):
+  - `pause`: when the source playing is the endpoint's own media player, the endpoint pauses it,
+    plays the line through the same output and resumes. It is always tried first.
+  - `duck`: otherwise the endpoint lowers the external output over its network control and plays
+    the line on a **local speaker** of its own (for example a small powered speaker on the USB
+    microphone's headphone output). The duck is a volume ramp (`duck.ramp_db`, `duck.ramp_secs`)
+    or the device's own mute, if the device lets its mute level be set (`duck.method = "mute"`,
+    `duck.mute_level_db`). The volume then returns to exactly where it was.
+  - `local`: the line plays on the local speaker with no duck, for an output with no network
+    control.
+  - `screen`: no sound; the line is shown on the endpoint's screen or as a toast.
+
+  **Limits every strategy keeps:** the volume is never raised above where the duck found it; no
+  input is switched for a line; other zones and every setting are left as they are; a line lasts at
+  most 10 s. Without an echo canceller the endpoint does not listen while its local speaker plays.
+  When its local speaker is on the microphone's headphone output, the microphone's own monitoring
+  (its mix of the microphone into that output) must be off, or the speaker replays the room; the
+  endpoint checks this where the microphone reports it. _Approved 2026-11-30 by ZK (voice-apps
+  "duck" answers, made general)._
+
+### Endpoint configuration
+
+Each endpoint is declared under its device name in the hub's `voice-endpoints.toml`, in the user's
+configuration directory (`~/.config/agent-harbor/` on Linux and macOS). It is its own file, because
+it describes a home rather than one machine, and unknown keys in it are refused. Pairing writes an
+entry with the measured defaults; the user edits it, or uses the endpoint's settings on a trusted
+device, which writes the same keys. Every key may be left out:
+
+```toml
+# voice-endpoints.toml: an example home
+[rooms]
+names = ["living room", "office", "kitchen"]
+
+[endpoints."living-room-board"]
+room        = "living room"
+listening   = "vad-forward"            # "spotter" (default) | "vad-forward"
+echo_cancel = "none"                   # "platform" | "software" | "none"
+takeover    = ["cec", "receiver"]      # tried in order; [] means never take over the display
+spoken_line = ["pause", "duck"]        # tried in order
+
+[endpoints."living-room-board".receiver]
+control = "eiscp"                      # an example: Onkyo/Integra network control
+host    = "receiver.home.arpa"
+
+[endpoints."living-room-board".local_speaker]
+device = "usb-mic-headphone-out"       # an output of the endpoint itself
+
+[endpoints."living-room-board".duck]
+method      = "ramp"                   # "ramp" | "mute"
+ramp_db     = 15
+ramp_secs   = 1.5
+mute_level_db = -20
+```
+
+| Key                              | Default                                                           | How the default is found                                                                                                                                                                             |
+| -------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `room`                           | none; pairing asks                                                | the user names it at pairing ([Rooms](#rooms))                                                                                                                                                       |
+| `listening`                      | `spotter`                                                         | pairing measures the spotter's cost; if it cannot run in real time, pairing offers `vad-forward` with its privacy cost, and never picks it alone                                                     |
+| `echo_cancel`                    | `platform` where the platform has one (Android), otherwise `none` | the device class                                                                                                                                                                                     |
+| `takeover`                       | `["cec"]` where the endpoint has a CEC adapter, otherwise `[]`    | the endpoint's HDMI-CEC scan at pairing                                                                                                                                                              |
+| `spoken_line`                    | `["pause", "local", "screen"]`, filtered to what the endpoint has | the endpoint's own player, its outputs and its screen                                                                                                                                                |
+| `receiver`, `tv`                 | none                                                              | devices found on the local network by their discovery protocols (for example SSDP, mDNS, a receiver's own discovery broadcast) are offered at pairing, and are used only once the user confirms them |
+| `local_speaker.device`           | none; `duck` and `local` need it                                  | the endpoint's own audio outputs, offered at pairing                                                                                                                                                 |
+| `duck.ramp_db`, `duck.ramp_secs` | 15 dB over 1.5 s                                                  | fixed                                                                                                                                                                                                |
+| `duck.mute_level_db`             | −20 dB                                                            | fixed; used only with `method = "mute"`                                                                                                                                                              |
+
+`receiver` and `tv` each hold `control`, the device's network-control protocol, and `host`. A key
+the endpoint cannot honour (`takeover = ["cec"]` with no CEC adapter, `duck` with no
+`receiver`) is reported on the endpoint's registry entry and skipped, so the next strategy in
+the list is used. _Approved 2026-11-30 by ZK._
 
 ## Characters
 
@@ -558,7 +640,12 @@ Every talker segment passes a product-owned **output gate** before TTS: a local 
 per-language deny-lists covering violence, fear, adult themes, insults toward the child,
 requests for personal information (address, school, family names, photos), secrets from
 parents, going somewhere, touching or climbing anything, contacting anyone, and buying anything.
-A blocked segment is replaced by a neutral line in the app's own terms and counted. Sentences are
+A blocked segment is replaced by a neutral line in the app's own terms and counted. The gate
+**fails closed**: only a segment it allows reaches TTS. A segment it cannot judge (the classifier
+is not running, times out, returns no valid verdict, or has no model for the session's language,
+or that language has no deny-list) is withheld like a blocked one, and counted separately from
+content blocks. The neutral lines are fixed text the gate does not judge. A session whose language
+the gate does not cover does not start, as item b says of a missing backend. Sentences are
 short and the vocabulary fits the age.
 
 e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).
@@ -582,7 +669,7 @@ may invoke the apps listed for child sessions
 A voice app is an Extension part,
 [`[[voice_apps]]`](Extensions.md#voice_apps), and its Extension may carry a
 [`[setup]`](Extensions.md#setup-adapting-an-extension-after-installation) prompt, which is general
-to every Extension (D7 (a), approved 2026-11-27 by Zahary Karadjov).
+to every Extension (D7 (a), approved 2026-11-27 by ZK).
 
 ```toml
 # extension.toml

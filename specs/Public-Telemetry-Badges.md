@@ -526,13 +526,16 @@ or `/finalize`:
        minute by default); nothing is stored for it, because the observation is in no session's
        events: after a restart the detector finds the request open in the fold again, observes it
        again and delivers it again, which the rule makes harmless.
-   - **Organization of a row**: each commit and request row records the organization it is
-     counted under (`org_id`): that of the session that first observed it. A row whose
-     organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
-     that a build before the column existed wrote without one, moves to the organization of the
-     next feeding session that observes the same commit, change or request; until then it does
-     not count. So a commit that sessions of two organizations observed keeps counting when one
-     of them opts out or is hidden, and one only an excluded organization observed does not.
+   - **Organization of a row**: beside each deduplicated commit and request row the ledger
+     keeps one observation per organization whose sessions observed it (`org_id`, the time of
+     that organization's first observation, and the line counts it observed), written by the
+     same idempotent writes. The row counts when at least one of its observing organizations
+     feeds the user's badge (§ "Badge Scope Across Organizations"), under the earliest such
+     observation, whose time and counts it takes; the choice is made at materialization from
+     the current opt-outs and hidden organizations. So a commit that sessions of two
+     organizations observed keeps counting when one of them opts out or is hidden, with no
+     further session activity, and counts again under the first when it opts back in; one only
+     an excluded organization observed does not count.
 3. **Merge State: Git Detection, Optional Forge Verification**:
    A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
    rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
@@ -622,8 +625,8 @@ or `/finalize`:
      that organization: by the organization rule above its rows do not count while the organization
      stays hidden or opted out, and they count once the owner shows it again or the organization
      opts back in, which the uploaded frames could not give back later (they are not among the
-     stored session events a materialization replays). Such an observation takes no row over from
-     another organization: a row moves only to a feeding session's organization. Events that reach
+     stored session events a materialization replays). Such an observation is kept as its
+     organization's observation of the row and changes nothing for the others. Events that reach
      the server other than as recording frames (events the server records for a session it runs
      itself, such as its own Git capture of the session's workspace) are written when the owner's
      rollup is next materialized, which replays the owner's stored session events through the same
@@ -715,9 +718,9 @@ controls narrow it:
    organization). None of its sessions then feeds any user's badge: their tokens, runs,
    recoveries, briefs and inventory are not replayed, and ledger rows counted under it do not
    count. The recording ingest still records its sessions' commits and requests in each
-   owner's ledger under that organization, as it does for a hidden one (§2 "Ledger timing"),
-   and those rows take no row over from another organization; so when the organization opts
-   back in, the commits and requests its sessions made while it was opted out count. An
+   owner's ledger under that organization, as it does for a hidden one (§2 "Ledger timing" and
+   "Organization of a row"); so when the organization opts back in, the commits and requests
+   its sessions made while it was opted out count. An
    organization without a setting takes part.
 2. **Hidden organizations.** A user can hide chosen organizations from their own badge
    (`TelemetryBadgeConfig.hidden_org_ids`); a hidden organization is excluded from that user's
@@ -727,7 +730,13 @@ A session feeds a badge only when its organization (`sessions.org_id`) neither o
 is hidden by the badge's owner. Changing an organization's opt-out deletes every
 materialized rollup in the same transaction; saving a user's configuration (its hidden
 organizations included) deletes that user's (§ "Rate Limiting & Pre-Computed
-Materialization").
+Materialization"). A materialization that read the opt-outs before such a change
+committed reads them again after storing its rollup; when they moved, it deletes the row
+and computes again, and never answers with what it computed under the old setting. After
+an opt-out or a hide, the origin serves no badge computed before it, and a shared cache
+may keep serving an earlier response for at most its `Cache-Control` lifetime
+(`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
+cannot be withdrawn.
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
@@ -743,12 +752,14 @@ On the hosted platform the badge relations (`user_telemetry_badge_configs`,
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the
-service lists the owner's sessions per organization — the organizations the platform's
-membership resolver (`user_memberships`) names for the owner and those the owner's ledger rows
-count under — in that organization's signed request transaction, and reads their events
-there; the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A
-session in an organization the owner has left and whose ledger names no row there is no
-longer listed.
+service reads the owner's sessions in every organization the owner has had a session in
+(recorded in the owner's badge projection while they are a member, and kept after they
+leave), each in that organization's signed request transaction, and reads their events there;
+the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A former
+member's sessions keep feeding their badge until the organization opts out or the owner hides
+it. No attribution row grants a session read by itself. ☐ Not built: the read covers only the
+organizations `user_memberships` names and those the owner's ledger rows count under (M9 in
+the [milestones](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org)).
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 

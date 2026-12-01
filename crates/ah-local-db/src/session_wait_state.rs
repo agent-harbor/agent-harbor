@@ -222,6 +222,8 @@ pub struct SessionCardRow {
     pub org_id: Option<String>,
     /// The owning team (`None`: an org-level session).
     pub team_id: Option<String>,
+    /// When the session ended, as stored (`None`: it has not).
+    pub ended_at: Option<String>,
     /// The session's wait row, when it has one.
     pub wait: Option<SessionWaitStateRecord>,
     /// The recording summary's stored usage fold, when it has one.
@@ -328,7 +330,9 @@ impl SessionWaitStateStore {
                 &format!(
                     "SELECT s.id AS card_session_id, s.status AS card_status, \
                      CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
-                     r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, {wait_columns} \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, \
+                     {wait_columns} \
                      FROM sessions s \
                      LEFT JOIN session_wait_state w ON w.session_id = s.id \
                      LEFT JOIN recording_summaries r ON r.session_id = s.id \
@@ -346,6 +350,7 @@ impl SessionWaitStateStore {
                     status: row.try_get("card_status")?,
                     org_id: row.try_get("card_org_id")?,
                     team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
                     usage_fold: row.try_get("card_usage_fold")?,
                     wait: if wait_id.is_some() {
                         Some(Self::map(&row)?)
@@ -356,6 +361,69 @@ impl SessionWaitStateStore {
             }
         }
         tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// The card rows of `session_ids` as the ended-card cache compares them
+    /// (HHP-M3, `ah-rest-server`'s `ended_cards`): on `pool` (the watcher's
+    /// own read-only connection), of any organization, with the wait row
+    /// read without its fold (the stored usage fold is read: it is the
+    /// totals alone, about 200 bytes). One statement per [`IN_CHUNK`] ids.
+    /// An id without a session row is left out.
+    pub async fn card_marks(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
+        let wait_columns = COLUMNS
+            .split(", ")
+            .map(|column| {
+                if column == "fold" {
+                    "'' AS fold".to_string()
+                } else {
+                    format!("w.{column}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut rows = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT s.id AS card_session_id, s.status AS card_status, \
+                     CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     w.session_id AS card_wait_id, r.usage_fold AS card_usage_fold, \
+                     {wait_columns} \
+                     FROM sessions s \
+                     LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                     LEFT JOIN recording_summaries r ON r.session_id = s.id \
+                     WHERE s.id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                let wait_id: Option<String> = row.try_get("card_wait_id")?;
+                rows.push(SessionCardRow {
+                    session_id: row.try_get("card_session_id")?,
+                    status: row.try_get("card_status")?,
+                    org_id: row.try_get("card_org_id")?,
+                    team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
+                    usage_fold: row.try_get("card_usage_fold")?,
+                    wait: if wait_id.is_some() {
+                        Some(Self::map(&row)?)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
         Ok(rows)
     }
 
@@ -672,6 +740,41 @@ impl SessionWaitStateStore {
         )
         .await?;
         let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// [`Self::missing_or_stale`], among the sessions whose `status` is one
+    /// of `statuses` (their stored spelling) only: the backfill's first pick,
+    /// the active sessions, before the history. Served by the
+    /// `(org_id, status)` index when the active sessions are few.
+    pub async fn missing_or_stale_in_statuses(
+        pool: &AnyPool,
+        statuses: &[String],
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT s.id AS session_id FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        let rows = query.bind(current_fold_version).bind(limit).fetch_all(pool).await?;
         rows.iter()
             .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
             .collect()

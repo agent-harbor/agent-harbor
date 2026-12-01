@@ -649,7 +649,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
   allows none). The launch can run the sandbox with less network than the
-  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  stored request: a third-party Extension set clamps it off, or, on Linux, an
   egress allowlist restricts it to named hosts, which the browser's
   `public`-or-`none` network cannot express, so it is none for the browser.
   A direct launch passes that narrowed value when it asks for its session.
@@ -995,7 +995,9 @@ Content-Type: application/json
 A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 (`cost_minor` in the configured currency); any other is a failure,
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
-1 MiB, or without both fields, is a failure. The code is
+1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
+integer; a value that is not one counts as no report, so the whole
+reservation stays counted. The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
 `CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
 

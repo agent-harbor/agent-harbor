@@ -5,7 +5,7 @@ AgentHarborFS defaults to POSIX-like behavior. A Windows-compatibility mode is a
 
 ### Terminology
 
-- Process identity: Each operation is performed by a registered process `PID` with identity `(uid, gid, supplementary_groups[])`.
+- Process identity: Each operation is performed by a registered process `PID` with identity `(uid, gid, supplementary_groups[])`. The identity is the caller's at the time of the operation, as the kernel would use it. An adapter may cache an identity only while it cannot have changed: a cached `supplementary_groups[]` is not reused for a process whose groups may have changed since they were read (`setgroups`, a new `exec`), nor for a later process that reuses the `PID`. Where an adapter cannot tell, it reads the groups again for each operation whose decision depends on them. When it cannot read a process's groups, the identity carries the primary `gid` only, never groups read for an earlier process.
 - Object: A file system node (regular file, directory, symlink) stores: `owner_uid`, `owner_gid`, and `mode` (Unix permission bits).
 
 ### Configuration

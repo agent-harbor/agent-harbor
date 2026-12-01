@@ -607,8 +607,9 @@ pub struct SwitchableSession {
     navigator: Option<crate::external_focus::PaneNavigator>,
     /// The port the workspace tools' commands open the tools through
     /// (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
-    /// leader `t`, `g`, `e` and the palette's "Open another …". It also says
-    /// which tools are configured, for the leader-mode row. Every tool is
+    /// leader `t`, `g`, `e`, the palette's "Open another …" and the status
+    /// row's `tools` chips. It also says which tools are configured, for the
+    /// leader-mode row and the chips (SVSB-AREQ13). Every tool is
     /// unconfigured until a launcher injects one
     /// ([`Self::set_workspace_tools`]).
     workspace_tools: Box<dyn WorkspaceTools>,
@@ -1265,6 +1266,26 @@ impl SwitchableSession {
     /// views the widgets their rows may show, then tell the host which
     /// widgets the active view shows, for which session and in which view
     /// (protocol 1.4). Returns whether anything changed.
+    /// Apply an intent the server or the daemon delivered to this viewer
+    /// (`specs/Intents.md` § Open a session popup, § Where the layer runs): open
+    /// the popup it names, or the Switch Account confirmation with its account
+    /// preselected.
+    pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
+        use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        match intent {
+            ViewerIntent::Popup { popup } => match popup {
+                ViewerPopup::Cost => self.open_cost_popup(),
+                ViewerPopup::Context => self.open_context_popup(),
+                ViewerPopup::Account => self.open_account_popup(),
+                ViewerPopup::Version => self.open_version_popup(),
+            },
+            ViewerIntent::SwitchAccount { to } => {
+                self.open_account_popup();
+                self.open_account_switch_to(to.as_deref());
+            }
+        }
+    }
+
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1274,6 +1295,11 @@ impl SwitchableSession {
         };
         let now = std::time::Instant::now();
         let changed = self.status_widgets.pump(now, open_panel);
+        // A granted popup of this session, sent by the server to the widget
+        // that asked for it, opens here (`specs/Intents.md`, the `viewed` path).
+        for intent in self.status_widgets.take_viewer_intents() {
+            self.apply_viewer_intent(intent);
+        }
         if changed {
             self.sync_status_widgets();
         }
@@ -2733,6 +2759,12 @@ impl SwitchableSession {
                             self.refresh_live_status();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // A `tools` chip does what its follower does
+                        // (SVSB-AREQ13).
+                        AgentSessionMouseAction::OpenWorkspaceTool(tool) => {
+                            self.open_workspace_tool(tool, ToolOpening::OpenOrFocus);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         _ => {}
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
@@ -2781,6 +2813,13 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::ShowAllShortcuts => {
                             self.show_all_shortcuts();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // A `tools` chip does what its follower does
+                        // (SVSB-AREQ13): it opens the tool, or focuses the
+                        // one already open, without the leader.
+                        SessionViewerMouseAction::OpenWorkspaceTool(tool) => {
+                            self.open_workspace_tool(tool, ToolOpening::OpenOrFocus);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // `N% ctx` opens the context breakdown (SVSB-AREQ3).
@@ -2855,8 +2894,11 @@ impl SwitchableSession {
     }
 
     /// Open the workspace tools through `tools` (TWT-AREQ2): the port the
-    /// followers `t`, `g`, `e` and the palette's "Open another …" call, and
-    /// what the leader-mode row asks which tools are configured.
+    /// followers `t`, `g`, `e`, the palette's "Open another …" and the
+    /// status row's `tools` chips call, and what the leader-mode row and the
+    /// chips ask which tools are configured (SVSB-AREQ13). Both the live
+    /// recorder and the post-record viewer take one; until one is set every
+    /// tool is unconfigured and no chip is shown.
     pub fn set_workspace_tools(&mut self, tools: Box<dyn WorkspaceTools>) {
         self.workspace_tools = tools;
         self.refresh_live_status();
@@ -2867,12 +2909,15 @@ impl SwitchableSession {
     /// row says it is not configured and names the key to set (TWT-AREQ2);
     /// so does a failure the port reports. Both are said in the notice's
     /// place, in whichever view is shown, for the template notice's time.
+    ///
+    /// The followers `t`, `g`, `e`, the palette and a click on a `tools`
+    /// chip of the status row (SVSB-AREQ13) all come here.
     fn open_workspace_tool(&mut self, tool: WorkspaceTool, opening: ToolOpening) {
-        let result = if self.workspace_tools.is_configured(tool) {
-            self.workspace_tools.open(tool, opening)
-        } else {
-            Err(WorkspaceToolError::NotConfigured(tool))
-        };
+        let result = crate::workspace_tools::open_workspace_tool(
+            self.workspace_tools.as_mut(),
+            tool,
+            opening,
+        );
         if let Err(error) = result {
             let notice = error.to_string();
             let now = std::time::Instant::now();
@@ -2881,10 +2926,22 @@ impl SwitchableSession {
         }
     }
 
-    /// Push the live status-row additions onto the native view model, which
-    /// draws them (`LiveStatusRow`). A no-op outside the live recorder.
+    /// Push the status row's shortcut additions onto both view models, which
+    /// draw them: the `tools` chips of the configured workspace tools in
+    /// every viewer (SVSB-AREQ13), and in the live recorder its leader-mode
+    /// row (`LiveStatusRow`) and its shortcut widgets. Run before every
+    /// frame, so the row follows what the port says is configured.
     fn refresh_live_status(&mut self) {
+        let configured = self.workspace_tools.configured();
         if !self.live {
+            // The post-record viewer has no leader: its chips carry no keys
+            // (`Shell  Changes  Editor`) and are clicked. Only the chips are
+            // replaced; the view's other shortcut widgets stay its own.
+            let chips = crate::live_keys::keyless_tool_chips(&configured);
+            let mut shortcuts = self.activity.status_shortcuts().clone();
+            shortcuts.tools = chips.clone();
+            self.activity.set_status_shortcuts(shortcuts);
+            self.native.status_shortcuts.tools = chips;
             return;
         }
         let keymap = self.settings.keymap();
@@ -2893,18 +2950,20 @@ impl SwitchableSession {
                 leader_followers_offering(
                     &keymap,
                     self.activity.session_usage().account_popup_offered(),
-                    &self.workspace_tools.configured(),
+                    &configured,
                 )
             }),
             version_item: self.leader_pending.then(|| self.versions.item_version()),
         });
         // Both views of the live recorder show the same shortcut widgets
-        // (SVSB-AREQ1, SVSB-AREQ14).
-        let shortcuts = live_status_shortcuts(
+        // (SVSB-AREQ1, SVSB-AREQ14), the tools' chips by their followers
+        // after the leader (SVSB-AREQ13).
+        let mut shortcuts = live_status_shortcuts(
             &keymap,
             self.leader_form,
             self.inbox.as_ref().map(|inbox| inbox.count()),
         );
+        shortcuts.tools = crate::live_keys::live_tool_chips(&keymap, &configured);
         self.activity.set_status_shortcuts(shortcuts.clone());
         self.native.status_shortcuts = shortcuts;
     }
