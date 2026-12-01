@@ -17,7 +17,7 @@ import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 
 import type { PendingNote } from '../../../lib/notes/note-queue';
 import { NewNotePageView } from '../NewNotePageView';
-import { createNewNotePageVM, type NewNotePageServices } from '../new-note-page-vm';
+import { createNewNotePageVM, pageInFocus, type NewNotePageServices } from '../new-note-page-vm';
 
 afterEach(cleanup);
 
@@ -60,9 +60,9 @@ function services(overrides: Partial<NewNotePageServices> = {}) {
   };
 }
 
-function renderPage(source?: string, overrides: Partial<NewNotePageServices> = {}) {
+function renderPage(source?: string, overrides: Partial<NewNotePageServices> = {}, from?: string) {
   const s = services(overrides);
-  render(() => <NewNotePageView vm={createNewNotePageVM(s.value, { source })} />);
+  render(() => <NewNotePageView vm={createNewNotePageVM(s.value, { source, from })} />);
   return s;
 }
 
@@ -150,5 +150,30 @@ describe('/notes/new durability', () => {
       'QuotaExceededError',
     );
     expect(screen.queryByTestId('new-note-noted')).toBeNull();
+  });
+});
+
+describe('the page in focus', () => {
+  it('is the same-origin path the page was opened from, and nothing else', () => {
+    expect(pageInFocus('/tasks/42')).toBe('/tasks/42');
+    expect(pageInFocus('/c/abc?x=1#y')).toBe('/c/abc?x=1#y');
+    expect(pageInFocus(undefined)).toBeUndefined();
+    expect(pageInFocus('')).toBeUndefined();
+    expect(pageInFocus('https://elsewhere.example/x')).toBeUndefined();
+    expect(pageInFocus('//elsewhere.example/x')).toBeUndefined();
+    // Browsers read a backslash after the first slash as a second slash.
+    expect(pageInFocus('/\\elsewhere.example/x')).toBeUndefined();
+    expect(pageInFocus('/notes/new')).toBeUndefined();
+    expect(pageInFocus('/' + 'a'.repeat(600))).toBeUndefined();
+  });
+
+  it('goes with the note', async () => {
+    const s = renderPage(undefined, {}, '/tasks/42');
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    await vi.waitFor(() => expect(screen.getByTestId('new-note-record').textContent).toBe('Stop'));
+    s.feed(new Float32Array(4_800).fill(0.1));
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    await screen.findByTestId('new-note-noted');
+    expect([...s.notes.values()][0]?.context).toBe('/tasks/42');
   });
 });
