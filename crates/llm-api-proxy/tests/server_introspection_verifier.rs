@@ -1095,6 +1095,8 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
     let ended = format!(
         "ah_llm_proxy_account_windows_ended_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",outcome=\"loss\"}}"
     );
+    let reads_ok = "ah_llm_proxy_loss_history_reads_total{result=\"ok\"}".to_string();
+    let reads_failed = "ah_llm_proxy_loss_history_reads_total{result=\"failed\"}".to_string();
 
     let mut proxies = Vec::new();
     for (name, scopes) in [
@@ -1179,8 +1181,8 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
     }
 
     // The hub holds the reading, and the window has reset. The first scrape
-    // computes the counters (they are then kept for a refresh interval), so
-    // nothing is scraped before.
+    // starts the background refresh (the counters are then kept for a refresh
+    // interval, LOSS-AREQ6), so nothing is scraped before.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let stored = server.history_rows(&account_id, "weekly").await;
@@ -1201,15 +1203,40 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
             "GET /.well-known/agent-harbor/metrics HTTP/1.1\r\nHost: proxy\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
             bearer(LOSS_ADMIN_TOKEN)
         );
-        let response = fetch(proxy.addr(), ca_pem, &request).await;
-        assert_eq!(
-            response.status,
-            200,
-            "{name} metrics: {}",
-            response.body_text()
-        );
-        let text = response.body_text();
+        // A scrape never waits on the hub (LOSS-AREQ6): the first one starts
+        // the refresh and serves no ULL series, so scrape until the refresh
+        // has counted its read, `ok` for the reader and `failed` for the
+        // writer (whose read the hub refuses).
+        let settled = if *name == "reader" {
+            &reads_ok
+        } else {
+            &reads_failed
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let text = loop {
+            let response = fetch(proxy.addr(), ca_pem, &request).await;
+            assert_eq!(
+                response.status,
+                200,
+                "{name} metrics: {}",
+                response.body_text()
+            );
+            let text = response.body_text();
+            if sample(&text, settled).is_some_and(|reads| reads >= 1.0) {
+                break text;
+            }
+            if std::time::Instant::now() > deadline {
+                log.fail(format!("{name}: no {settled} after 30 s:\n{text}"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         log.line(format!("{name} metrics:\n{text}"));
+        log.check(
+            // A sample line, not the family's HELP or TYPE line.
+            sample(&text, "ah_llm_proxy_loss_last_refresh_timestamp_seconds").is_some()
+                == (*name == "reader"),
+            format!("{name}: the refresh timestamp is set only after a history was read"),
+        );
         for family in [
             "ah_llm_proxy_account_unspent_limit_loss_ratio_total",
             "ah_llm_proxy_account_windows_ended_total",
