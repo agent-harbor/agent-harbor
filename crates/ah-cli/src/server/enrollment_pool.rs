@@ -2016,9 +2016,10 @@ async fn guest_session_router(
     options.recording_tokens = Some(Arc::new(
         crate::server::recording_credentials::FleetRecordingCredentials::new(live),
     ));
-    options.extras_bundle_base64 = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV)
-        .ok()
-        .filter(|bundle| !bundle.trim().is_empty());
+    options.extras_bundle_base64 =
+        std::env::var(crate::agent::extensions_remote::EXTRAS_BUNDLE_ENV)
+            .ok()
+            .filter(|bundle| !bundle.trim().is_empty());
     if let crate::server::guest_sessions::config::SessionRuntime::Misconfigured(reason) = runtime {
         options.misconfigured = Some(reason.clone());
     }

@@ -94,11 +94,11 @@ A `Session` wraps:
                           (history is always durable)
 ```
 
-| State      | Meaning                                                                                                                                                                                                   |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Live`     | An agent process currently backs the session (`RunningAgent` present and running).                                                                                                                        |
-| `Dormant`  | No live process. The session's history is persisted and complete; it can be resumed at any time. A session is `Dormant` after the agent exits, after it parks awaiting input, or after a controlled stop. |
-| `Resuming` | A live process is being materialized from durable state (snapshot restore + session-file regeneration + agent launch). Transient.                                                                         |
+| State      | Meaning                                                                                                                                                                                                                                                                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Live`     | An agent process currently backs the session (`RunningAgent` present and running).                                                                                                                                                                                                                                                                |
+| `Dormant`  | No live process. The session's history is persisted and complete. A session is `Dormant` after the agent exits, after it parks awaiting input, or after a controlled stop. It is resumed under its own id only while its status ends just the execution; a status that ends the work is never resumed ([Glossary](Glossary.md), Terminal Status). |
+| `Resuming` | A live process is being materialized from durable state (snapshot restore + session-file regeneration + agent launch). Transient.                                                                                                                                                                                                                 |
 
 `Live` vs `Dormant` is **authoritative state**, not a probe: the daemon records it, the REST
 surface exposes it, and `deliver()` branches on it. (This replaces today's behavior where
@@ -122,15 +122,17 @@ Manager Agent, a channel adapter) sends a message into a session:
 
   Canonical delivered history is projected only after the chosen transport succeeds.
 
-- **If `Dormant`** -- append the message to the durable inbox and atomically transition to
-  `Resuming`: restore the session (snapshot + session file), launch the agent with its resume
-  flag, and have the resumed process consume the queued messages in order: every queued
-  message but the last is a turn of the regenerated session file, and the last is the prompt
-  the resumed process is launched with. A resumed agent never acts on a trailing user turn in
-  its session (`codex exec resume`, `claude -p --resume`, `gemini --resume` and
-  `opencode run --session` refuse to start without a prompt; the interactive TUIs open the
-  session and wait), so the pending turn must be the launch prompt, and it is not also written
-  to the file, where it would be taken twice.
+- **If `Dormant`** and its status ends only the execution -- append the message to the durable
+  inbox and atomically transition to `Resuming`: restore the session (snapshot + session file),
+  launch the agent with its resume flag, and have the resumed process consume the queued
+  messages in order: every queued message but the last is a turn of the regenerated session
+  file, and the last is the prompt the resumed process is launched with. A resumed agent never
+  acts on a trailing user turn in its session (`codex exec resume`, `claude -p --resume`,
+  `gemini --resume` and `opencode run --session` refuse to start without a prompt; the
+  interactive TUIs open the session and wait), so the pending turn must be the launch prompt,
+  and it is not also written to the file, where it would be taken twice.
+- **If `Dormant`** and its work has ended (`completed`, `failed`, `cancelled`, `finished`,
+  `reclaimed`) -- nothing resumes it, so the delivery is refused with the status as its cause.
 - **If `Resuming`** -- append durably to that same ordered inbox; the already-running
   projection worker consumes it. `Provisioning` uses the same durable queue and its registered
   structured consumer drains it when the launcher becomes ready.
@@ -208,8 +210,7 @@ path.
   that does not unlock, or holds no entry for the session, refuses the relaunch with the reason.
   It never starts without the key or with another credential.
 - The entry is removed when the session completes, fails (a launch refused before it started
-  included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it, so
-  resuming a session that already completed, after a restart, is refused for want of its key.
+  included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it.
 - The removal is made at the one point every status write passes, the server's session lifecycle
   journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
   (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
@@ -316,10 +317,15 @@ Unix milliseconds so question and resume events within one second retain their o
 > sessions, direct sessions, `originFrontEnd` and `session_removed` reach a
 > front-end through the daemon's federated fleet index, not only through the
 > hub.
+>
+> OPERATOR DECISIONS (2026-11-30, Note 716, relayed by the manager from
+> agent-upgrades): FES-AREQ9 and FES-AREQ10 approved as written. A
+> Manager-launched session's `originFrontEnd` reads `manager`. A deleted
+> direct session is dropped at server deletion (`session_removed` then).
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
-✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
+✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). A session started through any Agent Harbor surface, direct launches
 (`ah claude`, `ah <agent>` in a tmux pane) included, appears to every front-end that follows
 the server's sessions as soon as the server learns of it, shows its status as
 it changes, and disappears when it is deleted. Why: the operator follows all
@@ -330,7 +336,7 @@ within one registration round trip, without a reload.
 
 ### FES-AREQ10: A session shows the front-end it was started from
 
-✓ Approved (operator, 2026-11-26). Every session records the front-end it was started from, and any
+✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). Every session records the front-end it was started from, and any
 front-end can show it beside the session. Why: the operator tells apart work
 they started at the desk, from a phone or by a Manager, and a front-end decides
 which sessions to open on its own by where they came from. Observed: a session
@@ -440,7 +446,7 @@ Relayed sessions are org-level, as the merged list shows them. Serves:
 FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
 _Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
 
-**Decisions (operator, 2026-11-26).**
+**Decisions (operator, 2026-11-26; confirmed 2026-11-30).**
 
 1. `session_removed` is emitted when the server deletes the row, not when the
    origin acknowledges the deletion.

@@ -100,6 +100,7 @@
     - [ ] AH Native Search Acceleration: Leverage optional search indices (SQLite FTS5 full-text index and `ah-semantic-index` vector embeddings) when available for sub-millisecond local AH session retrieval, with graceful fallback to SQLite scans.
     - [ ] Extract session header metadata: initial user prompt (title), working directory (`cwd`), timestamps, and total event counts.
     - [ ] Ensure non-destructive, strictly read-only file access respecting node filesystem permissions.
+    - [ ] Read live stores under the native read contract (a last line without a newline stays unread; a store that cannot be scanned to its end yields no hits rather than prefix hits), and stop at the request's deadline reporting =truncated= (spec §4.1).
     - [ ] Support local offline search: local resident daemon uses this scanner directly to discover workstation native sessions even with no remote servers enrolled.
 
 *** Verification
@@ -134,14 +135,23 @@
 
 *** Deliverables
     - [ ] Define `SessionSearchHit` enum in `ah-rest-api-contract` with `session_kind` tag (`agent_harbor` vs `agent_native`).
-    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable: true`, `forkable: true`.
+    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable` (true only for an agent that resumes in place, spec §7.1), `forkable: true`.
     - [ ] Asynchronous Streaming Protocol: Implement SSE (`text/event-stream`) and NDJSON streaming on `GET /api/v1/search/sessions` in `ah-rest-server`.
     - [ ] Emit search hits immediately as they arrive (`event: hit`) from local node scanners, local indices, or remote executors, followed by completion summary (`event: done`).
     - [ ] Ensure UI surfaces can progressively populate search results without blocking on the slowest node.
+    - [ ] Carry `tier` and `phrase` on every hit and order a merged list by tier, then phrase, then most recent update, never comparing `score` across sources (spec §5, "Ordering across sources").
 
 *** Verification
     - test_name: test_session_search_hit_serialization_distinguishes_native_from_harbor
       description: Verifies that serializing and deserializing SessionSearchHit produces expected session_kind tag and snapshot availability flags.
+      status: pending
+
+    - test_name: test_native_hit_of_a_read_only_source_is_not_resumable
+      description: A Zed or VS Code Copilot Chat hit carries resumable false and forkable true; a Claude Code or Codex hit carries resumable true.
+      status: pending
+
+    - test_name: test_merged_hits_order_by_tier_not_by_source_score
+      description: A native hit with a weak scattered match and score 0.95 sorts after a server hit with a created match and score 0.88.
       status: pending
 
     - test_name: test_rest_search_sessions_streams_hits_asynchronously
@@ -235,7 +245,9 @@
 
 *** Deliverables
     - [ ] Wire `ah search --sessions <query>` and `ah session search <query>` to route through local resident daemon.
-    - [ ] Support filters: `--agent`, `--server`, `--executor`, `--include-native`, `--limit`, `--format json|text`.
+    - [ ] Support the options of [[file:../specs/CLI/search.md][specs/CLI/search.md]] § `ah search`: `--agent`, `--server <NAME|URL|all|none>` (default `all`; today the command asks one server, without `--server` this machine's daemon), `--executor`, `--include-native`, `--timeout`, `--limit`, `--format text|table|json`.
+    - [ ] Merge the hits of several upstream servers into one ranked result.
+    - [ ] State the search's scope in the output: the servers and executors that answered, and those that did not answer within `--timeout`.
     - [ ] Ensure offline local search parity: when no remote servers are enrolled (or workstation is offline), commands discover local native agent sessions seamlessly.
     - [ ] Format terminal output with clear visual distinctions between first-class Agent Harbor sessions and external native sessions.
     - [ ] Display snapshot availability status in session list and inspection outputs.
@@ -247,6 +259,10 @@
 
     - test_name: test_cli_search_sessions_works_offline_with_local_native_sessions
       description: Verifies that running `ah search --sessions` in offline/local-only mode discovers local Claude and Codex sessions and formats them correctly.
+      status: pending
+
+    - test_name: test_cli_search_sessions_reports_nodes_that_did_not_answer
+      description: Verifies that `ah search --sessions` against two servers, one of which does not answer within `--timeout`, prints the other's hits and names the one that did not answer.
       status: pending
 
     - test_name: test_cli_search_sessions_json_output_includes_native_metadata

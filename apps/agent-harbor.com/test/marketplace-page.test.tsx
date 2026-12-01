@@ -16,9 +16,9 @@ import assert from 'node:assert/strict';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import MarketplaceCatalog from '../app/components/marketplace/MarketplaceCatalog';
-import type { MarketplaceExtraSummary } from '../app/components/marketplace/types';
+import type { MarketplaceExtensionSummary } from '../app/components/marketplace/types';
 
-const figma: MarketplaceExtraSummary = {
+const figma: MarketplaceExtensionSummary = {
   name: 'figma-wireframing',
   versions: ['1.0.0', '1.2.0'],
   latestVersion: '1.2.0',
@@ -34,7 +34,7 @@ const figma: MarketplaceExtraSummary = {
   plugins: ['figma-plugin'],
 };
 
-const specReview: MarketplaceExtraSummary = {
+const specReview: MarketplaceExtensionSummary = {
   name: 'spec-review',
   versions: ['1.0.0'],
   latestVersion: '1.0.0',

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The portal marketplace page's ViewModel (`/portal/marketplace`;
- * WTA-AREQ4): the OSS framework's Extras calls, and the platform's paid-Extra
+ * WTA-AREQ4): the OSS framework's Extensions calls, and the platform's paid-Extension
  * calls with the viewer's organization (empty when they belong to none).
  */
 

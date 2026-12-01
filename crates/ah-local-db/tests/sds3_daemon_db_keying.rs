@@ -414,22 +414,54 @@ async fn a_child_handed_the_key_opens_the_keyed_file() {
     );
 }
 
-/// The production gate: keying is off in every release build whatever the
-/// environment says, and in a debug build only the test hook turns it on.
+/// The production gate (plan step 6): a release build keys on a platform
+/// whose release builds key the file (Linux) and not elsewhere, whatever the
+/// environment says; a debug build keys only when the test hook asks.
 #[test]
-fn keying_is_off_in_release_builds_and_on_only_by_the_test_hook() {
-    use ah_local_db::daemon_db_key::{TEST_DAEMON_DB_KEYING_ENV, keying_enabled_in};
+fn keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds() {
+    use ah_local_db::daemon_db_key::{
+        RELEASE_BUILD_KEYS_DAEMON_DATABASE, TEST_DAEMON_DB_KEYING_ENV, keying_enabled_in,
+    };
     let on = |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV).then(|| "1".into());
-    assert!(!keying_enabled_in(false, on), "a release build never keys");
+    let off = |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV).then(|| "0".into());
+    // Release builds follow the platform alone.
     assert!(
-        keying_enabled_in(true, on),
-        "the test hook keys a debug build"
+        keying_enabled_in(false, true, |_| None),
+        "a keying platform's release build keys"
     );
-    assert!(!keying_enabled_in(true, |_| None), "off without the hook");
     assert!(
-        !keying_enabled_in(true, |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV)
-            .then(|| "yes".into())),
-        "only `1` turns it on"
+        keying_enabled_in(false, true, off),
+        "the test hook cannot turn a release build off"
+    );
+    assert!(
+        !keying_enabled_in(false, false, |_| None),
+        "other platforms' release builds do not key"
+    );
+    assert!(
+        !keying_enabled_in(false, false, on),
+        "the test hook cannot turn a release build on"
+    );
+    // Debug builds follow the test hook alone, on every platform.
+    for platform_keys in [true, false] {
+        assert!(
+            keying_enabled_in(true, platform_keys, on),
+            "the test hook keys a debug build"
+        );
+        assert!(
+            !keying_enabled_in(true, platform_keys, |_| None),
+            "off without the hook"
+        );
+        assert!(
+            !keying_enabled_in(true, platform_keys, |name: &str| (name
+                == TEST_DAEMON_DB_KEYING_ENV)
+                .then(|| "yes".into())),
+            "only `1` turns it on"
+        );
+    }
+    // Linux is the keying platform since step 6; macOS and Windows are not yet.
+    assert_eq!(
+        RELEASE_BUILD_KEYS_DAEMON_DATABASE,
+        cfg!(target_os = "linux")
     );
 }
 

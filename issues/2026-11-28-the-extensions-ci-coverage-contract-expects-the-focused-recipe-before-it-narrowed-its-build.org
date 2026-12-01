@@ -1,0 +1,24 @@
+#+TITLE: The Extensions CI coverage contract expects the focused recipe before it narrowed its build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =tests/extensions_ci_coverage_contract.py= (formerly =tests/extras_ci_coverage_contract.py=), =Justfile= (=test-rust-package-focused=)
+  :END:
+
+* Observed
+
+  The contract compares the =test-rust-package-focused= recipe body with a fixed
+  string and fails with "focused recipe must execute the full package via
+  existing guarded nextest wrappers". =dd57c470b0= ("build only the binaries a
+  focused test filter names") added
+  =$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")= to the
+  recipe; the contract's expected string was not updated.
+
+* What closes it
+
+  Update the expected string (or make the contract check the parts that matter,
+  as =21dd470519= did for its attributes), and run
+  =just test-extras-ci-coverage-contract=.

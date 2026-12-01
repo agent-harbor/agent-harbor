@@ -3951,9 +3951,19 @@ below is today's, until AL40.
     (`AccountLimitSyncWindow`). The list route cannot serve it:
     `GET /account-limits` renders a window as shown at the response time (a
     rolled-over window reads 0 % and `unknown`), and merging rendered values
-    would store readings no device made. The next cursor is the answer's
-    `now_ms` less 60 s, because a writer stamps `updated_at_ms` before it
-    commits; a row served twice merges as a no-op. A pulled row of another
+    would store readings no device made. The cursor is commit-ordered, not
+    a timestamp (a writer stamps `updated_at_ms` before it commits, the
+    hazard "Change detection for SSE" describes): every write of a latest row
+    takes the next value of its organization's change counter
+    (`change_seq`), incremented by an update of that organization's counter
+    row in the same transaction, so writers of one organization commit in
+    counter order on PostgreSQL as they do under SQLite's single writer. The
+    pull serves rows whose `change_seq` is above the cursor, and the next
+    cursor is the highest `change_seq` served. Each answer names the hub's
+    `hub_generation`, an id the hub creates with its database and replaces
+    whenever the database is restored; a device whose cursor was issued under
+    another generation discards the cursor and pulls from zero. A row served
+    twice merges as a no-op. A pulled row of another
     device with a `local_seq` is recorded as that device's observation; one
     without (a duplicate that refreshed the server's row) takes the latest
     row only. The device's own rows are not pulled back. The deliverable's

@@ -46,11 +46,18 @@ def parse_status(data) -> dict:
     return out
 
 
-async def http_get(url: str):
+async def http_get(url: str, node_auth=None):
+    """A status endpoint's JSON. `node_auth`: the inference node's key (node_auth.py),
+    sent when `url` is on the node, whose /health needs it; None reads it from the
+    dev-credentials set."""
     import aiohttp  # noqa: PLC0415 - only the HTTP probes need it
 
+    from node_auth import NodeAuth  # noqa: PLC0415
+
+    auth = node_auth if node_auth is not None else NodeAuth.from_credentials()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=SAMPLE_TIMEOUT)) as http:
-        async with http.get(url) as resp:
+        async with http.get(url, headers=auth.headers(url)) as resp:
+            auth.check(resp.status, url)
             resp.raise_for_status()
             return await resp.json(content_type=None)
 

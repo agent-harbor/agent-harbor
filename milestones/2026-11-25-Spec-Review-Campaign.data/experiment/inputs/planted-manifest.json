@@ -1,0 +1,115 @@
+{
+  "cluster": "rb-test-edges-daemons-and-resources",
+  "defects": [
+    {
+      "file": "spec/Ephemeral-State-Leases.md",
+      "id": "D1",
+      "kind": "within"
+    },
+    {
+      "file": "spec/Ephemeral-State-Leases.md",
+      "id": "D2",
+      "kind": "within"
+    },
+    {
+      "file": "spec/Ephemeral-State-Leases.md",
+      "id": "D3",
+      "kind": "within"
+    },
+    {
+      "file": "spec/Named-Runnable-Edges.md",
+      "id": "D4",
+      "kind": "cross"
+    },
+    {
+      "file": "spec/Named-Runnable-Edges.md",
+      "id": "D5",
+      "kind": "cross"
+    },
+    {
+      "file": "spec/Named-Runnable-Edges.md",
+      "id": "D6",
+      "kind": "cross"
+    }
+  ],
+  "files": [
+    {
+      "changed": false,
+      "copy_blob": "dfd77068605c4d9fcffcb46eb8669b114b920be7",
+      "copy_sha256": "347e60744e64ade8d677f5d89820be041ff6fd67b6d64e6518d5e44295d37960",
+      "name": "spec/Daemon-Process-Priority.md",
+      "source_blob": "dfd77068605c4d9fcffcb46eb8669b114b920be7",
+      "source_sha256": "347e60744e64ade8d677f5d89820be041ff6fd67b6d64e6518d5e44295d37960"
+    },
+    {
+      "changed": false,
+      "copy_blob": "9dbb996dbaa31e893c2a83883d242f8a3084b5c9",
+      "copy_sha256": "794eecb7738cf72107699f11f0ca3b652e6e4092fae2d158fb606905cfb8b328",
+      "name": "spec/Development-Environments-And-Control-API.md",
+      "source_blob": "9dbb996dbaa31e893c2a83883d242f8a3084b5c9",
+      "source_sha256": "794eecb7738cf72107699f11f0ca3b652e6e4092fae2d158fb606905cfb8b328"
+    },
+    {
+      "changed": true,
+      "copy_blob": "a2b67300ccff04f6afc0ce298b681364f682bb91",
+      "copy_sha256": "9bf96d19338f66b7b89ea8a06bfdc4d584ce2d05ff75bb1f46862e9593d4a0f0",
+      "name": "spec/Ephemeral-State-Leases.md",
+      "source_blob": "5a44e43701381395b46a5947aec5a16e05c43e37",
+      "source_sha256": "cb3bb4cadbe7204047d62adb1763debf8ab2a33f5b0edc405197bdce7758c907"
+    },
+    {
+      "changed": false,
+      "copy_blob": "3eebaf64fbdd8a801e005421eeff6ccebd08a94b",
+      "copy_sha256": "8d67371a71102157df8f5225eff5146ae8854ef1944f3312892357a22f9fd205",
+      "name": "spec/Local-Daemons-And-Control-Plane.md",
+      "source_blob": "3eebaf64fbdd8a801e005421eeff6ccebd08a94b",
+      "source_sha256": "8d67371a71102157df8f5225eff5146ae8854ef1944f3312892357a22f9fd205"
+    },
+    {
+      "changed": true,
+      "copy_blob": "342c5c47535c06a2c7dfd3c3d40fa8cd6470f17d",
+      "copy_sha256": "e785ff2cee0cfb33c6705d3ea84292a89612052bdf0a5da8b18dbd6e46a26614",
+      "name": "spec/Named-Runnable-Edges.md",
+      "source_blob": "3066ccf7301d69f996efa5601499d95c597d3f40",
+      "source_sha256": "f76f7059cad8a4ee7cf7ef5277702568c2f2ecf42778da38bc6923d9b2d6ea53"
+    },
+    {
+      "changed": false,
+      "copy_blob": "2d34cbac9e21da819ccf79c0b3449218d833089a",
+      "copy_sha256": "1cefd85280c3a3119bb753df0b5999d5b74abc27fda57fb2e8112989623d3b46",
+      "name": "spec/Resource-Management.md",
+      "source_blob": "2d34cbac9e21da819ccf79c0b3449218d833089a",
+      "source_sha256": "1cefd85280c3a3119bb753df0b5999d5b74abc27fda57fb2e8112989623d3b46"
+    },
+    {
+      "changed": false,
+      "copy_blob": "e606c98b667465b66496bd4457c373337a0b768b",
+      "copy_sha256": "24eb3b95fcc1de7b232be40261160733df4284273b48f1d0a420b5c778319bc7",
+      "name": "spec/Resources-And-State.md",
+      "source_blob": "e606c98b667465b66496bd4457c373337a0b768b",
+      "source_sha256": "24eb3b95fcc1de7b232be40261160733df4284273b48f1d0a420b5c778319bc7"
+    },
+    {
+      "changed": false,
+      "copy_blob": "084b2e7072087a7e47a61adf06d9f6de7dd56347",
+      "copy_sha256": "0920f3f4032722602b71093a6890a3a0de70231db96d3da0e4e42ba024ded115",
+      "name": "spec/Test-Certificates.md",
+      "source_blob": "084b2e7072087a7e47a61adf06d9f6de7dd56347",
+      "source_sha256": "0920f3f4032722602b71093a6890a3a0de70231db96d3da0e4e42ba024ded115"
+    },
+    {
+      "changed": false,
+      "copy_blob": "66be03450083d49bee2e70874b7d4758a29191e6",
+      "copy_sha256": "d1b8deff0d17a804d8eb495c73c7f2fe8321744c7f22e1cb4935d9d5629e11da",
+      "name": "spec/Test-Fixtures-In-Build-Graph.md",
+      "source_blob": "66be03450083d49bee2e70874b7d4758a29191e6",
+      "source_sha256": "d1b8deff0d17a804d8eb495c73c7f2fe8321744c7f22e1cb4935d9d5629e11da"
+    }
+  ],
+  "ground_truth_sha256": "3f15c3f8b2fb42d007f4ee1cca93059bd20ae5f5fd4019c283299feec78b7add",
+  "hunks": 6,
+  "note": "The key and the diff name the answers; they stay out of the repository until decision D1 is answered.",
+  "planted_diff_sha256": "2811c71011a4feb40c5e0aa410ac0fb85a949cc0bb0db00b6fc2e63931bcf30b",
+  "schema": "spec-review-planted-manifest.v1",
+  "source_commit": "c40c09c3b9e241cc6c37da63b2c652afdd404471"
+}

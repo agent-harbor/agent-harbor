@@ -1,0 +1,82 @@
+#+TITLE: ah-observability binds Prometheus, Loki and Tempo's receivers to every interface, so only the firewall keeps tenant telemetry private
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: nix/nixos-modules/ah-observability.nix, nix/nixos-modules/tests/ah-observability-test.nix, nix/nixos-modules/README.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s2, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The module sets no listen address for Prometheus (=services.prometheus= has
+  only =port=; the nixpkgs default =listenAddress= is =0.0.0.0=), none for
+  Loki's HTTP and gRPC servers (=server:= has only =http_listen_port= and
+  =grpc_listen_port: 9096=), and none for Tempo, whose distributor enables the
+  Jaeger, Zipkin, OTLP and OpenCensus receivers at their default endpoints.
+  Loki, Tempo and Prometheus serve every tenant's logs, traces and metrics
+  without authentication. The dated review =docs/M12-SEC-Security-Review-Report.md=
+  (2026-02-09) approves the stack as "localhost-only"; that rests on the host
+  firewall alone, and its statement that NixOS Prometheus binds to localhost by
+  default is wrong. =nix/nixos-modules/tests/ah-observability-test.nix= does
+  not check any bind address.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "=services.agent-harbor.observability=" (commit
+  =ef8e06188=, this batch): "every listener the module starts binds =127.0.0.1=
+  unless the operator sets that component's listen address: Prometheus,
+  Alertmanager, Grafana, Loki's HTTP and gRPC ports, Promtail, and Tempo's HTTP
+  port and each trace receiver it enables. The firewall is not the boundary."
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (divergence, medium; it narrowed the finding: the tenant-controlled co-located process in the review's scenario is not shown by any deployment document, the reachable harm is exposure when the firewall is opened or to any local process).
+
+  #+begin_example
+  $ git grep -n -e listenAddress -e listen_address -e http_addr -e 'endpoint:' 1a3df2db9 -- nix/nixos-modules/ah-observability.nix
+  (no output)
+  $ git show 1a3df2db9:nix/nixos-modules/ah-observability.nix | sed -n 584,585p
+        http_listen_port: ${toString cfg.loki.port}
+        grpc_listen_port: 9096
+  $ git show 1a3df2db9:nix/nixos-modules/ah-observability.nix | sed -n 686,698p
+        receivers:
+          jaeger:
+            protocols:
+              thrift_http:
+              grpc:
+              thrift_binary:
+              thrift_compact:
+          zipkin:
+          otlp:
+            protocols:
+              http:
+              grpc:
+          opencensus:
+  #+end_example
+
+  The default bind addresses (nixpkgs Prometheus =0.0.0.0=, Loki and Tempo
+  all interfaces) are the upstream defaults as documented; not observed in a VM
+  here.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =ah-observability=), and a live =grep= of =issues/= for =listenAddress=: no record.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  The search above demonstrates that no address is set. The test the fix owes
+  extends =nix/nixos-modules/tests/ah-observability-test.nix=: with the default
+  configuration, =ss -Hltn= in the VM lists every port of the stack (9090,
+  9093, 3000, 3100, 9096, 9080, the Tempo HTTP port and each receiver port)
+  only on =127.0.0.1= or =[::1]=; with one component's address set to
+  =0.0.0.0= (the control), that component alone is on all interfaces. Today
+  the first assertion fails for Prometheus, Loki and Tempo. No test was
+  committed: it is a NixOS VM test.

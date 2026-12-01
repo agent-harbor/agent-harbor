@@ -30,6 +30,7 @@ import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
 import * as signIn from '../pages/SignIn.stories';
 import * as portal from '../pages/Portal.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
+import * as chatHistory from '../pages/TaskDetailsChatHistory.stories';
 
 afterEach(() => {
   cleanup();
@@ -76,6 +77,7 @@ const files: [string, Record<string, unknown>, string][] = [
     sharedSession,
     '[data-testid="shared-session-view"], [data-testid="shared-session-missing"]',
   ],
+  ['chat history', chatHistory, '[data-testid="chat-conversation-history-view"]'],
 ];
 
 describe('page stories run over their stand-ins', () => {

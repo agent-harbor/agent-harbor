@@ -17,7 +17,7 @@ use crate::middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access
 use crate::state::AppState;
 use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TeamContext};
 use ah_rest_api_contract::FilterQuery;
-use ah_semantic_index::{DocType, QueryOptions, RankedResult};
+use ah_semantic_index::{DocType, KeywordOnly, QueryOptions, RankedResult, VectorCoverage};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -43,6 +43,12 @@ pub struct SemanticSearchResponse {
     pub results: Vec<RankedResult>,
     pub query: String,
     pub document_count: usize,
+    /// Why the search ranked by keywords alone, when it did (SI-AREQ1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyword_only: Option<KeywordOnly>,
+    /// The vectors of the configured model, when there is a provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorCoverage>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +251,8 @@ pub async fn search(
             results: Vec::new(),
             query: request.query,
             document_count: 0,
+            keyword_only: None,
+            vectors: None,
         }));
     }
 
@@ -265,6 +273,7 @@ pub async fn search(
         db_path: path.clone(),
         query: Some(request.query.clone()),
         options,
+        embedding: state.config.semantic_index_embedding.clone(),
     })
     .await
     .map_err(|e| ServerError::Internal(format!("Semantic search failed: {e}")))?;
@@ -280,6 +289,8 @@ pub async fn search(
         results,
         query: request.query,
         document_count,
+        keyword_only: answer.keyword_only,
+        vectors: answer.vectors,
     }))
 }
 
@@ -308,6 +319,7 @@ pub async fn status(
             db_path: path.clone(),
             query: None,
             options: QueryOptions::default(),
+            embedding: None,
         })
         .await
         .ok()

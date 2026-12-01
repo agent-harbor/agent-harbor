@@ -1282,6 +1282,12 @@
       code.
     - [ ] D8. observability-mgr told the metric names when each part lands (LSM2b's two ULL
       families: told with the LSM2b report).
+    - [ ] D9. The exporter never waits on the hub (LOSS-AREQ6, Design "Background refresh"):
+      =LossFeed::collect= serves the last computed totals and refreshes in the background, one
+      refresh at a time; each history read times out after 5 s, at most 8 at once; the gauge
+      =ah_llm_proxy_loss_last_refresh_timestamp_seconds= and the counter
+      =ah_llm_proxy_loss_history_reads_total{result}= keep a hub outage visible. Assigned
+      2026-12-01 by the selection-and-accounts manager as "LSM8-D5" (D5 was taken).
 
 *** Verification
     - test_name: test_every_turn_is_counted_under_its_class
@@ -1312,6 +1318,20 @@
       allowed_mocks: the simulated provider (the test file's header), which supplies the limit headers
       falsifying_mutation: the history source not wired in =main.rs=: red at the families. Observed 2026-11-26: red ("reader: one weekly window ended as a loss").
       vacuity_guard: the hub answers the history read with the reported rows before the scrape.
+    - test_name: test_a_stalled_hub_never_delays_the_loss_render
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-21. A history source that blocks until the test releases it: after one refresh that read a loss, a scrape after the cache expired returns within 200 ms with that loss; ten more scrapes start no second refresh (the source counts the refreshes in flight); once released, the next scrape after the refresh shows the new totals.
+      status: pending
+      allowed_mocks: an in-memory LimitHistorySource that blocks on a gate (the test file's header): a slow hub cannot be made slow on cue, and the property under test is the exporter's, not the hub's
+      falsifying_mutation: LOSS-MUT-13 (=collect= awaits the refresh): red at the 200 ms bound; LOSS-MUT-14 (no single-flight guard): red at the refresh count
+      vacuity_guard: the first refresh is awaited with =refresh_now= and reads the loss; the source reports it was entered by the background refresh before the timed scrape is measured.
+    - test_name: test_a_stalled_history_read_times_out_and_is_skipped
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-22. Two accounts, one whose read never answers, on a paused tokio clock: the refresh ends at the read timeout, the other account's loss is counted, =loss_history_reads_total= shows one =ok= and one =timeout=, and the refresh timestamp is set; a second refresh with every read failing leaves the timestamp where it was and counts the failures.
+      status: pending
+      allowed_mocks: the same in-memory source
+      falsifying_mutation: LOSS-MUT-15 (no per-read timeout): red (the refresh never ends within the bound); LOSS-MUT-16 (the timestamp advances on an all-failed refresh): red at the timestamp
+      vacuity_guard: the stalled read is entered before the clock is advanced; the timestamp is asserted present after the first refresh.
     - test_name: fleet check (with LSM7)
       file: https://high-mem-server.home.arpa:9090 (Prometheus)
       description: After the deploys: both ULL families on macbook-2012:9111; the class counter, and with it why no turn is cold; the ledger directory within its bound.
@@ -1361,6 +1381,13 @@
       check, the operator's decision on the predecessor rule (D3, on the offline report's
       numbers from macbook-2012), and D8's Grafana names to observability-mgr (in the
       executor's report).
+    - *D9 (2026-12-01), the cause.* =LossFeed::collect= took the tokio cache mutex and, once
+      the 5-minute cache was stale, awaited every history read while holding it
+      (=remote/loss_metrics.rs= at 435923fe2beb, before D9: lines 259-265 and 349-356);
+      =RemoteStatus::collect= awaited =collect=, and =/metrics= renders from that status. Each
+      read was bounded only by the HTTP client's 10 s timeout (request and connect), so 48 reads
+      eight at a time held every scrape for one to two minutes. The two render functions take
+      no lock. The hub's slowness is not this milestone's; the exporter's dependence on it is.
     - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
       the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
       D2 together (they share the class names), then D4, then D5. D3 waits for the

@@ -1,0 +1,63 @@
+#+TITLE: The Slack install requests the Sign-in-with-Slack user scopes together with the bot scopes, which Slack refuses as =invalid_scope=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/slack_oauth.rs, docs/operations/slack-cutover.md
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =slack_oauth.rs= builds the install's =/oauth/v2/authorize= URL with
+  =scope=<16 bot scopes>&user_scope=openid,email,profile=
+  (=SLACK_USER_SCOPES=). Slack: "A scope conflict occurs when attempting to
+  combine Sign in with Slack user scopes with non-Sign in with Slack scopes
+  in the same OAuth flow ... Each set of scopes must be requested in a
+  separate OAuth flow" (https://docs.slack.dev/authentication/installing-with-oauth/).
+  The user binding already has its own OIDC flow
+  (=chat_onboarding.rs=, scope =openid email profile=). The tests use a
+  wiremock Slack and cannot see the refusal.
+
+* Expected
+
+  =docs/operations/slack-cutover.md= § 2 step 4 and § 4 step 2: the app
+  declares both sets, the install requests the bot scopes only, and the
+  sign-in of § 4 step 4 requests the three user scopes only.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =a3fdd4e01= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'user_scope\|SLACK_USER_SCOPES' -- crates/ah-rest-server/src/handlers/slack_oauth.rs | head
+  crates/ah-rest-server/src/handlers/slack_oauth.rs:90:const SLACK_USER_SCOPES: &[&str] = &["openid", "email", "profile"];
+  crates/ah-rest-server/src/handlers/slack_oauth.rs:131:    let user_scopes = SLACK_USER_SCOPES.join(",");
+  crates/ah-rest-server/src/handlers/slack_oauth.rs:134:        "{base}/oauth/v2/authorize?client_id={cid}&scope={scope}&user_scope={uscope}&state={st}&redirect_uri={rdr}",
+  crates/ah-rest-server/src/handlers/slack_oauth.rs:138:        uscope = urlencoding::encode(&user_scopes),
+  #+end_example
+
+* Related
+
+  - The Slack request-URL record filed with this one.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence= and Slack's documentation.
+  The regression test owed by the fix, in the =slack_oauth= unit tests: the
+  install redirect URL carries no =user_scope= parameter and its =scope=
+  parameter carries no SIWS scope; the start-tokens sign-in URL carries
+  exactly =openid email profile=. A live check against Slack is the
+  canary's step 2.

@@ -120,10 +120,11 @@ login → import result — is specified in
 
 2. **Controlled interactive login — the reliable fallback.** [normative] When nothing is
    importable, Agent Harbor walks the user through login in a browser it can drive. For
-   providers that block embedded frameworks (Google OAuth) this MUST be a **real,
-   non-Electron browser** (the user's installed Chrome/Chromium, resolved at runtime via
-   the browser-detection module below) pointed at the **same profile directory** the
-   automation reads; other providers' native flows may use the Electron host. Because a
+   every provider this MUST be a **real, non-Electron browser** (the user's installed
+   Chrome/Chromium, resolved at runtime via the browser-detection module below), never the
+   Electron host; the session is then carried into the automation profile and verified
+   there ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md) § Credential
+   carry). Because a
    real browser is a genuine browser it is accepted by identity providers and presents
    **real browser chrome** (address bar, back/forward/reload) so the user can navigate the
    login and verify the origin. How the viewport is surfaced depends on where the AH server
@@ -131,7 +132,7 @@ login → import result — is specified in
    user's machine, or AH's **hidden session + WebUI remote view** when it is remote/headless
    (see the workflow doc and [User Intervention — Remote Display](#user-intervention--remote-display)).
    Cookie-store encryption MUST be pinned consistently (`--password-store=basic` on Linux)
-   so the Electron automation can read the session the login establishes.
+   so the carry can re-encode the session the login establishes.
 
 A **browser-detection / discovery module** underpins both paths — enumerate installed
 browsers, versions, the default browser, profile paths, and per-OS cookie-store locations
@@ -306,17 +307,11 @@ contract but should route the wrapper to the Electron browser host described abo
 **session use**, because the Electron host is the long-term anti-bot and
 cookie-encryption-compatible _automation_ runtime.
 
-**Interactive login for OAuth-gated providers is the exception, not the Electron host.**
-Providers whose login origins include an identity provider that blocks embedded frameworks —
-notably Google (`accounts.google.com`), so Gemini CLI and any Codex/ChatGPT account using
-"Continue with Google" — MUST perform the _interactive login_ in a **real, non-Electron browser**
-per [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), pointed
-at the same profile directory. The Electron host then _uses_ the acquired session for automation.
-`claude.ai` / `cursor.com` native flows that do not route through an embedded-framework-blocking
-identity provider can still acquire directly in the Electron host. In the current Linux M4
-implementation this real-browser branch is wired for **Gemini**; `claude.ai`, `cursor.com`,
-`chatgpt`, and `grok` continue to acquire directly in the Electron host unless and until the
-provider-class registry expands.
+**Interactive login is never in the Electron host.** Every provider performs the _interactive
+login_ in a **real, non-Electron browser** per
+[Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), and the
+session is carried into the automation profile. The Electron host then _uses_ the acquired
+session for automation.
 
 ### Human-like Interaction Primitives
 

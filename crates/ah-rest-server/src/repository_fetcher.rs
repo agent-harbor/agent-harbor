@@ -26,10 +26,20 @@
 //!   [`check_repository_fetcher_deployment`], the multi-tenant server's
 //!   refusal of `mirror-location = "reprobuild-clones"` (RSF-M1 stage 4).
 //!
-//! A multi-tenant server does not run it yet: its `NetworkOnly` mode, with
-//! the workspace feed's anonymous, vetted and pinned fetches, is RSF-M2. The
-//! fetcher's rounds are not daemon activity: it is an in-process task that
-//! opens no IPC connection, makes no REST request and launches no session
+//! A multi-tenant server runs it in its `NetworkOnly` mode (RSF-M2): every Git
+//! process anonymous, https, http and git URLs only under the transport
+//! allow-list, hosts vetted and connections pinned unless
+//! `workspace-feed.fetch-allow` admits them, full mirrors, and a tenant's
+//! private repository fetched only with the credential reference its
+//! membership names, served from that organization's own directory of the
+//! server's repository credential store ([`StoreCredentials`]). Its set is
+//! the enrolled workspaces' closures alone (known checkouts are the
+//! daemon's), and session finalization does not nudge it (a hosted
+//! session's workspace path is an executor's, not this server's). The
+//! workspace feed's commit producer consumes the fetcher
+//! (`crate::workspace_feed_sweep::start_commit_sweep`). The fetcher's rounds
+//! are not daemon activity: it is an in-process task that opens no IPC
+//! connection, makes no REST request and launches no session
 //! (`specs/Auto-Daemonization.md` § "Activity and idle shutdown").
 //!
 //! # Where the mirrors are
@@ -51,10 +61,12 @@ use ah_config_types::repository_fetcher::{
     FetcherFilter, FetcherMirrorLocation, RepositoryFetcherKeyError, RepositoryFetcherSettings,
 };
 use ah_local_db::{Database, RepositoryFetcherStore};
+use ah_project_materializer::DirectoryCredentialSource;
 use ah_project_materializer::PreparerDirs;
 use ah_repository_fetcher::{
-    CheckoutCandidate, EnrolledRepository, Exclusions, FetcherConfig, FetcherService, MirrorFilter,
-    MirrorLocationChoice, RepositoryFetcher, RepositorySetSource, SetInputs,
+    CheckoutCandidate, CredentialUnavailable, DaemonMirrors, EnrolledRepository, Exclusions,
+    FetcherConfig, FetcherService, MirrorFilter, MirrorLocationChoice, RemoteCredentials,
+    RepositoryFetcher, RepositorySetSource, RepositoryUrlPolicy, ServedCredential, SetInputs,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -131,6 +143,7 @@ impl SessionRepositoryNudge for FetcherNudge {
 pub struct ServerRepositorySet {
     db: Arc<Database>,
     catalog: Option<CatalogTrackedRepositories>,
+    checkouts: bool,
 }
 
 impl ServerRepositorySet {
@@ -138,7 +151,20 @@ impl ServerRepositorySet {
     /// resolution snapshots recorded in `dirs` when there are any.
     pub fn new(db: Arc<Database>, dirs: Option<PreparerDirs>) -> Self {
         let catalog = dirs.map(|dirs| CatalogTrackedRepositories::new(Arc::clone(&db), dirs));
-        Self { db, catalog }
+        Self {
+            db,
+            catalog,
+            checkouts: true,
+        }
+    }
+
+    /// The same sources without the known checkouts (§ "Which
+    /// repositories", item 2, the daemon's only): a multi-tenant server's
+    /// set is its enrolled workspaces' closures, and a path a tenant's task
+    /// or session names is never read.
+    pub fn without_checkouts(mut self) -> Self {
+        self.checkouts = false;
+        self
     }
 }
 
@@ -189,7 +215,11 @@ fn expand_path(
 #[async_trait]
 impl RepositorySetSource for ServerRepositorySet {
     async fn inputs(&self) -> anyhow::Result<SetInputs> {
-        let activity = RepositoryFetcherStore::new(self.db.pool()).checkout_activity().await?;
+        let activity = if self.checkouts {
+            RepositoryFetcherStore::new(self.db.pool()).checkout_activity().await?
+        } else {
+            Vec::new()
+        };
         let (checkouts, vanished) = tokio::task::spawn_blocking(move || {
             // One candidate per (org, member), with its latest use.
             let mut checkouts: BTreeMap<(String, PathBuf), CheckoutCandidate> = BTreeMap::new();
@@ -223,6 +253,7 @@ impl RepositorySetSource for ServerRepositorySet {
                     org_id: repository.org_id,
                     workspace_id: repository.workspace_uid,
                     url: repository.url,
+                    credential: repository.credential,
                 })
                 .collect(),
             None => Vec::new(),
@@ -235,6 +266,9 @@ impl RepositorySetSource for ServerRepositorySet {
     }
 
     async fn expand(&self, org_id: &str, path: &Path) -> anyhow::Result<Vec<CheckoutCandidate>> {
+        if !self.checkouts {
+            return Ok(Vec::new());
+        }
         let (org_id, path) = (org_id.to_string(), path.to_path_buf());
         let now = chrono::Utc::now().timestamp();
         Ok(
@@ -390,54 +424,206 @@ pub fn state_dir(config: &ServerConfig) -> Option<PathBuf> {
     })
 }
 
+/// What a server's fetcher is built from: where its mirrors are and how its
+/// rounds run ([`server_fetcher_parts`]).
+#[derive(Debug)]
+pub struct ServerFetcherParts {
+    /// The mirror location.
+    pub location: Arc<dyn ah_repository_fetcher::MirrorLocation>,
+    /// The rounds' settings.
+    pub settings: ah_repository_fetcher::FetcherSettings,
+}
+
+/// The fetcher a server configured by `config` runs (module documentation):
+/// its mirror location and its rounds' settings, or `None` (logged) when the
+/// fetcher is disabled or the server has no state directory.
+///
+/// On a multi-tenant server: [`RepositoryUrlPolicy::NetworkOnly`], the
+/// operator's `workspace-feed.fetch-allow` as the egress allow-list, full
+/// mirrors whatever `filter` says (a lazy promisor fetch would bypass the
+/// per-round vetting and pinning, § "Daemon-owned mirrors"), and the
+/// server's repository credential store ([`StoreCredentials`]) under its
+/// project materializer directory, when it has one, for the credential
+/// references tenants' repositories name. `start_repository_fetcher` builds
+/// the fetcher from this, and a test may swap the Git program.
+pub fn server_fetcher_parts(config: &ServerConfig) -> anyhow::Result<Option<ServerFetcherParts>> {
+    let fetcher: &FetcherConfig = &config.repository_fetcher;
+    if !fetcher.enabled {
+        info!("repository fetcher: disabled; not started");
+        return Ok(None);
+    }
+    let Some(base) = state_dir(config) else {
+        info!("repository fetcher: the server has no state directory; not started");
+        return Ok(None);
+    };
+    let root = base.join(FETCHER_DIR);
+    let multi_tenant = matches!(config.deployment_mode, DeploymentMode::MultiTenant);
+    // `mirror-location`: daemon-owned mirrors, or the user's Reprobuild
+    // clone caches with daemon-owned mirrors for the rest (single-tenant
+    // only: a multi-tenant server refused `reprobuild-clones` at load and at
+    // boot, `check_repository_fetcher_deployment`, and is held to it here).
+    // The clones root follows the server process's own environment.
+    let location = if multi_tenant {
+        check_repository_fetcher_deployment(fetcher, config.deployment_mode)
+            .map_err(|refusal| anyhow::anyhow!(refusal))?;
+        if fetcher.filter != MirrorFilter::None {
+            info!(
+                "repository fetcher: a multi-tenant server keeps full mirrors; `filter` is not applied"
+            );
+        }
+        Arc::new(DaemonMirrors::new(&root, MirrorFilter::None))
+            as Arc<dyn ah_repository_fetcher::MirrorLocation>
+    } else {
+        fetcher.mirror_location(&root, None)?
+    };
+    // Anonymous homes (every Git process of a multi-tenant fetcher) under a
+    // directory no organization id can name (ids are letters, digits, `-`
+    // and `_`).
+    let mut settings = fetcher.round_settings(root.join(".scratch"));
+    if multi_tenant {
+        settings.url_policy = RepositoryUrlPolicy::NetworkOnly;
+        settings.egress =
+            settings.egress.with_allow_list(config.workspace_feed_fetch_allow.clone());
+        settings.credentials = crate::handlers::execution_profiles::preparer_base_of(config)
+            .map(|base| Arc::new(StoreCredentials::new(base)) as Arc<dyn RemoteCredentials>);
+    }
+    Ok(Some(ServerFetcherParts { location, settings }))
+}
+
+/// The server's repository credential store as a multi-tenant fetcher sees it
+/// (`specs/Repository-State-Fetcher.md` § "Credentials", "Per-tenant
+/// credentials"; `specs/Workspace-Repositories.md`, "Scoped repository
+/// credentials"): `<project materializer dir>/credentials/<org-id>/<reference>.json`,
+/// read with the store's own checks ([`DirectoryCredentialSource`]: a plain
+/// reference, a private file the server's user owns, no symbolic link).
+/// A reference is served to one round by the credential broker the confined
+/// materializer fetch uses (`ah_project_materializer::credentials::CredentialBroker`),
+/// scoped to the round's vetted fetch URLs, through Git's stock
+/// `credential-cache` client: the secret crosses the broker's socket only,
+/// in answer to a request for one of those URLs. The organization is the
+/// remote's own, so one organization's remote is never served another's
+/// secret.
+#[derive(Debug, Clone)]
+pub struct StoreCredentials {
+    base: PathBuf,
+}
+
+impl StoreCredentials {
+    /// The store under the project materializer directory `base`.
+    pub fn new(base: impl Into<PathBuf>) -> Self {
+        Self { base: base.into() }
+    }
+
+    /// The directory of `org_id`'s references; `None` for an organization id
+    /// that cannot name a directory (refused, never escaped).
+    fn organization_dir(&self, org_id: &str) -> Option<PathBuf> {
+        let safe = !org_id.is_empty()
+            && org_id.len() <= 128
+            && org_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        safe.then(|| self.base.join("credentials").join(org_id))
+    }
+}
+
+impl RemoteCredentials for StoreCredentials {
+    fn serve(
+        &self,
+        org_id: &str,
+        reference: &str,
+        urls: &[String],
+    ) -> Result<ServedCredential, CredentialUnavailable> {
+        let dir = self.organization_dir(org_id).ok_or_else(|| {
+            CredentialUnavailable(format!(
+                "organization id {org_id:?} cannot name a credential directory"
+            ))
+        })?;
+        let source = DirectoryCredentialSource::new(dir);
+        // Read once first, so a missing or unprotected reference is reported
+        // (and the round fetches anonymously) instead of a broker answering
+        // Git with nothing.
+        source
+            .read(reference)
+            .map_err(|error| CredentialUnavailable(error.to_string()))?;
+        serve_through_broker(source, reference, urls)
+    }
+}
+
+#[cfg(unix)]
+fn serve_through_broker(
+    source: DirectoryCredentialSource,
+    reference: &str,
+    urls: &[String],
+) -> Result<ServedCredential, CredentialUnavailable> {
+    use ah_project_materializer::credentials::CredentialBroker;
+    use ah_project_materializer::{CredentialGrant, CredentialSource};
+    let grants: Vec<CredentialGrant> = urls
+        .iter()
+        .map(|url| CredentialGrant {
+            reference: reference.to_string(),
+            url: url.clone(),
+        })
+        .collect();
+    let source: Arc<dyn CredentialSource> = Arc::new(source);
+    let broker = CredentialBroker::start(source, &grants).map_err(|error| {
+        CredentialUnavailable(format!("cannot start the credential broker: {error}"))
+    })?;
+    // Git's stock client of `git-credential-cache--daemon`, which the broker
+    // speaks (https://git-scm.com/docs/git-credential-cache), with the path
+    // in each request so the broker can match the repository's URL.
+    let config = vec![
+        format!(
+            "credential.helper=cache --socket {}",
+            broker.socket().display()
+        ),
+        "credential.useHttpPath=true".to_string(),
+    ];
+    ServedCredential::new(config, broker)
+}
+
+#[cfg(not(unix))]
+fn serve_through_broker(
+    _source: DirectoryCredentialSource,
+    _reference: &str,
+    _urls: &[String],
+) -> Result<ServedCredential, CredentialUnavailable> {
+    Err(CredentialUnavailable(
+        "the credential broker needs Unix sockets; this platform fetches anonymously".to_string(),
+    ))
+}
+
 /// Start the repository state fetcher for `state` (module documentation):
-/// `None` (logged) when it is disabled, the server is multi-tenant, or the
-/// server has no state directory. The scheduler runs on the background
-/// database and is bound to the session store, so a session's end nudges its
-/// repositories' remotes.
+/// `None` (logged) when it is disabled or the server has no state
+/// directory. The scheduler runs on the background database; on a
+/// single-tenant server it is bound to the session store, so a session's end
+/// nudges its repositories' remotes.
 pub fn start_repository_fetcher(
     state: &AppState,
 ) -> Option<(tokio::task::JoinHandle<()>, Arc<FetcherService>)> {
     let config: &FetcherConfig = &state.config.repository_fetcher;
-    if !config.enabled {
-        info!("repository fetcher: disabled; not started");
-        return None;
-    }
-    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        info!("repository fetcher: not started on a multi-tenant server (RSF-M2)");
-        return None;
-    }
-    let Some(base) = state_dir(&state.config) else {
-        info!("repository fetcher: the server has no state directory; not started");
-        return None;
-    };
-    let root = base.join(FETCHER_DIR);
-    let db = Arc::clone(&state.background_db);
-    // `mirror-location`: daemon-owned mirrors, or the user's Reprobuild
-    // clone caches with daemon-owned mirrors for the rest (single-tenant
-    // only: a multi-tenant server returned above). The clones root follows
-    // the server process's own environment.
-    let location = match config.mirror_location(&root, None) {
-        Ok(location) => location,
+    let parts = match server_fetcher_parts(&state.config) {
+        Ok(Some(parts)) => parts,
+        Ok(None) => return None,
         Err(error) => {
             warn!("repository fetcher: not started: {error:#}");
             return None;
         }
     };
-    // Anonymous homes (multi-tenant rounds, RSF-M2) under a directory no
-    // organization id can name (ids are letters, digits, `-` and `_`).
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let db = Arc::clone(&state.background_db);
     let fetcher = Arc::new(RepositoryFetcher::new(
         Arc::clone(&db),
-        location,
-        config.round_settings(root.join(".scratch")),
+        parts.location,
+        parts.settings,
     ));
-    let source = ServerRepositorySet::new(
+    let mut source = ServerRepositorySet::new(
         db,
         crate::handlers::execution_profiles::preparer_base(state).map(|base| PreparerDirs {
             cache_dir: base.join("cache"),
             state_dir: base.join("state"),
         }),
     );
+    if multi_tenant {
+        source = source.without_checkouts();
+    }
     let service = match FetcherService::new(fetcher, Arc::new(source), config.clone()) {
         Ok(service) => service,
         Err(error) => {
@@ -445,8 +631,10 @@ pub fn start_repository_fetcher(
             return None;
         }
     };
-    let nudge: Arc<dyn SessionRepositoryNudge> = Arc::new(FetcherNudge(Arc::clone(&service)));
-    state.session_store.bind_repository_nudge(nudge);
+    if !multi_tenant {
+        let nudge: Arc<dyn SessionRepositoryNudge> = Arc::new(FetcherNudge(Arc::clone(&service)));
+        state.session_store.bind_repository_nudge(nudge);
+    }
     Some((service.spawn(), service))
 }
 

@@ -1,0 +1,59 @@
+#+TITLE: The landing queue's gate runs no pre-commit hook, so agents carries files every later merge commit is refused over
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =origin/agents= at =8250371856=, =047b7328ce= and =b185e7a11f=, merged into =status-bar-m9g= on arch
+  :area: =scripts/land_queue.py= (the gate, §3.3), =.pre-commit-config.yaml= (=cspell=, =prettier=, =milestone-lint=)
+  :END:
+
+* Observed
+
+  The queue gates a batch as the pre-push hook of its own push to =agents=
+  (=scripts/land_queue.py=, module docstring). =cspell=, =prettier= and
+  =milestone-lint= are pre-commit hooks. No gate runs them on a merged batch.
+  A branch whose own commits skipped them can land with files those hooks
+  refuse, for example when the branch was committed outside the dev shell or
+  produced by a merge.
+
+  A later branch that merges =agents= stages every file =agents= changed
+  since its last merge, so its merge commit runs those hooks over files the
+  branch never touched. On 2026-11-29 the =status-bar-m9g= merge commit was
+  refused over:
+
+  - =milestones/2026-11-27-Voice-Apps.milestones.org=: 23 =:status: proposed=
+    milestones. voice-mgr fixed these on =agents= (=047b7328ce=).
+  - =specs/Voice-Apps.md=: 14 cspell words and prettier. voice-mgr added the
+    words on =agents= (=b185e7a11f=).
+    =PoC/voice-mode/voice-apps/preregistration.md=: prettier. Fixed in the
+    merge.
+  - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=: M9h's
+    =:status: pending= and four verification statuses that open with
+    "partial" or "moved". Fixed in the merge, keeping each entry's meaning.
+  - =milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org=: 10
+    errors. Its milestones are =:status: pending=, its =:manager:= is
+    =session-search-mgr= without =@=, and its document section has no
+    =:next_steps:=, and HSS7 has no Verification section. Fixed in the merge,
+    for @session-search-mgr to review: =@= added, a =:next_steps:= naming
+    HSS1, =pending= mapped to =planned=, and an HSS7 verification restated
+    from its first deliverable.
+  - =milestones/2026-11-24-VCS-Activity-Metrics.milestones.org=: duplicate
+    test names =vam_generated_vendored_and_lock_files_are_classified= and
+    "revert probes, lint and regressions". Fixed in the merge: VAM-M6's
+    copies are suffixed "(VAM-M6 extension)" and "(VAM-M6)".
+  - =PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.md=:
+    cspell (=integ=, =fittin=). Fixed in the merge, on the file's own
+    =cspell:ignore= line.
+
+* Expected
+
+  What lands on =agents= passes the repository's pre-commit hooks, so a
+  branch that merges =agents= is refused only over its own changes.
+
+* What closes it
+
+  The gate runs the pre-commit hooks over the files the batch changes (for
+  example =prek run --hook-stage pre-commit --from-ref <agents> --to-ref
+  <batch>=) and bounces the branch that brought a failing file. The files
+  listed above are fixed on =agents= by their owners.
