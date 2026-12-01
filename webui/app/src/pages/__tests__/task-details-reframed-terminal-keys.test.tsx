@@ -128,7 +128,9 @@ describe("the terminal's leave key", () => {
   });
 });
 
-describe("a reframed question's embedded terminal (real xterm.js)", () => {
+// The page and xterm.js load cold in the first test; under a parallel run
+// that takes longer than the default 5 s.
+describe("a reframed question's embedded terminal (real xterm.js)", { timeout: 30_000 }, () => {
   it('says how to leave it: a click outside, not Esc', async () => {
     const { region } = await openEmbeddedTerminal();
     expect(region.getAttribute('aria-label')).toMatch(/click outside it to leave it/);
