@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened -->
 
 <!-- cspell:words omnibox -->
 
@@ -1670,3 +1670,47 @@ read` and the chrome title `No known input required`." For `control-center-error
 - Drafted wording, verbatim from `Q-1087.md`:
 
   **Recommendation.** Option 3 states one rule in one place and strands nothing: Build-Output-Pane §3.14 owns the task sources; Edit-Mode-Toolbar §3.1/§3.2 points to it. Drafted wording for §3.14: "The task list lives in the PROJECT: a `tasks.json` (`.vscode/tasks.json`, then a root `tasks.json`) task with `group.kind == "build"` and `package.json` `scripts.build` first, then `.codetracer/build.yaml` under the folder Edit mode opened; with none of them there is no task, and the picker says how to add one." `NoBuildTasksText` then names `tasks.json` first. The finding as written (that the message misleads users today) does not hold: the message matches the reader in use.
+
+### Q-1081 — warming starts after the first input on indexable pages (2026-12-01)
+
+- Decision (operator: "After first input sounds good. Our debugger core is also designed to be high cachable, so I hope this is implemened properly. It's supposed to be downloaded only once per version per computer IIRC"): on an indexable transaction page, warming starts after the user's first input, so the
+  SEO rule governs.
+- **Check item for the session:** confirm that `Rendering-And-Delivery.md` states that the debugger core (its JS
+  bundle and the replay WASM) is content-addressed per version and served as immutable (versioned paths,
+  `Cache-Control: public, max-age=31536000, immutable`), so a browser downloads it once per version; and confirm that
+  the built site does so (inspect the response headers and asset paths). If the spec does not say it, add this
+  sentence to § 3.3 with the drafted row below: "The debugger core (bundle and replay WASM) is served from versioned,
+  content-addressed paths as immutable, so a browser downloads each version once." If the site does not do it,
+  record an issue.
+- Applies to: Inbox entry `re050/new:13` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1081.md`:
+
+  **Drafted wording, Rendering-And-Delivery §3.3, a row above "Transaction page":**
+
+  > | Indexable entity page (I0–I2, SEO §5) | **No warming at idle.** Pointer over or focus on the Debug action starts the same warming the page's class would get; nothing heavy loads before it (SEO §10.3) |
+
+  The other half of F12 (the sitemap rule of SEO §13) was a wording defect. It is corrected in
+  `045cc8fc`.
+
+### Q-1088 — Entry point decides (2026-12-01)
+
+- Decision: in a native binary with components in more than one language, `primary` is the language of the compilation unit holding the entry point; confidence keeps grading presence.
+- Applies to: Inbox entry `re050/new:20` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1088.md`:
+
+  **Drafted wording for option 1** (new paragraph after C1 in §5.3): "**C1n — in a native binary, the entry point names the primary.** When the binary's bytes yield claims for more than one language, `primary` is the language of the compilation unit that defines the entry point, if the debug information names it; the other languages stay in `components[]`. Without that information C1 applies." The recognizer change goes to the NTR-3 milestone as an item.
+
+### Q-1090 — Separate bundle path (2026-12-01)
+
+- Decision: a Noir Studio snapshot's page stays `/s/<id>`, and its immutable bytes are served from a separate path, `/s/<sourceBundleId>/bundle`.
+- Applies to: Inbox entry `re050/new:22` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1090.md`:
+
+  **Drafted wording for option 1.** §1b.0 Snapshot row, last column: "Opens the application, which reads one immutable static file, `/s/<sourceBundleId>/bundle`". §1b.1 line: "`/s/<sourceBundleId>/bundle` the immutable bundle it names". §1b.4 cache table: "| `/s/*/bundle` | **Immutable** | `public, max-age=31536000, immutable` |", and the entry document row covers `/s/<id>` itself. The code change goes to an issue record once decided.
+
+### Q-1089 — `paths.dat` records state their kind and lengths explicitly (2026-12-01)
+
+- Decision: each interning record says whether it is qualified or bare and carries explicit lengths, so a path that
+  contains byte 0x1f (which POSIX allows) reads back unchanged; no reader splits a record at 0x1f.
+- Applies to: Inbox entry `re050/new:21` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The drafted wording is in that record's "Decision needed" section; the session applies the
+  explicit-kind option from it and updates the Nim reader.
