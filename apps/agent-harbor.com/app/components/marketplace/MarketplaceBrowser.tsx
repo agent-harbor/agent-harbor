@@ -48,7 +48,7 @@ export default function MarketplaceBrowser() {
 
     async function load() {
       try {
-        const response = await fetch(`${apiBaseUrl()}/marketplace/extras`, {
+        const response = await fetch(`${apiBaseUrl()}/marketplace/extensions`, {
           signal: controller.signal,
           headers: { Accept: 'application/json' },
         });
@@ -59,7 +59,7 @@ export default function MarketplaceBrowser() {
         if (!cancelled) {
           setState({
             status: 'ready',
-            extras: body.extras ?? [],
+            extras: body.extensions ?? [],
             registry: body.registry ?? '',
           });
         }
