@@ -460,12 +460,12 @@
    :END:
 
 *** Deliverables
-    - [ ] A migration that drops the legacy tables the SDS3 history cutover copied and never dropped, guarded by a check that the history store holds every row first. =VACUUM= afterwards, in a planned window.
+    - [ ] An operator-run step, =ah server maintenance drop-legacy-history=, that drops the legacy tables the SDS3 history cutover copied and never dropped, guarded by a check that the history store holds every row first, then =VACUUM=. It never runs implicitly at server start: under SDS-AREQ14 (operator, 2026-12-01) a drop of large tables is an explicit step. The production drop runs as one command in one planned window, shared with agent-upgrades and fsa-mgr. SDS30 (=sds-blind-drop=, fsa-mgr) leaves this command and =LEGACY_HISTORY_TABLES= unchanged; it only adds a drop of the three retired blind-index tables at open when they total under 64 MiB. That is derived index data, outside this parity check, and on the hub it waits for the same window.
     - [ ] The live data size of =daemon.sqlite= measured and recorded here; it sets FHA-M5's copy budget.
 
 *** Verification
     - test_name: legacy_history_tables_are_dropped_only_after_parity
-      description: On a fixture with legacy tables and a partial history copy, the migration refuses; with full parity it drops them, and the server starts and serves the history.
+      description: On a fixture with legacy tables and a partial history copy, the step refuses; with full parity it drops them, and the server starts and serves the history. A server start alone drops nothing.
       status: pending
 
 ** FHA-M3: Chat history runs on PostgreSQL
