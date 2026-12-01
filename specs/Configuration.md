@@ -1630,6 +1630,7 @@ exclude = ["~/scratch", "~/.claude/projects/*-private-*/**"]
 concurrency = 2                        # default; 1 to 16
 max-upload-bytes-per-second = 4194304  # default (4 MiB/s); 0 is unlimited
 low-priority = true                    # default
+conversion-time-limit-secs = 600       # default; 0: no limit
 ```
 
 - `upload`: `false` makes `ah session import --upload` upload nothing and
@@ -1647,6 +1648,12 @@ low-priority = true                    # default
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth
   may go at once.
+- `conversion-time-limit-secs`: the longest one session's conversion may
+  take, in seconds; default 600, 0 for no limit. A session still converting
+  then is reported `unconvertible`, and later runs retry it once before they
+  skip it until its file changes
+  ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+  "Limits").
 - `low-priority`: run the import at the idle IO scheduling class and nice 10
   on Linux, throttled disk IO and nice 10 on macOS, and the background
   processing mode on Windows, so it does not starve the agents running on

@@ -219,6 +219,7 @@ Configuration keys (under the `[import]` section), read by `ah session import --
 - `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
 - `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
 - `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- `import.conversion-time-limit-secs` (integer, default 600; 0 no limit) - The longest one session's conversion may take; a session still converting then is reported unconvertible and retried by a later run.
 - **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
 
 **Subsystem Config Type**: `ImportConfig`

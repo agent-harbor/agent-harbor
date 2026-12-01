@@ -955,6 +955,32 @@ fn list_pinned_session(
     }
 }
 
+/// Attribute a main session's transcript to this execution in the
+/// execution-transcript record beside the ledger
+/// (`crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME`), forks
+/// included: a relaunch of the session recovers the lost execution's
+/// conversation only from a transcript listed there. A failure is logged,
+/// never fatal: it costs that recovery, never the recording.
+fn attribute_execution_transcript(
+    ledger: Option<&RecordedNativeSessionsLedger>,
+    agent: &AgentType,
+    native_session_id: &str,
+    session_file: &Path,
+) {
+    let Some(ledger) = ledger else {
+        return;
+    };
+    if let Err(error) = ledger.record_execution(agent, native_session_id, session_file) {
+        warn!(
+            ?agent,
+            %error,
+            record = %ledger.execution_path().display(),
+            "recorder session watcher: could not attribute the native session to this \
+             execution; a relaunch after it is lost cannot recover its conversation"
+        );
+    }
+}
+
 /// A native transcript that existed before the child started and that the
 /// launcher named as the session the child resumes (`ah agent record
 /// --follow-native-session`, which `ah session resume --agent` and
@@ -6296,6 +6322,12 @@ async fn run_watch_loop(
                 &resumed.path,
             );
         }
+        attribute_execution_transcript(
+            plan.ledger.as_ref(),
+            &agent,
+            &resumed.session_id,
+            &resumed.path,
+        );
         plan.attribution.push(AttributionRecord::new(
             &resumed.session_id,
             &resumed.path,
@@ -6586,6 +6618,12 @@ async fn run_watch_loop(
                                 "recorder session watcher: following the session the launch continues"
                             );
                             list_pinned_session(
+                                plan.ledger.as_ref(),
+                                &agent,
+                                source_proof.session_id(),
+                                &session_file,
+                            );
+                            attribute_execution_transcript(
                                 plan.ledger.as_ref(),
                                 &agent,
                                 source_proof.session_id(),
@@ -6999,6 +7037,14 @@ async fn run_watch_loop(
             // it is left out of the ledger, so `ah session import --upload`
             // still uploads it whole (`specs/Fleet-Session-Archive.md` §3
             // "Exclusions"): a duplicate at worst, never a loss.
+            if source_proof.parent_session_id.is_none() {
+                attribute_execution_transcript(
+                    plan.ledger.as_ref(),
+                    &agent,
+                    &session_id,
+                    &session_file,
+                );
+            }
             if source_proof.forked.is_none() {
                 list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
             } else {

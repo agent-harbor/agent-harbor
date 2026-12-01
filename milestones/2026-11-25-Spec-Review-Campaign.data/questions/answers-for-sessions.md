@@ -1887,6 +1887,8 @@ read` and the chrome title `No known input required`." For `control-center-error
 - **Operator note, 2026-12-01:** "I also have some existing research on VPNs and metadata-resistant messaging in the chat
   history of my chatgpt account which can probably be accessed". This is input for the VPN research milestone: the
   manager retrieves it. It is private and is never quoted in the public reproos repository.
+- **Operator approval, 2026-12-01:** "Read via a browser profile": the operator approved reading their ChatGPT research
+  on VPNs and metadata-resistant messaging read-only through a browser profile. The manager retrieves it for VPN-12.
 
 ### Q-1095 — separately built stackable-hooks shims chain their hooks (2026-12-01)
 
@@ -1970,3 +1972,29 @@ read` and the chrome title `No known input required`." For `control-center-error
   > non-loopback address. Without `--tls-cert` and `--tls-key`, the session generates a self-signed certificate at
   > start and prints its SHA-256 fingerprint, which a remote client pins; with them, it uses the user's certificate.
   > The bearer token therefore never crosses the network unencrypted.
+
+### Q-1098 — the certifying run refreshes the lock first, then checks (2026-12-01)
+
+- Decision: the revised option 1. The lock refresh (a re-pin that needs no solve) is the certifying run's first,
+  serial step; the existing before-and-after content-id, `ctime` and sibling checks then cover every edge.
+- Applies to: Inbox entry `re051/new:8` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. (reprobuild-pm `Test-Certificates.md:564-596`).
+- Drafted wording, from the analysis section of `Q-1098.md`:
+
+  Drafted wording (replaces the ordering sentence at lines 564-568):
+
+  > A lock-update node. When a plan contains at least one certificate-producing node, the engine runs one
+  > lock-update node for the attested repository as the first step of the run, before any edge starts. The
+  > before-run content id and the reference time of the `ctime` rule are taken when it completes, so the whole run
+  > is judged by the before/after check of "One tested state".
+
+  "**It changes no build input.**" then stays true without qualification.
+
+### Q-1103 — `time-to-answer` accepts `auto` (2026-12-01)
+
+- Decision: `time-to-answer` accepts `auto`, with `ConsentBoundary` as the hard floor.
+- Applies to: Inbox entry `re052/new:2` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d076/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1103.md`:
+
+  **Drafted wording** (Agent-Question-Automation.md, settings table and timeline):
+
+  > `manager.time-to-answer`: duration, `off`, or `auto` (default `10m`). Under `auto`, a draft whose confidence is _settled by spec_, in a category `auto-answer` permits, is sent as soon as it is prepared; every other draft waits as for `10m`.

@@ -16,7 +16,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-li
 import { MetaProvider } from '@solidjs/meta';
 import type { ExtensionDefaultsResponse } from '@agent-harbor/rest-client';
 
-const listExtras = vi.hoisted(() => vi.fn());
+const listExtensions = vi.hoisted(() => vi.fn());
 const addExtra = vi.hoisted(() => vi.fn());
 const removeExtra = vi.hoisted(() => vi.fn());
 const getExtensionDefaults = vi.hoisted(() => vi.fn());
@@ -35,7 +35,7 @@ vi.mock('~/lib/api', async () => {
     telemetryHealthClient: {},
     telemetryBadgeClient: {},
     apiClient: {
-      listExtras,
+      listExtensions,
       addExtra,
       removeExtra,
       getExtensionDefaults,
@@ -75,14 +75,14 @@ const SCOPE_SET: ExtensionDefaultsResponse = {
 function renderSettings() {
   return render(() => (
     <MetaProvider>
-      <Settings initialTab="extras" />
+      <Settings initialTab="extensions" />
     </MetaProvider>
   ));
 }
 
 describe('verify_per_scope_default_editors_write_db_rows', () => {
   beforeEach(() => {
-    listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    listExtensions.mockResolvedValue({ default: [], installed: [], clamped: [] });
     getUserPreferences.mockResolvedValue({});
     getVoiceTtsBackends.mockResolvedValue({
       configSource: 'test',
@@ -101,7 +101,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
   it('renders a disabled Extension as a remediation card in the editor', async () => {
     renderSettings();
 
-    await waitFor(() => expect(screen.getByTestId('extras-default-editors')).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('extensions-default-editors')).toBeTruthy());
     // The disabled Extension surfaces as a card (never a silently broken row).
     await waitFor(() => expect(screen.getByTestId('disabled-card-legacy-linter')).toBeTruthy());
     const card = screen.getByTestId('disabled-card-legacy-linter');

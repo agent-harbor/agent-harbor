@@ -205,12 +205,39 @@ async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
             return;
         }
     };
+    // SDS3: `daemon.sqlite` may be encrypted under the daemon key (Linux
+    // release builds since 2026-11-30). The watcher's own connection is keyed
+    // as every opener's is (`ah_local_db::daemon_db_key::key_for_open_async`:
+    // the key this process holds or loads for the file, none for a plaintext
+    // one); unkeyed, its first read failed with "file is not a database" and
+    // the wait facts ended at once.
+    let key = match ah_local_db::connection::sqlite_file_of_url(&url) {
+        Some(path) => match ah_local_db::daemon_db_key::key_for_open_async(&path).await {
+            Ok(key) => key,
+            Err(error) => {
+                failed(scope, id, "load the daemon key", &error);
+                unregister(scope, id);
+                return;
+            }
+        },
+        None => None,
+    };
     let connection = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .min_connections(1)
         .idle_timeout(None)
         .max_lifetime(None)
         .acquire_timeout(Duration::from_secs(5))
+        .after_connect(move |conn, _meta| {
+            let key = key.clone();
+            Box::pin(async move {
+                // `PRAGMA key` must be the first statement on the file.
+                if let Some(key) = &key {
+                    ah_local_db::sqlcipher::key_daemon_connection(conn, key).await?;
+                }
+                Ok(())
+            })
+        })
         .connect_with(options)
         .await;
     let connection = match connection {
