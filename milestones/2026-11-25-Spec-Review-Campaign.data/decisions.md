@@ -261,3 +261,6 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1074: the `prefix_references` change stays additive (no `user_version` bump now); the residual is stated and the bump folded into the next incompatible schema change.
 - 2026-12-01 — Q-1075: a record with undeclared products is never restored, for every restore; peer publishing waives nothing.
 - 2026-12-01 — Q-1076: the system shared store is public-only, like Nix's; private realizations go to the per-user store.
+- 2026-12-01 — Q-1077: M70 is a sandboxed gate plus a separate real-host qualification the user starts, as built.
+- 2026-12-01 — Q-1079: `chain-snapshot@3` with the six facts is introduced at the next full producer re-run.
+- 2026-12-01 — Q-1080: search index paths are `/idx/hash/{format}/{gen}/` with a `current.json` pointer, and the same for names.

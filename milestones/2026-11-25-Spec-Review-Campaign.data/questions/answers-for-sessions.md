@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage -->
 
 <!-- cspell:words omnibox -->
 
@@ -1529,3 +1529,47 @@ read` and the chrome title `No known input required`." For `control-center-error
 - Drafted wording, verbatim from `Q-1076.md`:
 
   **Recommendation.** (a): it keeps the store's sharing model simple and matches the 0755/0644 modes already specified. Drafted wording, a new first paragraph of §"ACL And Permission Model": "A system shared store holds only artifacts that every user of the host may read. A realization whose inputs any user may not read (a private source, a credentialed fetch) is refused by the system daemon and realized in the caller's per-user store. `QueryRoots` and `Status` return the caller's own rows, and every user's only to a member of the store's administrators group."
+
+### Q-1077 — Split, as built (2026-12-01)
+
+- Decision: M70 has two parts, as built and run: a sandboxed gate, and a separate real-host qualification that the user starts; the isolation rule keeps no exceptions.
+- Applies to: Inbox entry `re050/new:9` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1077.md`:
+
+  **Recommendation.** (a): it matches what was built and run, and keeps the isolation rule without exceptions. Drafted §"Purpose" second paragraph: "M70 has two parts. The **gate** runs the whole profile against a fixture home and the `HKCU\Software\Reprobuild-Tests` subkey, under the suite's isolation rules (Test-Suite-Architecture-Guidelines §"Tests Do Not Change the Invoking User's Home"), and runs in every suite. The **real-host qualification** applies the same profile to the user's own host and `~/dotfiles`; it runs only when the user starts it, is never discovered by a suite run, and begins with the recovery proof of §"Pre-Flight"."
+
+### Q-1079 — Bump at next full re-run (2026-12-01)
+
+- Decision: `chain-snapshot@3`, which requires the six facts, is introduced at the next full producer re-run, replacing the in-place `@1`/`@2` exception.
+- Applies to: Inbox entry `re050/new:11` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1079.md`:
+
+  **Drafted wording (option 1), replacing the exception in §5.2a:**
+
+  > The six facts of §5.3 are required from `blocktracer/chain-snapshot@3` on. A reader
+  > accepts `@1` and `@2` without them and refuses a `@3` that lacks one, naming the member
+  > and this rule.
+
+  The gap plan would be a deliverable in `Chain-Producer-Contract.milestones.org`, attached to
+  the next full producer re-run. No issue is needed: the decision is already recorded as open
+  in the document.
+
+### Q-1080 — Format + generation + pointer (2026-12-01)
+
+- Decision: search index paths separate the format from the rebuild generation, `/idx/hash/{format}/{gen}/{prefix}.bin`, with a short-lived `current.json` pointer, and the same layout for names.
+- Applies to: Inbox entry `re050/new:12` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1080.md`:
+
+  **Drafted wording, Search-And-Routing §5:**
+
+  > ```
+  > /idx/hash/current.json                    the generation and the formats it is published in
+  > /idx/hash/{format}/{gen}/{prefix}.bin
+  > ```
+  >
+  > A rebuild publishes a new `{gen}` and then moves `current.json`. A shard URL is never
+  > rewritten. `{format}` changes only when the stored bytes change shape (§5.5).
+
+  The same layout would go in §6 for names, in the Static-Site-Architecture §2.9 registry
+  rows (`/idx/*/current.json` mutable, 0 s / s-maxage 5 + SWR), and in Publishing-And-Caching
+  §4.
