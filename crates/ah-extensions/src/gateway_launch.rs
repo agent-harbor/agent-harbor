@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use ah_domain_types::{McpServerConfig, McpTransportType};
 
-use crate::schema::ExtraManifest;
+use crate::schema::ExtensionManifest;
 
 /// The environment variable that names the `ah` executable to run the gateway
 /// ([`gateway_executable`]).
@@ -164,19 +164,22 @@ pub enum GatewayLaunchError {
         why: String,
     },
     /// A `third_party_no_store` session enables connectors that declare
-    /// credentials ([`refuse_credentialed_connectors_in_third_party_session`]).
+    /// credentials, session or executor
+    /// ([`refuse_credentialed_connectors_in_third_party_session`]).
     #[error(
         "refusing to launch: this is a third_party_no_store session (a third-party grant is in \
-         force), and connector(s) {connectors:?} declare credentials. A connector credential \
-         reaches a session only through the egress broker, and the broker the launcher runs \
-         shares the launcher's uid, which a third-party session must not trust with the secret; \
-         connector credentials in such sessions wait for the out-of-uid credential broker to \
-         serve connector hosts (Department SaaS Connectors M8). Launch without these \
-         connectors, or in a trusted-local session"
+         force), and connector(s) {connectors:?} declare credentials (session [[credentials]] \
+         or executor credentials, [[executor_credentials]]). A session credential reaches the \
+         session only through the egress broker the launcher runs, under the launcher's uid, \
+         and an executor credential reaches the session's approved calls only through the \
+         broker the approved-call executor runs, under the server's uid; a third-party session \
+         must trust neither with the secret. Connector credentials in such sessions wait for \
+         the out-of-uid credential broker to serve connector hosts (Department SaaS \
+         Connectors M8). Launch without these connectors, or in a trusted-local session"
     )]
     CredentialedConnectorInThirdPartySession {
-        /// The connector Extensions that declare at least one credential, in
-        /// launch order.
+        /// The connector Extensions that declare at least one credential of
+        /// either kind, in launch order.
         connectors: Vec<String>,
     },
 }
@@ -191,12 +194,24 @@ pub enum GatewayLaunchError {
 /// that uid, so until the out-of-uid broker serves connector hosts (M8) such
 /// a session cannot be given a connector credential at all: today's launch
 /// would put the secret into the sandbox in cleartext, and a brokered launch
-/// would trust the wrong process with it. Both launch paths call this before
-/// anything is translated, materialized or injected. Connectors without
-/// credentials, non-connector Extensions, and every connector in a
+/// would trust the wrong process with it. Every launch path calls this
+/// before anything is translated, materialized or injected. Connectors
+/// without credentials, non-connector Extensions, and every connector in a
 /// trusted-local session are allowed.
+///
+/// "Credentialed" here counts `[[executor_credentials]]` as well as
+/// `[[credentials]]` (the platform's Third-Party-Web-Integration.md
+/// § "Department SaaS connector hosts through the out-of-uid broker", rule 9,
+/// last bullet; decision 5). An executor credential is never bound into the
+/// session, but the approved-call executor binds it in a launcher broker
+/// under the REST server's uid, which a session under a third-party grant
+/// must not trust either, so an executor-only connector (the built-in
+/// `quickbooks-accounting`) is refused until its approved calls bind through
+/// the out-of-uid broker. This predicate is deliberately wider than the
+/// launch's own `is_credentialed_connector` (in `ah-cli`), which decides what
+/// the session's broker binds and so ignores executor credentials.
 pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     grant: ThirdPartyGrantPresence,
 ) -> Result<(), GatewayLaunchError> {
     if grant == ThirdPartyGrantPresence::Absent {
@@ -204,8 +219,10 @@ pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
     }
     let mut connectors: Vec<String> = Vec::new();
     for (name, manifest) in manifests {
+        let credentialed =
+            !manifest.credentials.is_empty() || !manifest.executor_credentials.is_empty();
         if manifest.connector_policy.is_some()
-            && !manifest.credentials.is_empty()
+            && credentialed
             && !connectors.iter().any(|known| known == name)
         {
             connectors.push(name.to_string());
@@ -229,7 +246,7 @@ pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
 /// traffic around the proxy, before anything is translated, materialized or
 /// started. A launch whose connectors declare no pattern is allowed.
 pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     why: &str,
 ) -> Result<(), GatewayLaunchError> {
     let mut connectors: Vec<String> = Vec::new();
@@ -288,7 +305,7 @@ pub fn connector_credential_placeholder(credential: &crate::schema::Credential) 
 }
 
 /// Whether `manifest` is a connector with at least one write-gated tool.
-fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
+fn has_write_gated_tools(manifest: &ExtensionManifest) -> bool {
     manifest
         .connector_policy
         .as_ref()
@@ -306,7 +323,7 @@ fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
 /// call later. A blank id counts as none. Whether the id names a session the
 /// daemon knows is the server's check, at `POST /api/v1/proposals`.
 pub fn require_session_for_write_gated<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     session: Option<&str>,
 ) -> Result<(), GatewayLaunchError> {
     if session.is_some_and(|id| !id.trim().is_empty()) {
@@ -337,7 +354,7 @@ pub fn require_session_for_write_gated<'m>(
 /// only read-only and forbidden tools, or with write-gated tools and no
 /// declared credential, launches either way.
 pub fn refuse_cleartext_write_gated_credentials<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     delivery: ConnectorCredentialDelivery,
 ) -> Result<(), GatewayLaunchError> {
     if delivery == ConnectorCredentialDelivery::Brokered {
@@ -461,7 +478,7 @@ pub fn resolve_connector_server(
 /// The connector Extensions among `manifests` (those declaring a
 /// `[connector_policy]`), each with the names of the MCP servers it declares.
 pub fn connector_servers<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
 ) -> Vec<(String, Vec<String>)> {
     manifests
         .into_iter()
@@ -564,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_connectors_stdio_server_is_rewritten_to_run_behind_the_gateway() {
-        let manifest: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let manifest: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let connectors = connector_servers([("stripe-finance", &manifest)]);
         assert_eq!(
             connectors,
@@ -681,7 +698,8 @@ mod tests {
     fn a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists() {
         use crate::test_support::MERCURY_TREASURY_TOML;
         use ConnectorCredentialDelivery::{Brokered, Cleartext};
-        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let gated: ExtensionManifest =
+            toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
         refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Brokered)
             .expect("a brokered write-gated connector launches (decision C lifted)");
         assert_eq!(
@@ -703,8 +721,8 @@ mod tests {
         assert!(message.contains("M7d"), "{message}");
 
         // Without a credential, or without write-gated tools, it launches.
-        let no_credential: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
-        let read_only: ExtraManifest =
+        let no_credential: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtensionManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
         refuse_cleartext_write_gated_credentials(
             [
@@ -734,10 +752,11 @@ mod tests {
     #[test]
     fn a_credentialed_connector_is_refused_in_a_third_party_session() {
         use crate::test_support::MERCURY_TREASURY_TOML;
-        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
-        let read_only: ExtraManifest =
+        let gated: ExtensionManifest =
+            toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let read_only: ExtensionManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
-        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let bare: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let set = [
             ("mercury-brex-treasury", &read_only),
             ("stripe-plain", &bare),
@@ -771,11 +790,79 @@ mod tests {
             .expect("a trusted-local session is not refused");
     }
 
+    /// Platform Third-Party-Web-Integration.md § "Department SaaS connector
+    /// hosts through the out-of-uid broker", rule 9 (last bullet) and
+    /// decision 5: the launch-time predicate counts `[[executor_credentials]]`
+    /// as well as `[[credentials]]`, so under a third-party grant a connector
+    /// that declares only an executor credential is refused like any other
+    /// credentialed connector until M8 routes its approved calls through the
+    /// out-of-uid broker. Both a synthetic executor-only connector and the
+    /// real built-in `quickbooks-accounting` manifest (the one connector that
+    /// ships that way) are checked. Controls: the same manifests without the
+    /// grant, and a connector with no credential of either kind under it.
+    #[test]
+    fn an_executor_only_connector_is_refused_in_a_third_party_session() {
+        let executor_only: ExtensionManifest = toml::from_str(&format!(
+            "{STRIPE_FINANCE_TOML}\n[[executor_credentials]]\nname = \"stripe-write-key\"\n\
+             service = \"stripe\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
+        ))
+        .unwrap();
+        assert!(
+            executor_only.credentials.is_empty() && executor_only.executor_credentials.len() == 1,
+            "the fixture declares an executor credential and no session credential"
+        );
+        let quickbooks_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ah-lib/extensions/quickbooks-accounting/extension.toml");
+        let quickbooks: ExtensionManifest =
+            toml::from_str(&std::fs::read_to_string(&quickbooks_path).unwrap()).unwrap();
+        assert!(
+            quickbooks.credentials.is_empty() && !quickbooks.executor_credentials.is_empty(),
+            "quickbooks-accounting gives the session no credential, only the executor one"
+        );
+        let bare: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let set = [
+            ("stripe-executor-only", &executor_only),
+            ("stripe-plain", &bare),
+            ("quickbooks-accounting", &quickbooks),
+        ];
+
+        let err = refuse_credentialed_connectors_in_third_party_session(
+            set,
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect_err("executor-only connectors under a grant");
+        assert_eq!(
+            err,
+            GatewayLaunchError::CredentialedConnectorInThirdPartySession {
+                connectors: vec![
+                    "stripe-executor-only".to_string(),
+                    "quickbooks-accounting".to_string()
+                ],
+            }
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("third_party_no_store")
+                && message.contains("executor credentials")
+                && message.contains("M8"),
+            "{message}"
+        );
+
+        refuse_credentialed_connectors_in_third_party_session(set, ThirdPartyGrantPresence::Absent)
+            .expect("a trusted-local session is not refused");
+        refuse_credentialed_connectors_in_third_party_session(
+            [("stripe-plain", &bare)],
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect("a connector with no credential of either kind launches under a grant");
+    }
+
     #[test]
     fn a_write_gated_connector_without_a_session_is_refused() {
         use crate::test_support::MERCURY_TREASURY_TOML;
-        let gated: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
-        let read_only: ExtraManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
+        let gated: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtensionManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
         for session in [None, Some(""), Some("  ")] {
             let err = require_session_for_write_gated(
                 [
@@ -801,7 +888,7 @@ mod tests {
 
     #[test]
     fn a_non_connector_manifest_contributes_nothing() {
-        let plain: ExtraManifest = toml::from_str(
+        let plain: ExtensionManifest = toml::from_str(
             "name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n[[mcp_servers]]\nname = \"s\"\ntype = \"stdio\"\ncommand = \"c\"\n",
         )
         .unwrap();
@@ -809,7 +896,7 @@ mod tests {
     }
 
     /// A manifest of the read-only connector `name` declaring `patterns`.
-    fn shield_manifest(name: &str, patterns: &[&str]) -> ExtraManifest {
+    fn shield_manifest(name: &str, patterns: &[&str]) -> ExtensionManifest {
         let list: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
         toml::from_str(&format!(
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
@@ -856,7 +943,7 @@ mod tests {
             "{message}"
         );
 
-        let stripe: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let stripe: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         refuse_shield_patterns_without_a_shielding_proxy(
             [("ledger-plain", &plain), ("stripe-finance", &stripe)],
             "capture is off",

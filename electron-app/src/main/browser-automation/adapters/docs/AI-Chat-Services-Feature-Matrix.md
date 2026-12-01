@@ -8,6 +8,8 @@
 
 **Last Updated**: 2026-01-25
 
+Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in `crates/cloud-providers/docs/`. This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
+
 ---
 
 ## Feature Categories
@@ -42,7 +44,7 @@ Autonomous multi-step research workflows that plan, execute, and synthesize find
 
 | Service      | Feature Name  | Enable Method                                   | Research Process             | Output Format                       | Extraction                 | Remarks                                                    |
 | ------------ | ------------- | ----------------------------------------------- | ---------------------------- | ----------------------------------- | -------------------------- | ---------------------------------------------------------- |
-| **ChatGPT**  | ❌ None       | N/A                                             | N/A                          | N/A                                 | N/A                        | No multi-step research mode                                |
+| **ChatGPT**  | Deep Research | "Deep research" in the composer's tools menu    | Multi-step with source panel | Research report with citations      | ✅ Required                | Plus/Pro; runs for minutes before the report appears       |
 | **Claude**   | ❌ None       | N/A                                             | N/A                          | N/A                                 | N/A                        | No dedicated research mode (can approximate with Projects) |
 | **Gemini**   | Deep Research | Model selector (Gemini 2.0 Flash Deep Research) | **4-phase autonomous loop**  | Comprehensive report with citations | ✅ **Critical**            | Most sophisticated research agent                          |
 | **Grok**     | DeepSearch    | Model selector (Grok 2 + DeepSearch)            | Multi-step with source panel | Structured research report          | ✅ Required                | Similar to Gemini Deep Research                            |
@@ -249,15 +251,15 @@ Edit previous messages to create alternate conversation branches.
 
 AI can search the web and cite sources.
 
-| Service      | Search Feature    | Enable Method                        | Source Citations      | Extraction  | Remarks                                                        |
-| ------------ | ----------------- | ------------------------------------ | --------------------- | ----------- | -------------------------------------------------------------- |
-| **ChatGPT**  | ❌ (in free tier) | N/A                                  | N/A                   | N/A         | Available in Plus tier with GPT-4 browse                       |
-| **Claude**   | ❌                | N/A                                  | N/A                   | N/A         | No native web search                                           |
-| **Gemini**   | ✅ Built-in       | Automatic                            | ✅ Numbered citations | ✅ Required | Always enabled; shows sources at bottom                        |
-| **Grok**     | DeepSearch        | Model selector (Grok 2 + DeepSearch) | ✅ Structured sources | ✅ Required | Multi-step research with source panel                          |
-| **DeepSeek** | Search            | Toggle before send                   | ✅ (format unclear)   | ✅ Required | "Search" toggle in compose area                                |
-| **ChatZAI**  | Search            | Toggle before send (Single/Advanced) | ✅ (format unclear)   | ✅ Required | Two modes: Single search, Advanced search                      |
-| **Kimi**     | Web Search        | Toggle before send                   | ✅ (format unclear)   | ✅ Required | Integrated search capability; up to 200k context for web pages |
+| Service      | Search Feature | Enable Method                        | Source Citations       | Extraction  | Remarks                                                        |
+| ------------ | -------------- | ------------------------------------ | ---------------------- | ----------- | -------------------------------------------------------------- |
+| **ChatGPT**  | Search         | "Search" toggle before send          | ✅ Inline source links | ✅ Required | Free tier included                                             |
+| **Claude**   | Web search     | Toggle before send                   | ✅ Inline citations    | ✅ Required | Free tier included                                             |
+| **Gemini**   | ✅ Built-in    | Automatic                            | ✅ Numbered citations  | ✅ Required | Always enabled; shows sources at bottom                        |
+| **Grok**     | DeepSearch     | Model selector (Grok 2 + DeepSearch) | ✅ Structured sources  | ✅ Required | Multi-step research with source panel                          |
+| **DeepSeek** | Search         | Toggle before send                   | ✅ (format unclear)    | ✅ Required | "Search" toggle in compose area                                |
+| **ChatZAI**  | Search         | Toggle before send (Single/Advanced) | ✅ (format unclear)    | ✅ Required | Two modes: Single search, Advanced search                      |
+| **Kimi**     | Web Search     | Toggle before send                   | ✅ (format unclear)    | ✅ Required | Integrated search capability; up to 200k context for web pages |
 
 **Implementation Notes**:
 

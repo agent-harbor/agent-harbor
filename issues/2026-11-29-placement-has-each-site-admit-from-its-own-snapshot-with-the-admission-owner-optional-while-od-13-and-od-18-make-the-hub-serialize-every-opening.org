@@ -1,0 +1,149 @@
+#+TITLE: No admission owner exists in code, so every site admits an account's openings from its own snapshot, while OD-13 and OD-18 make the hub the owner that serializes them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Credentials-Management.md § "Placement: one planner library, two selection sites" (Concurrency; Admission, horizon and pace at both sites) and § Operator decisions OD-13, OD-18; the 5-hour admission gate at both sites (crates/ah-cli/src/agent/credential_selection.rs, crates/llm-api-proxy/src/remote/selection.rs)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the account-selection-policy-s2 cluster, batch y4ah8), checked 2026-11-29
+  :END:
+
+* Observed
+
+  The operator's decisions of 2026-11-14 in =specs/Credentials-Management.md=
+  § "Operator decisions" give admission one owner:
+
+  - OD-13: "Approved by the operator 2026-11-14: as recommended: one
+    admission owner serializing the openings where one exists (the planner
+    owner); else subtract $(n_{\text{sel}}-1)\hat E_{0.9}$ at visible sites
+    and use $1/n_{\text{sel}}$ shares at invisible ones."
+  - OD-18: "Amended and approved by the operator 2026-11-14: the planner
+    owner is the hub: a fleet always has one, because sessions reach each
+    other through it."
+
+  § "Placement: one planner library, two selection sites", **Who computes**,
+  repeats it: "The fleet hub is the planner owner (OD-18): it owns the
+  account limits store for the fleet, plans, and serializes admission
+  (OD-13)."
+
+  The same section's **Concurrency** paragraph then describes the
+  fallback of OD-13 as the rule, and the owner as an option:
+
+  "Sites are different: each site that holds the account's credential
+  decides from its own snapshot. For an account selected from
+  $n_{\text{sel}} > 1$ sites whose sessions reach each other's live set
+  within the reading interval, the gate reduces $R_{\text{eff}}$ by
+  $(n_{\text{sel}} - 1)\,\hat E_{0.9}$, the agent's 0.9 projected spend of
+  one session (one candidate in flight per other site). Where the sites
+  cannot see each other's sessions, each site tests against
+  $1/n_{\text{sel}}$ of the budget, ...; the operator can instead name one
+  admission owner (`planner-owner`) that all sites ask."
+
+  and **Admission, horizon and pace at both sites**: "Stage 2 and the
+  horizon terms are computed by the same library at both sites, from the
+  site's own inputs".
+
+  The two texts cannot both hold. Under OD-13 with OD-18 a fleet with a hub
+  has one owner that serializes the openings of an account, and the margin
+  applies only where no owner exists. Under § Concurrency every site admits
+  from its own snapshot, and the margin covers one candidate in flight per
+  other site, so a burst of several openings at two sites on the same
+  reading can together exceed the window, which OD-13's owner is there to
+  prevent ("The owner removes the over-admission race").
+
+  The code follows § Concurrency. EWS8 built the gate at both sites from
+  each site's own inputs (=milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org=
+  EWS8, "One library at both sites"), and no code names an admission owner
+  (* Evidence). Nothing plans one: the milestones name OD-13 only as an
+  input of EWS8 and of the hub-redundancy simulation (MRP9, "one admission
+  owner per term"), and neither builds the owner or the call a site makes
+  to it.
+
+* Expected
+
+  OD-13 and OD-18 govern: they are dated, approved operator decisions, and
+  the § Placement paragraph is design text that restates them. § Placement
+  states that the hub, as the planner owner, admits every opening of an
+  account for every site, and that the margin and the shares are the rule
+  only where no planner owner exists. The implementation then needs:
+
+  1. the call by which a local launch and the proxy host ask the hub to
+     admit an opening, and what a site does when the hub cannot be reached
+     (fail to the margin and shares of OD-13's else-branch, with an audit
+     note);
+  2. the hub's opened-session ledger as rows of its database (MAS-INV29);
+  3. a two-site test (* Confirmation).
+
+* Evidence
+
+  2026-11-29: the specification side is settled. =2dc64359b= (not yet on
+  =agents=, see the campaign's landing queue) rewrites § Placement's
+  Concurrency paragraph to state the planner owner as the admission owner
+  across sites (OD-13, OD-18), with the margin and the shares only where
+  no planner owner exists. The quotes under * Observed are of =8b3c12e15=,
+  before that commit. What remains is the implementation, listed under *
+  Expected, and the hub-unreachable rule, which no decision covers yet.
+
+  Demonstrated by the comparison below over the document and the code at
+  agent-harbor =8b3c12e15= (=agents=, identical to the review snapshot
+  =8b3c12e1541e=). No program was run.
+
+  #+begin_src sh
+  grep -n -E 'serializes admission \(OD-13\)|decides from its own snapshot|one candidate in flight per other site|can instead name one admission owner|from the site.s own inputs' specs/Credentials-Management.md
+  grep -n -o -E 'one admission owner serializing the openings where one exists \(the planner owner\)|the planner owner is the hub: a fleet always has one' specs/Credentials-Management.md
+  git grep -n -i -E 'admission[ _]owner|planner[ _]owner' -- crates
+  #+end_src
+
+  #+begin_example
+  4160:the fleet, plans, and serializes admission (OD-13). Where the org uses the server (multi-device
+  4198:each site that holds the account's credential decides from its own snapshot. For an account
+  4201:agent's 0.9 projected spend of one session (one candidate in flight per other site). Where the sites
+  4204:operator can instead name one admission owner (`planner-owner`) that all sites ask.
+  4212:same library at both sites, from the site's own inputs, and are _not_ part of the stored plan: the
+  5604:one admission owner serializing the openings where one exists (the planner owner)
+  5609:the planner owner is the hub: a fleet always has one
+  crates/ah-credentials/src/pool_claim.rs:16://! 1. **Authority.** Only the claim owner assigns (Q122; the planner owner of
+  #+end_example
+
+  The one code hit is the pooled-credential claim owner (VAR-AREQ3), not
+  admission.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim in part and corrected it. The reviewer had
+  said that none of the safeguards provides an authoritative owner. The
+  reader found that OD-13, OD-18 and MAS-INV29 choose one, so the defect is
+  the contradiction recorded here plus the missing call to the owner. It
+  also limited the over-admission trigger to the path without an owner:
+  sites that see each other, and a burst of more than one opening per site
+  within a reading interval. It did not read the local launcher's
+  admission code or Remote-LLM-Proxy-Account-Selection.md step 4 in full.
+
+  Searched every version of every record under =issues/= of agent-harbor
+  (=agents=, full history) and the live records of agent-harbor-pm
+  (=latest= =2121109=) for =OD-13=, =admission owner= and =admission=. The
+  only record on the owner is the hub-redundancy record (Related), which is
+  about the owner's high availability, not about sites using it.
+
+* Related
+
+  - [[file:2026-11-14-hub-redundancy-for-the-planner-owner-limit-store-and-admission.org][2026-11-14-hub-redundancy-for-the-planner-owner-limit-store-and-admission]]
+    (the owner's redundancy; MRP9 of
+    =milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=)
+  - specs/Account-Selection-Test-Strategy.md W21 ("the margin covers one
+    candidate in flight at the other site"), which tests the fallback path
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison under * Evidence; no
+  program has to run for it to show. The implementation gap is
+  demonstrated by the same search: no code implements the owner OD-13
+  names. The fix owes a two-site test in the account-selection suite
+  (Account-Selection-Test-Strategy.md, beside W21): one account, a hub, a
+  local site and a proxy site that each open three sessions on the same
+  5-hour reading. Every opening passes through the hub's admission, and the
+  sum admitted never exceeds the window's effective remainder. With the hub
+  unreachable, the control: each site falls back to the margin and shares
+  and records the audit note.

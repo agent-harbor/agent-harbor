@@ -1,0 +1,34 @@
+# GitHub REST API: List email addresses for the authenticated user (GET /user/emails, the user:email scope).
+# https://docs.github.com/en/rest/users/emails#list-email-addresses-for-the-authenticated-user
+# https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 4998
+x-ratelimit-reset: {reset}
+
+[
+  {
+    "email": "zahary@work.example",
+    "verified": true,
+    "primary": true,
+    "visibility": "private"
+  },
+  {
+    "email": "Z@Second.Example",
+    "verified": true,
+    "primary": false,
+    "visibility": null
+  },
+  {
+    "email": "unconfirmed@example.net",
+    "verified": false,
+    "primary": false,
+    "visibility": null
+  }
+]

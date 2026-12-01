@@ -1069,9 +1069,10 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// The served windows of `account` as the pacing rule's inputs.
 /// The plan-worth listing (AL-AREQ12) over REST: the seeded Claude account on
 /// the bare tier `max` is priced as Claude Max, marked as an assumed tier,
-/// with no served usage and no measurement, so its state is the prior and its
-/// `K` the row's weekly median (775 USD). An account whose tier is unpriced
-/// (`plus`, a Codex account) has no row.
+/// with no served usage and no measurement, so its series with a prior (Opus,
+/// and Sonnet from the Opus row) are in the prior state, `unrescaled`, and
+/// Opus's `K` is the row's weekly median (775 USD). An account with no
+/// recorded plan tier (`codex:work-b`) has no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let server = start_server(None).await;
@@ -1085,12 +1086,30 @@ async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let rows = listing["rows"].as_array().expect("rows");
     assert!(
         rows.iter().all(|row| row["account_id"] != "codex:work-b"),
-        "a plus tier is unpriced and has no row: {listing:#}"
+        "an account with no plan tier has no row: {listing:#}"
+    );
+    let series: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|row| row["account_id"] == "claude:work-a")
+        .map(|row| {
+            (
+                row["model_class"].as_str().unwrap_or_default(),
+                row["mode"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        series,
+        [("opus", "standard"), ("sonnet", "standard")],
+        "{listing:#}"
     );
     let row = rows
         .iter()
-        .find(|row| row["account_id"] == "claude:work-a")
-        .unwrap_or_else(|| panic!("claude:work-a has a row: {listing:#}"));
+        .find(|row| row["account_id"] == "claude:work-a" && row["model_class"] == "opus")
+        .unwrap_or_else(|| panic!("claude:work-a has an opus row: {listing:#}"));
+    assert_eq!(row["provider"], "anthropic");
+    assert_eq!(row["unrescaled"], true, "a prior-state row is unrescaled");
+    assert_eq!(row["prior_derived"], false);
     assert_eq!(row["plan"], "claude-max");
     assert_eq!(row["assumed_tier"], true, "a bare max is an assumed tier");
     assert_eq!(row["model_class"], "opus");
@@ -2257,7 +2276,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

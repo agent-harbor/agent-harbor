@@ -2420,6 +2420,21 @@ pub struct AccessPointArgs {
     #[arg(long = "rest-port")]
     pub rest_port: Option<u16>,
 
+    /// Serve the REST listener over HTTPS from `<DIR>/server-chain.crt` and
+    /// `<DIR>/server.key` (the layout `ah server tls-internal` writes).
+    /// Honors `AH_REST_TLS_DIR`. The files are re-read when their
+    /// modification time changes. Specified in `specs/CLI/server.md`
+    /// (M7, approved 2026-11-29 by operator, relayed by fm-mgr).
+    #[arg(long = "rest-tls-dir", value_name = "DIR", env = "AH_REST_TLS_DIR")]
+    pub rest_tls_dir: Option<PathBuf>,
+
+    /// Allow a non-loopback `--rest-host` without TLS on a hub serving the
+    /// bootstrap-token redemption (`AH_HUB_STATE_DIR` set); refused without
+    /// this flag because the token and the owner key would cross the wire in
+    /// the clear.
+    #[arg(long = "rest-allow-plain-http")]
+    pub rest_allow_plain_http: bool,
+
     /// Disable the REST listener. The process still binds the ACP UDS
     /// (and the fleet QUIC service when `--fleet-listen` is set). The
     /// daemon's legacy `webui.pid` shim is NOT written.
@@ -3124,6 +3139,8 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
@@ -3252,6 +3269,8 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
@@ -3591,8 +3610,16 @@ impl AccessPointArgs {
         // gateway-ownership claim succeeds.
         if let Some(db) = database.as_deref() {
             let node_id = gateway_node_id();
+            // Registered while the clients that waited for this start
+            // arrive: a busy database is waited out (retried with backoff,
+            // logged), never a reason to exit; another error still is.
             ah_local_db::ServerNodeStore::new(db.pool())
-                .register(&node_id, env!("CARGO_PKG_VERSION"), &local_addr.to_string())
+                .register_retrying_while_busy(
+                    &node_id,
+                    env!("CARGO_PKG_VERSION"),
+                    &local_addr.to_string(),
+                    ah_local_db::BusyBackoff::default(),
+                )
                 .await
                 .context("register executor-gateway node in durable state")?;
             let heartbeat_pool = db.pool().clone();
@@ -9107,6 +9134,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,
@@ -9168,6 +9197,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,

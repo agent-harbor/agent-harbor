@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 (2026-11-18), SP2 (2026-11-19), SP3 (2026-11-26, landed through acq-gaps/sp3) and SP4 (2026-11-26, landed through acq-gaps/sp4) are done; the initiative's milestones are complete.
+:next_steps: SP1 (2026-11-18), SP2 (2026-11-19), SP3 (2026-11-26, landed through acq-gaps/sp3) and SP4 (2026-11-26, landed through acq-gaps/sp4) are done; SP5 (end-of-run teardown of what a pack started) is planned.
 :last_updated: 2026-11-26
 :current_milestone: SP4
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
@@ -493,3 +493,30 @@ Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
 - Further test (same file): =bundled_pack_redirect_refused_outside_the_test_harness= (a run without =NEXTEST= / =AH_TEST_HARNESS= refuses =AH_TEST_SITE_PACK_REDIRECT= before loading anything; no report, no request). Unit tests: =agent-browser-profiles= =site_pack_rules= (uncovered domains only, idempotent, removal by source, never looser than the profile's default, a malformed block left untouched, profile listing) and the =source= vectors (Rust 44/44; the Electron validator 25/25, including a policy that dropped a source not being the profile's); =ah-extensions= =bundled_packs_are_offered_and_checked_only_once_enabled= (offered, checked only once enabled, shadowed by an installed copy); =ah-cli= redirect tests (followed only under the harness, loopback only, path and query kept).
 - Revert checks (2026-11-26, Linux; each an env-switched mutation in one build, run against its test; the four mutated files restored from saved copies, =cmp=-identical, no =SP4_MUT= left): the gate ignoring enablement → =bundled_packs_disabled_until_enabled= fails ("refused with SITE_PACK_DISABLED"); disabled built-ins checked → same test fails (the disabled pack in =pack_checks=); enabling writing no rules → =bundled_ebay_pack_defaults_operator_only= fails (no =ebay.com= rule); a covered domain given a rule anyway → same test fails (=enable= exits non-zero: the duplicate of the operator's =ebay.de= rule is refused by the write's own validation, so the operator's rule is never shadowed); disable removing every rule → same test fails (the operator's rule gone); a later profile given no rules → same test fails; the redirect honored outside the harness → =bundled_pack_redirect_refused_outside_the_test_harness= fails (the run exits 0). Without a mutation the three tests pass.
 - First e2e run: all three failed on the test's own flag placement (=--json= is a top-level =ah= flag, and =browser-profiles='s own); the second found =list-lots= read an empty body, because =browser.fetch= returns a body only when the run asks for it (=include_body=), so the script now reads the data with a page-side fetch, the request the auction page itself makes. Third run 3/3.
+
+** SP5: The run's confinement outlasts what the run started
+:PROPERTIES:
+:status: planned
+:depends_on: SP1
+:complexity: small
+:END:
+
+Serves SITE-AREQ3. Spec: specs/Browser-Automation/Browser-Command.md "Site
+packs", "Confinement in the host" and "Durable instances". Today the run's
+end disposes of the script sandbox and sets =instance.sitePackPolicy= to
+=undefined= (=electron-app/src/main/automation-rpc.ts=); a durable
+instance's page, its timers and workers keep running under the profile's
+ordinary modes.
+
+*** Deliverables
+- [ ] Before the pack policy is cleared, every page and popup of the session
+  is sent to =about:blank= (popups closed) and every service worker
+  registered during the run is unregistered; the run's timeout covers this
+  teardown.
+- [ ] The next command on a durable instance after a pack's run starts on
+  =about:blank=.
+
+*** Verification
+- test_name: pack_policy_outlives_timers_and_workers_left_by_the_run
+  description: On a durable instance, a pack script schedules a delayed fetch, starts a dedicated worker that fetches later, and registers a service worker, all aimed at an undeclared loopback fixture host, then returns. After the run reports success the fixture host receives no request, and the instance's page is =about:blank=. Control: the same delayed fetch to a declared domain from a non-pack command reaches its host.
+  status: pending

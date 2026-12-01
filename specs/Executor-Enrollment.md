@@ -1032,7 +1032,7 @@ platform-provisioned host, and only the platform makes an executor one:
          `guest_protocol_mismatch`), and the **session bundle**: the
          credentials the host redeemed over its own connection (the
          task-scoped SDK token among them), the recording-upload token and the
-         Extras bundle. Never the SVID, its key or the executor credential
+         Extensions bundle. Never the SVID, its key or the executor credential
          key.
        - **The guest runner** (`ah server guest-runner`, hidden):
          `install-bundle` writes the bundle to the guest's tmpfs

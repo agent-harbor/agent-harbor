@@ -1,0 +1,116 @@
+#+TITLE: A direct =--fs-snapshots agentharborfs= launch on a kernel transport preloads the interpose shim with no daemon endpoint, so the agent cannot list a directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ =450d718cbb= (agents). Reproduced on Linux (nixos-ci-bare-003) with a debug =ah 0.6.17-dev= built from this checkout on 2026-11-29 and a debug =libagentharborfs_interpose_shim.so= (the shim crate has not changed since =38fa3b691c=, 2026-11-27). The FUSE host was served by the host's =ah-fs-snapshots-daemon=.
+  :area: =crates/ah-cli/src/agent/start.rs= (=AgentStartArgs::run=, the "inject the interpose shim" block after the =workspace_ready= phase marker); =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (=opendir= hook)
+  :END:
+
+* Observed
+
+** The agent's =ls= fails
+
+  An unsandboxed direct launch with a stand-in =claude= (a shell script that
+  records its environment and working directory, runs =ls -la=, then waits):
+
+  #+begin_example
+  ah claude --no-sandbox --home-isolation host --working-copy cow-overlay \
+     --fs-snapshots agentharborfs -- -p probe
+  #+end_example
+
+  The agent's environment had the shim preloaded and nothing to bind it:
+
+  #+begin_example
+  AGENTHARBORFS_INTERPOSE_SHIM_PATH=…/debug/libagentharborfs_interpose_shim.so
+  LD_PRELOAD=…/debug/libagentharborfs_interpose_shim.so:/nix/store/…-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so
+  #+end_example
+
+  =AGENTHARBORFS_INTERPOSE_SOCKET= and =AGENTHARBORFS_BRANCH_ID= were unset.
+  The agent ran on the FUSE branch directory
+  (=/run/user/1013/agentharborfs-d1307237/branches/d358ebe3f1aab9a1=), and
+  its =ls -la= printed:
+
+  #+begin_example
+  ls: cannot open directory '.': Input/output error
+  #+end_example
+
+  The same happens outside any launch:
+
+  #+begin_example
+  $ LD_PRELOAD=…/libagentharborfs_interpose_shim.so ls /tmp/tmp.fTK1KCmBIX
+  ls: cannot open directory '/tmp/tmp.fTK1KCmBIX': Input/output error   (exit 2)
+  $ LD_PRELOAD=…/libagentharborfs_interpose_shim.so cat /tmp/tmp.fTK1KCmBIX/f
+  x                                                                      (exit 0)
+  #+end_example
+
+** Why
+
+  - In =AgentStartArgs::run=, the block that injects the shim runs when the
+    prepared workspace's provider is =AgentHarborFs= and =self.fs_snapshots=
+    matches =FsSnapshotsType::AgentHarborFsInterpose= *or*
+    =FsSnapshotsType::AgentHarborFs=. =AgentHarborFs= is the
+    =--fs-snapshots agentharborfs= value, which on Linux selects FUSE
+    (=FsSnapshotsType= doc comment in =crates/ah-cli/src/tui.rs=). It then
+    prepends the shim to =LD_PRELOAD= (=DYLD_INSERT_LIBRARIES= on macOS).
+    The two-value match dates from the rename in =d82e91115a=
+    (2026-09-13). The same launch with =--fs-snapshots agentharborfs-fuse=, or
+    with =auto= resolving to AgentHarborFS, injects nothing.
+  - Nothing in =crates/ah-cli/src= sets =AGENTHARBORFS_INTERPOSE_SOCKET= or
+    =AGENTHARBORFS_BRANCH_ID= for the agent. A kernel-transport branch has no
+    interpose daemon to name.
+  - With no socket, the shim's constructor skips the handshake. =stat= and
+    =open= then fall back to the native call: =send_fstatat_request_typed=
+    says "A process that loaded the shim without configuring a socket …
+    must be able to degrade to the native syscall". The =opendir= hook never
+    falls back ("CRITICAL: Do NOT fall back - propagate error"), so every
+    directory listing fails with =EIO=. The agent can read and write files
+    it already knows by name, but cannot list a directory, and so cannot run
+    =git status=, a build or a test runner.
+
+  This is attributed as a defect, not a trade-off: no code comment or spec
+  gives a reason to preload the shim into a kernel-transport launch. One
+  possible reason is the macOS case where =agentharborfs= falls back to
+  interpose when FSKit is unavailable. In that case the provider that
+  prepared the workspace is the interpose transport, and the launcher could
+  decide by that instead of by the flag.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md= § Interpose: "PID-based branch
+    binding is only used in interpose mode; FUSE/FSKit/WinFsp modes use
+    path-prefix branch resolution". A kernel-transport branch is reached
+    through its mount, and no process in it needs the interpose shim.
+  - =specs/CLI/README.md= (=--fs-snapshots=): =agentharborfs= "auto-selects
+    the best AgentHarborFS transport for the platform — FSKit on macOS
+    15.4+, WinFSP on Windows, FUSE on Linux". When it selected FUSE, the
+    launch should behave like =agentharborfs-fuse=, which works.
+  - If the shim is ever loaded, =specs/CLI/snapshot.md= § =ah branch exec=,
+    "Branches isolated by process interposition", says the bound process's
+    "environment names the daemon endpoint and the AgentHarborFS branch id".
+    A shim with neither is not a binding.
+
+* Suggested direction
+
+  1. Inject the shim only when the prepared workspace is an *interpose*
+     branch. Decide by what =ah branch create= returned (its =interpose=
+     binding, =WorkspacePrepareOutput::interpose=), not by the
+     =--fs-snapshots= value.
+  2. Test it end to end. Run an unsandboxed =--fs-snapshots agentharborfs=
+     launch on Linux FUSE with a stand-in agent that lists its working
+     directory, and require that the listing succeeds and =LD_PRELOAD= holds
+     no interpose shim. Prove the test by reverting the fix and seeing it fail.
+  3. Separately, the asymmetry inside the shim (=opendir= fails closed
+     without a socket while =stat= and =open= degrade) is worth a look by the
+     shim's owner. That is a question about the shim's unconfigured mode, not
+     a part of this fix.
+
+* Cross-references
+  - =issues/2026-11-29-a-direct-agentharborfs-interpose-launch-runs-its-agent-unbound-in-the-daemons-branch-view-instead-of-bound-at-the-source-path.org=
+    (the interpose counterpart: the shim is loaded there too, without the
+    binding)
+  - =issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org=
+    (the same launch leaves its branch behind)
+  - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=
+    (direct AgentHarborFS launches record no workspace; still open there)

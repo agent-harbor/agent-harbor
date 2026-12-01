@@ -1,0 +1,138 @@
+#+TITLE: Recorded substitution learns the agent version, and sends the restart request, only over a shim that the sessions it governs do not have
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 7243c538f
+  :area: specs/3rd-Party-Agents/Credential-Switching.md, specs/3rd-Party-Agents/Credential-Switching-Shim.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the agent-fault-injection-and-credential-switching cluster, batch r2bah-b1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  In remote mode the credential shim is the only channel the documents
+  give for two things: learning the agent's version, and asking the runner
+  to restart. The shim runs only for launches whose strategy writes a
+  native login. The documents then rely on both channels for exactly the
+  sessions that have no shim.
+
+  *The version.* =Credential-Switching.md= § "Configuration flags (ACS-M2)",
+  =substitution=: "With =recorded=, the proxy substitutes only for an agent
+  version whose row in =agent-credential-switching/strategy.toml= records an
+  =intervention= ... The version is the one the session's credential shim
+  reported; a session without a shim has no known version and counts as
+  unrecorded."
+
+  =Credential-Switching-Shim.md= § "Remote-mode link", item 1: "Any other
+  launch runs no shim, logs why (=strategy_substitution=, ...)". Item 3: the
+  proxy refuses the link, "attaching nothing", for "an agent version whose
+  strategy writes no native login (=409= =remote_proxy_shim_not_needed=)".
+
+  So an agent version whose strategy is substitution only (M6) never has a
+  shim, never has a known version, and counts as unrecorded under
+  =recorded=, even when its =strategy.toml= row records an intervention.
+  Recording an intervention for such a version has no effect.
+
+  *The restart.* =Credential-Switching.md= § "Stop and resume (ACS-M3,
+  proposed)", P2: a switch is made by stop and resume when "substitution is
+  not allowed: =substitution = "recorded"= and the version records no
+  intervention, or the session has no known version (no shim)". P5: "In
+  remote mode the message travels over the credential shim's link to the
+  device relay the runner hosts".
+
+  P2 selects a restart for a remote session with no shim, and P5 can only
+  deliver the restart request to a remote session that has one.
+
+* Expected
+
+  Not specified. Proposed: in remote mode the proxy learns the agent's
+  version, and reaches the runner, over a channel that every remote session
+  has, whether or not the launch writes a native login. The shim's
+  login-writing is an optional use of that channel. Then a recorded
+  intervention for an M6 version takes effect, and P2's restart can be
+  delivered to a session without a native-login writer. See
+  * Decision needed for the alternatives.
+
+* Evidence
+
+  Measured by a search over the two documents at agent-harbor =7243c538f=
+  (branch =agents=). Both files are identical at the review snapshot
+  =f75b7d7ab6=. The sentences wrap across lines, so a script that ignores
+  line breaks found them and printed the line each one starts on:
+
+  #+begin_example
+  $ python3 -I phrase_grep.py specs/3rd-Party-Agents/Credential-Switching.md \
+      "The version is the one the session's credential shim reported; a session without a shim has no known version and counts as unrecorded." \
+      "or the session has no known version (no shim)" \
+      "In remote mode the message travels over the credential shim's link to the device relay the runner hosts"
+  specs/3rd-Party-Agents/Credential-Switching.md:382: The version is the one the session's credential shim reported; a session without a shim has no known version and counts as unrecorded.
+  specs/3rd-Party-Agents/Credential-Switching.md:522: or the session has no known version (no shim)
+  specs/3rd-Party-Agents/Credential-Switching.md:566: In remote mode the message travels over the credential shim's link to the device relay the runner hosts
+  $ python3 -I phrase_grep.py specs/3rd-Party-Agents/Credential-Switching-Shim.md \
+      "Any other launch runs no shim" "an agent version whose strategy writes no native login"
+  specs/3rd-Party-Agents/Credential-Switching-Shim.md:248: Any other launch runs no shim
+  specs/3rd-Party-Agents/Credential-Switching-Shim.md:277: an agent version whose strategy writes no native login
+  #+end_example
+
+  (=phrase_grep.py= joins the file's lines with single spaces and reports
+  the line on which each phrase starts. It is a scratch script, not in the
+  repository: =grep -n= on any single line of each phrase finds the same
+  place.)
+
+  The code does the same, read by an independent reader and not run:
+  =crates/ah-cli/src/agent/remote_llm_proxy.rs=, =plan_credential_shim_on=,
+  returns =Err("strategy_substitution")= when =!table.may_write_native_login(agent)=;
+  =crates/llm-api-proxy/src/remote/server.rs= answers the attach with
+  =409 remote_proxy_shim_not_needed= when =!strategy.writes_native_login()=;
+  =crates/llm-api-proxy/src/remote/switch_coordinator.rs=,
+  =intervention_recorded=, reads the version from the attached shim only.
+
+  Reach: =substitution= defaults to =unrestricted= ("=unrestricted= is
+  today's behaviour"), and § "Stop and resume" is "Proposed 2026-11-06,
+  awaiting the operator's approval. Not implemented." Nothing in use
+  reaches the contradiction yet. It decides whether ACS-M3 can be built as
+  written, and whether the default can move to =recorded=.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim with corrections. It rated it =contradiction=,
+  medium, not the HIGH the review gave it. It also noted that the review's
+  point about the capture session being issued before the version is known
+  (so its account counts toward the cap) is a trade-off the ACS-M2 text
+  states, not a separate defect.
+
+  Searched =issues/= at =7243c538f= (=grep -il= for
+  =Credential-Switching-Shim=, =ACS-M2=, =no known version=) and its history
+  (=git log origin/agents -i -S= over =issues/= for the same terms and
+  =version discovery=). The only related record is
+  =issues/2026-11-17-the-operator-initiated-switch-does-not-say-how-a-session-with-a-credential-shim-gets-the-new-account.org=,
+  which concerns sessions that have a shim.
+
+* Related
+
+  - [[file:../specs/3rd-Party-Agents/Credential-Switching.md][Credential-Switching.md]] § "Configuration flags (ACS-M2)", § "Stop and resume (ACS-M3, proposed)" P2, P5.
+  - [[file:../specs/3rd-Party-Agents/Credential-Switching-Shim.md][Credential-Switching-Shim.md]] § "Remote-mode link".
+  - =issues/2026-11-17-the-operator-initiated-switch-does-not-say-how-a-session-with-a-credential-shim-gets-the-new-account.org= (a session with a shim; different defect).
+
+* Decision needed
+
+  How does a remote session without a native-login writer report its
+  version and receive a restart request?
+
+  - *A control channel for every remote session (proposed).* The relay
+    opens the link for every remote launch. The proxy accepts it whatever
+    the strategy, and writing a native login becomes one capability of the
+    link. It changes Credential-Switching-Shim.md § "Remote-mode link"
+    items 1 and 3 (=remote_proxy_shim_not_needed= goes), and the relay and
+    the attach handler.
+  - *The version at session issue.* The device reports the agent and
+    version when it prepares the capture session, before the first request.
+    P5 still needs a path to the runner for a session with no shim.
+  - *Keep the shim as it is.* Then =recorded= and P2/P5 say explicitly that
+    an M6-only version cannot be recorded in remote mode and cannot be
+    restarted, so such a launch is refused under =recorded=.
+
+  The project's order of authority does not settle it. ACS-M3 is proposed
+  and awaits the operator, and no recorded decision names the channel.

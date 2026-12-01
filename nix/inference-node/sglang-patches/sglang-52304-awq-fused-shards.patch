@@ -1,0 +1,405 @@
+Backport of sgl-project/sglang 1840464670c956f5f5a537b7e68c42f69c6ba4cf
+"[Fix] awq: Match modules_to_not_convert against a fused layer's shards" (#52304,
+merged 2026-11-28) onto v0.5.23, without its tests. Two conflicts resolved:
+awq/awq.py keeps v0.5.23's register_fake_if_exists import; utils.py takes only
+the new reads_scoped_fused_shards, not the GPTQ dynamic-shard helpers that
+v0.5.23 does not have. Paths are relative to site-packages.
+
+diff --git a/sglang/srt/layers/quantization/awq/awq.py b/sglang/srt/layers/quantization/awq/awq.py
+index c5d4828520..6f8a5db787 100644
+--- a/sglang/srt/layers/quantization/awq/awq.py
++++ b/sglang/srt/layers/quantization/awq/awq.py
+@@ -22,7 +22,10 @@ from sglang.srt.layers.quantization.marlin_utils import (
+     verify_marlin_supported,
+ )
+ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+-from sglang.srt.layers.quantization.utils import get_scalar_types
++from sglang.srt.layers.quantization.utils import (
++    _FALLBACK_FUSED_SHARDS,
++    get_scalar_types,
++)
+ from sglang.srt.utils.patch_torch import register_fake_if_exists
+ 
+ from .schemes import (
+@@ -58,8 +61,98 @@ logger = logging.getLogger(__name__)
+ ScalarType, scalar_types = get_scalar_types()
+ 
+ 
+-def is_layer_skipped_awq(prefix: str, modules_to_not_convert: List[str]):
+-    return any(module_name in prefix for module_name in modules_to_not_convert)
++def _names_module(entry: str, path: str) -> bool:
++    # Substring match that ends on a module boundary: "mlp.gate" names
++    # "mlp.gate" but not "mlp.gate_proj", and "layers.1" not "layers.12".
++    start = path.find(entry)
++    while start != -1:
++        end = start + len(entry)
++        if end == len(path) or path[end] == "." or entry.endswith("."):
++            return True
++        start = path.find(entry, start + 1)
++    return False
++
++
++def _names_whole_module(entry: str, path: str) -> bool:
++    # Like _names_module, but also starting on a boundary: "v_proj" does not
++    # name "qkv_proj", while "self_attn.qkv_proj" and "visual" still do.
++    start = path.find(entry)
++    while start != -1:
++        if (start == 0 or path[start - 1] == "." or entry.startswith(".")) and (
++            _names_module(entry, path[start:])
++        ):
++            return True
++        start = path.find(entry, start + 1)
++    return False
++
++
++def _fused_layer_shard_paths(
++    quant_config: QuantizationConfig, prefix: str
++) -> Optional[List[str]]:
++    proj_name = prefix.rsplit(".", 1)[-1]
++    leaf, scoped = {}, {}
++    for key, shards in (quant_config.packed_modules_mapping or {}).items():
++        if not isinstance(shards, (list, tuple)):
++            continue
++        # Gemma3n writes its keys and shards with a leading dot.
++        key = key.lstrip(".")
++        (scoped if "." in key else leaf)[key] = [s.lstrip(".") for s in shards]
++
++    # A dotted key scopes a fusion to the paths ending in it (Qwen2.5-VL's
++    # text self_attn.qkv_proj, Gemma 4 K=V layers); the longest match wins.
++    matches = [k for k in scoped if prefix == k or prefix.endswith("." + k)]
++    if matches:
++        key = max(matches, key=len)
++        parent = prefix[: len(prefix) - len(key)]
++        return [parent + shard for shard in scoped[key]]
++
++    if proj_name in leaf:
++        shards = leaf[proj_name]
++    elif any(k.rsplit(".", 1)[-1] == proj_name for k in scoped):
++        # Scoped elsewhere only, so here it is one tensor (Qwen2.5-VL vision).
++        return None
++    else:
++        shards = _FALLBACK_FUSED_SHARDS.get(proj_name)
++        if shards is None:
++            return None
++    parent = prefix[: -len(proj_name)]
++    return [parent + shard for shard in shards]
++
++
++def is_layer_skipped_awq(
++    prefix: str,
++    *,
++    modules_to_not_convert: List[str],
++    quant_config: QuantizationConfig,
++) -> bool:
++    shard_paths = _fused_layer_shard_paths(quant_config, prefix)
++    # A mapping back to the layer itself (ChatGLM's dense_h_to_4h) is one
++    # tensor: keep AutoAWQ's plain substring match, so "mlp.dense_" covers it.
++    if not shard_paths or shard_paths == [prefix]:
++        return any(module_name in prefix for module_name in modules_to_not_convert)
++
++    # The list names checkpoint shards (self_attn.q_proj), not SGLang's fused
++    # layer (self_attn.qkv_proj). An entry that matches the fused layer only
++    # through a shard name (v_proj in kv_proj) must not decide for all shards.
++    for module_name in modules_to_not_convert:
++        if _names_whole_module(module_name, prefix) and not any(
++            _names_module(module_name, p) for p in shard_paths
++        ):
++            return True
++
++    shard_not_converted = {
++        path: any(_names_module(m, path) for m in modules_to_not_convert)
++        for path in shard_paths
++    }
++    if all(shard_not_converted.values()):
++        return True
++    if any(shard_not_converted.values()):
++        raise ValueError(
++            f"AWQ modules_to_not_convert lists only some shards of the fused "
++            f"layer {prefix} ({shard_not_converted}). All shards of a fused "
++            "layer must have the same precision."
++        )
++    return False
+ 
+ 
+ class AWQConfig(QuantizationConfig):
+@@ -131,7 +224,11 @@ class AWQConfig(QuantizationConfig):
+         modules_to_not_convert = cls.get_from_keys_or(
+             config, ["modules_to_not_convert"], None
+         )
+-        return cls(weight_bits, group_size, zero_point, modules_to_not_convert)
++        quant_config = cls(weight_bits, group_size, zero_point, modules_to_not_convert)
++        quant_config.update_packed_modules_mapping(
++            cls.get_from_keys_or(config, ["packed_modules_mapping"], None) or {}
++        )
++        return quant_config
+ 
+     def get_quant_method(
+         self, layer: torch.nn.Module, prefix: str
+@@ -141,19 +238,31 @@ class AWQConfig(QuantizationConfig):
+ 
+         if _is_npu:
+             if isinstance(layer, LinearBase):
+-                if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++                if is_layer_skipped_awq(
++                    prefix,
++                    modules_to_not_convert=self.modules_to_not_convert,
++                    quant_config=self,
++                ):
+                     return UnquantizedLinearMethod()
+                 layer.scheme = self.get_linear_scheme(layer)
+                 return AWQLinearMethod(self)
+             elif isinstance(layer, FusedMoE):
+-                if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++                if is_layer_skipped_awq(
++                    prefix,
++                    modules_to_not_convert=self.modules_to_not_convert,
++                    quant_config=self,
++                ):
+                     return None
+                 layer.scheme = self.get_moe_scheme(layer)
+                 return AWQMoEMethod(self)
+             return None
+ 
+         if isinstance(layer, LinearBase):
+-            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++            if is_layer_skipped_awq(
++                prefix,
++                modules_to_not_convert=self.modules_to_not_convert,
++                quant_config=self,
++            ):
+                 return UnquantizedLinearMethod()
+             layer.scheme = self.get_linear_scheme(layer)
+             return AWQLinearMethod(self)
+@@ -190,12 +299,20 @@ class AWQCPUConfig(AWQConfig):
+         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+ 
+         if isinstance(layer, LinearBase):
+-            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++            if is_layer_skipped_awq(
++                prefix,
++                modules_to_not_convert=self.modules_to_not_convert,
++                quant_config=self,
++            ):
+                 return UnquantizedLinearMethod()
+             layer.scheme = self.get_linear_scheme(layer)
+             return AWQLinearMethod(self)
+         elif isinstance(layer, FusedMoE):
+-            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++            if is_layer_skipped_awq(
++                prefix,
++                modules_to_not_convert=self.modules_to_not_convert,
++                quant_config=self,
++            ):
+                 return None
+             layer.scheme = self.get_moe_scheme(layer)
+             return AWQMoEMethod(self)
+@@ -320,7 +437,7 @@ class AWQMarlinConfig(QuantizationConfig):
+         modules_to_not_convert = cls.get_from_keys_or(
+             config, ["modules_to_not_convert"], None
+         )
+-        return cls(
++        quant_config = cls(
+             weight_bits,
+             group_size,
+             zero_point,
+@@ -328,6 +445,10 @@ class AWQMarlinConfig(QuantizationConfig):
+             modules_to_not_convert,
+             config,
+         )
++        quant_config.update_packed_modules_mapping(
++            cls.get_from_keys_or(config, ["packed_modules_mapping"], None) or {}
++        )
++        return quant_config
+ 
+     @classmethod
+     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:
+@@ -362,7 +483,11 @@ class AWQMarlinConfig(QuantizationConfig):
+         if isinstance(layer, LinearBase) or (
+             isinstance(layer, ParallelLMHead) and self.lm_head_quantized
+         ):
+-            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++            if is_layer_skipped_awq(
++                prefix,
++                modules_to_not_convert=self.modules_to_not_convert,
++                quant_config=self,
++            ):
+                 return UnquantizedLinearMethod()
+             # Check if the layer is supported by AWQMarlin.
+             if not check_marlin_supports_layer(layer, self.group_size):
+@@ -376,7 +501,11 @@ class AWQMarlinConfig(QuantizationConfig):
+             layer.scheme = self.get_linear_scheme(layer)
+             return AWQLinearMethod(self)
+         elif isinstance(layer, FusedMoE):
+-            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
++            if is_layer_skipped_awq(
++                prefix,
++                modules_to_not_convert=self.modules_to_not_convert,
++                quant_config=self,
++            ):
+                 return None
+             from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+ 
+diff --git a/sglang/srt/layers/quantization/moe_wna16.py b/sglang/srt/layers/quantization/moe_wna16.py
+index d69537712e..61d838aba4 100644
+--- a/sglang/srt/layers/quantization/moe_wna16.py
++++ b/sglang/srt/layers/quantization/moe_wna16.py
+@@ -213,9 +213,16 @@ class MoeWNA16Config(QuantizationConfig):
+                         layer, prefix
+                     )
+             elif self.linear_quant_method == "awq":
+-                return AWQConfig.from_config(self.full_config).get_quant_method(
+-                    layer, prefix
+-                )
++                awq_config = AWQConfig.from_config(self.full_config)
++                # Keep the mapping models update at init (Gemma 4 K=V layers).
++                if self.packed_modules_mapping:
++                    awq_config.update_packed_modules_mapping(
++                        {
++                            **awq_config.packed_modules_mapping,
++                            **self.packed_modules_mapping,
++                        }
++                    )
++                return awq_config.get_quant_method(layer, prefix)
+             else:
+                 raise ValueError("moe_wna16 only support gptq and awq.")
+         elif isinstance(layer, FusedMoE):
+diff --git a/sglang/srt/layers/quantization/quark/quark.py b/sglang/srt/layers/quantization/quark/quark.py
+index ce797984d4..43c5d035be 100644
+--- a/sglang/srt/layers/quantization/quark/quark.py
++++ b/sglang/srt/layers/quantization/quark/quark.py
+@@ -905,9 +905,10 @@ class QuarkConfig(QuantizationConfig):
+     ) -> dict[str, Any]:
+ 
+         proj_name = layer_name.split(".")[-1]
+-        if proj_name in self.packed_modules_mapping:
+-            shard_proj_names = self.packed_modules_mapping[proj_name]
+-
++        shard_proj_names = self.packed_modules_mapping.get(proj_name)
++        # A projection mapped only to itself (Phi-3's qkv_proj) is one
++        # checkpoint tensor, so it is matched as a leaf instead of recursing.
++        if shard_proj_names and shard_proj_names != [proj_name]:
+             # Convert fused_name --> [shard_names]
+             shard_names = [
+                 layer_name.replace(proj_name, shard_proj_name)
+diff --git a/sglang/srt/layers/quantization/utils.py b/sglang/srt/layers/quantization/utils.py
+index 5cfc5d8b39..58d3eb131f 100644
+--- a/sglang/srt/layers/quantization/utils.py
++++ b/sglang/srt/layers/quantization/utils.py
+@@ -67,6 +67,19 @@ _FALLBACK_FUSED_SHARDS: Mapping[str, List[str]] = {
+ }
+ 
+ 
++def reads_scoped_fused_shards(quant_config: Optional[QuantizationConfig]) -> bool:
++    # Configs whose fused-layer lookup honors dotted packed_modules_mapping
++    # keys (AWQ's is_layer_skipped_awq, AutoRound's first-match fusion loop).
++    from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
++    from sglang.srt.layers.quantization.awq import AWQConfig, AWQMarlinConfig
++    from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
++
++    if isinstance(quant_config, MoeWNA16Config):
++        return quant_config.linear_quant_method == "awq"
++    return isinstance(quant_config, (AWQConfig, AWQMarlinConfig, AutoRoundConfig))
++
++
++
+ def is_layer_skipped(
+     prefix: str,
+     ignored_layers: List[str],
+diff --git a/sglang/srt/models/bailing_moe_linear.py b/sglang/srt/models/bailing_moe_linear.py
+index b06ce6f963..a8eccb4724 100644
+--- a/sglang/srt/models/bailing_moe_linear.py
++++ b/sglang/srt/models/bailing_moe_linear.py
+@@ -1015,6 +1015,8 @@ class BailingMoELinearForCausalLM(nn.Module):
+     packed_modules_mapping = {
+         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
++        # Both attention variants load qkv_proj from one query_key_value.
++        "attention.qkv_proj": ["attention.query_key_value"],
+     }
+     # To ensure correct weight loading and mapping.
+     hf_to_sglang_mapper = WeightsMapper(
+diff --git a/sglang/srt/models/gemma4_causal.py b/sglang/srt/models/gemma4_causal.py
+index 9874bcb8b2..d494c9e420 100644
+--- a/sglang/srt/models/gemma4_causal.py
++++ b/sglang/srt/models/gemma4_causal.py
+@@ -56,6 +56,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+ from sglang.srt.layers.moe.topk import TopK
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
++from sglang.srt.layers.quantization.utils import reads_scoped_fused_shards
+ from sglang.srt.layers.radix_attention import RadixAttention
+ from sglang.srt.layers.rotary_embedding import get_rope
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+@@ -835,6 +836,27 @@ class Gemma4DecoderLayer(nn.Module):
+         return hidden_states
+ 
+ 
++def _declare_k_eq_v_qkv_shards(
++    config: Gemma4TextConfig,
++    quant_config: Optional[QuantizationConfig],
++    layers_prefix: str,
++) -> None:
++    # K=V layers ship only q_proj and k_proj; load_weights copies K into V.
++    if not config.attention_k_eq_v:
++        return
++    if not reads_scoped_fused_shards(quant_config):
++        return
++    scoped = {}
++    for i, layer_type in enumerate(config.layer_types):
++        if layer_type == "full_attention":
++            attn = f"{layers_prefix}.{i}.self_attn"
++            scoped[f"{attn}.qkv_proj"] = [f"{attn}.q_proj", f"{attn}.k_proj"]
++    # Scoped keys first: AutoRound takes the first key found in the layer name.
++    quant_config.update_packed_modules_mapping(
++        {**scoped, **quant_config.packed_modules_mapping}
++    )
++
++
+ class Gemma4TextModel(PreTrainedModel):
+     def __init__(
+         self,
+@@ -928,6 +950,7 @@ class Gemma4TextModel(PreTrainedModel):
+             self.per_layer_input_scale = None
+             self.per_layer_projection_scale = None
+ 
++        _declare_k_eq_v_qkv_shards(config, quant_config, add_prefix("layers", prefix))
+         self.layers, self.start_layer, self.end_layer = make_pp_layers(
+             config.num_hidden_layers,
+             lambda idx, prefix: Gemma4DecoderLayer(
+diff --git a/sglang/srt/models/llama.py b/sglang/srt/models/llama.py
+index 7b7a045df1..8a0272534c 100644
+--- a/sglang/srt/models/llama.py
++++ b/sglang/srt/models/llama.py
+@@ -954,7 +954,11 @@ class LlamaForCausalLM(nn.Module):
+ 
+ 
+ class Phi3ForCausalLM(LlamaForCausalLM):
+-    pass
++    # The checkpoint stores qkv_proj and gate_up_proj already fused.
++    packed_modules_mapping = {
++        "qkv_proj": ["qkv_proj"],
++        "gate_up_proj": ["gate_up_proj"],
++    }
+ 
+ 
+ class InternLM3ForCausalLM(LlamaForCausalLM):
+diff --git a/sglang/srt/models/qwen2_5_vl.py b/sglang/srt/models/qwen2_5_vl.py
+index 7f2798a641..647c36e0dc 100644
+--- a/sglang/srt/models/qwen2_5_vl.py
++++ b/sglang/srt/models/qwen2_5_vl.py
+@@ -686,8 +686,15 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
+         "up_proj": ("gate_up_proj", 1),
+     }
+ 
++    # Only the text attention stacks q/k/v; the vision attn.qkv_proj is the
++    # checkpoint's single attn.qkv tensor, so qkv_proj is scoped to self_attn.
+     packed_modules_mapping = {
+         "gate_up_proj": ["gate_proj", "up_proj"],
++        "self_attn.qkv_proj": [
++            "self_attn.q_proj",
++            "self_attn.k_proj",
++            "self_attn.v_proj",
++        ],
+     }
+     # To ensure correct weight loading and mapping.
+     hf_to_sglang_mapper = WeightsMapper(

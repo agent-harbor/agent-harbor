@@ -17,8 +17,8 @@ or return an error the caller must interpret. Instead it raises a **durable
 `request_user_input`, and blocking agent-questions. The requester **pauses
 durably** and **resumes** the instant the request completes. The user opens the
 Inbox, interacts with the login task, and completes the OAuth login in a **live
-browser surface owned by the request** — a surface that is alive for exactly as
-long as the request is open. When the existing `verifyLogin` detector observes
+browser surface owned by the request** — a surface that never outlives the
+request and is there whenever the user opens it while the request is open. When the existing `verifyLogin` detector observes
 an authenticated session, the request resolves to `Completed` and the paused
 process is unblocked.
 
@@ -45,9 +45,10 @@ user — is redefined here as a durable Inbox task.
 - Turn "a provider session is missing/expired" into a **durable, user-visible,
   resumable Inbox task**, reusing the feedback/agent-question request machinery
   end to end.
-- Guarantee the login **browser surface is alive for exactly as long as the
-  request is open** — no `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window
-  that expires while the login is still needed.
+- Guarantee the login **browser surface is bound to the request** — available
+  whenever the request is open and viewed, gone once it is terminal; no
+  `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window that expires while the
+  login is still needed.
 - Make the surface reachable by **whoever opens the Inbox item** (viewer-centric),
   not only by the process that raised it — the requirement that makes hosted and
   headless deployments work.
@@ -164,7 +165,7 @@ task and/or a session. Its status enum mirrors `FeedbackStatus`:
 
 | State       | Meaning                                                                                                                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Pending`   | Login is needed and not yet completed. **The browser surface is alive.** The requester is blocked.                                                                                        |
+| `Pending`   | Login is needed and not yet completed. **The browser surface is available** (spawned on view, see decision 3). The requester is blocked.                                                  |
 | `Completed` | `verifyLogin` observed an authenticated session (or the user confirmed completion). The surface is torn down and the requester resumes. This is the analog of `FeedbackStatus::Answered`. |
 | `Expired`   | A generous keep-alive elapsed with the requester still absent, or an explicit outer bound was reached. Surface torn down.                                                                 |
 | `Withdrawn` | The requester died, or the user cancelled from the card. Surface torn down; the requester (if alive) observes withdrawal and fails cleanly.                                               |
@@ -227,7 +228,14 @@ re-drive. It blocks, and it is unblocked by completion:
 
 Because the park and resume ride `Session::deliver`, the requester survives
 process death: a dormant, login-parked session is resumable by the standard
-resumer once the request completes, with no login-specific restart machinery.
+resumer once the request completes. The delivery survives the daemon's death
+too. The transition to `Completed` of a request that names a `session_id`
+records, in the same transaction, that its delivery is owed; the mark is
+cleared when `deliver` has released the session. At start the daemon delivers
+every completed request whose delivery is still owed. A delivery carries the
+request id, and a session already resumed for that request ignores a repeat,
+so a daemon that stops between the commit and the delivery leaves no session
+parked on a completed login and none resumed twice.
 
 ## Surface Provider Model
 
@@ -263,9 +271,11 @@ determine the surface — the viewer's does.
 
 ### Per-request ownership and lifetime
 
-**Normative decision 3 — browser lifetime = request lifetime.** The surface is
-**owned by the request** and is alive for exactly as long as the request is
-`Pending`. There is:
+**Normative decision 3 — the request bounds the browser's lifetime.** The
+surface is **owned by the request**: it exists only while the request is
+`Pending`, is torn down on every terminal transition, and in between is
+spawned when a viewer opens it and reaped when no viewer has watched it for a
+grace period, as [Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md) specifies. There is:
 
 - **no `AH_LOGIN_TIMEOUT_SECS`** governing when the window dies — the login
   window's lifetime is bound to the request, not a clock;
@@ -273,10 +283,8 @@ determine the surface — the viewer's does.
   teardown;
 - **no global state file** deciding a single active login.
 
-This is the explicit fix for the current failure mode where the browser window
-expired while the login was still needed. The surface is created when the
-request enters `Pending` and torn down on any terminal transition
-(`Completed` / `Expired` / `Withdrawn`).
+So no browser window expires while the login is still needed, and none
+outlives a terminal transition (`Completed` / `Expired` / `Withdrawn`).
 
 **Normative decision 4 — per-request, request-id-keyed registry.** The single
 global `ah-remote-view-state.json` (one session at a time) is replaced by a
@@ -286,10 +294,18 @@ its `DisplaySession`/window handle, its `wayvnc`/`noVNC` endpoint, its
 same provider across tenants) never collide.
 
 **Per-request authorization.** Only the request `owner` — via their
-authenticated WebUI session — may drive the login surface. The loopback binding
-and the same-origin WebUI `/novnc/` proxy are retained, but scoped to the
-request: the proxy path embeds/enforces the request id, and access is checked
-against the request `owner`. A surface is never globally reachable.
+authenticated WebUI session — may drive the login surface. The `owner` is a
+person: the user, within the request's organization, on whose behalf the
+requesting session runs, fixed when the request is created. Every route that
+reads or drives the request checks the same predicate (the caller's
+organization and user both equal the request's): listing, metadata, the
+surface heartbeat, the `/novnc/` proxy and its WebSocket upgrade, input,
+cancel and complete. Another member of the same organization is refused like
+another organization, and an open viewer socket closes when the predicate
+stops holding. The loopback binding and the same-origin WebUI `/novnc/` proxy
+are retained, but scoped to the request: the proxy path embeds/enforces the
+request id, and access is checked against the request `owner`. A surface is
+never globally reachable.
 
 ### Completion detection
 
@@ -336,7 +352,7 @@ it.
 ### Lifetime and expiry
 
 **Normative decision 8 — stay open while the requester waits.** A `LoginRequest`
-stays `Pending` (surface alive) while the requester is waiting. It transitions
+stays `Pending` (surface available) while the requester is waiting. It transitions
 to `Withdrawn` on requester death (the long-poll/heartbeat lapses) or explicit
 user cancel, and to `Expired` only after a **generous** keep-alive — never an
 arbitrary short timeout. The default is "alive while the requester waits";
@@ -384,7 +400,8 @@ event is the first-class signal the card keys off, correlated to the
   browser is the viewport, reached through the request-scoped same-origin
   `/novnc/` proxy; the requester may be a headless executor with no display.
 - Per-request authorization (decision 4) scopes each surface to its `owner`, so
-  one tenant's login surface is never reachable by another. The registry key is
+  a login surface is reachable neither by another tenant nor by another member
+  of the same tenant. The registry key is
   the request id; the proxy enforces the owner check.
 - Because the record is a top-level durable resource, it participates in the
   same tenant scoping as feedback requests (tenant-scoped stores), and survives
@@ -557,8 +574,9 @@ never the default for a capability that changes or sends something outside
 Agent Harbor; it is the default for a capability of class `read` or `local`
 (APR-AREQ9).
 
-☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
-P and O; revised 2026-11-24 to APR-AREQ7 to APR-AREQ9):_ the list of
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16,
+Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-AREQ7
+to APR-AREQ9):_ the list of
 capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
 (`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
@@ -568,9 +586,13 @@ capability of any class, within the organization cap and the workspace ceiling
 settled by the grant: it is announced, waits the cancel window and is audited
 as a use of the grant. Granting a capability, and approving a request whose
 step needs one, requires a person who holds the capability
-([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles)),
 directly, through a grant bundle or through its category, rather than only
-the category.
+the category. A grant of a top-level or connector capability (a capability
+set, revised 2026-11-27 to the operator's answer of that day, relayed by
+fm-mgr, and on 2026-11-28 to cover writes as well) covers the members the set
+had when it was granted, which the grant records
+([Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
 ### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
 
@@ -614,11 +636,13 @@ outside it, whether it runs alone or waits for a person, has exactly one
 capability from one closed registry that Agent Harbor owns. The registry holds
 the step capabilities of APR-AREQ4 and the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls),
-which that document lists, with their tools and trigger operations. Each entry
+which that document lists or derives from the manifests of the connectors the
+server serves, with their tools and trigger operations. _(Amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr).)_ Each entry
 has a name, a **family** (the first segment of a dotted name; the step
 capabilities form the family `step`), a **class**, a built-in bundle (one of
 `publication.approve`, `spend.approve` and `legal.approve`, as in
-[Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+[Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles)),
 an optional capability it refines, a default cancel window, and the limit
 fields that can apply to it (APR-AREQ9).
 
@@ -678,14 +702,14 @@ has no effect on capabilities that have no trigger operation.
 
 **Keys.** An entry of the policy is keyed by one of:
 
-| Key                 | Matches                                                       |
-| ------------------- | ------------------------------------------------------------- |
-| `<capability>`      | every operation of that capability                            |
-| `family:<family>`   | every operation of a capability of that family                |
-| `class:<class>`     | every operation of a capability of that class                 |
-| `bundle:<category>` | every operation of a capability of that built-in bundle       |
-| `tier:<tier>`       | every operation whose tier is `<tier>` (connector tools only) |
-| `*`                 | every operation                                               |
+| Key                 | Matches                                                                            |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `<capability>`      | every operation of that capability, and of its members when it is a capability set |
+| `family:<family>`   | every operation of a capability of that family                                     |
+| `class:<class>`     | every operation of a capability of that class                                      |
+| `bundle:<category>` | every operation of a capability of that built-in bundle                            |
+| `tier:<tier>`       | every operation whose tier is `<tier>` (connector tools only)                      |
+| `*`                 | every operation                                                                    |
 
 `family:`, `class:`, `bundle:` and `tier:` are the **shorthand** keys. A new
 operation attribute would need a change of this requirement, not only of a
@@ -695,12 +719,18 @@ because one capability can be in several of them.
 An entry's value is one effect for both contexts, or the effect for each
 context. It may also carry `limits` (the limits of a grant:
 `CapabilityLimits`, amounts in minor units of a named currency, as APR-AREQ4
-grants have) and a `cancelWindowSeconds`.
+grants have) and a `cancelWindowSeconds`. An entry keyed by a capability set
+may also carry `exclude` and `admitted`. _(This sentence, and the capability
+sets in the key table's first row, amended 2026-11-28 by the capability
+model, approved by operator (relayed by fm-mgr).)_
 
 **Precedence.** For an operation O of capability C in context X, the workspace
 effect is the first of:
 
-1. the entry keyed by C, if it sets X;
+1. the entry keyed by C, if it sets X, or else the entry of a capability set
+   that contains C, found as Department-SaaS-Connectors.md § Capability sets
+   says _(amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr))_;
 2. the strictest of the shorthand entries that match O and set X (a `tier:`
    entry ranks with the `family:`, `class:` and `bundle:` entries, not above
    or below them);
@@ -789,7 +819,13 @@ policy.
    them: the caps per step and per period, the counterparties or payees, the
    sites and the templates, exactly as a grant's limits cover a step. A period
    cap counts the uses recorded on the entry, across all the workspace's
-   sessions. A step outside the limits is `approval` and is routed to a person.
+   sessions. The period bound (`periodCap`) of an organization cap entry is a
+   counter too: it counts the uses of every operation the cap entry caps,
+   whichever workspace entry decides it, across all the workspace's
+   sessions, and a step that would take it over the bound is outside the cap's
+   limits _(amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr))_. A step outside the limits is `approval` and is
+   routed to a person.
    A step in another currency than the limits' is outside them; it is not
    converted. Limits bind only steps the server settles, so a capability of
    class `read` or `local` takes no limit fields. A limit field that no
@@ -809,8 +845,10 @@ policy.
    approves. A step the policy settles has no person, so the entry's limits
    bound it instead.
 7. **Escalation** is unchanged for steps that wait for a person: the chain for
-   the capability, then its bundle category's, then `default`. A denied step is
-   not routed.
+   the capability, then for each capability set that contains it (its
+   connector capability, then its top-level capability), then its bundle
+   category's, then `default` _(amended 2026-11-28 by the capability model,
+   approved by operator (relayed by fm-mgr))_. A denied step is not routed.
 8. **The cancel window** (below).
 
 **Requirements the policy does not lift.** An `unattended` payment still pays
@@ -835,7 +873,9 @@ settled it: `decision.kind` is `person`, `grant` or `policy`. A policy
 settlement records `subject = "policy:<policy id>@<revision>"`, no person, the
 time, and `policy = { scope, workspace, revision, key, context, effect }`, the
 entry that decided. A use is recorded on that entry (time, request id, amount),
-which a period cap counts and a cancellation gives back. The request's audit
+and on each organization cap entry with a period bound that caps the step,
+which a period cap counts and a cancellation gives back. _(Amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr).)_ The request's audit
 trail, and for a connector proposal its artifact's `## Decision` section, says
 "Settled by workspace policy revision N, key K, context X", followed by the
 execution receipt. With a non-zero window, the announcement and any

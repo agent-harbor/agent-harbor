@@ -21,10 +21,13 @@
 //! - **Real** ([`RealCostBasis`]): what the request cost in money. An API-key
 //!   account's real cost is its API-equivalent cost
 //!   (`specs/Credentials-Management.md` § Plan cost). A subscription
-//!   account's is its plan cost, which needs the plan-cost estimate; until
-//!   that exists a subscription request has no real cost, and a figure that
-//!   uses its API-equivalent cost in its place says so
-//!   ([`CostFigure::approximate`], the status row's `~`).
+//!   account's is its plan cost, from the serving account's plan-cost
+//!   estimate ([`PlanEstimates`], [`request_cost_with_plan`]): an estimate,
+//!   which a figure says ([`CostFigure::plan_estimate`], the status row's
+//!   `≈`). A subscription request without an estimate (no priced plan for
+//!   its account, or no series for its model class and mode) has no real
+//!   cost, and a figure that uses its API-equivalent cost in its place says
+//!   so ([`CostFigure::approximate`], the status row's `~`).
 //!
 //! The **spending rate** ([`SessionCost::rate_per_hour`]) is the cost incurred
 //! in a trailing window divided by the window, each request's cost spread
@@ -101,7 +104,8 @@ pub enum RealCostBasis {
     Unknown,
     /// Served on a subscription plan whose plan cost is estimated from the
     /// plan-capacity oracle (`specs/Credentials-Management.md` § Plan cost):
-    /// the real cost is [`plan_real_cost`] of the estimate.
+    /// the real cost is [`PlanEstimate::real_cost`] of the account's
+    /// estimate.
     PlanEstimate,
 }
 
@@ -149,8 +153,8 @@ impl RealCostBasis {
     }
 }
 
-/// A subscription plan's estimate, as a request's real cost needs it: the
-/// window's dollar capacity `K` and the plan's price per window.
+/// A window's dollar capacity `K` and the plan's price per window: what
+/// [`plan_real_cost`] needs of an estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanRealCost {
     /// `K`, API-equivalent USD of one full window (prior or measured).
@@ -173,26 +177,233 @@ pub fn plan_real_cost(api_equivalent: f64, plan: PlanRealCost) -> Option<f64> {
     valid.then(|| api_equivalent / plan.k_usd * plan.price_per_window_usd)
 }
 
-/// [`request_cost`] with the serving account's plan estimate. A request
+/// The state of a plan-cost estimate: the oracle's `PlanState`
+/// (`ah_account_limits::plan_cost`, which this crate does not depend on), as
+/// the listing serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EstimateState {
+    /// The prior alone: no measurement term.
+    Prior,
+    /// The prior and the measurement.
+    Blended,
+    /// The measurement carries more than 90% of the weight.
+    Measured,
+}
+
+impl EstimateState {
+    /// The listing's spelling: `prior`, `blended`, `measured`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prior => "prior",
+            Self::Blended => "blended",
+            Self::Measured => "measured",
+        }
+    }
+
+    /// Parse the listing's spelling; `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "prior" => Some(Self::Prior),
+            "blended" => Some(Self::Blended),
+            "measured" => Some(Self::Measured),
+            _ => None,
+        }
+    }
+
+    /// How the cost popup names the state (operator decision of 2026-11-23,
+    /// `specs/Session-Viewer-Status-Bar.md` § Cost popup): `assumed` for the
+    /// prior alone, `blended`, `measured`.
+    pub fn popup_word(self) -> &'static str {
+        match self {
+            Self::Prior => "assumed",
+            Self::Blended => "blended",
+            Self::Measured => "measured",
+        }
+    }
+}
+
+/// One account's plan-cost estimate for one model class and speed mode, as
+/// the plan-worth listing serves it (`specs/Credentials-Management.md`
+/// § Plan cost; `specs/Account-Limits-Dashboard.md` AL-AREQ12).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanEstimate {
+    /// The prior rows' plan, `claude-max` say.
+    pub plan: String,
+    /// The window the estimate is for (`weekly`).
+    pub window: String,
+    /// `K`, API-equivalent USD of one full window.
+    pub k_usd: f64,
+    /// The 90% interval of `K`.
+    pub k_interval_90_usd: (f64, f64),
+    /// The plan's price per window, USD.
+    pub price_per_window_usd: f64,
+    pub state: EstimateState,
+    /// The prior is used without the rescale to the account's cache mix
+    /// (milestone M6c fits it); the listing marks a prior-state row so.
+    pub unrescaled: bool,
+    /// The plan-tier mapping is assumed, not confirmed by the operator.
+    pub assumed_tier: bool,
+}
+
+impl PlanEstimate {
+    /// The plan cost of a request of `api_equivalent` USD at this estimate's
+    /// `K` (`None` when an input is not a finite non-negative figure or `K`
+    /// is not positive).
+    pub fn real_cost(&self, api_equivalent: f64) -> Option<f64> {
+        plan_real_cost(
+            api_equivalent,
+            PlanRealCost {
+                k_usd: self.k_usd,
+                price_per_window_usd: self.price_per_window_usd,
+            },
+        )
+    }
+
+    /// The plan cost of the request at the two ends of `K`'s 90% interval:
+    /// a larger `K` makes a request cheaper, so the low end is at `K`'s high
+    /// end. `None` when either end is not a usable `K`.
+    pub fn real_interval(&self, api_equivalent: f64) -> Option<(f64, f64)> {
+        let at = |k_usd| {
+            plan_real_cost(
+                api_equivalent,
+                PlanRealCost {
+                    k_usd,
+                    price_per_window_usd: self.price_per_window_usd,
+                },
+            )
+        };
+        Some((at(self.k_interval_90_usd.1)?, at(self.k_interval_90_usd.0)?))
+    }
+}
+
+/// The series an estimate is for: an account, a model class and a speed
+/// mode (`ah_llm_cost::plan_worth::model_class`, `speed_mode`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlanSeries {
+    /// The account id, `<agent>:<name>`.
+    pub account: String,
+    pub class: String,
+    pub mode: String,
+}
+
+/// The plan-cost estimates a cost ledger prices subscription requests with:
+/// one per account, model class and speed mode, as the plan-worth listing
+/// gives them. Empty: no subscription request has a plan cost.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlanEstimates {
+    series: BTreeMap<PlanSeries, PlanEstimate>,
+    /// Other names of an account (its registry name), to its id.
+    aliases: BTreeMap<String, String>,
+}
+
+impl PlanEstimates {
+    /// Price the series `series` with `estimate`.
+    pub fn insert(&mut self, series: PlanSeries, estimate: PlanEstimate) {
+        self.series.insert(series, estimate);
+    }
+
+    /// Read a record that names its account `name` as the account `account`
+    /// (a registry name, which usage records may carry, for its id). A name
+    /// two accounts share is left out, so neither is priced by the other's
+    /// estimate.
+    pub fn alias(&mut self, name: impl Into<String>, account: impl Into<String>) {
+        let (name, account) = (name.into(), account.into());
+        if name == account {
+            return;
+        }
+        match self.aliases.get(&name) {
+            Some(known) if *known != account => {
+                // Ambiguous: an empty target matches no series.
+                self.aliases.insert(name, String::new());
+            }
+            Some(_) => {}
+            None => {
+                self.aliases.insert(name, account);
+            }
+        }
+    }
+
+    /// Whether no series is priced.
+    pub fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+
+    /// Every priced series, in key order.
+    pub fn series(&self) -> impl Iterator<Item = (&PlanSeries, &PlanEstimate)> {
+        self.series.iter()
+    }
+
+    /// The estimate for the account `account` (an id or an alias), `class`
+    /// and `mode`.
+    pub fn get(
+        &self,
+        account: &str,
+        class: &str,
+        mode: &str,
+    ) -> Option<(PlanSeries, &PlanEstimate)> {
+        let lookup = |account: &str| {
+            let series = PlanSeries {
+                account: account.to_string(),
+                class: class.to_string(),
+                mode: mode.to_string(),
+            };
+            self.series.get(&series).map(|estimate| (series, estimate))
+        };
+        lookup(account).or_else(|| {
+            self.aliases.get(account).filter(|id| !id.is_empty()).and_then(|id| lookup(id))
+        })
+    }
+
+    /// The estimate that prices `record`: its account's, for its model's
+    /// class and its speed mode. `None` for a record that names no account,
+    /// has no usage, or whose model is in no class.
+    pub fn for_record(&self, record: &UsageRecord) -> Option<(PlanSeries, &PlanEstimate)> {
+        let account = record.account.as_deref().filter(|name| !name.is_empty())?;
+        let class = crate::plan_worth::model_class(&record.model)?;
+        let mode = crate::plan_worth::speed_mode(record.usage.as_ref()?);
+        self.get(account, class, mode)
+    }
+}
+
+/// The plan cost a request got from its account's estimate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestPlan {
+    pub series: PlanSeries,
+    pub estimate: PlanEstimate,
+    /// The request's plan cost at the ends of `K`'s 90% interval.
+    pub real_interval: (f64, f64),
+}
+
+/// [`request_cost`] with the serving accounts' plan estimates. A request
 /// served on a subscription plan (basis `PlanWithoutEstimate`) gets the plan
-/// cost as its real cost when an estimate exists, so the first request of a
-/// plan with a prior row already has one; every other request is unchanged.
+/// cost of its series' estimate as its real cost (basis `PlanEstimate`), so
+/// the first request of a plan with a prior already has one; every other
+/// request, and one whose series has no estimate, is unchanged.
 pub fn request_cost_with_plan(
     record: &UsageRecord,
     table: &PriceTable,
-    plan: Option<PlanRealCost>,
+    plans: &PlanEstimates,
 ) -> RequestCost {
     let mut cost = request_cost(record, table);
     if cost.basis != RealCostBasis::PlanWithoutEstimate {
         return cost;
     }
-    let real = match (cost.api_equivalent, plan) {
-        (Some(api), Some(plan)) => plan_real_cost(api, plan),
-        _ => None,
+    let Some(api) = cost.api_equivalent else {
+        return cost;
     };
-    if let Some(real) = real {
+    let Some((series, estimate)) = plans.for_record(record) else {
+        return cost;
+    };
+    if let (Some(real), Some(real_interval)) =
+        (estimate.real_cost(api), estimate.real_interval(api))
+    {
         cost.real = Some(real);
         cost.basis = RealCostBasis::PlanEstimate;
+        cost.plan = Some(RequestPlan {
+            series,
+            estimate: estimate.clone(),
+            real_interval,
+        });
     }
     cost
 }
@@ -223,6 +434,8 @@ pub struct RequestCost {
     /// ([`RealCostBasis::real_cost`]).
     pub real: Option<f64>,
     pub basis: RealCostBasis,
+    /// The plan estimate the real cost came from (basis `PlanEstimate`).
+    pub plan: Option<RequestPlan>,
     /// When the request was sent, when its response's first usage event
     /// arrived (0: unknown) and when it completed, Unix ms
     /// ([`RequestCost::span_ms`]).
@@ -326,6 +539,7 @@ pub fn request_cost(record: &UsageRecord, table: &PriceTable) -> RequestCost {
         breakdown,
         api_source,
         basis,
+        plan: None,
         started_at_ms: record.started_at_ms,
         first_usage_at_ms: record.first_usage_at_ms,
         completed_at_ms: record.completed_at_ms,
@@ -340,6 +554,48 @@ pub struct CostFigure {
     /// API-equivalent cost stands in (`~$` in the status row,
     /// `specs/Session-Viewer-Status-Bar.md` § Segments).
     pub approximate: bool,
+    /// The real cost was chosen and some request's is a plan-cost estimate
+    /// (`≈$` in the status row).
+    pub plan_estimate: bool,
+}
+
+/// The mark before a figure (`specs/Session-Viewer-Status-Bar.md`
+/// § Segments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostMark {
+    /// Exact: no mark.
+    #[default]
+    None,
+    /// Some request's real cost is a plan-cost estimate: `≈`.
+    PlanEstimate,
+    /// Some request has no real cost and its API-equivalent stands in: `~`.
+    /// It wins over `≈`, since the figure is then not an estimate of the
+    /// real cost alone.
+    Approximate,
+}
+
+impl CostMark {
+    /// The mark's text: ``, `≈` or `~`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::PlanEstimate => "\u{2248}",
+            Self::Approximate => "~",
+        }
+    }
+}
+
+impl CostFigure {
+    /// The figure's mark.
+    pub fn mark(&self) -> CostMark {
+        if self.approximate {
+            CostMark::Approximate
+        } else if self.plan_estimate {
+            CostMark::PlanEstimate
+        } else {
+            CostMark::None
+        }
+    }
 }
 
 /// The two figures of a group of requests (a model, a role, an account).
@@ -350,6 +606,8 @@ pub struct CostPair {
     pub real: f64,
     /// Requests of the group without a real cost.
     pub without_real: usize,
+    /// Requests of the group whose real cost is a plan-cost estimate.
+    pub with_plan_estimate: usize,
     pub requests: usize,
 }
 
@@ -359,6 +617,7 @@ impl CostPair {
         self.real += request.value(CostChoice::Real);
         self.without_real +=
             usize::from(request.real.is_none() && request.api_equivalent.is_some());
+        self.with_plan_estimate += usize::from(request.plan.is_some());
         self.requests += 1;
     }
 
@@ -368,13 +627,30 @@ impl CostPair {
             CostChoice::ApiEquivalent => CostFigure {
                 usd: self.api_equivalent,
                 approximate: false,
+                plan_estimate: false,
             },
             CostChoice::Real => CostFigure {
                 usd: self.real,
                 approximate: self.without_real > 0,
+                plan_estimate: self.with_plan_estimate > 0,
             },
         }
     }
+}
+
+/// The requests of one plan series in a session and their plan cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanCostGroup {
+    /// The estimate they were priced with (the latest request's, should two
+    /// differ).
+    pub estimate: PlanEstimate,
+    pub requests: usize,
+    /// Their API-equivalent cost.
+    pub api_equivalent: f64,
+    /// Their plan cost.
+    pub real: f64,
+    /// Their plan cost at the ends of `K`'s 90% interval.
+    pub real_interval: (f64, f64),
 }
 
 /// The cost of the sessions a resumed conversation continues (LRC-AREQ2's
@@ -400,6 +676,7 @@ pub struct SessionCost {
     by_role: BTreeMap<&'static str, CostPair>,
     by_account: BTreeMap<String, CostPair>,
     by_basis: BTreeMap<RealCostBasis, usize>,
+    by_plan: BTreeMap<PlanSeries, PlanCostGroup>,
     by_kind: CostBreakdown,
     provider_reported: f64,
     unpriced: usize,
@@ -412,13 +689,25 @@ pub struct SessionCost {
 pub const UNKNOWN_ACCOUNT: &str = "(unknown)";
 
 impl SessionCost {
-    /// The cost of every request of `ledger`, priced with `table`.
+    /// The cost of every request of `ledger`, priced with `table`, without
+    /// plan estimates: a subscription request has no real cost.
     pub fn from_ledger(ledger: &UsageLedger, table: &PriceTable) -> Self {
+        Self::from_ledger_with_plans(ledger, table, &PlanEstimates::default())
+    }
+
+    /// The cost of every request of `ledger`, priced with `table`, each
+    /// subscription request's real cost from its account's estimate in
+    /// `plans` ([`request_cost_with_plan`]).
+    pub fn from_ledger_with_plans(
+        ledger: &UsageLedger,
+        table: &PriceTable,
+        plans: &PlanEstimates,
+    ) -> Self {
         let mut requests: Vec<RequestCost> = ledger
             .records()
             .iter()
             .filter(|record| record.source != UsageSource::Gap)
-            .map(|record| request_cost(record, table))
+            .map(|record| request_cost_with_plan(record, table, plans))
             .collect();
         // Stable: ties keep the ledger's order.
         requests.sort_by_key(|request| request.completed_at_ms);
@@ -436,6 +725,24 @@ impl SessionCost {
                 .or_default()
                 .add(request);
             *cost.by_basis.entry(request.basis).or_default() += 1;
+            if let (Some(plan), Some(api), Some(real)) =
+                (&request.plan, request.api_equivalent, request.real)
+            {
+                let group =
+                    cost.by_plan.entry(plan.series.clone()).or_insert_with(|| PlanCostGroup {
+                        estimate: plan.estimate.clone(),
+                        requests: 0,
+                        api_equivalent: 0.0,
+                        real: 0.0,
+                        real_interval: (0.0, 0.0),
+                    });
+                group.estimate = plan.estimate.clone();
+                group.requests += 1;
+                group.api_equivalent += api;
+                group.real += real;
+                group.real_interval.0 += plan.real_interval.0;
+                group.real_interval.1 += plan.real_interval.1;
+            }
             match (request.api_equivalent, request.api_source) {
                 (None, _) => cost.unpriced += 1,
                 (Some(usd), ApiCostSource::ProviderReported) => cost.provider_reported += usd,
@@ -471,6 +778,7 @@ impl SessionCost {
         Some(CostFigure {
             usd: earlier.usd + session.usd,
             approximate: earlier.approximate || session.approximate,
+            plan_estimate: earlier.plan_estimate || session.plan_estimate,
         })
     }
 
@@ -503,6 +811,29 @@ impl SessionCost {
     /// How many requests have each real-cost basis.
     pub fn by_basis(&self) -> &BTreeMap<RealCostBasis, usize> {
         &self.by_basis
+    }
+
+    /// The requests priced by each plan series' estimate, with the
+    /// estimate's state and interval (the cost popup's basis rows).
+    pub fn by_plan(&self) -> &BTreeMap<PlanSeries, PlanCostGroup> {
+        &self.by_plan
+    }
+
+    /// The session's real cost at the ends of the estimates' 90% intervals of
+    /// `K`, every other request at its own figure; `None` when no request's
+    /// real cost is a plan-cost estimate. The requests of one series share
+    /// their `K`, so its ends add exactly; the sum over several series is
+    /// wider than their joint 90% interval.
+    pub fn real_interval(&self) -> Option<(f64, f64)> {
+        if self.by_plan.is_empty() {
+            return None;
+        }
+        let estimated: f64 = self.by_plan.values().map(|group| group.real).sum();
+        let rest = self.totals.real - estimated;
+        let (low, high) = self.by_plan.values().fold((0.0, 0.0), |(low, high), group| {
+            (low + group.real_interval.0, high + group.real_interval.1)
+        });
+        Some((rest + low, rest + high))
     }
 
     /// The API-equivalent cost of the price-table-priced requests by token

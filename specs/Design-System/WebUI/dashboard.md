@@ -124,9 +124,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   for active cards (hero/expanded per DASH-9), actions right-aligned at the
   foot ([Task Card Live Activity Display](../../WebUI-PRD.md#task-card-live-activity-display)).
 - **DASH-11** A field with no data is absent (no "—", no empty pill, no
-  invented milestone). An active card's activity block is never empty and
-  never shows "Waiting for agent activity"; its height is constant as rows
-  scroll.
+  invented milestone). An active card's activity block always keeps the
+  height of its three rows and never shows "Waiting for agent activity":
+  before the session's first event the rows are blank placeholders; its
+  height is constant as rows scroll.
 - **DASH-12** **Phase badge** (Research / Planning / Implementation /
   Review): a pill with label text; its colour family must **not** reuse the
   input-state colours (amber = blocked, cyan = feedback). Today the Feature
@@ -287,9 +288,11 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-44** At 1600 × 1000 the Default dashboard shows ≥ 2 full rows of
   compact cards below the draft card and filter bar (≥ 8 cards) without
   scrolling.
-- **DASH-45** Vertical budget per compact active card: ≤ 168 px (title 2 lines
-  40 + status 20 + meta 18 + progress 16 + 3 activity rows × 16 + actions
-  26); a completed compact card ≤ 64 px. Cards in one row of a uniform state
+- **DASH-45** Vertical content budget per compact active card: ≤ 168 px
+  (title 2 lines 40 + status 20 + meta 18 + progress 16 + 3 activity rows ×
+  16 + actions 26); the card's height adds the executive summary's single
+  compact line (DASH-10) and DASH-46's padding and section gaps. A completed
+  compact card ≤ 64 px. Cards in one row of a uniform state
   have equal heights (±2 px).
 - **DASH-46** Inner padding 16 × 12 px (`px-4 py-3`), section gaps inside a
   card 6 px, card radius 8 px; consistent across task, session and sidebar

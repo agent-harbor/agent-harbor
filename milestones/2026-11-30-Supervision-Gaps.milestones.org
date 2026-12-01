@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Supervision Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings supervision and anti-halting code into line with what its specs state; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: gaps between the anti-halting and wait-out specs and the code (SVG-M1).
+  :current_milestone: SVG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make session supervision and anti-halting meet what their specs state, where the two are apart.
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** SVG-M1: The live anti-halting monitor pauses while its session waits out a limit
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The live anti-halting monitor (=LiveAntiHaltingSetup=, =crates/ah-cli/src/live_anti_halting.rs=) calls =AntiHaltingMonitor::pause_for_rate_limit_wait= for the session's recorded wait-out, until it completes and at most 120 s past its reset ([[file:../specs/Credentials-Management.md][Credentials-Management.md]] § Configurable 5-Hour Session Limit Wait-Out Before Switching). Today the method has no caller outside tests.
+
+*** Verification
+    - test_name: a_wait_out_pauses_the_live_stall_detector
+      description: A session with the live monitor records a wait-out of a limit resetting in 20 minutes while no command makes progress; no stall is concluded before the wait completes. Control: the same silence without a recorded wait-out concludes a stall.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/live_anti_halting.rs - =LiveAntiHaltingSetup=.
+    - crates/ah-command-trace-server/src/anti_halting/monitor.rs - =pause_for_rate_limit_wait=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.

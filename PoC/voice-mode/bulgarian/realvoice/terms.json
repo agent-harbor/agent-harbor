@@ -1,0 +1,29 @@
+{
+  "rule": "Every Latin-script term in sentences.tsv's mixed sentences, in sentence order; glossary marks a term that is (or begins) a term name in specs/Glossary.md. Matching: realvoice.term_outcomes.",
+  "terms": {
+    "s07": [["Implementation Agent", true], ["Auditor", true]],
+    "s08": [["Finished", true], ["Reclaimed", true]],
+    "s09": [["Manager Agent", true], ["Call Brief", true]],
+    "s10": [["Shell Execution", true], ["Pipeline Segment", true]],
+    "s11": [["Reviewer", true], ["milestone", false]],
+    "s12": [["Landing queue", false], ["agents", false]],
+    "s13": [["merge", false], ["agents", false], ["branch", false], ["rebase", false]],
+    "s14": [["CI", false], ["pull request", false], ["eval-matrix", false]],
+    "s15": [["Read-Back", true]],
+    "s16": [["Voice Channel", true], ["Urgent Call", true]],
+    "s17": [["Transcription", true], ["Voice Memo", true]],
+    "s18": [["Domain Error Correction", true]],
+    "s19": [["Semantic Index", true], ["Agent Memory", true], ["Dreaming Session", true]],
+    "s20": [["Rough Note", true], ["Manager Journal", true]],
+    "s21": [["Supervisor", true], ["milestone", false]],
+    "s22": [["Talker", false], ["GPU", false]],
+    "s23": [["Persistent Agent", true], ["Workspace Feed", true]],
+    "s24": [["Activity Card", true], ["Tool Invocation", true]],
+    "s25": [["Fleet Manager", true], ["Campaign Manager", true]],
+    "s26": [["Heartbeat", true], ["Coordinator", true]],
+    "s27": [["Terminal", true], ["Terminal Outcome", true]],
+    "s28": [["Hero Card", true], ["Question", true]],
+    "s29": [["Anti-Halting", true]],
+    "s30": [["Short-Lived Fork", true], ["Session Handle", true]]
+  }
+}

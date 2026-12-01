@@ -67,7 +67,7 @@ export interface EnrollmentRenderModel {
   headline: string;
   /** The command to run on the profile's host, or null when nothing is pending. */
   command: string | null;
-  /** Extra flags the pending credentials need, as short sentences. */
+  /** Extension flags the pending credentials need, as short sentences. */
   flagHints: string[];
   rows: EnrollmentFactorRow[];
   /** Whether the page should keep polling. */
@@ -82,7 +82,7 @@ const FACTORS: readonly LoginEnrollmentFactor[] = [
 ];
 const STATES: readonly LoginEnrollmentFactorState[] = ['pending', 'established', 'failed'];
 
-/** Extra flags per credential, shown only while that credential is not set up. */
+/** Extension flags per credential, shown only while that credential is not set up. */
 const FLAG_HINT: Partial<Record<LoginEnrollmentFactor, string>> = {
   passkey:
     "--pages <file>: a JSON file describing the provider's passkey page (a window opens on that computer).",

@@ -375,11 +375,12 @@ A provisional issue is cheap to file and expensive to confirm, so a review can o
 confirmation by orders of magnitude. Unconfirmed findings then bury the tracker's real defects
 and nobody can say how many of them are true.
 
-- **Bound the backlog.** Hold a limit on the provisional issues a project has waiting for a
-  test, and confirm or close before filing more. Agent Harbor's issue-hunting campaigns default
-  to ten ([Issue-Hunting-Campaigns.md](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md)).
-  A finding that passes its check while the backlog is at the limit waits in the review's
-  ledger, not in the tracker, and is filed when a place frees.
+- **Bound the re-review.** Count the provisional issues waiting for a test per reviewed scope:
+  the documents or modules one review read. While a scope holds the limit, do not review it
+  again; confirm or close its issues first, so that a scope is not reviewed again while its
+  earlier findings are still being addressed. The limit does not hold back filing: every
+  finding that passes its check is filed. Agent Harbor's issue-hunting campaigns default to ten
+  per scope unit ([Issue-Hunting-Campaigns.md](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md)).
 - **Bound the questions more tightly.** Issues that await a decision wait on one person. Hold a
   smaller limit on those, provisional and open together, and stop looking for more while it is
   reached.

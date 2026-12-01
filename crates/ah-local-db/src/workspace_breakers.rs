@@ -270,4 +270,33 @@ impl<'a> WorkspaceBreakerStore<'a> {
         let rows = sqlx::query(&sql).bind(org_id).bind(workspace_uid).fetch_all(self.pool).await?;
         rows.iter().map(record_row).collect()
     }
+
+    /// Every window epoch, of every organization and workspace, whose
+    /// recorded state is `tripped` and which starts at or after
+    /// `min_window_start_ms`, ordered by organization, workspace, window
+    /// start and window. The trip escalation of Spend Circuit-Breakers M7
+    /// reads the trips of the current windows with it (a caller passes the
+    /// start of the current month, which no current daily or monthly epoch
+    /// precedes), so the epochs of past windows, which stay `tripped`
+    /// forever, are not read.
+    pub async fn list_tripped_since(
+        &self,
+        min_window_start_ms: i64,
+    ) -> Result<Vec<WorkspaceBreakerRecord>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {COLUMNS} FROM workspace_breaker_states \
+                 WHERE state = ? AND window_start_ms >= ? \
+                 ORDER BY org_id, workspace_uid, window_start_ms, window_kind"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(WorkspaceBreakerState::Tripped.as_str())
+            .bind(min_window_start_ms)
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter().map(record_row).collect()
+    }
 }

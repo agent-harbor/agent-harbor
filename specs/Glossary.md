@@ -22,12 +22,16 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Terminal Status**
 
-- **Definition**: A session status meaning no further events will arrive for
-  that session. `completed`, `failed`, `cancelled`, `stopped`, `finished` and
-  `reclaimed`.
+- **Definition**: A session status meaning no further events of the session's
+  current execution will arrive. `completed`, `failed`, `cancelled`,
+  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `interrupted` end only the execution: the session is `Dormant`, keeps its
+  resources and can be resumed under the same id, and a resumed execution
+  produces events again
+  ([Agent Session Supervision](Agent-Session-Supervision.md) § 2.1).
 - **Code**: `SessionStatus::is_terminal`;
   `ah_notification_routing::agent_session_records::TERMINAL_STATUSES` for the
-  raw column.
+  raw column. Both hold all seven statuses above.
 - **Notes**: Distinct from **Terminal Outcome**. A status omitted from the
   terminal set does not produce an error; it strands every monitor and waiter
   that exits on one.
@@ -833,7 +837,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
 - **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`tenant_id`) stays
+  org-level), never an isolation boundary — the organization (`org_id`) stays
   the RLS key. Do not conflate a Team with an Organization.
 
 **Active Team**

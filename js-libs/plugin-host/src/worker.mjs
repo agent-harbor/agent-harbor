@@ -42,6 +42,10 @@ const pendingSubscribes = new Map();
 const pendingSessions = new Map();
 // Protocol 1.5: pending `intents.run` requests, by reqId.
 const pendingIntents = new Map();
+/** Pending `repositories.read` round-trips (protocol 1.7), keyed by reqId. */
+const pendingRepositories = new Map();
+/** Pending interest registrations (protocol 1.7), keyed by reqId. */
+const pendingRegistrations = new Map();
 /** Live consumer sinks, keyed by host-minted subId (F3). */
 const consumerSinks = new Map();
 /** Live provider unsubscribes, keyed by host-minted subId (F3). */
@@ -141,6 +145,31 @@ async function run() {
             reqId,
             query: status !== undefined ? { status } : {},
           });
+        });
+      },
+    }),
+    // Protocol 1.7: read-only repository state of the tenant. The host checks
+    // the grant (and the tier) and asks the core; a refusal rejects with an
+    // Error carrying the `code`.
+    repositories: Object.freeze({
+      query(url, query) {
+        const reqId = `repo${pluginId}-${seq++}`;
+        const relations = query && Array.isArray(query.relations) ? query.relations : undefined;
+        return new Promise((resolve, reject) => {
+          pendingRepositories.set(reqId, { resolve, reject });
+          parentPort.postMessage({
+            type: 'repositoriesQuery',
+            reqId,
+            url,
+            query: relations !== undefined ? { relations } : {},
+          });
+        });
+      },
+      registerInterest(url) {
+        const reqId = `reg${pluginId}-${seq++}`;
+        return new Promise((resolve, reject) => {
+          pendingRegistrations.set(reqId, { resolve, reject });
+          parentPort.postMessage({ type: 'repositoriesRegister', reqId, url });
         });
       },
     }),
@@ -258,7 +287,12 @@ async function run() {
         if (pending) {
           pendingCalls.delete(msg.callId);
           if (msg.ok) pending.resolve(msg.value);
-          else pending.reject(new Error(msg.error ?? 'service call denied'));
+          else {
+            // Protocol 1.6: the broker or the (core) provider names why.
+            const err = new Error(msg.error ?? 'service call denied');
+            if (typeof msg.code === 'string') err.code = msg.code;
+            pending.reject(err);
+          }
         }
         break;
       }
@@ -334,6 +368,36 @@ async function run() {
           } else {
             const err = new Error(msg.error ?? 'the intent was refused');
             err.code = msg.code ?? 'refused';
+            pending.reject(err);
+          }
+        }
+        break;
+      }
+      case 'repositoriesRegistered': {
+        // Protocol 1.7: the host answered a `repositories.registerInterest`.
+        const pending = pendingRegistrations.get(msg.reqId);
+        if (pending) {
+          pendingRegistrations.delete(msg.reqId);
+          if (msg.ok && typeof msg.canonical === 'string') {
+            pending.resolve({ canonical: msg.canonical });
+          } else {
+            const err = new Error(msg.error ?? 'interest registration refused');
+            err.code = msg.code ?? 'failed';
+            pending.reject(err);
+          }
+        }
+        break;
+      }
+      case 'repositoriesResult': {
+        // Protocol 1.7: the host answered a `repositories.query`.
+        const pending = pendingRepositories.get(msg.reqId);
+        if (pending) {
+          pendingRepositories.delete(msg.reqId);
+          if (msg.ok && msg.state) {
+            pending.resolve(msg.state);
+          } else {
+            const err = new Error(msg.error ?? 'repositories read refused');
+            err.code = msg.code ?? 'failed';
             pending.reject(err);
           }
         }

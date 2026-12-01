@@ -1166,6 +1166,32 @@ security_critical_keys! {
         // value, not the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-endpoint` (`specs/Semantic-Index.md`
+    /// SI-AREQ6): the embeddings endpoint that receives the repository's
+    /// document text. Honoured only from trusted scopes, so a cloned
+    /// repository cannot send its documents, or the key below, to a server
+    /// of its choosing.
+    SemanticIndexEmbeddingEndpoint => "semantic-index.embedding-endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a
+        // trusted scope named one; with none, there is no endpoint.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-env`: the environment variable
+    /// whose value is sent to the endpoint as its bearer token. Trusted
+    /// scopes only, the rule of the `[telemetry.otel]` credential
+    /// references: a repository must not choose which of the user's
+    /// variables is sent.
+    SemanticIndexEmbeddingApiKeyEnv => "semantic-index.embedding-api-key-env",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-file`: the file whose content is
+    /// the bearer token. Trusted scopes only, as `embedding-api-key-env`.
+    SemanticIndexEmbeddingApiKeyFile => "semantic-index.embedding-api-key-file",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[credentials.account-limits.fallback-exercise] device-class`
     /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
     /// exercise"; milestone AL23): whether this device is a development
@@ -1678,6 +1704,70 @@ security_critical_keys! {
     VcsActivityMetricsAuthors => "vcs-activity-metrics.authors.*",
         Monotonicity::TrustedScopesOnly,
         // absent floor: the built-in default (no configured author) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import` (VAM-M4): whether the daemon
+    /// asks GitHub and GitLab for the accounts, public signing keys and the
+    /// user's own verified emails of the authors it counts. It is the one
+    /// VCS activity component that calls a network API, so a repository
+    /// must neither switch it on (it sends the forge the commit ids it asks
+    /// about) nor off.
+    VcsActivityMetricsForgeImport => "vcs-activity-metrics.forge-import",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (off) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-max-requests`: the most requests
+    /// one import run sends each forge. A repository must not raise it.
+    VcsActivityMetricsForgeImportMaxRequests => "vcs-activity-metrics.forge-import-max-requests",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (100) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-api-url`: where the
+    /// GitHub import sends its requests, and with them the GitHub token. A
+    /// repository must not redirect them.
+    VcsActivityMetricsForgeImportGithubApiUrl => "vcs-activity-metrics.forge-import-github-api-url",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (https://api.github.com) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-token-env`: the
+    /// environment variable holding the GitHub import's token (a reference,
+    /// never the token). A repository must not choose which of the daemon's
+    /// variables is sent to a forge.
+    VcsActivityMetricsForgeImportGithubTokenEnv => "vcs-activity-metrics.forge-import-github-token-env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-token-file`: the file
+    /// holding the GitHub import's token. A repository must not choose which
+    /// file of the user's is sent to a forge.
+    VcsActivityMetricsForgeImportGithubTokenFile => "vcs-activity-metrics.forge-import-github-token-file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-api-url`: where the
+    /// GitLab import sends its requests, and with them the GitLab token.
+    VcsActivityMetricsForgeImportGitlabApiUrl => "vcs-activity-metrics.forge-import-gitlab-api-url",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (https://gitlab.com/api/v4) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-token-env`: the
+    /// environment variable holding the GitLab import's token.
+    VcsActivityMetricsForgeImportGitlabTokenEnv => "vcs-activity-metrics.forge-import-gitlab-token-env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-token-file`: the file
+    /// holding the GitLab import's token.
+    VcsActivityMetricsForgeImportGitlabTokenFile => "vcs-activity-metrics.forge-import-gitlab-token-file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
     /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
@@ -3145,8 +3235,11 @@ mod tests {
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
         // detector keys (the whole `[badges]` section — badge M6, D7) and 1
         // intents key (`intents.from-links.session-popup` — Intents D3) and
-        // 12 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
-        // VAM-M1 and VAM-M2 read, and VAM-M3's templated `authors.*`).
+        // 20 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
+        // VAM-M1 and VAM-M2 read, VAM-M3's templated `authors.*`, and
+        // VAM-M4's eight forge import keys) and 3 semantic index keys (the
+        // embeddings endpoint and its two key references — Semantic-Index
+        // SI-AREQ6, SIE3).
         assert_eq!(
             10 + 3
                 + 5
@@ -3173,10 +3266,11 @@ mod tests {
                 + 14
                 + 2
                 + 1
-                + 12,
-            125
+                + 20
+                + 3,
+            136
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 125);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 136);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3796,6 +3890,20 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // SIE3: the endpoint and its key references have no value to
+            // clamp to; with no trusted value there is none.
+            (
+                K::SemanticIndexEmbeddingEndpoint,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyFile,
+                AbsentFloor::LowerScopeStands,
+            ),
             // AL23: `production` is the default and the safe rung; the ratio
             // has no value to clamp to.
             (
@@ -4012,6 +4120,38 @@ mod tests {
                 AbsentFloor::LowerScopeStands,
             ),
             (K::VcsActivityMetricsAuthors, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsForgeImport,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportMaxRequests,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubApiUrl,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubTokenEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubTokenFile,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabApiUrl,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabTokenEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabTokenFile,
+                AbsentFloor::LowerScopeStands,
+            ),
             // Intents D3: the default `open` is the weaker rung.
             (
                 K::IntentsFromLinksSessionPopup,

@@ -31,7 +31,10 @@ describe('X6 conformance harness', () => {
     // `contribution/open`, `viewer` on `contribution/close`).
     // Minor 5: the intents layer (`intent/run` / `intent/result`, the
     // `intent` slot action).
-    expect(CONTRACT_MINOR).toBe(5);
+    // Minor 6: core providers (`service/invoke` to the core's `forge.provider`).
+    // Minor 7: the `repositories.read` capability (`repositories/query` /
+    // `repositories/result`, `repositories/register` / `register-result`).
+    expect(CONTRACT_MINOR).toBe(7);
     expect(FROZEN_EXTENSION_POINTS).toEqual(['panel', 'inbox-item', 'activity-feed', 'slot']);
     expect(FROZEN_SERVICE_INTERFACES).toEqual([
       ['forge.provider', 1],

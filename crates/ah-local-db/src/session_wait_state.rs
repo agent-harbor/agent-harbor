@@ -138,12 +138,101 @@ pub struct SessionWaitStateRecord {
     pub updated_at: String,
 }
 
+impl SessionWaitStateRecord {
+    /// Whether `self` and `other` say the same of the session, every column
+    /// but `fold` (the fold's own state, which readers of the projection
+    /// never use and which can be large), `version` and `updated_at` (both
+    /// set in SQL by [`SessionWaitStateStore::upsert_in_tx`], so a record a
+    /// writer holds is behind on them). What the startup facts' watcher
+    /// compares (HHP-M3). Written as a destructuring, so a new column must
+    /// be placed here or among the excluded ones.
+    pub fn same_projection(&self, other: &Self) -> bool {
+        let Self {
+            session_id,
+            org_id,
+            team_id,
+            state,
+            state_source,
+            state_since,
+            needs_input,
+            kind,
+            entered_at,
+            question,
+            request_id,
+            wait_source,
+            budget,
+            counts,
+            unobservable,
+            sources,
+            status,
+            fold_version,
+            origin,
+            store_seq,
+            recording_seq,
+            route,
+            alive,
+            runner_lease_until,
+            manager_due_at,
+            fold: _,
+            version: _,
+            updated_at: _,
+        } = self;
+        *session_id == other.session_id
+            && *org_id == other.org_id
+            && *team_id == other.team_id
+            && *state == other.state
+            && *state_source == other.state_source
+            && *state_since == other.state_since
+            && *needs_input == other.needs_input
+            && *kind == other.kind
+            && *entered_at == other.entered_at
+            && *question == other.question
+            && *request_id == other.request_id
+            && *wait_source == other.wait_source
+            && *budget == other.budget
+            && *counts == other.counts
+            && *unobservable == other.unobservable
+            && *sources == other.sources
+            && *status == other.status
+            && *fold_version == other.fold_version
+            && *origin == other.origin
+            && *store_seq == other.store_seq
+            && *recording_seq == other.recording_seq
+            && *route == other.route
+            && *alive == other.alive
+            && *runner_lease_until == other.runner_lease_until
+            && *manager_due_at == other.manager_due_at
+    }
+}
+
 /// The columns, in the order [`SessionWaitStateStore::upsert_in_tx`] binds
 /// them (`updated_at` last).
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
     runner_lease_until, manager_due_at, wait_source, version, updated_at";
+
+/// A session's row as a watch card and the by-id route's checks read it
+/// ([`SessionWaitStateStore::card_rows`]).
+#[derive(Debug, Clone)]
+pub struct SessionCardRow {
+    pub session_id: String,
+    /// The stored status, as the wire names it.
+    pub status: String,
+    pub org_id: Option<String>,
+    /// The owning team (`None`: an org-level session).
+    pub team_id: Option<String>,
+    /// When the session ended, as stored (`None`: it has not).
+    pub ended_at: Option<String>,
+    /// The session's wait row, when it has one.
+    pub wait: Option<SessionWaitStateRecord>,
+    /// The recording summary's stored usage fold, when it has one.
+    pub usage_fold: Option<String>,
+}
+
+/// [`SessionWaitStateStore::on_row_written`]'s hook.
+static ROW_WRITTEN: std::sync::OnceLock<fn(&SessionWaitStateRecord) -> u64> =
+    std::sync::OnceLock::new();
 
 /// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
@@ -215,12 +304,147 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// The card rows of `session_ids` in organization `org_id`'s read
+    /// transaction on the database's read pool, one statement per
+    /// [`IN_CHUNK`] ids (HHP-M6: a watch card of a session the hub holds no
+    /// topic for, and the by-id route's checks before it, read this alone).
+    /// Each row holds the session's stored status, organization and team,
+    /// its wait row and its stored usage fold. An id without a session row
+    /// is left out.
+    pub async fn card_rows(
+        db: &crate::Database,
+        org_id: &str,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
+        let wait_columns = COLUMNS
+            .split(',')
+            .map(|column| format!("w.{}", column.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let mut rows = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable_conn(
+                tx.as_mut(),
+                &format!(
+                    "SELECT s.id AS card_session_id, s.status AS card_status, \
+                     CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, \
+                     {wait_columns} \
+                     FROM sessions s \
+                     LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                     LEFT JOIN recording_summaries r ON r.session_id = s.id \
+                     WHERE s.id IN ({placeholders})"
+                ),
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                let wait_id: Option<String> = row.try_get("card_wait_id")?;
+                rows.push(SessionCardRow {
+                    session_id: row.try_get("card_session_id")?,
+                    status: row.try_get("card_status")?,
+                    org_id: row.try_get("card_org_id")?,
+                    team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
+                    usage_fold: row.try_get("card_usage_fold")?,
+                    wait: if wait_id.is_some() {
+                        Some(Self::map(&row)?)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// The card rows of `session_ids` as the ended-card cache compares them
+    /// (HHP-M3, `ah-rest-server`'s `ended_cards`): on `pool` (the watcher's
+    /// own read-only connection), of any organization, with the wait row
+    /// read without its fold (the stored usage fold is read: it is the
+    /// totals alone, about 200 bytes). One statement per [`IN_CHUNK`] ids.
+    /// An id without a session row is left out.
+    pub async fn card_marks(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
+        let wait_columns = COLUMNS
+            .split(", ")
+            .map(|column| {
+                if column == "fold" {
+                    "'' AS fold".to_string()
+                } else {
+                    format!("w.{column}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut rows = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT s.id AS card_session_id, s.status AS card_status, \
+                     CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     w.session_id AS card_wait_id, r.usage_fold AS card_usage_fold, \
+                     {wait_columns} \
+                     FROM sessions s \
+                     LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                     LEFT JOIN recording_summaries r ON r.session_id = s.id \
+                     WHERE s.id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                let wait_id: Option<String> = row.try_get("card_wait_id")?;
+                rows.push(SessionCardRow {
+                    session_id: row.try_get("card_session_id")?,
+                    status: row.try_get("card_status")?,
+                    org_id: row.try_get("card_org_id")?,
+                    team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
+                    usage_fold: row.try_get("card_usage_fold")?,
+                    wait: if wait_id.is_some() {
+                        Some(Self::map(&row)?)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Call `hook` with the session id of every row written through
+    /// [`Self::upsert_in_tx`] from now on, before the write and whether or
+    /// not its transaction commits (HHP-M6: a reader that trusts a row it
+    /// read earlier drops it and reads the row again). The hook returns the
+    /// write's number, which [`Self::upsert_in_tx`] returns, so a writer
+    /// can hand the row back once its transaction committed. The first hook
+    /// set is kept.
+    pub fn on_row_written(hook: fn(&SessionWaitStateRecord) -> u64) {
+        let _ = ROW_WRITTEN.set(hook);
+    }
+
     /// Write `record`, replacing the session's row, inside the caller's
     /// transaction. `updated_at` is set to the database's now.
     pub async fn upsert_in_tx(
         conn: &mut AnyConnection,
         record: &SessionWaitStateRecord,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<u64> {
+        let written = ROW_WRITTEN.get().map_or(0, |hook| hook(record));
         let now = crate::db_time::db_now_conn(conn).await?;
         // `version` only grows, across a delete and a re-insert too: an
         // update takes the larger of the old value plus one and now in
@@ -285,7 +509,7 @@ impl SessionWaitStateStore {
             .bind(&now)
             .execute(&mut *conn)
             .await?;
-        Ok(())
+        Ok(written)
     }
 
     /// Mark the row of `session_id`, if it has one, `partial` inside the
@@ -394,6 +618,46 @@ impl SessionWaitStateStore {
         Ok(records)
     }
 
+    /// [`Self::get_many`] without the `fold` column (read as empty): what a
+    /// reader that compares the rows' projections reads, with no fold text
+    /// (which can be large). One statement per [`IN_CHUNK`] ids (HHP-M3:
+    /// the startup facts' watcher, `ah-rest-server`'s `wait_facts_watch`).
+    pub async fn get_many_projected(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let columns = COLUMNS
+            .split(", ")
+            .map(|column| {
+                if column == "fold" {
+                    "'' AS fold"
+                } else {
+                    column
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut records = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {columns} FROM session_wait_state WHERE session_id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+        }
+        Ok(records)
+    }
+
     /// The rows that need input, of `org_id` when given, oldest wait first.
     /// Served by the `(org_id, needs_input, entered_at)` index.
     pub async fn waiting(
@@ -476,6 +740,41 @@ impl SessionWaitStateStore {
         )
         .await?;
         let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// [`Self::missing_or_stale`], among the sessions whose `status` is one
+    /// of `statuses` (their stored spelling) only: the backfill's first pick,
+    /// the active sessions, before the history. Served by the
+    /// `(org_id, status)` index when the active sessions are few.
+    pub async fn missing_or_stale_in_statuses(
+        pool: &AnyPool,
+        statuses: &[String],
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT s.id AS session_id FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        let rows = query.bind(current_fold_version).bind(limit).fetch_all(pool).await?;
         rows.iter()
             .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
             .collect()

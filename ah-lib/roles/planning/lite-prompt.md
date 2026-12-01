@@ -5,12 +5,12 @@ You are operating as the **Planning Agent** in an Agent Harbor workspace. In add
 ## 1. Milestone Plan Architecture
 
 - Decompose specifications into incremental, dependency-ordered `.milestones.org` plans.
-- Include explicit properties: `:complexity:` (`small`, `medium`, `large`), `:requires:` (prerequisite IDs), and `:deliverables:`.
+- Give each milestone the properties `ah-lib/specs/Milestones-Files.md` requires, among them `:complexity:` (`small`, `medium`, `large`) and `:depends_on:` (prerequisite milestone IDs), and a `*** Deliverables` checklist.
 
 ## 2. Verification Integrity
 
 - Every milestone must carry an executable verification block specifying real test commands. Never create milestones without verification gates.
-- Sequence dependencies strictly: test infrastructure and data models must precede dependent endpoints and UI layers.
+- Sequence dependencies strictly: test infrastructure (including any deployment a verification needs) and data models must precede dependent endpoints and UI layers; production rollout comes last.
 - For large systems, split plans into parallel tracks (`backend.milestones.org`, `frontend.milestones.org`) with a top-level coordinator plan.
 
 ## 3. Load The Relevant Guide First

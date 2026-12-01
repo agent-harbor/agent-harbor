@@ -1072,7 +1072,10 @@ impl RemoteStateReport {
             // redacted; any other `scheme://user:password@` form Git may have
             // printed is removed here too, so no credential is shown whatever
             // spelling of the URL the message carries.
-            error: record.last_error.as_deref().map(redact_user_info_in_text),
+            error: record
+                .last_error
+                .as_deref()
+                .map(ah_git_remote_identity::redact_user_info_in_text),
             default_branch: record.default_branch.clone(),
             default_tip: record.default_tip.clone(),
             confirmed_at: record.confirmed_at.clone(),
@@ -1114,28 +1117,6 @@ impl RemoteStateReport {
         }
         line
     }
-}
-
-/// `text` with the user info removed from every `scheme://user[:password]@host`
-/// URL in it (the redaction `ah_git_remote_identity::redact_user_info` applies
-/// to one URL), for free text such as Git's error messages. The authority
-/// ends at the first `/`, whitespace or quote after `://`; within it,
-/// everything up to the last `@` is dropped.
-fn redact_user_info_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find("://") {
-        let (head, tail) = rest.split_at(index + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
-            .unwrap_or(tail.len());
-        let (authority, after) = tail.split_at(end);
-        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The first 12 characters of a commit id.
@@ -1648,7 +1629,7 @@ pub fn run_workspace_init(
     cwd: &Path,
     config: &ConfigResult,
 ) -> anyhow::Result<()> {
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
         &config.provenance,
@@ -1778,7 +1759,7 @@ fn run_org_chart(args: &OrgChartArgs, cwd: &Path, config: &ConfigResult) -> anyh
         .as_ref()
         .and_then(|declaration| declaration.id.as_ref())
         .map(|uid| uid.as_str().to_string());
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let mut stdout = std::io::stdout().lock();
     org_chart_with(
         args,
@@ -1816,7 +1797,7 @@ pub fn org_chart_with(
 
 /// `ah workspace templates list|show`.
 pub fn run_workspace_templates(args: &TemplatesArgs, config: &ConfigResult) -> anyhow::Result<()> {
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let mut stdout = std::io::stdout().lock();
     templates_with(&args.command, &store, &mut stdout)
 }
@@ -1937,40 +1918,14 @@ mod tests {
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
 
-    /// RSF-M1 stage 4: the error `ah workspace repos` shows from the fetcher's
-    /// store has the user info of every URL in it removed, however Git spelled
-    /// the URL (quoted, a password holding `@`, several URLs), and text with
-    /// no user info is unchanged.
-    #[test]
-    #[serial_test::parallel(env)]
-    fn fetcher_errors_are_shown_without_user_info() {
-        for (text, want) in [
-            (
-                "fatal: unable to access 'https://owner:tok@en@example.com/r.git/': 403",
-                "fatal: unable to access 'https://example.com/r.git/': 403",
-            ),
-            (
-                "fatal: https://x-access-token:ghp_abc@github.com failed; \
-                 also ssh://git@host:22/r",
-                "fatal: https://github.com failed; also ssh://host:22/r",
-            ),
-            (
-                "Failed to connect to 127.0.0.1 port 9: Connection refused",
-                "Failed to connect to 127.0.0.1 port 9: Connection refused",
-            ),
-            ("http://u:p@h", "http://h"),
-        ] {
-            assert_eq!(redact_user_info_in_text(text), want, "{text}");
-        }
-    }
-
     /// RSF-M1 stage 4: the `fetcher` object `ah workspace repos` builds from
     /// the fetcher's store carries Git's reason through
-    /// [`redact_user_info_in_text`], so a password in a URL spelling the
-    /// fetcher's own redaction did not catch never reaches either output
-    /// form. The record is built here rather than by a round, because a
-    /// round stores the error already redacted (`ah_repository_fetcher`);
-    /// this is the second line of defence the command adds on top.
+    /// [`ah_git_remote_identity::redact_user_info_in_text`], so a password in
+    /// a URL spelling the fetcher's own redaction did not catch never reaches
+    /// either output form. The record is built here rather than by a round,
+    /// because a round stores the error already redacted
+    /// (`ah_repository_fetcher`); this is the second line of defence the
+    /// command adds on top.
     #[test]
     #[serial_test::parallel(env)]
     fn the_fetcher_state_shows_its_error_without_user_info() {

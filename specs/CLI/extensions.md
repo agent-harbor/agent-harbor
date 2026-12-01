@@ -125,6 +125,45 @@ OPTIONS
   --force                      Re-download and build even if already present in cache
 ```
 
+### ah extensions grants
+
+```text
+ah extensions grants [TARGET] list <NAME>
+ah extensions grants [TARGET] approve <NAME> --part <TYPE>:<ID> [--capability <ACCESS>]...
+ah extensions grants [TARGET] deny <NAME> --part <TYPE>:<ID>
+ah extensions grants [TARGET] revoke <NAME> --part <TYPE>:<ID> --capability <ACCESS>
+
+DESCRIPTION
+  Read and change an installed Extension's capability grants in the server's
+  organization owner grants record (Extensions.md § Capability-bearing parts and
+  grants), over the REST API (`/api/v1/extensions/<name>/grants`). Changing a grant
+  needs the organization owner or operator role.
+
+  list     Each capability-bearing part (`ui-plugin:<path>` with its plugin id,
+           `mcp-server:<name>`, ...), its state (`granted`, `grant-blocked`,
+           `not-selected`) and each access it requests, intent forms included,
+           marked approved or not and required or optional.
+  approve  Approve everything the part requests, or, with `--capability`, exactly
+           the listed accesses (narrowing the part's approval to them).
+  deny     Approve nothing of the part; a part with required requests becomes
+           `grant-blocked`.
+  revoke   Remove one access from the part's approval; the next use of it is
+           refused.
+
+  An access is `<capability>=<scope JSON>`, the form `list` prints, e.g.
+  `intent.session.open-popup={"kind":"intent-sessions","sessions":"viewed"}`.
+
+TARGET
+  --server <NAME|URL>, --remote-server <NAME|URL>, --api-key, --bearer-token, --team
+                               As for every REST-backed command; without one, the local
+                               daemon's server.
+```
+
+Installing an Extension on a server goes through
+`POST /api/v1/extensions/install`, which takes the approvals with it
+([REST API](../REST-Service/API.md) § Extensions); these verbs change them
+afterwards.
+
 ### ah extensions publish
 
 ```text
@@ -149,7 +188,7 @@ ah extensions site-pack history <EXTENSION> [--org-set <DIR>]
 
 DESCRIPTION
   `promote` adds the site-pack Extension at <DIR> (for example a pack an agent wrote
-  in the workspace's tools/) to the organization's set, <workspace>/.ah/org/extras by
+  in the workspace's tools/) to the organization's set, <workspace>/.ah/org/extensions by
   default, once a person holding `org.change` approved each pack's exact version for
   that set. Until then it raises the approval request (or names the pending one),
   writes nothing and exits non-zero; run it again after the approval.

@@ -1,0 +1,82 @@
+#+TITLE: The Jules adapter retries a timed-out submit, creating duplicate remote tasks, and the Cursor adapter invents a session ID when it cannot read one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: scripts/cloud-agents/jules-cloud-adapter.ts, scripts/cloud-agents/cursor-cloud-adapter.ts, scripts/cloud-agents/retry-utils.ts, docs/Cloud-Coding-CLI.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  - ~JulesCloudAdapter.executeCli~ wraps the spawn of the Jules CLI in
+    ~retryWithBackoff(..., RETRY_PRESETS.STANDARD)~; ~submitTask~ runs
+    ~jules remote new~ through it. A timeout is thrown as "Jules CLI
+    command timed out", and ~retry-utils.ts~ classifies a message
+    containing "timed out" as a retryable ~TIMEOUT~. A submit the provider
+    accepted but whose reply arrived late is therefore run again, up to the
+    preset's attempts, with no caller retry.
+  - ~CursorCloudAdapter.submitTask~ falls back to
+    ~url.split('/').pop() || `cursor_${Date.now()}`~ when no session ID is
+    found, and reports success with that ID.
+  - Nothing persists the intent of a submit or reconciles an uncertain one
+    against the provider's task list. ~ah task cloud submit~ is deprecated
+    (=crates/ah-cli/src/cloud_coding.rs=) but still runs these adapters
+    through =scripts/cloud-agents/cli-wrapper.ts=.
+
+* Expected
+
+  =docs/Cloud-Coding-CLI.md= § When the outcome is unknown: once the
+  request may have reached the provider, a missing session ID is
+  =SUBMISSION_UNKNOWN=; the adapter does not retry the submission; only
+  errors raised before the request left are retried; an adapter never
+  invents a session ID.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran. An independent reader upheld the finding and supplied the
+  retry and fallback paths quoted here. The guides were corrected in
+  =1fcce8a07= (branch =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:scripts/cloud-agents/jules-cloud-adapter.ts | grep -n "retryWithBackoff(\|RETRY_PRESETS.STANDARD\|'remote', 'new'\|timed out after"
+  79:      const result = await retryWithBackoff(
+  98:                  `Jules CLI command timed out after ${timeoutMs}ms`,
+  143:          ...RETRY_PRESETS.STANDARD,
+  237:    const args = ['remote', 'new', '--repo', options.repo, '--session', options.prompt];
+  $ git show origin/agents:scripts/cloud-agents/retry-utils.ts | grep -n "message.includes('timed out')"
+  181:    message.includes('timed out') ||
+  $ git show origin/agents:scripts/cloud-agents/cursor-cloud-adapter.ts | grep -n 'cursor_${Date.now()}'
+  623:        sessionId = url.split('/').pop() || `cursor_${Date.now()}`;
+  #+end_example
+
+  2026-11-30 (batch d045, a second deep-think review of the root notes,
+  cluster cov-agent-harbor-root): the same gap was raised again from
+  =IMPLEMENTATION_SUMMARY.md= § Task Commands, § Error Handling and
+  § Future Enhancements, which lists "Retry failed tasks" as future work.
+  An independent reader upheld it (medium) and added that the summary
+  therefore misdescribes the code: the Jules adapter already retries,
+  automatically, a submit that timed out (the =retryWithBackoff= path
+  quoted above). Nothing new was run; the defect is the one recorded here.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, beside the adapters' existing tests under
+  =scripts/cloud-agents/=: drive ~JulesCloudAdapter.submitTask~ with a fake
+  =jules= binary that records each invocation and sleeps past the timeout
+  before printing a session; assert one invocation and a
+  =SUBMISSION_UNKNOWN= error. Drive ~CursorCloudAdapter.submitTask~
+  against a page that shows no session ID after submit; assert
+  =SUBMISSION_UNKNOWN= and no fabricated ID. Control: a fake =jules= that
+  fails with "not authenticated" before submitting may be retried, and a
+  page that shows its session ID returns it.

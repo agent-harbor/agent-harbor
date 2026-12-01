@@ -726,7 +726,9 @@ OPTIONS
                         is still active when it expires. Session-based rigid, smart,
                         and program loops support this option; agentic mode rejects
                         it because its live supervisor is governed by process
-                        liveness and the relaunch watchdog instead. The retained
+                        liveness and the relaunch watchdog instead
+                        ([Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md)
+                        §"Relaunch Watchdog"). The retained
                         native loop-driver path also honors an explicit value. In
                         curated-backlog direct-agent mode, expiry terminates the
                         child as an iteration cap so the outer restart can resume
