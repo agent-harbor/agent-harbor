@@ -6,7 +6,7 @@
   :current_milestone: FHA-M0
   :manager: @agent-upgrades
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
-  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and answers the open questions (FHA-Q1..6). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
+  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and answers the open questions (FHA-Q1..6; Q2 and Q3 decided 2026-12-01, Q1 and Q4 with agent-upgrades, Q5 and Q6 open). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
   :executive_summary: The fleet hub becomes two active-active replicas of the public server on PostgreSQL, a primary plus a streaming standby on separate hosts, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy becomes a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL) and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files. The planner and admission state MRP9 gates on does not exist yet and must be built database-first. The path cuts the database over first, with the hub still on one host. A second replica follows only when FHA-AG1..AG3 pass.
   :END:
 
@@ -246,7 +246,7 @@
   |------+---------------+-----+-------------|
   | PostgreSQL primary | nixos-ci-bare-002 | 128 GiB, NVMe, stable since 2026-10-20 | nixos-ci-bare-003 |
   | PostgreSQL standby (streaming, synchronous when connected) | nixos-ci-bare-001 | separate host, 64 GiB; it is the pin build host, so its slice reservation matters most | nixos-ci-bare-004 |
-  | Failover witness (etcd for Patroni; FHA-Q2) | 3 members: nixos-ci-bare-001, nixos-ci-bare-002, macbook-2012 | etcd's write load is small; macbook-2012 is on its own battery | the third member on nixos-ci-bare-004 |
+  | Failover witness (etcd for Patroni; FHA-Q2, decided: automatic failover) | 3 members: nixos-ci-bare-001, nixos-ci-bare-002, macbook-2012 | etcd's write load is small; macbook-2012 is on its own battery | the third member on nixos-ci-bare-004 |
   | Hub replica A | nixos-ci-bare-003 | 128 GiB; carries the full load alone in FHA-AG2 | — |
   | Hub replica B | nixos-ci-bare-004 | 32 GiB: needs the slice cap on campaigns (hub RSS 5-7 GB today) | macbook-2012 only after HHP-M7 shows the full load fits in 4 threads |
   | Front door (nginx + TLS on each replica host; clients hold both URLs) | the replica hosts | no shared virtual IP needed: NetBird can't carry one | keepalived VIP on 10.100.0.0/24 for home-net clients only |
@@ -280,8 +280,8 @@
 ** Open questions (FHA-Q)
 
    - *FHA-Q1*: Do nixos-ci-bare-001..004 share one room, circuit, UPS and switch? If they do, should the standby or one replica live elsewhere (another site, or macbook-2012 as a reduced-capacity replica)?
-   - *FHA-Q2*: Patroni + etcd (three members, automatic failover) or a manual, scripted promotion with a runbook? The plan assumes Patroni because FHA-AREQ7 rules out an operator in the loop.
-   - *FHA-Q3*: Recordings (44 GB, ~100 new per hour): (a) chunked into PostgreSQL, so one replication and one backup cover everything, or (b) an S3-compatible object store (e.g. Garage on two hosts), a new service to run. The plan assumes (a) for the first version, with retention, and revisits it if the database grows past what the hosts' reserved volumes hold.
+   - *FHA-Q2* [decided 2026-12-01]: Patroni + etcd, three members, *automatic failover* (the operator, relayed by agent-upgrades). Rejected: manual, scripted promotion.
+   - *FHA-Q3* [decided 2026-12-01]: Recordings (44 GB, ~100 new per hour) are stored *in PostgreSQL, chunked*, so one replication and one backup cover everything (the operator, relayed by agent-upgrades). Rejected: an S3-compatible object store. Retention applies, and the reserved database volumes are sized for it in FHA-M6.
    - *FHA-Q4*: The LUKS unlock key: agenix (the hosts already decrypt agenix secrets at boot) or TPM2? Is either acceptable in place of SQLCipher for the hub's at-rest requirement?
    - *FHA-Q5*: The off-host backup target: high-mem-server (ZFS, QLC; it already holds the attic database), or an external store?
    - *FHA-Q6*: The hub's public names. Keep =macbook-2012.home.arpa= as a client-side alias during the transition, then move clients to a role name (=hub.home.arpa= with both replicas, plus each replica's own name in =fallback_urls=)?
@@ -302,7 +302,7 @@
    | FHA-M3 | History store on PostgreSQL | =hub-ha-history= (to launch) | after FHA-M1 | FHA-M4, FHA-M6 | sds3-fix (history schema), Hub-Synced-Session-Search owner |
    | FHA-M4 | Local state to the database | =hub-ha-state= (to launch) | after FHA-M1 | FHA-M3, FHA-M6 | hub-perf-roster (lifecycle journal), vault owners |
    | FHA-M5 | Copy tool and rehearsals | =hub-ha-migrate= (to launch) | after FHA-M2 | FHA-M3, FHA-M4 | — |
-   | FHA-M6 | PostgreSQL pair (infra) | =hub-ha-infra= (to launch, infra repo) | after FHA-Q1/Q2/Q4/Q5 are answered | FHA-M3..M5 | infra owners of nixos-ci-bare hosts |
+   | FHA-M6 | PostgreSQL pair (infra) | =hub-ha-infra= (to launch, infra repo) | after FHA-Q1/Q4/Q5 are answered (Q2 decided) | FHA-M3..M5 | infra owners of nixos-ci-bare hosts |
    | FHA-M7 | Cutover | agent-upgrades through manual-deploy-lane, with hub-ha-migrate | after FHA-M3..M6 | — | every daemon host (no launches during the window) |
    | FHA-M8 | Replica-safe startup, identity, singleton leases | =hub-ha-replica= (to launch) | after FHA-M1 | FHA-M3..M7 | Durable-HA M14/M17/M18 owners |
    | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
@@ -361,7 +361,7 @@
 
 *** Deliverables
     - [ ] The operator approves, amends or rejects FHA-AREQ1..12, relayed by agent-upgrades.
-    - [ ] Answers to FHA-Q1..Q6.
+    - [ ] Answers to FHA-Q1..Q6. Q2 (Patroni + etcd, automatic failover) and Q3 (recordings chunked in PostgreSQL) were decided on 2026-12-01. Q1 (the failure domain of nixos-ci-bare-001..004) and Q4 (the LUKS key source) are with agent-upgrades. Q5 and Q6 are still open.
 
 *** Verification
     - test_name: fha_areqs_carry_the_operators_decision
@@ -430,7 +430,7 @@
 
 *** Deliverables
     - [ ] Tables, on both backends, for the G6 stores: the agent-notification queue, the session-queue watcher (through the dialect layer, not a raw =SqlitePool=), the lifecycle journal and its epoch, the safety-action store, webui password and passkeys, API keys, connector proposals, manager conversations, the AREQ stage clock, and the account registry the account-limits view reads.
-    - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (FHA-Q3 (a)), or in the object store if the operator chooses (b).
+    - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (FHA-Q3, decided 2026-12-01).
     - [ ] Identity, the CA and bootstrap secrets: infra delivers the same material to both replicas (agenix); the server reads it and never writes it at run time.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
 
@@ -467,7 +467,7 @@
 ** FHA-M6: The PostgreSQL pair runs (infra)
    :PROPERTIES:
    :status: planned
-   :depends_on: FHA-M0 (FHA-Q1, Q2, Q4, Q5)
+   :depends_on: FHA-M0 (FHA-Q1, Q4, Q5; Q2 decided)
    :complexity: large
    :repo: metacraft-labs/infra
    :END:
@@ -475,6 +475,7 @@
 *** Deliverables
     - [ ] PostgreSQL 17 on nixos-ci-bare-002 (primary) and nixos-ci-bare-001 (standby) under Patroni, with etcd members on 001, 002 and macbook-2012. =synchronous_mode: true=, not strict.
     - [ ] LUKS2 volumes for the data, the WAL and the backup staging, with unattended unlock (FHA-Q4). Reserved slices (FHA-AREQ11).
+    - [ ] The reserved volumes are sized for the database with recordings inside it (FHA-Q3). The basis: the live data measured in FHA-M2, plus 44 GB of recordings today, plus the measured growth over the retention period, with 2× headroom for WAL, VACUUM and a base backup. The sizing is recorded here, and an alert fires at 70 % full.
     - [ ] TLS everywhere with =verify-full=; =pg_hba= =hostssl= only, from the replica and database hosts.
     - [ ] On each hub replica host, a local HAProxy that routes to the current primary using Patroni's REST health check. sqlx does not support libpq multi-host URLs, so the hub connects to localhost.
     - [ ] pgBackRest (or WAL-G) to the off-host target, encrypted, with continuous WAL archiving. A monthly restore drill service and its alert.
