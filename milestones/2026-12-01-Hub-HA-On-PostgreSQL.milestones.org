@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-12-01
-  :current_milestone: FHA-M0
-  :manager: @agent-upgrades
+  :current_milestone: FHA-M1
+  :manager: hub-ha
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
-  :next_steps: FHA-M0. The operator approves, amends or rejects the product requirements FHA-AREQ1..9, 12 and 15 (specs/Durable-Execution-State-and-HA.md § 10). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping a hub's legacy history tables) can start the day they are approved.
+  :next_steps: FHA-AREQ1..9, 12 and 15 were approved on 2026-12-01. The first wave is launched under hub-ha: hub-defects (FHA-M2), hub-ha-history (FHA-M3), hub-ha-state (FHA-M4), hub-ha-nixos (FHA-M6) and hub-ha-replica (FHA-M8); the lead does FHA-M1. The second wave (FHA-M5, FHA-M12 by a new driver hub-ha-proxy, FHA-M9, FHA-M10) follows as slots free.
   :executive_summary: A hub (the server in single-owner mode) runs as two active-active replicas on one PostgreSQL database, a primary plus a streaming standby, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy runs as a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL), and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files even in PostgreSQL mode. The planner and admission state that MRP9 gates on do not exist yet, and must be built database-first. A deployment's own rollout (hosts, names, cutover window, backups) is planned by that deployment, outside this file.
   :END:
 
@@ -264,11 +264,11 @@
    | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
    | FHA-M10 | Cross-replica fan-out and brokers | =hub-ha-fanout= (to launch) | after HHP-M4 lands | FHA-M9 | hub-perf-lead, hub-perf-fanout (ActiveSession), mgr-substrate@fm-mgr (inbox) |
    | FHA-M11 | MRP9 for the planning state | MRP campaign executor, with the lead | with MRP8 | FHA-M9, FHA-M10 | MRP campaign owner |
-   | FHA-M12 | LLM proxy pair and client failover | =llm-ha@main-manager= if still live; else =hub-ha-proxy= (to launch) | after FHA-M0 | FHA-M3..M11 | ABG-M1 executor (binding crash consistency) |
+   | FHA-M12 | LLM proxy pair and client failover | =hub-ha-proxy= (to launch, second wave; llm-ha hands its findings over, decided 2026-12-01) | after FHA-M0 | FHA-M3..M11 | ABG-M1 executor (binding crash consistency) |
    | FHA-M13 | Rolling upgrades, client failover, the gates | lead + hub-ha-nixos | after FHA-M8..M12 | — | hub-perf-lead (harness) |
    | FHA-M15 (optional) | Percona pg_tde option | =hub-ha-tde= (to launch) | only when a deployment needs it | anything; it gates nothing | hub-ha-nixos |
 
-** Driver briefs (held until the operator approves FHA-AREQ1..9, 12 and 15)
+** Driver briefs (released 2026-12-01, when the operator approved FHA-AREQ1..9, 12 and 15)
 
    Waves, five executors at most at once:
    - First wave, at approval: FHA-M2, FHA-M3, FHA-M4, FHA-M6 and FHA-M8.
@@ -349,8 +349,8 @@
      =docs/PostgreSQL-Deployment.md=. Tests:
      =migrate_round_trip_preserves_every_row=,
      =migrate_refuses_a_table_without_a_delta_rule=.
-   - =hub-ha-proxy= or =llm-ha@main-manager= (FHA-M12, second wave;
-     agent-upgrades and main-manager choose which):
+   - =hub-ha-proxy= (FHA-M12, second wave; a new driver, decided
+     2026-12-01; llm-ha hands its findings over):
      - On the client, =[llm-proxy] urls= as an ordered list with pins,
        failover and calm failback, and the bound account on every request.
        Cache the registration on the device.
@@ -417,18 +417,18 @@
 
 ** FHA-M0: The product requirements are decided
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The operator approves, amends or rejects FHA-AREQ1..9, 12 and 15, relayed by agent-upgrades.
+    - [X] The operator approved FHA-AREQ1..9, 12 and 15 on 2026-12-01, relayed by agent-upgrades.
 
 *** Verification
     - test_name: fha_areqs_carry_the_operators_decision
       description: Each FHA-AREQ in specs/Durable-Execution-State-and-HA.md § 10 carries [status:approved] or [status:rejected] with the date.
-      status: pending
+      status: passed
 
 ** FHA-M1: The spec, MRP9's inventory and the defects are written
    :PROPERTIES:
