@@ -291,6 +291,7 @@ impl AgentStartArgs {
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
+            seed_dir: None,
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,

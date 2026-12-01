@@ -48,16 +48,28 @@ function pngSize(bytes: Buffer): { width: number; height: number } {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
-/** The paths of every response in the app's caches. */
+/**
+ * The paths of every response in the app's caches. The signed-out app
+ * navigates to its sign-in page after load, which can interrupt the read
+ * (seen on WebKit, 2026-11-30); a read a navigation interrupts is repeated on
+ * the new page.
+ */
 async function cachedPaths(page: Page): Promise<string[]> {
-  return page.evaluate(async () => {
-    const paths: string[] = [];
-    for (const name of await caches.keys()) {
-      const cache = await caches.open(name);
-      for (const request of await cache.keys()) paths.push(new URL(request.url).pathname);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await page.evaluate(async () => {
+        const paths: string[] = [];
+        for (const name of await caches.keys()) {
+          const cache = await caches.open(name);
+          for (const request of await cache.keys()) paths.push(new URL(request.url).pathname);
+        }
+        return paths;
+      });
+    } catch (error) {
+      if (attempt >= 5 || !String(error).includes('Execution context was destroyed')) throw error;
+      await page.waitForLoadState('domcontentloaded');
     }
-    return paths;
-  });
+  }
 }
 
 async function withHub(name: string, body: (hub: Hub, log: TestLog) => Promise<void>) {

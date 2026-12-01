@@ -637,7 +637,7 @@ A gated executor (a connector that ships route, command or tool maps; see
 requests, besides the names above, `gate.operations`, whose scope is the
 canonical set of operations, tiers and capabilities its maps reach, so that a
 route moved to a more permissive tier changes the envelope that update
-authorization compares. _(Agent-proposed, approval pending.)_
+authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
 
 ### Per-plugin update authorization
 
@@ -2185,7 +2185,7 @@ SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
 a gate listener (not a `third_party_no_store` session); for those hosts the
 broker does terminate TLS, so "no TLS MITM is required" above holds for every
 other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
-ruling of 2026-12-01 (DI2), approval pending.)_
+ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 
 ## Cross-References
 
