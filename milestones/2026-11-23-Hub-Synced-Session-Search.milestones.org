@@ -12,7 +12,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 
 | Host            | Queue                  | Notes                                                              |
 |-----------------+------------------------+--------------------------------------------------------------------|
-| gpu-server-002  | HSS2 HSS3 HSS4 HSS5    | platform-neutral Rust and WebUI; same host as the FSA driver       |
+| gpu-server-002  | HSS2 HSS3 HSS4 HSS8 HSS5 | platform-neutral Rust and WebUI; same host as the FSA driver       |
 | m4              | HSS1 HSS6              | rollout, macOS stores, browser-automation chats; verifies on a Mac |
 | high-mem-server | HSS7                   | acceptance runbook against the live hub                            |
 
@@ -22,7 +22,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 :related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
 :END:
 
-The governing requirements are HSS-AREQ1 to HSS-AREQ6 in
+The governing requirements are HSS-AREQ1 to HSS-AREQ9 in
 [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
 decisions below are recorded there.
 
@@ -84,6 +84,8 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
 - [ ] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
+- [ ] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+  =issue:=, =milestone:=; a query with no scope searches every kind.
 - [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
@@ -129,6 +131,11 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
+- [ ] The box is the upper-right search box and searches everything
+  (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
+- [ ] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+  scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
+  through the =?= completion. Listed in the Keyboard Shortcuts settings table.
 - [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
   from the HSS2 catalogue; choosing one inserts =key:= without the question
   mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
@@ -188,7 +195,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 ** HSS7: Acceptance runbook on the hub
 :PROPERTIES:
 :status: pending
-:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
+:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6 HSS8
 :complexity: medium
 :END:
 *** Deliverables
@@ -196,3 +203,23 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   and by WebUI, with the same hits.
 - [ ] Runbook in =docs/= of agent-harbor and a note in dotfiles
   =docs/agent-harbor-deployment.md=.
+
+** HSS8: Issues and milestones in the search
+:PROPERTIES:
+:status: pending
+:depends_on: HSS2
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] The =issue:= and =milestone:= scopes (HSS-AREQ7) are served from the
+  daemon's workspace index: its in-memory issue index and the milestone
+  files it already reads (Agentic-Issue-Tracking.md).
+- [ ] The search box merges their hits with the session hits when no scope is
+  given, labelled by kind, and links each to its page.
+- [ ] A scope-only query (=issue:= alone) lists the newest items.
+- [ ] Hosted tenants see only their own checkout's items (tenant scoping as in
+  FSA11).
+*** Verification
+- test_name: non-session scopes e2e
+  description: Against a seeded workspace, =issue:= and =milestone:= find the seeded items, an unscoped query finds sessions and items together, and another tenant's items never appear.
+  status: pending
