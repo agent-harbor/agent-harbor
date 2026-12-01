@@ -129,6 +129,31 @@ setup = 'build-mock-tui-dashboard'
 command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+# ── ah-macos-launcher (defence layer 2 on macOS) ─────────────────────────
+# macOS has no mount namespaces, so layer 2 of
+# specs/Agent-Safety-Prompts.md § Testing is a Seatbelt profile applied by
+# `sandbox_init(3)` — and it cannot be applied by `sandbox-exec(1)`, an
+# `arm64e` SF_RESTRICTED image that would take layer 3's
+# `DYLD_INSERT_LIBRARIES` shim down with it. `ah-macos-launcher` is the
+# cargo-built helper that applies the profile and `exec`s the workload, and it
+# belongs to another workspace member, so the same reasoning as
+# `build-sbx-helper` applies: build it once in the setup phase rather than
+# inside the first test's budget.
+#
+# The script is a no-op on Linux runs because nothing selects it there: the
+# filter below is the macOS arm of the same package, and
+# `ah_safety_harness::resolve_macos_launcher` exists only under
+# `cfg(target_os = "macos")`.
+[scripts.setup.build-macos-launcher]
+command = [
+  'bash',
+  'scripts/build-package-bin-for-tests.sh',
+  'ah-macos-launcher',
+  'ah-macos-launcher',
+  'AH_MACOS_LAUNCHER_BIN',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 # WA3 `test_preparation_abort_points_absent_from_release_builds` (and NSP3's
 # `test_new_abort_points_absent_from_release_builds`, the same probe for the
 # named starting-point stages) judges a real
@@ -162,6 +187,15 @@ setup = 'build-abort-points-probe'
 # through that same proven sandbox, so it needs the helper (and the shim, below).
 filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-sbx-helper'
+
+# Layer 2's launcher on macOS, for the same set of tests the Linux helper
+# serves. Listed separately rather than folded into the filter above because
+# the two are different artifacts for the same layer, and a reader of this
+# file should be able to see which platform each one is for.
+[[profile.default.scripts]]
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+platform = 'cfg(target_os = "macos")'
+setup = 'build-macos-launcher'
 
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
 # The exec-time veto lives in the shim, so the tests that measure it have to

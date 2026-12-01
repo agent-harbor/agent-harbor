@@ -370,6 +370,11 @@ let
   # nothing and creates no directory.
   withSqlite = rt || cfg.database.backend == "sqlite";
   withPostgres = rt || cfg.database.backend == "postgresql";
+  # A hub replica on the highly available pair: the database is remote, behind
+  # the local router (ah-hub-database-router.nix).
+  cluster = cfg.database.backend == "postgresql-cluster";
+  clusterCfg = cfg.database.cluster;
+  clusterPostgresUrl = "postgresql://${clusterCfg.user}@${clusterCfg.serviceName}:${toString clusterCfg.port}/${clusterCfg.database}?sslmode=verify-full&sslrootcert=${toString clusterCfg.caFile}";
   selectionUnit = "ah-hub-selection.service";
   selectionRunDirName = "ah-hub";
   selectionDir = "/run/${selectionRunDirName}/selection";
@@ -661,6 +666,10 @@ let
       '') (lib.attrNames cfg.apiKeyFiles)}
       export AH_API_KEYS_DIR="$keys_dir"
     ''}
+    ${lib.optionalString cluster ''
+      PGPASSWORD="$(cat "$CREDENTIALS_DIRECTORY/hub-db-password")"
+      export PGPASSWORD
+    ''}
     exec ${
       lib.escapeShellArgs (
         [
@@ -668,6 +677,9 @@ let
           "server"
           "start"
           "--no-access-point-loop"
+          # A hub serves clients for as long as it runs; never exit on idle.
+          "--idle-timeout"
+          "0"
           "--rest-host"
           cfg.rest.host
           "--rest-port"
@@ -696,9 +708,11 @@ in
   # an undeclared option fails evaluation even under a false mkIf). Imported by
   # path so that a host importing ah-postgresql.nix as well declares it once.
   # The same holds for the load balancer, which `tls.enable` configures.
+  # The `postgresql-cluster` profile configures the local router the same way.
   imports = [
     ./ah-postgresql.nix
     ./ah-load-balancer.nix
+    ./ah-hub-database-router.nix
   ];
 
   options.services.agent-harbor.fleet-hub = {
@@ -772,6 +786,7 @@ in
         type = lib.types.enum [
           "sqlite"
           "postgresql"
+          "postgresql-cluster"
         ];
         default = "sqlite";
         description = ''
@@ -792,7 +807,81 @@ in
           socket with `peer` authentication as the hub's account (a role and
           a database named for it). See the spec's "Single-owner PostgreSQL
           mode".
+
+          `postgresql-cluster` (a hub replica on the highly available pair,
+          specs/Durable-Execution-State-and-HA.md § 10): the database runs on
+          dedicated hosts (`services.agent-harbor.hub-database`), and this
+          host runs the local router to its primary
+          (`services.agent-harbor.hub-database-router`). The hub connects to
+          `database.cluster.serviceName` through the router, in single-owner
+          PostgreSQL mode, over TLS with `sslmode=verify-full`, authenticating
+          with `database.cluster.passwordFile`.
         '';
+      };
+
+      cluster = {
+        serviceName = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          example = "hub-db.example.internal";
+          description = ''
+            The name the hub connects to, which the router resolves to
+            loopback and every database node's certificate names.
+          '';
+        };
+        port = lib.mkOption {
+          type = lib.types.port;
+          default = 5432;
+          description = "The router's loopback port.";
+        };
+        members = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options = {
+                address = lib.mkOption { type = lib.types.str; };
+                tlsName = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "The DNS name the node's REST API certificate carries (the router's `tlsName`; null: the address).";
+                };
+                port = lib.mkOption {
+                  type = lib.types.port;
+                  default = 5432;
+                };
+                restApiPort = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8008;
+                };
+              };
+            }
+          );
+          default = { };
+          description = "The database nodes (the router's `members`).";
+        };
+        database = lib.mkOption {
+          type = lib.types.str;
+          default = "agent_harbor";
+          description = "The hub's database on the cluster.";
+        };
+        user = lib.mkOption {
+          type = lib.types.str;
+          default = "agent_harbor";
+          description = "The hub's role on the cluster.";
+        };
+        passwordFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            The hub role's password, delivered by the deployment. systemd
+            hands it to the hub as a credential; the start script exports it
+            as `PGPASSWORD`, which the PostgreSQL driver reads.
+          '';
+        };
+        caFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "The CA of the database nodes' certificates.";
+        };
       };
 
       sqlite.backup = {
@@ -1175,6 +1264,21 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          cfg.database.backend != "postgresql-cluster"
+          || (
+            cfg.database.cluster.serviceName != ""
+            && cfg.database.cluster.members != { }
+            && cfg.database.cluster.passwordFile != null
+            && cfg.database.cluster.caFile != null
+          );
+        message = "services.agent-harbor.fleet-hub.database.backend = \"postgresql-cluster\" needs database.cluster.serviceName, members, passwordFile and caFile";
+      }
+      {
+        assertion = !(rt && cfg.database.backend == "postgresql-cluster");
+        message = "services.agent-harbor.fleet-hub: runtimeSelection chooses between sqlite and a local postgresql; it does not apply to postgresql-cluster";
+      }
+      {
         assertion = !cfg.byoExecutors || cfg.gatewayUrl != null;
         message = "services.agent-harbor.fleet-hub.gatewayUrl is required when byoExecutors is enabled";
       }
@@ -1320,6 +1424,16 @@ in
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.
+    # The replica role's local router to the database pair's primary.
+    services.agent-harbor.hub-database-router = lib.mkIf cluster {
+      enable = true;
+      inherit (clusterCfg) serviceName port;
+      members = lib.mapAttrs (
+        _: m: removeAttrs m [ "tlsName" ] // lib.optionalAttrs (m.tlsName != null) { inherit (m) tlsName; }
+      ) clusterCfg.members;
+      tls.caFile = clusterCfg.caFile;
+    };
+
     services.agent-harbor.postgresql = lib.mkIf withPostgres {
       enable = true;
       # The appliance's PostgreSQL is reachable only over its local socket (the
@@ -1846,13 +1960,15 @@ in
       ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
       ++ lib.optional withPostgres "postgresql.service"
       # The role and the database exist only once the setup unit has run.
-      ++ lib.optional rt "postgresql-setup.service";
+      ++ lib.optional rt "postgresql-setup.service"
+      ++ lib.optional cluster "haproxy.service";
       # A build-time PostgreSQL hub only wants PostgreSQL; a runtime-selected
       # one requires it (below), so a PostgreSQL that failed stops it.
       wants = [
         "network-online.target"
       ]
-      ++ lib.optional (withPostgres && !rt) "postgresql.service";
+      ++ lib.optional (withPostgres && !rt) "postgresql.service"
+      ++ lib.optional cluster "haproxy.service";
       # A hub that cannot create its bootstrap token would come up claimable by
       # nobody; refuse to start instead. With runtime selection the hub also
       # requires the PostgreSQL units: when the choice is SQLite they are
@@ -1900,6 +2016,7 @@ in
       // lib.optionalAttrs (!rt && cfg.database.backend == "postgresql") {
         AH_HUB_POSTGRES_URL = hubPostgresUrl;
       }
+      // lib.optionalAttrs cluster { AH_HUB_POSTGRES_URL = clusterPostgresUrl; }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }
       // cfg.environment;
@@ -1919,6 +2036,7 @@ in
 
         LoadCredential =
           lib.optional (cfg.apiKeyFile != null) "api-key:${toString cfg.apiKeyFile}"
+          ++ lib.optional cluster "hub-db-password:${toString clusterCfg.passwordFile}"
           ++ lib.mapAttrsToList (name: path: "${namedKeyCredential name}:${toString path}") cfg.apiKeyFiles;
 
         StateDirectory = stateDirectory;
@@ -1928,7 +2046,7 @@ in
         WorkingDirectory = cfg.stateDir;
         UMask = "0077";
 
-        Restart = "on-failure";
+        Restart = "always";
         RestartSec = 2;
 
         NoNewPrivileges = true;

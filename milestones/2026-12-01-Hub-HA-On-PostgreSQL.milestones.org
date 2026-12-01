@@ -4,7 +4,7 @@
   :PROPERTIES:
   :last_updated: 2026-12-01
   :current_milestone: FHA-M1
-  :manager: hub-ha
+  :manager: @hub-ha
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
   :next_steps: FHA-AREQ1..9, 12 and 15 were approved on 2026-12-01. The first wave is launched under hub-ha: hub-defects (FHA-M2), hub-ha-history (FHA-M3), hub-ha-state (FHA-M4), hub-ha-nixos (FHA-M6) and hub-ha-replica (FHA-M8); the lead does FHA-M1. The second wave (FHA-M5, FHA-M12 by a new driver hub-ha-proxy, FHA-M9, FHA-M10) follows as slots free.
   :executive_summary: A hub (the server in single-owner mode) runs as two active-active replicas on one PostgreSQL database, a primary plus a streaming standby, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy runs as a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL), and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files even in PostgreSQL mode. The planner and admission state that MRP9 gates on do not exist yet, and must be built database-first. A deployment's own rollout (hosts, names, cutover window, backups) is planned by that deployment, outside this file.
@@ -260,7 +260,7 @@
    | FHA-M2 | Drop the legacy tables | =hub-defects@agent-upgrades= | after FHA-M0 | FHA-M1, FHA-M3 | fsa-mgr (SDS30) |
    | FHA-M3 | History store on PostgreSQL | =hub-ha-history= (to launch) | after FHA-M1 | FHA-M4, FHA-M6 | sds3-fix (history schema), Hub-Synced-Session-Search owner |
    | FHA-M4 | Local state to the database | =hub-ha-state= (to launch) | after FHA-M1 | FHA-M3, FHA-M6 | hub-perf-roster (lifecycle journal), vault owners |
-   | FHA-M5 | Copy tool and rehearsal | =hub-ha-migrate= (to launch) | after FHA-M2 | FHA-M3, FHA-M4 | — |
+   | FHA-M5 | Copy tool and rehearsal | =hub-ha-nixos= (after FHA-M6, 2026-12-01) | after FHA-M2 | FHA-M3, FHA-M4 | — |
    | FHA-M6 | Database pair as a NixOS configuration | =hub-ha-nixos= (to launch) | after FHA-M0 | FHA-M3..M5 | — |
    | FHA-M8 | Replica-safe startup, identity, singleton leases | =hub-ha-replica= (to launch) | after FHA-M1 | FHA-M3..M6 | Durable-HA M14/M17/M18 owners |
    | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
@@ -500,6 +500,13 @@
     - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
     - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
+    - [ ] Prerequisites of a deployment's cutover, found by FHA-M5's schema survey (2026-12-01): 9 tables exist only in the SQLite migrations, yet the PostgreSQL-mode server queries them. Neither feature has a live owner, so they are FHA-M4 work under FHA-AREQ3 (agent-upgrades and main-manager, 2026-12-01), done by =hub-ha-legacy= after FHA-M2. The work is the PostgreSQL migrations and store paths, test-first, with each feature's tests run on both backends. Each issue is closed with its landing sha.
+      - GitHub-Channel: =chat_project_bindings=, =chat_webhook_deliveries= ([[file:../issues/2026-12-01-postgresql-mode-github-channel-stores-query-tables-postgresql-does-not-have.org][issue]]).
+      - Delegated-Agent-Layer: the seven =delegated_agent*= tables ([[file:../issues/2026-12-01-postgresql-mode-delegated-agent-stores-query-tables-postgresql-does-not-have.org][issue]]).
+      Six more SQLite-only tables are not migrated, each for a cited reason:
+      - feature off in PostgreSQL mode: =repository_catalog= (=repository_fetcher.rs:1273=), and =branch_catalog= and =repository_metadata= (only through =LocalRepositoriesEnumerator=, which no server or daemon builds);
+      - never reached at run time: =refresh_tokens=, =vm_provisioning_attempts=, =vm_lifecycle_events=.
+      The copy tool still refuses any of them that is non-empty, unless the operator names it with =--accept-unmigrated=.
 
 *** Verification
     - test_name: postgres_mode_runs_with_a_read_only_state_dir
@@ -533,7 +540,7 @@
 
 ** FHA-M6: The PostgreSQL pair is a supported NixOS configuration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: FHA-M0
    :complexity: medium
    :END:
@@ -542,17 +549,17 @@
    deployment's work.
 
 *** Deliverables
-    - [ ] The NixOS hub-database module: PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
-    - [ ] The local router on each replica host (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
-    - [ ] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age.
+    - [X] The NixOS hub-database module (=nix/nixos-modules/ah-hub-database.nix=, with the etcd member =ah-hub-etcd.nix=; 2026-12-01, branch hub-ha-nixos): PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
+    - [X] The local router on each replica host (=ah-hub-database-router.nix=; =services.agent-harbor.fleet-hub.database.backend = "postgresql-cluster"= turns it on; 2026-12-01) (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
+    - [X] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age (=hub-database/alert-rules.nix=, =monitoring.rulesFile=; also no primary, member down, WAL archive failing or stale, restore drill failed or stale; promtool unit tests in =ah-hub-database-alerts-test=; 2026-12-01).
 
 *** Verification
     - test_name: t_hub_pg_failover (NixOS VM test)
       description: Two database nodes plus etcd; killing the primary promotes the standby within 30 s, a write committed before the kill is present after it, and a client through the local router reconnects.
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: writes through the router resumed 20.0 s after the primary was powered off; the hub's sqlx connects with verify-full and PGPASSWORD and is refused with a wrong CA, a wrong name or no password)
     - test_name: t_hub_pg_backup_restore (NixOS VM test)
       description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node. The restore path's barrier hook (post_bootstrap, calling the module's restore-barrier command, which fails closed until M20 implements it) runs before the router routes to the node, and a failing hook keeps the node out of the router. (Decided 2026-12-01: the barrier row itself is M20's, tested in FHA-M13.)
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: the point-in-time restore, the barrier hook running before the router routes to the node, and a failing hook keeping it out and being retried; restore and recovery 17.9 s in the quietest run)
 
 ** FHA-M8: A replica starts, stops and runs singletons as one of two
    :PROPERTIES:

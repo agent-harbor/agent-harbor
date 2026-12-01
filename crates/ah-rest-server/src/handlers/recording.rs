@@ -623,6 +623,126 @@ fn recorded_badge_attribution(path: &FsPath) -> anyhow::Result<Vec<SessionEvent>
     Ok(events)
 }
 
+/// HF0 (production hotfix, 0.6.18): [`recorded_badge_attribution`] decodes the
+/// WHOLE recording (every Brotli block: the format has no index by record
+/// kind), and a finalize is its only caller. A burst of finalizes (daemons
+/// finalizing the sessions that ended during an outage, and their retries)
+/// ran one whole decode each, side by side, and took the cores the async
+/// workers need. So the decodes are bounded:
+///
+/// - at most [`BADGE_READ_PERMITS`] at a time, process-wide ([`BADGE_READS`]);
+///   a finalize waits for its turn without holding anything else;
+/// - one per session at a time: a finalize of a session whose read is in
+///   flight (a client's retry after a timeout) joins that read and gets its
+///   result ([`BADGE_READS_IN_FLIGHT`]).
+///
+/// The read runs in a task of its own, so a finalize whose client went away
+/// neither cancels it for the others nor leaves the permit held; the task
+/// removes its entry when it is done, and a finalize after that reads again
+/// (the recording may have grown).
+///
+/// The events read are the same as before: what this bounds is when and how
+/// often the decode runs, not what it returns.
+const BADGE_READ_PERMITS: usize = 1;
+
+static BADGE_READS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(BADGE_READ_PERMITS));
+
+type BadgeRead = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<Arc<Vec<SessionEvent>>, String>>,
+>;
+
+static BADGE_READS_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, BadgeRead>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The badge attribution events of `session_id`'s recording at
+/// `events_path` ([`recorded_badge_attribution`]), read under HF0's bounds
+/// (see [`BADGE_READ_PERMITS`]).
+async fn read_badge_attribution(
+    session_id: &str,
+    events_path: PathBuf,
+) -> anyhow::Result<Arc<Vec<SessionEvent>>> {
+    use futures::FutureExt as _;
+    let read = {
+        let mut in_flight =
+            BADGE_READS_IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match in_flight.get(session_id) {
+            Some(read) => {
+                debug!(session_id = %session_id, "recording finalize: joining the badge read in flight");
+                read.clone()
+            }
+            None => {
+                let key = session_id.to_string();
+                let task = tokio::spawn(async move {
+                    let read = async {
+                        let _permit = BADGE_READS
+                            .acquire()
+                            .await
+                            .map_err(|error| format!("the badge read gate closed: {error}"))?;
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            let _decoding = badge_read_test_hooks::Decoding::enter();
+                            recorded_badge_attribution(&events_path)
+                        })
+                        .await
+                        .map_err(|error| format!("reading the recording: {error}"))?
+                        .map(Arc::new)
+                        .map_err(|error| format!("{error:#}"))
+                    }
+                    .await;
+                    BADGE_READS_IN_FLIGHT
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    read
+                });
+                let read: BadgeRead = async move {
+                    task.await.map_err(|error| format!("reading the recording: {error}"))?
+                }
+                .boxed()
+                .shared();
+                in_flight.insert(session_id.to_string(), read.clone());
+                read
+            }
+        }
+    };
+    read.await.map_err(|error| anyhow::anyhow!(error))
+}
+
+/// HF0's test counters: the decodes running now, the most that ever ran at
+/// once, all of them, and a delay inside each decode so that concurrent
+/// reads overlap.
+#[cfg(test)]
+pub(crate) mod badge_read_test_hooks {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    pub(crate) static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static DECODES: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct Decoding;
+
+    impl Decoding {
+        pub(crate) fn enter() -> Self {
+            let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+            MOST_AT_ONCE.fetch_max(now, Ordering::SeqCst);
+            DECODES.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(
+                DELAY_MS.load(Ordering::SeqCst),
+            ));
+            Self
+        }
+    }
+
+    impl Drop for Decoding {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Log a refused append as `recording_append_refused` (Fleet-Observability.md
 /// § 3.3), with the status it is answered and `reason`, and hand the answer
 /// back. A server failure (`5xx` other than `501`) is not a refusal and is not
@@ -1260,19 +1380,15 @@ async fn finalize_checked(
     // should see a fully-flushed file.
     close.await;
 
-    let attribution = tokio::task::spawn_blocking(move || recorded_badge_attribution(&events_path))
-        .await
-        .map_err(|error| anyhow::anyhow!("reading the recording: {error}"))
-        .and_then(|read| read)
-        .map_err(|error| {
-            warn!(
-                session_id = %session_id,
-                error = %format!("{error:#}"),
-                "recording finalize: reading the recording's badge attribution failed"
-            );
-            ServerError::Internal("reading the recording failed".to_string()).into_response()
-        })?;
-    record_badge_attribution(state, tenant_ctx, session_id, &attribution).await?;
+    let attribution = read_badge_attribution(session_id, events_path).await.map_err(|error| {
+        warn!(
+            session_id = %session_id,
+            error = %format!("{error:#}"),
+            "recording finalize: reading the recording's badge attribution failed"
+        );
+        ServerError::Internal("reading the recording failed".to_string()).into_response()
+    })?;
+    record_badge_attribution(state, tenant_ctx, session_id, attribution.as_slice()).await?;
 
     let now = chrono::Utc::now().to_rfc3339();
     let store = RecordingsIndexStore::new(state.db.pool());
@@ -1517,6 +1633,10 @@ pub fn validate_length_prefixed_frames(
         last_event_seq,
     })
 }
+
+#[cfg(test)]
+#[path = "recording_badge_read_tests.rs"]
+mod badge_read_tests;
 
 #[cfg(test)]
 mod tests {

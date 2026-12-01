@@ -27,7 +27,16 @@ pub const SHIM_ENV: &str = "AH_CMDTRACE_SHIM";
 /// The longest `sun_path` a Unix socket can have, including its terminator.
 /// `bind`/`connect` fail outright above it, so a fixture checks its socket
 /// path against this and says so rather than failing as "no such file".
-pub const UNIX_SOCKET_PATH_LIMIT: usize = 108;
+///
+/// The two platforms differ, and the difference is load-bearing here rather
+/// than trivia: `sun_path` is `char[108]` in Linux's `sockaddr_un`
+/// (`unix(7)`) and `char[104]` in Darwin's (`sys/un.h`), while macOS's
+/// temporary directories are the *longer* of the two. Taking Linux's number
+/// on macOS would turn a path the kernel refuses into a `connect` failing as
+/// "No such file or directory" a layer later, which is exactly the
+/// unexplained failure this constant exists to prevent. Measured on macOS
+/// 26.5.1: a 105-byte `AF_UNIX` path fails with "AF_UNIX path too long".
+pub const UNIX_SOCKET_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
 
 /// The built command-trace shim.
 ///
@@ -145,7 +154,10 @@ mod tests {
         let shim = tempfile::NamedTempFile::new().expect("a stand-in shim file");
         let long = PathBuf::from(format!("/{}/v.sock", "x".repeat(UNIX_SOCKET_PATH_LIMIT)));
         let error = veto_env(&long, shim.path()).expect_err("accepted an over-long path");
-        assert!(error.contains("over the 107"), "{error}");
+        assert!(
+            error.contains(&format!("over the {}", UNIX_SOCKET_PATH_LIMIT - 1)),
+            "{error}"
+        );
         let ok = veto_env(Path::new("/tmp/v.sock"), shim.path()).expect("a short path");
         // The preload, the trace socket, the veto's own socket, the logging
         // switch and the veto switch.

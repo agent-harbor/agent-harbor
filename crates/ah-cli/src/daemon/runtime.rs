@@ -3923,6 +3923,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
     let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
+    // The control socket's closure moves `dashboards_for_loop`; the direct upstream
+    // delivers `viewerIntent` into the same registry through this clone.
+    let dashboards_for_upstream = dashboards_for_loop.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -4117,9 +4120,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     crate::daemon::account_limits_import::daemon_device_id()
                         .map_err(|err| format!("{err:#}"))
                 },
-                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
-                    state,
-                )),
+                Arc::new(
+                    ah_server::direct_upstream::AppStateLocalSessions::new(state)
+                        .with_dashboards(dashboards_for_upstream),
+                ),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
                     daemon: registered_daemon(reverse_stream),

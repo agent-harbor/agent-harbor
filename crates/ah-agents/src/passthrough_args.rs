@@ -266,6 +266,41 @@ pub fn claude_resumes_or_continues(args: &[String]) -> bool {
     contains_option(args, &CLAUDE_RESUME) || contains_option(args, &CLAUDE_CONTINUE)
 }
 
+/// `args` resuming the Claude Code session that `resume` resumes instead of
+/// any it resumed or continued: every `--resume`/`-r` (with its value) and
+/// `--continue`/`-c` before the first bare `--` is removed, and `resume`, the
+/// resume arguments the recovery capability registry renders for the session
+/// (`ah_recovery_capability`), is put in front. A relaunch that recovers its
+/// conversation from its lost execution's transcript resumes that session
+/// (`crate::resumed_session::recover_lost_claude_session`); every other
+/// argument is kept in its place.
+pub fn with_claude_resume(args: &[String], resume: Vec<String>) -> Vec<String> {
+    let region_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let mut out = resume;
+    let mut index = 0;
+    while index < region_end {
+        let arg = &args[index];
+        match match_option(arg, &CLAUDE_RESUME) {
+            Some(Some(_)) => {}
+            Some(None) => {
+                // `--resume` takes an optional value; a following option is
+                // not it.
+                if args
+                    .get(index + 1)
+                    .is_some_and(|next| index + 1 < region_end && !next.starts_with('-'))
+                {
+                    index += 1;
+                }
+            }
+            None if match_option(arg, &CLAUDE_CONTINUE).is_some() => {}
+            None => out.push(arg.clone()),
+        }
+        index += 1;
+    }
+    out.extend(args[region_end..].iter().cloned());
+    out
+}
+
 /// The session id a Claude Code launch resumes **in place**: the id its last
 /// `--resume <id>` / `--resume=<id>` / `-r <id>` names (as Claude Code reads a
 /// repeated option), spelled as a session id, when the launch does not also
@@ -1083,6 +1118,50 @@ mod tests {
         assert_eq!(
             claude_in_place_resume_id(&args(&["--resume", id, "--fork-session"])),
             None
+        );
+    }
+
+    /// A recovered relaunch resumes its own session: every resume or
+    /// continue the arguments had is replaced, and the rest is kept in order.
+    #[test]
+    fn a_recovered_relaunch_resumes_its_own_session() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            with_claude_resume(&args(&[]), args(&["--resume", "new"])),
+            args(&["--resume", "new"])
+        );
+        assert_eq!(
+            with_claude_resume(
+                &args(&[
+                    "--resume",
+                    "old",
+                    "--verbose",
+                    "-r=x",
+                    "-c",
+                    "--model",
+                    "m",
+                    "--",
+                    "--resume"
+                ]),
+                args(&["--resume", "new"])
+            ),
+            args(&[
+                "--resume",
+                "new",
+                "--verbose",
+                "--model",
+                "m",
+                "--",
+                "--resume"
+            ])
+        );
+        assert_eq!(
+            with_claude_resume(
+                &args(&["--resume", "--verbose"]),
+                args(&["--resume", "new"])
+            ),
+            args(&["--resume", "new", "--verbose"]),
+            "a bare --resume takes no following option as its value"
         );
     }
 }

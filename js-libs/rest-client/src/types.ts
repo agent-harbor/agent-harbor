@@ -1426,6 +1426,34 @@ export interface InboxItem {
   manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
   /** The `ah.manager.role` label of a Manager's own session. */
   managerRole?: string;
+  /**
+   * What the Manager did with the item, present once a Manager acted on it
+   * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-AREQ55).
+   * An item the Manager owns is not listed; its reframed question is, with
+   * `reframes` naming it. Not sent by the server yet (API.md: not built);
+   * the WebUI's stand-ins send it.
+   */
+  managerDisposition?: InboxManagerDisposition;
+}
+
+/** What the Manager did with an inbox item (FM-AREQ55). */
+export type ManagerDispositionKind = 'answered' | 'reframed' | 'passed_on' | 'proposed';
+
+/** An inbox item's `managerDisposition`: the audit of the Manager's action on it. */
+export interface InboxManagerDisposition {
+  kind: ManagerDispositionKind;
+  /** When the Manager acted (ISO 8601). */
+  at: string;
+  /** The Manager's event fork that acted. */
+  forkSessionId: string;
+  /** The Manager's one-line reason. */
+  reason: string;
+  /** The spec references the Manager quoted (`path#heading` or `path:line`). */
+  specRefs: string[];
+  /** The online sources that informed it (URLs). */
+  sources: string[];
+  /** For `reframed`: the reframed feedback request's id. */
+  reframedRequestId?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -7027,6 +7055,22 @@ export interface FeedbackResponseItem {
    * § "Speculative exploration").
    */
   exploration?: FeedbackExploration;
+  /**
+   * Set by the server on a request a Manager's event fork creates while it
+   * evaluates an inbox item: the item it reframes (specs/REST-Service/API.md
+   * § feedback requests; specs/Manager-Agent.md FM-AREQ55). Not sent by the
+   * server yet (API.md: not built); the WebUI's stand-ins send it.
+   */
+  reframes?: FeedbackReframes;
+}
+
+/** The original item a Manager's reframed question stands for. */
+export interface FeedbackReframes {
+  inboxItemId: string;
+  /** The session that asked the original question. */
+  sessionId: string;
+  /** The original feedback request, when the item had one. */
+  requestId?: string;
 }
 
 /** What became of one candidate answer's speculative exploration. */
