@@ -1,4 +1,4 @@
-#+TITLE: Two task-details page tests fail on agents: the route/story parity and the feed's model marks
+#+TITLE: Task-details page and portal story tests fail on agents: the route/story parity, the feed's model marks and six ApiKeys stories
 
 * Issue
   :PROPERTIES:
@@ -12,12 +12,16 @@
 
   On =agents= at =a85dd747f8=, with no local changes,
   =yarn vitest run src/pages/__tests__/= in =webui/app= reports
-  =Tests 2 failed | 122 passed (124)=:
+  =Tests 2 failed | 122 passed (124)=, and the stories tests six more:
 
   - =task-details-parity.test.tsx= ›
     =wta_areq7_task_details_route_and_story_have_equal_structure=:
     "first difference, route vs story: line 353: route has
     =div#usage-changes=, story has =div#usage-halts=".
+  - =src/stories/__tests__/portal-admin-stories.test.tsx=: six portal
+    ApiKeys stories (=ApiKeysCreateModalOpen=, =ApiKeysEmpty=, =ApiKeysError=,
+    =ApiKeysKeyCreated=, =ApiKeysLoading=, =ApiKeysRevokeModalOpen=) fail with
+    "It looks like undefined was passed instead of a matcher".
   - =task-details-top-bar.test.tsx= › "marks the agent's turns with its model
     by name, the full id in the tooltip": =expected [] to include 'GPT 5.1
     Codex'= — no model mark is rendered on the agent's turns.
