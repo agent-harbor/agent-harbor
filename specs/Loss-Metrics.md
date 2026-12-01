@@ -261,7 +261,10 @@ Every counter never decreases.
   out exports the same totals as before it ([LOSS-INV2](#loss-invs)).
 - **CCL** is classified by the proxy from the account cache ledger (`account_cache.rs`): the previous turn of
   the session, the gap since it, whether the account changed, and the cache tokens read and written. The cache
-  lifetime per provider and tier is a configured table with `unknown` as the fallback, never a guess.
+  lifetime per provider and tier is a configured table with `unknown` as the fallback, never a guess. A turn
+  that both changed account and followed a gap longer than the lifetime has the cause `account_switch`:
+  providers partition caches by account, so the switch explains the miss whatever the gap was. Each cold turn
+  has one cause and its loss is counted once.
 - **Continuation.** The ledger records, per turn, `prefix_fingerprint` (the chain entry through the
   second-to-last block, what a follow-up can reuse) and the tail of the request's fingerprint chain
   (`prefix_chain_tail`: the last 32 entries, whose last entry is the fingerprint of the request's own full
