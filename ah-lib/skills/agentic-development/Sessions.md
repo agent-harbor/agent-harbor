@@ -71,15 +71,17 @@ are `codex`, `claude`, `opencode`, `goose`, `grok`), with `--cloud`, with
 ([Remote Executors](Remote-Executors.md#launching-on-an-executor)).
 
 **Current behaviour, under an open defect:** an empty start launches the agent's
-ACP bridge (for `claude`, the `claude-code-acp` bridge with its own bundled default
-model) rather than the agent's native CLI, because `ah session prompt` is today
+ACP bridge (for `claude`, the `claude-code-acp` bridge, which falls back to its own
+bundled default model when you ask for none; a model you ask for is set or the launch
+fails) rather than the agent's native CLI, because `ah session prompt` is today
 delivered over the ACP session's reverse channel. The bridge has no system-prompt
 flag, so the role arrives once, prepended to your first prompt: your first prompt
 is longer than you wrote it, your second is not. This is recorded as a defect, not
 the design — the intended behaviour is to launch the native agent once native
 prompt delivery works (Agent Harbor issue
 `2026-10-12-an-empty-start-is-specified-as-an-acp-launch-which-contradicts-unified-delivery`).
-If a turn fails on a model the bridge chose, that is this defect.
+If a turn fails on a model the bridge chose because you asked for none, that is this
+defect.
 
 ### Choosing the launching command
 
