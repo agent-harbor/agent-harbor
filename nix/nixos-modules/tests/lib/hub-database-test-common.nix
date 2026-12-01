@@ -30,6 +30,10 @@ rec {
       cd $out
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
         -subj "/CN=hub-db test CA" -keyout ca.key -out ca.crt
+      # An unrelated CA: a client that trusts it must refuse every node.
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+        -subj "/CN=hub-db unrelated CA" -keyout wrong-ca.key -out wrong-ca.crt
+      rm wrong-ca.key
       ${lib.concatStrings (
         lib.mapAttrsToList (name: address: ''
           openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
@@ -87,6 +91,7 @@ rec {
           d=${secretsDir}
           install -d -m 0755 $d
           install -m 0644 ${pki}/ca.crt $d/ca.crt
+          install -m 0644 ${pki}/wrong-ca.crt $d/wrong-ca.crt
           install -m 0644 ${pki}/${name}.crt $d/node.crt
           ${lib.optionalString config.services.patroni.enable ''
             install -m 0600 -o postgres -g postgres ${pki}/${name}.key $d/node.key

@@ -23,6 +23,11 @@
 #   (`synchronous_mode_strict` off);
 # - the old primary rejoins as the synchronous standby, with every row;
 # - Patroni's /metrics exposes the series the alert rules read;
+# - sqlx, connecting as the hub does, honours the URL's `sslmode=verify-full`
+#   and `sslrootcert` and the `PGPASSWORD` the hub module exports: it
+#   connects through the router, and is refused without the password, with a
+#   CA that did not sign the nodes, and under a name the certificates do not
+#   carry;
 # - the volume check refuses a directory on an unencrypted root file system.
 #
 # Nothing is mocked: real Patroni, etcd, PostgreSQL and HAProxy. The PKI and
@@ -53,6 +58,22 @@ let
   };
 
   pki = common.mkPki addresses;
+
+  # sqlx connecting as the hub does (hub-db-sqlx-probe/src/main.rs): psql
+  # proves the database side; only sqlx proves the hub honours the URL's
+  # verify-full and sslrootcert and the PGPASSWORD the module exports.
+  sqlxProbe = pkgs.rustPlatform.buildRustPackage {
+    pname = "hub-db-sqlx-probe";
+    version = "0.1.0";
+    src = ./hub-db-sqlx-probe;
+    cargoLock.lockFile = ./hub-db-sqlx-probe/Cargo.lock;
+  };
+  hubUrl =
+    {
+      host ? common.serviceName,
+      ca ? "ca.crt",
+    }:
+    "postgresql://agent_harbor@${host}:5432/agent_harbor?sslmode=verify-full&sslrootcert=${common.secretsDir}/${ca}";
 
   etcdMember = name: {
     services.agent-harbor.hub-etcd = {
@@ -141,6 +162,7 @@ pkgs.testers.runNixOSTest {
         environment.systemPackages = [
           pkgs.postgresql_17
           pkgs.curl
+          sqlxProbe
         ];
       };
   };
@@ -201,6 +223,21 @@ pkgs.testers.runNixOSTest {
         hub.wait_until_succeeds("${hubPsql "SELECT 1"}", timeout=60)
         hub.succeed("${hubPsql "CREATE TABLE ledger (id serial PRIMARY KEY, note text NOT NULL)"}")
         hub.succeed("${hubPsql "INSERT INTO ledger (note) VALUES ('before-kill')"}")
+
+    with subtest("sqlx connects as the hub does: verify-full through the router, PGPASSWORD"):
+        out = hub.succeed("PGPASSWORD=test-hub-password hub-db-sqlx-probe '${hubUrl { }}'")
+        assert out.strip() == "agent_harbor ssl=true", out
+        # The password comes from PGPASSWORD: without it, authentication fails.
+        out = hub.fail("hub-db-sqlx-probe '${hubUrl { }}' 2>&1")
+        assert "password" in out, out
+        # A CA that did not sign the nodes' certificates is refused.
+        out = hub.fail("PGPASSWORD=test-hub-password hub-db-sqlx-probe '${
+          hubUrl { ca = "wrong-ca.crt"; }
+        }' 2>&1")
+        assert "certificate" in out.lower() or "unknownissuer" in out.lower(), out
+        # verify-full checks the name: the router's own address is not on the certificate.
+        out = hub.fail("PGPASSWORD=test-hub-password hub-db-sqlx-probe '${hubUrl { host = "127.0.0.1"; }}' 2>&1")
+        assert "certificate" in out.lower() or "notvalidforname" in out.lower(), out
 
     with subtest("Patroni exposes the series the alert rules read"):
         metrics = hub.succeed(
