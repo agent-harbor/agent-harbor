@@ -208,8 +208,15 @@ echo "📝 Generating sw.js..."
 # The worker uploads queued notes with the page's own queue module
 # (src/lib/notes/note-queue.ts), bundled as the global AHNotes rather than
 # written twice.
-npx esbuild src/lib/notes/note-queue.ts --bundle --format=iife --global-name=AHNotes \
-  --target=es2020 --log-level=warning --outfile=dist/sw-notes.js
+# Through esbuild's API under `node`, not `npx esbuild`: the package's bin
+# launcher starts with `#!/usr/bin/env node`, which does not exist in the Nix
+# build sandbox (ah-webui-csr failed there with "bad interpreter"); the API
+# runs esbuild's native binary directly.
+node -e "require('esbuild').buildSync({
+  entryPoints: ['src/lib/notes/note-queue.ts'], bundle: true, format: 'iife',
+  globalName: 'AHNotes', target: 'es2020', logLevel: 'warning',
+  outfile: 'dist/sw-notes.js',
+})"
 node <<'NODESCRIPT'
 const crypto = require('crypto');
 const fs = require('fs');

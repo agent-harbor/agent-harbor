@@ -1,0 +1,72 @@
+#+TITLE: The proxy's usage records are held only in the hub's memory
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 075c011ee8b
+  :area: crates/ah-rest-server/src/proxy_usage.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M10)
+  :reported_by: agent-upgrades
+  :END:
+
+* Observed
+
+  =ProxyUsageBus= (=crates/ah-rest-server/src/proxy_usage.rs=) keeps the remote
+  proxy's usage records in memory only. It holds a bounded backlog per session
+  and quotas per owner, and has no store. Every hub restart empties it. A record
+  becomes durable only when a device recorder reads it as an =llm_usage= event
+  through =GET /api/v1/sessions/{id}/events= and writes it into the session's
+  recording. The module states this itself (§ "Restarts").
+
+  Only the bindings are persisted, in =ProxyUsageBindingStore=, by one writer
+  per bus (=run_binding_writer=, =proxy_usage.rs:1228=). They are replayed at
+  start (=reload_stored_bindings=, =proxy_usage.rs:1159=).
+
+  With two replicas:
+  - The proxy posts a record to one replica (=POST /api/v1/llm-proxy/usage=).
+    A follower whose event stream is on the other replica never sees it. G3
+    names the bus's in-process fan-out; this issue is the missing store
+    underneath it.
+  - A replica's restart, including each step of a rolling restart, loses every
+    record that no recorder has read yet. A device that was offline then loses
+    those requests' usage for good.
+  - Each replica runs its own binding writer over the same rows. A replica that
+    never saw a binding, or saw it expire, can delete a row the other replica
+    still serves.
+
+  This breaks FHA-AREQ3 / MAS-INV29 (the hub holds no state outside its
+  database).
+
+* Expected
+
+  A record the hub has acknowledged to the proxy survives a replica's restart.
+  It reaches every follower of its session, whichever replica that follower
+  is connected to, until the session's recorder has read it. Each provider
+  request id is counted once (LRC-AREQ1).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10. selection-and-accounts (the proxy is
+  the feed's sending side) chose option 1 on 2026-12-01. Its four conditions
+  for the proxy's sender are in FHA-M10: a duplicate key is answered as taken;
+  a busy hub answers 503 or 429, never a final 4xx; one batched insert per
+  post; no 200 for an uncommitted tail. The options were:
+
+  1. Recommended: *persisted usage rows.* The posting handler commits each
+     record as a row, unique on =(org, session, request_id)=, before it
+     acknowledges the proxy. A re-post then hits the unique key instead of the
+     in-memory backlog. The bus's per-session backlog and per-owner quota
+     still bound what is served; the table itself has a retention bound in
+     days (FHA-M10). The change
+     channel (G3) carries a notice, and each replica's bus serves backlogs from
+     the rows. Bindings take one writer for the deployment (a lease, G5), or
+     per-row compare-and-set.
+  2. *The proxy re-sends unacknowledged records.* The proxy keeps each record
+     until a recorder has read it, and the hub reports that read back. This
+     moves the durability into the proxy's state dir, which is not hub state
+     but is a file on one host, and it needs an acknowledgement path the feed
+     doesn't have today.
+
+  Requirements: =specs/Durable-Execution-State-and-HA.md= § 10 (FHA-AREQ3);
+  =specs/LLM-Request-Capture.md= LRC-AREQ1.

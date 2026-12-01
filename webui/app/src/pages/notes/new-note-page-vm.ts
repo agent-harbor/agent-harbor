@@ -27,6 +27,25 @@ export interface NewNotePageServices extends Omit<NoteCaptureDeps, 'surface'> {
 export interface NewNotePageParams {
   /** The `source` query parameter: `shortcut` when opened from the manifest shortcut. */
   source?: string | undefined;
+  /** The `from` query parameter: the page the user was on when opening this one. */
+  from?: string | undefined;
+}
+
+/** The longest page path a note carries as its context. */
+const MAX_CONTEXT_LENGTH = 512;
+
+/**
+ * The page in focus for a note (Communication-Channels.md § Rough Notes: "the
+ * session or page in focus if any"): the `from` path the capture page was
+ * opened with, only when it is a path on this origin. A full URL, a
+ * protocol-relative `//host` URL, the capture page itself or an overlong value
+ * is no context. The shortcut opens the page with none.
+ */
+export function pageInFocus(from: string | undefined): string | undefined {
+  if (!from || from.length > MAX_CONTEXT_LENGTH) return undefined;
+  if (!from.startsWith('/') || from.startsWith('//') || from.startsWith('/\\')) return undefined;
+  if (from === '/notes/new' || from.startsWith('/notes/new?')) return undefined;
+  return from;
 }
 
 export interface NewNotePageVM {
@@ -70,7 +89,11 @@ export function createNewNotePageVM(
   services: NewNotePageServices,
   params: NewNotePageParams,
 ): NewNotePageVM {
-  const capture = createNoteCapture({ ...services, surface: noteSurface(params.source) });
+  const capture = createNoteCapture({
+    ...services,
+    surface: noteSurface(params.source),
+    context: pageInFocus(params.from),
+  });
   // The elapsed time is read from the clock; a tick redraws it while recording.
   const [tick, setTick] = createSignal(0);
   const stopTimer = services.every(250, () => setTick(t => t + 1));

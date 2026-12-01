@@ -46,7 +46,7 @@ vi.mock('~/contexts/PlatformContext', () => ({
 
 const api = vi.hoisted(() => ({
   browseMarketplace: vi.fn(),
-  listExtras: vi.fn(),
+  listExtensions: vi.fn(),
   planExtensionInstall: vi.fn(),
   installExtension: vi.fn(),
   setExtensionDefaults: vi.fn(),
@@ -80,7 +80,7 @@ describe('PM2: /portal/marketplace route shell', () => {
       orgRole: 'owner',
     };
     api.browseMarketplace.mockResolvedValue(MARKETPLACE_CATALOG);
-    api.listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    api.listExtensions.mockResolvedValue({ default: [], installed: [], clamped: [] });
     api.planExtensionInstall.mockImplementation(async ({ name }: { name: string }) => planOf(name));
     api.installExtension.mockResolvedValue({
       extension: 'repo-stats',
@@ -111,7 +111,7 @@ describe('PM2: /portal/marketplace route shell', () => {
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(await screen.findByText('Figma Wireframing')).toBeTruthy();
     expect(api.browseMarketplace).toHaveBeenCalled();
-    expect(api.listExtras).toHaveBeenCalled();
+    expect(api.listExtensions).toHaveBeenCalled();
   });
 
   it('installs an Extension through the framework and its approval screen', async () => {

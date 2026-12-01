@@ -3275,6 +3275,13 @@ export interface MarketplaceBrowseResponse {
   /** The registry root that was enumerated. */
   registry: string;
   /** The published Extensions, sorted by name (matching `q` when provided). */
+  extensions?: MarketplaceExtensionSummary[];
+  /**
+   * The same catalog under its old name, sent only until the agent-harbor.com
+   * website build that reads `extensions` is deployed (REST-Service/API.md
+   * § Marketplace). Read `extensions`.
+   * @deprecated
+   */
   extras?: MarketplaceExtensionSummary[];
 }
 
@@ -3406,7 +3413,7 @@ export interface ConfigReloadResponse {
  * against. `id` is the stable `extra-*` SKU carried in the entitlement check URL
  * and the checkout body. Served (unauthenticated) by `GET /api/v1/catalog/extras`.
  */
-export interface ExtraSku {
+export interface ExtensionSku {
   /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
   id: string;
   /** Human-readable Extension name for the catalog UI. */

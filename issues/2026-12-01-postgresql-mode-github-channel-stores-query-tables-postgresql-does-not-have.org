@@ -1,0 +1,37 @@
+#+TITLE: In PostgreSQL mode the GitHub-Channel stores query tables PostgreSQL does not have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 004a92ac856
+  :area: crates/ah-rest-server/src/dependencies.rs, ah-bot-manager
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M4, a prerequisite of the cutover)
+  :found_by: hub-ha-nixos (FHA-M5 schema survey)
+  :END:
+
+* Observed
+
+  =chat_project_bindings= and =chat_webhook_deliveries= exist only in the
+  SQLite migrations. The PostgreSQL genesis doesn't create them. The server
+  builds both stores on its main database with no backend guard
+  (=crates/ah-rest-server/src/dependencies.rs:5789-5792=:
+  =ChatProjectBindingStore::new(db)=, =ChatWebhookDeliveryStore::new(db)=).
+  So a single-owner hub on PostgreSQL (=AH_HUB_POSTGRES_URL=) fails every
+  GitHub-Channel project binding and webhook de-duplication query.
+
+  A deployment that cuts over from SQLite would also lose these rows: the copy
+  tool (FHA-M5) has nowhere to put them, and refuses while they are non-empty.
+
+* Expected
+
+  Both tables exist in the PostgreSQL migrations with the same columns (plus
+  =org_id= where the hosted schema requires it). Both stores work on either
+  backend, and a test runs them on PostgreSQL.
+
+* Plan
+
+  The GitHub-Channel owner adds the PostgreSQL migration and a PostgreSQL test
+  of both stores ([[file:../milestones/GitHub-Channel.milestones.org][GitHub-Channel]]). The hub-HA plan lists it as a prerequisite
+  of a deployment's cutover, in FHA-M4, and the copy tool gets its delta rule
+  once the table exists.

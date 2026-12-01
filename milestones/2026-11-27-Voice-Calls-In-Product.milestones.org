@@ -180,7 +180,7 @@
 *** Deliverables
     - [X] =[voice.call] engine_url=: the hub reaches the call engine (the conductor) over one WebSocket per call
     - [X] The engine prepares a product call with the cascade talker unless the ring names another (the operator, after window 4b, 2026-11-28; relayed by call-demo); the hub names none, so the engine's default applies, and MiniCPM-o is for experiments only
-    - [ ] The prepared opening's hub side (call-demo question 17, A2, approved 2026-11-28 by ZK): =warming.opening= becomes the ring's =openingReady=; the hub measures =first_audio= (the answer sent to the engine, to its first audio relayed to the surface) with =prepared=, as a =timing= event of the call
+    - [X] The prepared opening's hub side (call-demo question 17, A2, approved 2026-11-28 by ZK): =warming.opening= becomes the ring's =openingReady=; the hub measures =first_audio= (the answer sent to the engine, to its first audio relayed to the surface) with =prepared=, as a =timing= event of the call
     - [X] When a call starts ringing, the hub asks the engine to prepare it (brief, talker): the preparing/ready state is relayed on the ring (=ring_updated=)
     - [X] On the answer, the call's media socket (=GET /api/v1/voice/calls/{id}/media=) is relayed both ways, and the engine's events become the call's SSE stream
     - [ ] The engine endpoint in the conductor (=GET /engine/calls/{call_id}=), a mode beside the labs page's whose protocol is unchanged: built and owned by call-demo (2026-11-27), from call-surfaces' reference draft and contract tests (=tests/test_engine_server.py=), reviewed by call-surfaces
@@ -192,8 +192,8 @@
       description: Prepared on the engine with the brief, summary, identifiers, no audio kept and the token; readiness reaches the ring; the answer bound before its response; =answer= sent to the engine only when the answering surface's media attaches; another surface refused; audio and ping/pong both ways; events in order through the verdict and =done=; hang-up as =user_requested=; a late subscriber gets the whole call
       status: passing
     - test_name: voice_engine_bridge::a_call_is_relayed_from_its_ring_to_its_verdict (the prepared opening)
-      description: A ready opening sets =openingReady=; the call's stream carries =timing= =first_audio= with =prepared= true and its seconds, before the end
-      status: pending
+      description: A ready opening sets =openingReady=; the call's stream carries =timing= =first_audio= with =prepared= true and its seconds, before the end (passed 2026-11-29 and again on the merged tree 2026-11-30)
+      status: passing
     - test_name: voice_engine_bridge::an_unanswered_ring_is_hung_up_on_the_engine
       description: A declined ring is hung up on the engine (=declined=), with no answer and no audio
       status: passing
@@ -202,7 +202,7 @@
       status: passing
     - test_name: voice_engine_bridge::an_engine_that_goes_away_while_it_rings_unreadies_the_ring_and_ends_its_answer
       description: An engine that closes its socket after "ready" puts the ring back to =engineReady= false; an answer then ends its call at once as =engine_unavailable=, and its audio is refused (found while answering call-demo, 2026-11-28)
-      status: pending
+      status: passing
     - test_name: voice_engine_bridge::an_unreachable_engine_leaves_the_ring_unready_and_ends_an_answered_call
       description: With the engine unreachable the call still rings with =engineReady= false, and an answered call ends at once as =engine_unavailable=
       status: passing
@@ -212,23 +212,23 @@
 
 ** VCP-M1c: The ring in the WebUI
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: VCP-M1a, VCP-S1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories, before any app code
-    - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page
+    - [X] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories (=Pages/TaskDetails/Ring*=, and =Calls/Ring toast=), before any app code
+    - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's services (=createBrowserCallsServices=) together with the call's page (VCP-M1d), since an answer opens the microphone and must have a page to take the call
     - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
     - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=
-    - [ ] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
-    - [ ] The rest-client methods for the rings (=js-libs/rest-client=)
+    - [X] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
+    - [X] The rest-client methods for the rings (=js-libs/rest-client=, =voice-rings.ts=), and the WebUI's production calls services (=lib/voice/calls/api-services.ts=)
 
 *** Verification
     - test_name: vcp_1c_ring_component_tests
-      description: Vitest: urgent and call-request content and buttons; no capture before Answer; focus not taken from a text field; the shortcuts from a focused input; the alertdialog role and its live announcement; the timeout
-      status: pending
+      description: Vitest: urgent and call-request content and buttons; no capture before Answer; focus not taken from a text field; the shortcuts from a focused input; the alertdialog role and its live announcement; the timeout (=ring-toast.test.tsx=, =rings.test.ts=, =api-services.test.ts=, =voice-rings.test.ts=, =app-shell-rings.test.tsx=)
+      status: passing
     - test_name: vcp_1c_two_tabs_one_answer
       description: Playwright, two pages of one browser context and one of another, against the hub with a staged ring: all three ring, one tone plays, Answer in one removes the others within 1 s, a second Answer reads "Answered on …", getUserMedia called once in total
       status: pending
@@ -238,22 +238,22 @@
 
 ** VCP-M1d: The in-call panel and the call bar
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: VCP-M1b, VCP-M1c
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up
-    - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's
-    - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code
+    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Done over the call's ViewModel (=lib/voice/calls/call.ts=): all but the activation mode, which comes with the media socket
+    - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket
+    - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement
     - [ ] The call bar: the call continues across in-app navigation
-    - [ ] The developer view of per-turn timings, off by default
+    - [X] The developer view of per-turn timings, off by default (=showTimings=)
 
 *** Verification
     - test_name: vcp_1d_call_panel_tests
-      description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason
-      status: pending
+      description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason (=call.test.ts=, =call-panel.test.tsx=)
+      status: passing
     - test_name: vcp_1d_call_survives_navigation
       description: Playwright against the hub and the conductor with the fake talker: answer, navigate to three pages, the audio frames keep flowing and the call bar stays; Hang up ends it
       status: pending
