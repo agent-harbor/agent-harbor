@@ -166,7 +166,7 @@ evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md
 
 ### Seeding a session
 
-☐ `ah session new --seed-from <SESSION_ID>`
+✓ `ah session new --seed-from <SESSION_ID>`
 ([CLI → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
 starts an ordinary, long-lived session whose history is the named session's
 recording (its AHR) up to its latest completed turn, imported into the seeded
@@ -187,8 +187,9 @@ manager started this way from a domain oracle begins informed.
 The mechanism above and the rules below were approved 2026-11-29 by the operator
 (relayed by fm-mgr; FM2 Spec Changes records 6 to 9), replacing a fork "made by
 the process or reconstruction mechanism above", which cannot give a long-lived
-session with a working directory of its own for every agent. They are not built
-yet (FM2 slice S3).
+session with a working directory of its own for every agent. They are built
+(FM2 slice S3, 2026-11-29; `crates/ah-cli/src/session_seed.rs`), except the
+parts marked ☐ below.
 
 **Another agent, and the context policy.** `--agent` may name an agent other than
 the parent's. Every seed, same agent or not, runs the import preflight under the
@@ -200,8 +201,8 @@ goose or opencode from a session of the same agent is exempt from the refusal of
 `structured_context` import while the target's context limit is undeclared; a
 seed into them from another agent is still refused, and so is a lossy
 `structured_context` result. That the exemption covers only the context-limit refusal, not the refusal of a
-lossy `structured_context` result, is this text's reading of the ruling, pending
-fm-mgr's confirmation. Today a session can therefore be seeded into Claude
+lossy `structured_context` result, is this text's reading of the ruling, confirmed
+2026-11-29 by the operator (relayed by fm-mgr). Today a session can therefore be seeded into Claude
 Code, Codex and Grok Build from any agent, and into Gemini CLI, Qwen Code, goose
 and opencode from a session of the same agent.
 
@@ -230,6 +231,51 @@ step of the durable `SessionContinuationOperation`
 ([Agent Session Supervision §7.6](Agent-Session-Supervision.md#76-fork-with-any-supported-agentmodel));
 Agent Session Supervision M8's `/branch` target-profile extension replaces this
 path.
+
+☐ Not built or not tested yet (FM2 slice S3, 2026-11-29): the
+`disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
+starts with the parent's persisted account affinity, and the launch re-binds it
+within its own repository policy as a continuation's launch does, but no test
+seeds into a repository whose policy is disjoint from the parent's); a parent on
+another server hands over no history exposure, and the AHR does not record the
+exposure that the proposal in the first pending block below replays; and a seeded launch with a server target (`--server`, `--api-base-url`)
+or `--acp` is refused, because the seed is written and carried only by a launch
+on this machine.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29; rewritten 2026-12-01).** FM2
+Spec Changes record 17 proposes this reading of "It inherits the parent's repository
+history"; it is not built, and an operator ruling replaces it. A parent's history
+exposure is the set of repositories whose history its context saw
+(`history_exposed_repositories` of its account affinity). It travels with the parent's
+recording, so a parent of this machine's daemon and a parent on another server hand
+over the same set:
+
+- The seeding host replays the parent's AHR, which the seed already downloads, through
+  the account-lineage replay, and takes the history exposure from it. It takes the
+  account and the permitted accounts from the session view's `accountAffinity`.
+- The AHR records every widening of the exposure. `SessionStarted` carries `llmPolicy`
+  whether or not an account is bound, and a later launch that widens the exposure adds
+  it to the AHR's account-lineage events, by an additive field or event. The recorded
+  policy also carries the governing data sources.
+- The session view therefore needs no new field.
+
+Two other carriers were examined and do not suffice. Moving a session's leader as
+[Session Leadership Migration](Session-Leadership-Migration.md) does carries the
+exposure only between executors of one server, read from that server's session record.
+A branch pushed to VCS, with or without unpersisted patches, carries the tree, not the
+repositories the transcript saw: a repository that was parked or removed, or whose
+history came from the parent's own parent, leaves no trace in it, and the code at a
+commit is already covered by the seeded launch's own workspace policy. The current
+build hands over no history exposure for a parent on another server: it inherits that
+parent's account when permitted, from `accountAffinity`, and nothing else of its
+affinity.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
+18 proposes where `--json` reports the import's coverage; it is built, and an
+operator ruling replaces it. The launch prints one JSON object on its own stdout
+line, `{"seededFrom": <the import record>, "coverage": <the import's coverage>}`,
+after the preflight and before any other output of the launch, so a
+`--detach --json` caller reads that line before the detach object.
 
 ## What a Persistent Agent May Assert
 
