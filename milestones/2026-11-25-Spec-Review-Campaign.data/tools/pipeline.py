@@ -124,7 +124,7 @@ class Pipeline:
         self.root.mkdir(parents=True, exist_ok=True)
         self.a = a
         self.questions: Path = a.questions
-        self.ledger: Path = DATA / "ledgers" / "finding-states.org"
+        self.ledger: Path = DATA / "ledgers" / "finding-states"
         self.rounds_path = self.root / "rounds.org"
         self.jobs_path = self.root / "jobs.org"
         self.hostfiles = self.root / "reports" / "hostfiles"

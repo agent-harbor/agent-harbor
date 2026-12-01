@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened ROSHM ROSMCAT ROSMOB shuold -->
 
 <!-- cspell:words omnibox -->
 
@@ -1714,3 +1714,146 @@ read` and the chrome title `No known input required`." For `control-center-error
   contains byte 0x1f (which POSIX allows) reads back unchanged; no reader splits a record at 0x1f.
 - Applies to: Inbox entry `re050/new:21` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The drafted wording is in that record's "Decision needed" section; the session applies the
   explicit-kind option from it and updates the Nim reader.
+
+### Q-1091 — Hard round/cost cap (2026-12-01)
+
+- Decision: the agentic design campaign keeps its stall rule as the normal end, and a hard cap on review rounds and cost (`--max-rounds`) ends a concept whose reviewer never converges.
+- Applies to: Inbox entry `re051/new:1` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1091.md`:
+
+  **Drafted wording** (`ah-lib/workflows/design/campaign.md`, after the paragraph quoted above): "Each concept gets at most {{MAX_ROUNDS}} review rounds (`--max-rounds`). A concept that reaches it is presented as it stands, with the reviewer's open notes." Code: `design.ts` passes `MAX_ROUNDS` into the template.
+
+### Q-1092 — Moderate (2026-12-01)
+
+- Decision: when no operator-latency samples exist, the Manager uses the Moderate autonomy class.
+- Applies to: Inbox entry `re051/new:2` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1092.md`:
+
+  **Drafted wording** (`default-autonomy.md` § 1, after the class list): "When the latency is `(not measured)` (no answered request in the sample window), use **Moderate**."
+
+### Q-1094 — Notify; verification pending (2026-12-01)
+
+- Decision: reopening a milestone notifies the milestones admitted on its completion, which keep running, and returns the reopened milestone's own verification entries to `pending`.
+- Applies to: Inbox entry `re051/new:4` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1094.md`:
+
+  **Drafted wording** (`Task-Details-Review-Sidebar.md` § Reopen Milestone, appended): "Its `*** Verification` entries return to `status: pending`. Milestones admitted on its completion keep running; the reopen notice names them to their campaigns."
+
+### Q-1093 — `:external_prereqs:` gates admission (2026-12-01)
+
+- Decision: option 1, not the recommendation. A milestone is admitted only when every entry of its
+  `:external_prereqs:` is `completed` or `done`, as the property table already says. The scheduler resolves each
+  `<file>#<ID>` reference into the other plan file and checks its status; `ah milestone check` reports an unresolvable
+  or unfinished external prerequisite as blocking.
+- Applies to: Inbox entry `re051/new:3` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The scheduler (reading other plan files is not established today) and `ah milestone check` change;
+  FM9 in `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org` is held back until
+  `Task-Details-Review-Sidebar.milestones.org#RS2` is green, and that plan's statement that `:depends_on:` alone is
+  authoritative changes.
+- Drafted wording (`ah-lib/specs/Milestones-Files.md` § Dependency gating, replacing its first two sentences):
+
+  > Dependency gating uses the extracted list, `:depends_on:` and `:external_prereqs:`. A milestone can start only
+  > when every dependency that names another extracted milestone is `completed` or `done`, and every
+  > `:external_prereqs:` entry (`<file>#<ID>`, resolved relative to the repository) names a milestone whose status is
+  > `completed` or `done`. An entry that does not resolve blocks admission and is reported by `ah milestone check`.
+
+### Q-1300 — ReproOS v1 is the desktop; the other capabilities follow in order (2026-12-01)
+
+- Decision: the recommended option. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm ReproOS vision and the new ReproOS specs (see `Q-1300.md`). Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1300.md`:
+
+  **Drafted wording for option 1**, replacing the vision's mobile bullet:
+
+  > - The Android-based ReproOS phone (`ReproOS-Mobile.md`) and
+  >   managing existing Android and iOS phones from the desktop
+  >   (`ReproOS-Mobile-Catalog.md`). v1 is desktop +
+  >   workstation; the Android catalog and stock-Android management are the first mobile
+  >   step after it, the native phone follows, and iOS device management after that.
+  > - Hardened mode (`ReproOS-Hardened-Mode.md`) and personal
+  >   cloud services (`ReproOS-Personal-Cloud.md`) are
+  >   post-v1; the installer offers hardened mode only once it has passed its adversarial audit.
+
+### Q-1301 — the ReproOS phone is built on plain AOSP by ReproOS (2026-12-01)
+
+- Decision: option 1, not the recommendation. ReproOS builds plain AOSP itself, with its own keys, for maximum
+  independence. It takes on device trees, security-patch integration and all hardening, since Google no longer
+  maintains Pixel device trees in AOSP. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile.md` § "Platform" → "The Android base" and "Supported devices";
+  `milestones/ReproOS-Mobile.milestones.org` ROSMOB-M0 and ROSMOB-M1. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (replacing the decision block):
+
+  > The platform is built by ReproOS from plain AOSP, reproducibly and with ReproOS's own keys. ReproOS maintains the
+  > device trees, integrates each security patch release and builds its own hardening. Supported devices are those
+  > whose bootloader can be relocked with ReproOS's verified-boot key.
+
+### Q-1302 — broadest app compatibility; repackaged apps preferred; the user decides (2026-12-01)
+
+- Decision (operator: "ReproOS tries to have as broad app compatibility as possible. We prefer repackaging the app (just like we prefer native reprobuild packages in the desktop edition), but we do support any possible means of getting any app that we can deterministically install and manage on the device (similar to our stance regarding third-party desktop packages). Ultimately, the user decides what to install on their device."): the image forces nothing from Google. Apps that ReproOS repackages natively are
+  preferred; any other way of getting an app is supported when ReproOS can install and manage it deterministically
+  (Google's Play apps installed by the user, microG-dependent or store-sourced apps included), as on the desktop
+  with third-party packages. The user decides what is installed. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile.md` § "Platform" → "Google services" and the app-catalog sections;
+  the app compatibility corpus of ROSMOB-M1. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (§ "Google services"):
+
+  > The image carries no Google services. ReproOS aims for the broadest app compatibility: it prefers apps it
+  > repackages itself, as on the desktop, and supports any other way of getting an app that it can install and
+  > manage deterministically, including Google's own Play apps installed by the user. The user decides what is
+  > installed on their device.
+
+### Q-1303 — hardened mode is built on KVM with a minimal Rust VMM (2026-12-01)
+
+- Decision: the recommended option. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS hardened-mode spec named in `Q-1303.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1303.md`:
+
+  **Drafted wording (option 2),** replacing the decision block: "Hardened mode runs each domain as a
+  KVM guest under its own confined minimal Rust virtual-machine monitor. The host kernel keeps only
+  what the host domain needs; network and USB drivers run in device domains. The specific monitor
+  is settled by ROSHM-M1's measurements."
+
+### Q-1304 — Both, one interface (2026-12-01)
+
+- Decision: both hosting models (Metacraft-held and user-held cloud accounts) exist behind one provisioning interface, with the default as the drafted wording gives. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1304.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1304.md`:
+
+  **Drafted wording (option 3):** "Both hosting models exist behind one infra resource. Metacraft-
+  hosted instances run only on confidential VMs of third-party providers and are the default; a
+  user may instead provision into their own provider account."
+
+### Q-1305 — Ben's own identity (2026-12-01)
+
+- Decision: modified apps on a user's iPhone are signed with the user's own Apple identity. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1305.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1305.md`:
+
+  **Drafted wording (option 1),** replacing the decision block: "Apps on a user's iPhone are
+  signed with the user's own Apple identity, held on the controller. A paid developer membership
+  is the supported path; a free personal team works with weekly refreshes and the limits in the
+  table."
+
+### Q-1307 — Own devices only (2026-12-01)
+
+- Decision: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices, within the stated invariants. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1307.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1307.md`:
+
+  **Drafted wording (option 2):** "On `androidStock` the bridge path is a patched and re-signed APK
+  for the user's own devices. The patch may be published; the patched binary never leaves the
+  user's store; the agent refuses a patch that ROSMCAT-I2 forbids."
+
+### Q-1306 — Play binaries through the user's own account, as a disclosed opt-in (2026-12-01)
+
+- Decision (operator: "3, but if there is real risk, we shuold make the risky choice an opt-in and disclose the risk"): the catalog's default sources stay non-Play (F-Droid, upstream releases, source builds,
+  APKs pulled from the user's own device). A user may opt in to fetching Play binaries through their own Google
+  account; the opt-in states the risk before it is enabled. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile-Catalog.md` Tier 5 (Google Play), the catalog's source settings, the
+  opt-in's consent screen. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (Mobile-Catalog Tier 5, replacing the decision):
+
+  > By default the catalog does not access Google Play: an app the user has from Play reaches the catalog as an APK
+  > pulled from the user's own device. A user may opt in to fetching apps from Google Play with their own Google
+  > account. Before the opt-in is enabled, ReproOS states its risks: it breaks Google Play's terms of service, it can
+  > get the user's Google account suspended, and it cannot obtain paid apps legitimately. The opt-in can be turned off
+  > at any time, and it applies only to the account the user names.
