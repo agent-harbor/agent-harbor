@@ -1189,8 +1189,14 @@ def _engine_brief(m, kind, where) -> Brief:
     questions = m.get("questions", [])
     if not isinstance(questions, list):
         raise ValueError(f"{where}questions must be a list")
+    markdown = text("brief")
+    # The talker's summary is optional (specs/REST-Service/API.md, call requests:
+    # "optionally the talker's `summary`"), and the hub sends null when the
+    # publisher gave none. Without one, null or empty, the talker is briefed with
+    # the whole brief (call-surfaces question 3).
+    summary = text("summary", required=False) or markdown
     return Brief(kind=kind, title=text("title"), situation=text("situation", required=False) or "",
-                 questions=questions, markdown=text("brief"), summary=text("summary"),
+                 questions=questions, markdown=markdown, summary=summary,
                  why_now=text("why_now", required=False), identifiers=strings("identifiers"),
                  terms=strings("terms"), summary_bg=text("summary_bg", required=False))
 

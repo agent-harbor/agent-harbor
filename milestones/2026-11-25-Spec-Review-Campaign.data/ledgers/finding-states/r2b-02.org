@@ -1,0 +1,2344 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* platform-partner-program: capabilities are not mapped to unique billable offers or branding obligations
+:PROPERTIES:
+:ID: r2b/platform-partner-program/capabilities are not mapped to unique billable offers or branding obligations
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: capabilities are not mapped to unique billable offers or branding obligations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* platform-partner-program: customer transition is promised without a billing entitlement or access cutover
+:PROPERTIES:
+:ID: r2b/platform-partner-program/customer transition is promised without a billing entitlement or access cutover
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: customer transition is promised without a billing entitlement or access cutover
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re049/new:7
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: hosted billing makes the two sales models economically different despite the equivalence claim
+:PROPERTIES:
+:ID: r2b/platform-partner-program/hosted billing makes the two sales models economically different despite the equivalence claim
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: hosted billing makes the two sales models economically different despite the equivalence claim
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:1 (d067 Q1; open (awaiting decision) record platform issues/2026-11-30-a-referred-sku-is-always-managed-infrastructure-because-hosted-billing-sets-the-tier-while-the-sub-models-are-said-to-pay-the-same.md, 6725708) [d067 F00]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: identifier removal does not establish competitive isolation
+:PROPERTIES:
+:ID: r2b/platform-partner-program/identifier removal does not establish competitive isolation
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: identifier removal does not establish competitive isolation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate: platform issues/2026-11-29-schedule-l-anonymization-removes-only-personal-identifiers-so-the-opt-out-and-cross-partner-isolation-cannot-be-enforced.md (evidence a58cbf1; its own decision is Q-307) [d067 F05]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: liability cap accounting is undefined for retained commissions and the payment carveout is not symmetric
+:PROPERTIES:
+:ID: r2b/platform-partner-program/liability cap accounting is undefined for retained commissions and the payment carveout is not symmetric
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: liability cap accounting is undefined for retained commissions and the payment carveout is not symmetric
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: platform 3af2adf (spec + Partner Agreement template); record issues/2026-12-01-the-liability-cap-counts-only-remitted-commissions-and-carves-out-only-the-partners-payments.md (c702092)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: no order to entitlement lifecycle
+:PROPERTIES:
+:ID: r2b/platform-partner-program/no order to entitlement lifecycle
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: no order to entitlement lifecycle
+:SEVERITY: HIGH
+:STATE: checked
+:REF: holds (gap, low) but only in r2bap-b1 ledger-waiting.json (platform provisional bound full); no record in platform issues/ at agents; Q-001 no longer blocks filing, so a provisional record is owed
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: no relationship between the reseller billing account and customer s isolation boundary
+:PROPERTIES:
+:ID: r2b/platform-partner-program/no relationship between the reseller billing account and customer s isolation boundary
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: no relationship between the reseller billing account and customer s isolation boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: r2bap-b1 #2: duplicate of platform issues/2026-11-28-a-subscription-sold-on-behalf-of-a-customer-has-no-specified-owning-organization-or-partner-access-scope.md (evidence de5f467; that record awaits Q-305)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: promotion eligibility is not reconciled with the price floor
+:PROPERTIES:
+:ID: r2b/platform-partner-program/promotion eligibility is not reconciled with the price floor
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: promotion eligibility is not reconciled with the price floor
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-12-01T03:08:07
+:END:
+* platform-partner-program: resold commission retention is not excluded from quarterly payouts
+:PROPERTIES:
+:ID: r2b/platform-partner-program/resold commission retention is not excluded from quarterly payouts
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: resold commission retention is not excluded from quarterly payouts
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d064 F29: already fixed (platform ea97774 (on agents) Platform-Partner-Program.md §7.4) and duplicate of platform issues/2026-11-30-a-resold-commission-is-netted-at-remittance-and-paid-again-in-the-quarterly-statement.md (present)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: security remediation can be blocked indefinitely by ordinary upgrade and architecture rules
+:PROPERTIES:
+:ID: r2b/platform-partner-program/security remediation can be blocked indefinitely by ordinary upgrade and architecture rules
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: security remediation can be blocked indefinitely by ordinary upgrade and architecture rules
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* platform-partner-program: subprocessor objection has no activation ordering
+:PROPERTIES:
+:ID: r2b/platform-partner-program/subprocessor objection has no activation ordering
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: subprocessor objection has no activation ordering
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re050/new:5 (d067 Q5; cross-reference fix 3b68e8f landed on platform agents, objection timing and pending-objection routing await the decision; in d067 ledger) [d067 F06]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: survival does not distinguish enduring obligations from source access grants
+:PROPERTIES:
+:ID: r2b/platform-partner-program/survival does not distinguish enduring obligations from source access grants
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: survival does not distinguish enduring obligations from source access grants
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* platform-partner-program: the customer price guarantee has the inequality backwards
+:PROPERTIES:
+:ID: r2b/platform-partner-program/the customer price guarantee has the inequality backwards
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: the customer price guarantee has the inequality backwards
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-12-01T03:08:07
+:END:
+* platform-partner-program: the formulas do not define quantity consistent pricing across seats usage and split invoices
+:PROPERTIES:
+:ID: r2b/platform-partner-program/the formulas do not define quantity consistent pricing across seats usage and split invoices
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: the formulas do not define quantity consistent pricing across seats usage and split invoices
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re050/new:2 (d067 Q2; partial spec fix ba8dd00 landed on platform agents, metered-in-flat-bundle floor rule awaits the decision; in d067 ledger) [d067 F02]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: then current prices have no binding time or existing contract treatment
+:PROPERTIES:
+:ID: r2b/platform-partner-program/then current prices have no binding time or existing contract treatment
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: then current prices have no binding time or existing contract treatment
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:3 (d067 Q3; partial spec fix f8d9a61 landed on platform agents, existing-commitment/renewal part awaits the decision; in d067 ledger) [d067 F03]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-partner-program: workspace privacy controls cannot deterministically enforce per sku concessions
+:PROPERTIES:
+:ID: r2b/platform-partner-program/workspace privacy controls cannot deterministically enforce per sku concessions
+:ROUND: r2b
+:CLUSTER: platform-partner-program
+:KEY: workspace privacy controls cannot deterministically enforce per sku concessions
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re050/new:4 (d067 Q4; no edit; in d067 ledger) [d067 F04]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* platform-tenancy-isolation: access epoch
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/access epoch
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: access epoch
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: database promotion gates md the flatten scope open questions item 3
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/database promotion gates md the flatten scope open questions item 3
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: database promotion gates md the flatten scope open questions item 3
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: glossary md session statuses
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/glossary md session statuses
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: glossary md session statuses
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md assembled prompts transfers
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md assembled prompts transfers
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md assembled prompts transfers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md badge service relations
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md badge service relations
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md badge service relations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md design rules for hosted data access rule 1
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md design rules for hosted data access rule 1
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md design rules for hosted data access rule 1
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md enforcement gaps
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md enforcement gaps
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md enforcement gaps
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md enforcement gaps personal vault audit rows
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md enforcement gaps personal vault audit rows
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md enforcement gaps personal vault audit rows
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md enforcement gaps unclassified relations
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md enforcement gaps unclassified relations
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md enforcement gaps unclassified relations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md executor credential grants under engines
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md executor credential grants under engines
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md executor credential grants under engines
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md open decisions blocked organization deletion
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md open decisions blocked organization deletion
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md open decisions blocked organization deletion
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md placement is atomic with the session execution finalization and recovery
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md placement is atomic with the session execution finalization and recovery
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md placement is atomic with the session execution finalization and recovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md registry fs snapshots hosted snapshot deletion routes
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md registry fs snapshots hosted snapshot deletion routes
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md registry fs snapshots hosted snapshot deletion routes
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted tenant isolation md user scoped relations
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/hosted tenant isolation md user scoped relations
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted tenant isolation md user scoped relations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: platform threat model md ac 1 guc injection resistance
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/platform threat model md ac 1 guc injection resistance
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: platform threat model md ac 1 guc injection resistance
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: proposed database schema md core tables sessions and parent references
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/proposed database schema md core tables sessions and parent references
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: proposed database schema md core tables sessions and parent references
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: proposed database schema md overview migration strategy
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/proposed database schema md overview migration strategy
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: proposed database schema md overview migration strategy
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: session table family
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/session table family
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: session table family
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: superseded models md model 1
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/superseded models md model 1
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: superseded models md model 1
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: synthetic session data md format reuse components
+:PROPERTIES:
+:ID: r2b/platform-tenancy-isolation/synthetic session data md format reuse components
+:ROUND: r2b
+:CLUSTER: platform-tenancy-isolation
+:KEY: synthetic session data md format reuse components
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: a signed reviewed tool manifest is incorrectly accepted as hard data scoping
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/a signed reviewed tool manifest is incorrectly accepted as hard data scoping
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: a signed reviewed tool manifest is incorrectly accepted as hard data scoping
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: artifact mismatch disables new grants but leaves existing authority unspecified
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/artifact mismatch disables new grants but leaves existing authority unspecified
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: artifact mismatch disables new grants but leaves existing authority unspecified
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: credential cleanup uses a predicate that includes resumable sessions
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/credential cleanup uses a predicate that includes resumable sessions
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: credential cleanup uses a predicate that includes resumable sessions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: delayed approved calls lack a specified revocation check at execution
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/delayed approved calls lack a specified revocation check at execution
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: delayed approved calls lack a specified revocation check at execution
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: grant authority is not bound to the execution organization s entitlement state
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/grant authority is not bound to the execution organization s entitlement state
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: grant authority is not bound to the execution organization s entitlement state
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: hard cap accounting does not define settlement after an uncertain provider outcome
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/hard cap accounting does not define settlement after an uncertain provider outcome
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: hard cap accounting does not define settlement after an uncertain provider outcome
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: native execution has no documented end to end launch path satisfying its mandatory controls
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/native execution has no documented end to end launch path satisfying its mandatory controls
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: native execution has no documented end to end launch path satisfying its mandatory controls
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: navigation metadata does not create the required path isolation boundary
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/navigation metadata does not create the required path isolation boundary
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: navigation metadata does not create the required path isolation boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: per host brokers and exclusive credential custody have no compatible placement or failover protocol
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/per host brokers and exclusive credential custody have no compatible placement or failover protocol
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: per host brokers and exclusive credential custody have no compatible placement or failover protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: refresh token rotation has no recoverable unknown outcome state
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/refresh token rotation has no recoverable unknown outcome state
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: refresh token rotation has no recoverable unknown outcome state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: removing dek wrappers does not establish exclusive possession of an existing refresh token
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/removing dek wrappers does not establish exclusive possession of an existing refresh token
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: removing dek wrappers does not establish exclusive possession of an existing refresh token
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the documented implementation still violates the no store profile on actual recording paths
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/the documented implementation still violates the no store profile on actual recording paths
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: the documented implementation still violates the no store profile on actual recording paths
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the new code delivery endpoint lacks the browser continuation authentication on which origin possession depends
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/the new code delivery endpoint lacks the browser continuation authentication on which origin possession depends
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: the new code delivery endpoint lacks the browser continuation authentication on which origin possession depends
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the public client transport a fallback is incomplete in two necessary stages
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/the public client transport a fallback is incomplete in two necessary stages
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: the public client transport a fallback is incomplete in two necessary stages
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the required service worker is blocked by the required csp
+:PROPERTIES:
+:ID: r2b/platform-third-party-web-integration/the required service worker is blocked by the required csp
+:ROUND: r2b
+:CLUSTER: platform-third-party-web-integration
+:KEY: the required service worker is blocked by the required csp
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: 2 or websocket connection open the spec expressly lets the old tunnel retain its credential until close checking the next connect places no bound on further use this is independent of device token revocation fix give each binding a generation and index active tunnels by account and generation on account disable removal or custody transfer refuse new streams immediately and close upgraded connections that can submit more work state separately whether a response already in flight may finish test over the same connection without reconnecting the client
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/2 or websocket connection open the spec expressly lets the old tunnel retain its credential until close checking the next connect places no bound on further use this is independent of device token revocation fix give each binding a generation and index active tunnels by account and generation on account disable removal or custody transfer refuse new streams immediately and close upgraded connections that can submit more work state separately whether a response already in flight may finish test over the same connection without reconnecting the client
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: 2 or websocket connection open the spec expressly lets the old tunnel retain its credential until close checking the next connect places no bound on further use this is independent of device token revocation fix give each binding a generation and index active tunnels by account and generation on account disable removal or custody transfer refuse new streams immediately and close upgraded connections that can submit more work state separately whether a response already in flight may finish test over the same connection without reconnecting the client
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: 3 2 adaptive traffic throttling 3 5 transparent cli brokering trigger two configured servers contain the same id after a database clone or an untrusted server claims an id during the parallel lookup a bare prompt stop or terminal attach can be routed to the wrong server on a miss the lookup itself discloses that id to every online server including unrelated organizations fix key the index by immutable server identity organization and session id preserve origin on every follow up resolve an unqualified id only when unique within an authorized search scope return an ambiguity error otherwise never broadcast discovery across trust domains by default test duplicate ids for mutating commands and terminal input not just list rendering
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/3 2 adaptive traffic throttling 3 5 transparent cli brokering trigger two configured servers contain the same id after a database clone or an untrusted server claims an id during the parallel lookup a bare prompt stop or terminal attach can be routed to the wrong server on a miss the lookup itself discloses that id to every online server including unrelated organizations fix key the index by immutable server identity organization and session id preserve origin on every follow up resolve an unqualified id only when unique within an authorized search scope return an ambiguity error otherwise never broadcast discovery across trust domains by default test duplicate ids for mutating commands and terminal input not just list rendering
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: 3 2 adaptive traffic throttling 3 5 transparent cli brokering trigger two configured servers contain the same id after a database clone or an untrusted server claims an id during the parallel lookup a bare prompt stop or terminal attach can be routed to the wrong server on a miss the lookup itself discloses that id to every online server including unrelated organizations fix key the index by immutable server identity organization and session id preserve origin on every follow up resolve an unqualified id only when unique within an authorized search scope return an ambiguity error otherwise never broadcast discovery across trust domains by default test duplicate ids for mutating commands and terminal input not just list rendering
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: agy the report pin cache and install procedure describe one fleet ca q113 signs antigravity unleash goog under a different ca the google adapter still calls that a directly tunneled host the multi ca test explicitly shows fleet only trust rejects it trigger a freshly enrolled mac follows the documented installation exactly either its relay tunnels the host directly contrary to q113 s routing intent or its system trust only agent rejects the intercepted certificate fix choose one behavior for interception publish an authenticated versioned ca set with role exact routing scope fingerprint generation activation and removal rules enroll and verify the second ca before enabling its route acceptance is a fresh install and rotation using only the documented workflow not a test preloaded with both roots
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/agy the report pin cache and install procedure describe one fleet ca q113 signs antigravity unleash goog under a different ca the google adapter still calls that a directly tunneled host the multi ca test explicitly shows fleet only trust rejects it trigger a freshly enrolled mac follows the documented installation exactly either its relay tunnels the host directly contrary to q113 s routing intent or its system trust only agent rejects the intercepted certificate fix choose one behavior for interception publish an authenticated versioned ca set with role exact routing scope fingerprint generation activation and removal rules enroll and verify the second ca before enabling its route acceptance is a fresh install and rotation using only the documented workflow not a test preloaded with both roots
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: agy the report pin cache and install procedure describe one fleet ca q113 signs antigravity unleash goog under a different ca the google adapter still calls that a directly tunneled host the multi ca test explicitly shows fleet only trust rejects it trigger a freshly enrolled mac follows the documented installation exactly either its relay tunnels the host directly contrary to q113 s routing intent or its system trust only agent rejects the intercepted certificate fix choose one behavior for interception publish an authenticated versioned ca set with role exact routing scope fingerprint generation activation and removal rules enroll and verify the second ca before enabling its route acceptance is a fresh install and rotation using only the documented workflow not a test preloaded with both roots
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: does not protect the first fix project a credential free configuration into every untrusted sandbox regardless of whether the host file can be rewritten refuse that launch if the projection cannot be made safely test daemon only startup read only dotfiles and collisions by reading the config from inside the workload rotate keys already exposed to workloads or shared repository history
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/does not protect the first fix project a credential free configuration into every untrusted sandbox regardless of whether the host file can be rewritten refuse that launch if the projection cannot be made safely test daemon only startup read only dotfiles and collisions by reading the config from inside the workload rotate keys already exposed to workloads or shared repository history
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: does not protect the first fix project a credential free configuration into every untrusted sandbox regardless of whether the host file can be rewritten refuse that launch if the projection cannot be made safely test daemon only startup read only dotfiles and collisions by reading the config from inside the workload rotate keys already exposed to workloads or shared repository history
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: keychain access after an upgrade q108 trigger a same user process opens the named fifo before llm api proxy and reads key pem the intended launch then fails but the reader retains the reusable device ca key being able to run ah is not equivalent to possessing a signing key that can be used independently later fix keep the private key non exportable and have an authenticated signing helper issue only allowed leaves at minimum replace the named fifo with an inherited non discoverable descriptor restricted to the intended child and test a same uid competing reader on a signed macos build do not claim binary exclusive key custody while the documented handoff defeats it
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/keychain access after an upgrade q108 trigger a same user process opens the named fifo before llm api proxy and reads key pem the intended launch then fails but the reader retains the reusable device ca key being able to run ah is not equivalent to possessing a signing key that can be used independently later fix keep the private key non exportable and have an authenticated signing helper issue only allowed leaves at minimum replace the named fifo with an inherited non discoverable descriptor restricted to the intended child and test a same uid competing reader on a signed macos build do not claim binary exclusive key custody while the documented handoff defeats it
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: keychain access after an upgrade q108 trigger a same user process opens the named fifo before llm api proxy and reads key pem the intended launch then fails but the reader retains the reusable device ca key being able to run ah is not equivalent to possessing a signing key that can be used independently later fix keep the private key non exportable and have an authenticated signing helper issue only allowed leaves at minimum replace the named fifo with an inherited non discoverable descriptor restricted to the intended child and test a same uid competing reader on a signed macos build do not claim binary exclusive key custody while the documented handoff defeats it
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: moving custody to another proxy host removing a held login the bundle explicitly says object versions are unauthenticated and rejects a replay because the receiving host already holds the account trigger the account moves away or is removed the blind relay later serves an old otherwise authentic handover addressed to the former holder that holder no longer satisfies the condition used to recognize the replay removal does not revoke at the provider fix bind handovers to stable credential ids target device unique transfer ids and authenticated ownership generations keep a consumed generation record after removal and across restore fence the former holder before enabling the new one test replay after removal transfer back label reuse and snapshot rollback not just replay while still holding the account
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/moving custody to another proxy host removing a held login the bundle explicitly says object versions are unauthenticated and rejects a replay because the receiving host already holds the account trigger the account moves away or is removed the blind relay later serves an old otherwise authentic handover addressed to the former holder that holder no longer satisfies the condition used to recognize the replay removal does not revoke at the provider fix bind handovers to stable credential ids target device unique transfer ids and authenticated ownership generations keep a consumed generation record after removal and across restore fence the former holder before enabling the new one test replay after removal transfer back label reuse and snapshot rollback not just replay while still holding the account
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: moving custody to another proxy host removing a held login the bundle explicitly says object versions are unauthenticated and rejects a replay because the receiving host already holds the account trigger the account moves away or is removed the blind relay later serves an old otherwise authentic handover addressed to the former holder that holder no longer satisfies the condition used to recognize the replay removal does not revoke at the provider fix bind handovers to stable credential ids target device unique transfer ids and authenticated ownership generations keep a consumed generation record after removal and across restore fence the former holder before enabling the new one test replay after removal transfer back label reuse and snapshot rollback not just replay while still holding the account
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: nix have no trust install step fix publish support by agent version adapter os packaging sandbox transport for amp test a full authenticated turn and reconnect without adding a long lived bearer unless demonstrated necessary redact the ticket from captured websocket subprotocols for acp disable the helper or refuse that combination gate native trust claims on clean machine install negative trust and upgrade tests preserve credit for the real linux container and qemu runs they verify different rows
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/nix have no trust install step fix publish support by agent version adapter os packaging sandbox transport for amp test a full authenticated turn and reconnect without adding a long lived bearer unless demonstrated necessary redact the ticket from captured websocket subprotocols for acp disable the helper or refuse that combination gate native trust claims on clean machine install negative trust and upgrade tests preserve credit for the real linux container and qemu runs they verify different rows
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: nix have no trust install step fix publish support by agent version adapter os packaging sandbox transport for amp test a full authenticated turn and reconnect without adding a long lived bearer unless demonstrated necessary redact the ticket from captured websocket subprotocols for acp disable the helper or refuse that combination gate native trust claims on clean machine install negative trust and upgrade tests preserve credit for the real linux container and qemu runs they verify different rows
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: operator initiated switch trigger the proxy applies a queued strategy balanced switch a b but its acknowledgement is lost redelivery excludes the current account b and may choose c the operator approved one switch the hub records success only after a reply fix specify a stable operation id expected binding generation and a durable result commit the new binding and result together return the same result on redelivery including after restart test acknowledgement loss with three eligible accounts and assert one binding change and one event
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/operator initiated switch trigger the proxy applies a queued strategy balanced switch a b but its acknowledgement is lost redelivery excludes the current account b and may choose c the operator approved one switch the hub records success only after a reply fix specify a stable operation id expected binding generation and a durable result commit the new binding and result together return the same result on redelivery including after restart test acknowledgement loss with three eligible accounts and assert one binding change and one event
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: operator initiated switch trigger the proxy applies a queued strategy balanced switch a b but its acknowledgement is lost redelivery excludes the current account b and may choose c the operator approved one switch the hub records success only after a reply fix specify a stable operation id expected binding generation and a durable result commit the new binding and result together return the same result on redelivery including after restart test acknowledgement loss with three eligible accounts and assert one binding change and one event
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: ordinary relay test and listeners on loopback link local and management addresses do not admit a hosted placement that cannot enforce those rules
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/ordinary relay test and listeners on loopback link local and management addresses do not admit a hosted placement that cannot enforce those rules
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: ordinary relay test and listeners on loopback link local and management addresses do not admit a hosted placement that cannot enforce those rules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: proxy authorization generation so automatic registration cannot undo revocation distinguish explicit operator reauthorization from first launch test both cases including active sockets at the offline deadline q117 s availability tradeoff is explicit the unqualified rejects revoked tokens guarantee is not accurate
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/proxy authorization generation so automatic registration cannot undo revocation distinguish explicit operator reauthorization from first launch test both cases including active sockets at the offline deadline q117 s availability tradeoff is explicit the unqualified rejects revoked tokens guarantee is not accurate
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: proxy authorization generation so automatic registration cannot undo revocation distinguish explicit operator reauthorization from first launch test both cases including active sockets at the offline deadline q117 s availability tradeoff is explicit the unqualified rejects revoked tokens guarantee is not accurate
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: rfc5280 html
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/rfc5280 html
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: rfc5280 html
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: rfc9110 html
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/rfc9110 html
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: rfc9110 html
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: rfc9113 html
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/rfc9113 html
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: rfc9113 html
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: rlp areq6 trigger qwen starts with a key for the regional dashscope endpoint a after a limit the only alternate uses endpoint b the running client retains a s base url b s key must go only to b and ordinary replay changes headers not the request destination separately a repository explicitly permitting the account s provider is refused because provider policy looks up the agent not the account for goose and qwen fix derive provider origin path model and credential shape from account metadata at admission restrict live switches to compatible bindings or explicitly relaunch with a new descriptor evaluate provider restrictions against that same metadata test both regional rollover and a positive provider restricted launch before marking the requirement closed
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/rlp areq6 trigger qwen starts with a key for the regional dashscope endpoint a after a limit the only alternate uses endpoint b the running client retains a s base url b s key must go only to b and ordinary replay changes headers not the request destination separately a repository explicitly permitting the account s provider is refused because provider policy looks up the agent not the account for goose and qwen fix derive provider origin path model and credential shape from account metadata at admission restrict live switches to compatible bindings or explicitly relaunch with a new descriptor evaluate provider restrictions against that same metadata test both regional rollover and a positive provider restricted launch before marking the requirement closed
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: rlp areq6 trigger qwen starts with a key for the regional dashscope endpoint a after a limit the only alternate uses endpoint b the running client retains a s base url b s key must go only to b and ordinary replay changes headers not the request destination separately a repository explicitly permitting the account s provider is refused because provider policy looks up the agent not the account for goose and qwen fix derive provider origin path model and credential shape from account metadata at admission restrict live switches to compatible bindings or explicitly relaunch with a new descriptor evaluate provider restrictions against that same metadata test both regional rollover and a positive provider restricted launch before marking the requirement closed
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: root overrides in production custody put simulation overrides behind a separately authorized test configuration that cannot open the production credential store
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/root overrides in production custody put simulation overrides behind a separately authorized test configuration that cannot open the production credential store
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: root overrides in production custody put simulation overrides behind a separately authorized test configuration that cannot open the production credential store
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: status on the main listener before device authentication a remote caller can learn per account health load and limit windows the reverse configuration has a separate hazard bearer authentication on a non loopback extra socket runs over plain http fix configure routes and authentication per listener an unauthenticated scrape socket must not enable anything on the main listener expose only the requested metrics on that socket require protected transport for non loopback administration test an anonymous request to the main listener while local scraping succeeds
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/status on the main listener before device authentication a remote caller can learn per account health load and limit windows the reverse configuration has a separate hazard bearer authentication on a non loopback extra socket runs over plain http fix configure routes and authentication per listener an unauthenticated scrape socket must not enable anything on the main listener expose only the requested metrics on that socket require protected transport for non loopback administration test an anonymous request to the main listener while local scraping succeeds
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: status on the main listener before device authentication a remote caller can learn per account health load and limit windows the reverse configuration has a separate hazard bearer authentication on a non loopback extra socket runs over plain http fix configure routes and authentication per listener an unauthenticated scrape socket must not enable anything on the main listener expose only the requested metrics on that socket require protected transport for non loopback administration test an anonymous request to the main listener while local scraping succeeds
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: the capture session request the portable policy trigger teams a and b are assigned to the same proxy and registry a device from a opens a capture session naming b s account and omits llm policy both operations are valid by design the device need not extract b s key to spend b s quota or send data under b s identity fix make one mutually trusted credential scope per proxy an enforced placement rule isolate its service identity registry state signing keys capture store and admin surface refuse registration or launch on a scope mismatch to support a genuinely shared broker instead derive account use grants and repository policy server side authorize stable account ids on every binding path and namespace affinity and capture records by that scope test two organizations with identical account labels and session ids
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/the capture session request the portable policy trigger teams a and b are assigned to the same proxy and registry a device from a opens a capture session naming b s account and omits llm policy both operations are valid by design the device need not extract b s key to spend b s quota or send data under b s identity fix make one mutually trusted credential scope per proxy an enforced placement rule isolate its service identity registry state signing keys capture store and admin surface refuse registration or launch on a scope mismatch to support a genuinely shared broker instead derive account use grants and repository policy server side authorize stable account ids on every binding path and namespace affinity and capture records by that scope test two organizations with identical account labels and session ids
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: the capture session request the portable policy trigger teams a and b are assigned to the same proxy and registry a device from a opens a capture session naming b s account and omits llm policy both operations are valid by design the device need not extract b s key to spend b s quota or send data under b s identity fix make one mutually trusted credential scope per proxy an enforced placement rule isolate its service identity registry state signing keys capture store and admin surface refuse registration or launch on a scope mismatch to support a genuinely shared broker instead derive account use grants and repository policy server side authorize stable account ids on every binding path and namespace affinity and capture records by that scope test two organizations with identical account labels and session ids
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: the default linux sandbox q93 the launcher pins the relay to the first resolved ipv4 address and restricts that address to the proxy port the in sandbox resolver can nevertheless admit other addresses returned for the same name without a port restriction trigger a proxy name returns a and b the relay uses a 8443 while an agent connects directly to a management service on b 9000 the fact that the relay never dials b does not constrain the agent fix separate permission to resolve a name from permission to connect admit only the selected tcp address port tuple or apply the same port restriction to every admitted answer test multiple a records and split horizon answers with a raw socket from the sandbox not just a request through the relay
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/the default linux sandbox q93 the launcher pins the relay to the first resolved ipv4 address and restricts that address to the proxy port the in sandbox resolver can nevertheless admit other addresses returned for the same name without a port restriction trigger a proxy name returns a and b the relay uses a 8443 while an agent connects directly to a management service on b 9000 the fact that the relay never dials b does not constrain the agent fix separate permission to resolve a name from permission to connect admit only the selected tcp address port tuple or apply the same port restriction to every admitted answer test multiple a records and split horizon answers with a raw socket from the sandbox not just a request through the relay
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: the default linux sandbox q93 the launcher pins the relay to the first resolved ipv4 address and restricts that address to the proxy port the in sandbox resolver can nevertheless admit other addresses returned for the same name without a port restriction trigger a proxy name returns a and b the relay uses a 8443 while an agent connects directly to a management service on b 9000 the fact that the relay never dials b does not constrain the agent fix separate permission to resolve a name from permission to connect admit only the selected tcp address port tuple or apply the same port restriction to every admitted answer test multiple a records and split horizon answers with a raw socket from the sandbox not just a request through the relay
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: tracking a refusal to its resolution trigger the endpoint returns a 302 to a login page or an anonymous edge 429 the probe follows no redirects yet classifies any status below 400 or a non refusal 429 as restored a still disabled account reenters selection and the refusal episode is closed incorrectly fix require a validated inference success response or a provider specific authenticated quota response treat redirects generic gateway throttling and unexpected response shapes as inconclusive test those cases alongside a genuine authenticated 429
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/tracking a refusal to its resolution trigger the endpoint returns a 302 to a login page or an anonymous edge 429 the probe follows no redirects yet classifies any status below 400 or a non refusal 429 as restored a still disabled account reenters selection and the refusal episode is closed incorrectly fix require a validated inference success response or a provider specific authenticated quota response treat redirects generic gateway throttling and unexpected response shapes as inconclusive test those cases alongside a genuine authenticated 429
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: tracking a refusal to its resolution trigger the endpoint returns a 302 to a login page or an anonymous edge 429 the probe follows no redirects yet classifies any status below 400 or a non refusal 429 as restored a still disabled account reenters selection and the refusal episode is closed incorrectly fix require a validated inference success response or a provider specific authenticated quota response treat redirects generic gateway throttling and unexpected response shapes as inconclusive test those cases alongside a genuine authenticated 429
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: url verify that an unprotected test server receives no request bearing credentials
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/url verify that an unprotected test server receives no request bearing credentials
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: url verify that an unprotected test server receives no request bearing credentials
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: v1internal namespace except for known dangerous methods using a login whose scopes can include cloud platform trigger the provider adds an account changing rpc under that prefix a device can ask the proxy to invoke it before agent harbor has classified it fix enumerate allowed agent host http method rpc operation tuples unknown operations must produce a local 403 and zero upstream requests use a versioned compatibility update when an agent needs a new method do not let provider namespace growth expand credential authority
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/v1internal namespace except for known dangerous methods using a login whose scopes can include cloud platform trigger the provider adds an account changing rpc under that prefix a device can ask the proxy to invoke it before agent harbor has classified it fix enumerate allowed agent host http method rpc operation tuples unknown operations must produce a local 403 and zero upstream requests use a versioned compatibility update when an agent needs a new method do not let provider namespace growth expand credential authority
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: v1internal namespace except for known dangerous methods using a login whose scopes can include cloud platform trigger the provider adds an account changing rpc under that prefix a device can ask the proxy to invoke it before agent harbor has classified it fix enumerate allowed agent host http method rpc operation tuples unknown operations must produce a local 403 and zero upstream requests use a versioned compatibility update when an agent needs a new method do not let provider namespace growth expand credential authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: write ahead journal q24 trigger the provider receives the original refresh but the proxy loses the response recovery sees sent and retries a second crash occurs after the retry is written but before its response is journaled the next process sees the identical sent record and can present the same token a third time the file lock prevents concurrent refreshes not repeated ones across restarts fix durably record recovery attempt reserved before sending the recovery request an ambiguous result in that state must stop automatic use and require reauthentication or a provider supported reconciliation operation add crash injection before and after each network write and durable transition assert the provider observed attempt count
+:PROPERTIES:
+:ID: r2b/remote-llm-proxy/write ahead journal q24 trigger the provider receives the original refresh but the proxy loses the response recovery sees sent and retries a second crash occurs after the retry is written but before its response is journaled the next process sees the identical sent record and can present the same token a third time the file lock prevents concurrent refreshes not repeated ones across restarts fix durably record recovery attempt reserved before sending the recovery request an ambiguous result in that state must stop automatic use and require reauthentication or a provider supported reconciliation operation add crash injection before and after each network write and durable transition assert the provider observed attempt count
+:ROUND: r2b
+:CLUSTER: remote-llm-proxy
+:KEY: write ahead journal q24 trigger the provider receives the original refresh but the proxy loses the response recovery sees sent and retries a second crash occurs after the retry is written but before its response is journaled the next process sees the identical sent record and can present the same token a third time the file lock prevents concurrent refreshes not repeated ones across restarts fix durably record recovery attempt reserved before sending the recovery request an ambiguous result in that state must stop automatic use and require reauthentication or a provider supported reconciliation operation add crash injection before and after each network write and durable transition assert the provider observed attempt count
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: credential threat model md t4c and control 11
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/credential threat model md t4c and control 11
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: credential threat model md t4c and control 11
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F01: holds in part, below the bar (stale text); spec agent-harbor 80a5b8f71 (on agents) touches Credential-Threat-Model.md and Sensitive-Data-Sources.md; gap record none needed (ContentRead::masks already grant-wide)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: glossary md command trace event and output chunk
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/glossary md command trace event and output chunk
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: glossary md command trace event and output chunk
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: OSS § 'Security and audit' edit (every recording producer, PTY and command output, shielded before persisting; AHR-Event-Fusion points to it) from c560697bc77, and open record issues/2026-11-30-the-recorder-writes-terminal-output-to-ahr-unshielded-so-a-secret-a-trusted-session-prints-is-persisted-in-clear.org from 8478ec75cfc; both never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: glossary md organizations teams tenancy
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/glossary md organizations teams tenancy
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: glossary md organizations teams tenancy
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: vault:<name> resolves in the single-user daemon's own vault; team_id is never an isolation boundary (Glossary)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: outbound secret shielding md threat model
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/outbound secret shielding md threat model
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: outbound secret shielding md threat model
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: Q-941 Applied: agent-harbor 3d64054312 (specs/Sensitive-Data-Sources.md), 87ca64b0ad (milestones/2026-10-16-Sensitive-Data-Sources.milestones.org SDS29), both contained in agents; gap record = milestone SDS29
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: restricted sessions and credential isolation md egress bounding disclosure contract residual risks
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/restricted sessions and credential isolation md egress bounding disclosure contract residual risks
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: restricted sessions and credential isolation md egress bounding disclosure contract residual risks
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Restricted-Sessions-and-Credential-Isolation.md disclosure edit (no read-only claim; same-origin egress as stated residual risk) from ab6cff251b5, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER; gap record would be existing milestones M3/M4 of Restricted-Sessions-and-Credential-Isolation.milestones.org
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: restricted sessions and credential isolation md restricted session residual risks
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/restricted sessions and credential isolation md restricted session residual risks
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: restricted sessions and credential isolation md restricted session residual risks
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (clears_bar=false): not filed; on the proposed-corrections list in reports/d034/report.md § Proposed amendments (F03)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md authenticated endpoints as implemented sds10 http and grpc what sds10 does not stop
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md authenticated endpoints as implemented sds10 http and grpc what sds10 does not stop
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md authenticated endpoints as implemented sds10 http and grpc what sds10 does not stop
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: SDS10 Outstanding Tasks item planning the re-encoded-echo gap against SDS-AREQ11 (milestones/2026-10-16-Sensitive-Data-Sources.milestones.org) from 00b4db140ea, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md current state daemon authentication as implemented sds5
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md current state daemon authentication as implemented sds5
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md current state daemon authentication as implemented sds5
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: x2bah6 F06 (+F08): spec commit agent-harbor 21c5cad48d (specs/Fleet-Session-Archive.md, verified) and gap record agent-harbor issues/2026-11-29-a-sessions-events-conversation-and-recording-routes-serve-its-transcript-on-the-unauthenticated-tenant-zero-path-while-sds5-says-http-callers-are-closed-out.org (open, 029348ea69); SDS already states the target (Sensitive-Data-Sources.md 'Data endpoints never accept the unauthenticated tenant-zero fallback'); consumer-credential ordering handed over to fsa-mgr (Q-217)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* sensitive-data-protection: sensitive data sources md daemon authentication as implemented sds5 the cookie and other loopback ports
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md daemon authentication as implemented sds5 the cookie and other loopback ports
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md daemon authentication as implemented sds5 the cookie and other loopback ports
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Sensitive-Data-Sources.md SDS5 states the loopback-cookie limit and mitigations); editorial note on the proposed-corrections list in reports/d034
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md data sources sds7 and sds8 per item partition governance
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md data sources sds7 and sds8 per item partition governance
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md data sources sds7 and sds8 per item partition governance
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md first party navigation proposed sds areq6 amendment
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md first party navigation proposed sds areq6 amendment
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md first party navigation proposed sds areq6 amendment
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (proposal marked 'proposed, not approved', states its own trade-off)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md read budgets read budgets on a multi tenant server
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md read budgets read budgets on a multi tenant server
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md read budgets read budgets on a multi tenant server
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (replicas and LRU eviction are stated accepted limits; restart reset under 'What SDS6 does not stop'); milestone note on the proposed-corrections list in reports/d034
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds10 dynamic operations and the approval bus what sds10 does not stop
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds10 dynamic operations and the approval bus what sds10 does not stop
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds10 dynamic operations and the approval bus what sds10 does not stop
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F04: duplicate of open record issues/2026-10-24-endpoint-approval-requests-are-not-bounded-per-session.org (present) + SDS10 milestone item; spec agent-harbor d22f4ef0d (on agents) Sensitive-Data-Sources.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds7 custom providers
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds7 custom providers
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds7 custom providers
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: already specified (reviewer miss): 'Not yet' note and open milestone task
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds8 the store seam
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds8 the store seam
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds8 the store seam
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (sealed ingest spool, Encrypted-Chat-History-Database.md, SDS4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds8 what sds8 does not do
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds8 what sds8 does not do
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds8 what sds8 does not do
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F02: duplicate of open records issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org and issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org (both present); spec agent-harbor 16727834c (on agents) Sensitive-Data-Sources.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds9 the store keeps the adapter sources apart and sealed what sds9 does not do
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds9 the store keeps the adapter sources apart and sealed what sds9 does not do
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds9 the store keeps the adapter sources apart and sealed what sds9 does not do
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of agent-harbor issues/2026-10-26-a-message-deleted-on-its-platform-stays-in-the-history-for-good.org (addendum 6c53a453a, on agents)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md sds9 what sds9 does not do implementation status
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md sds9 what sds9 does not do implementation status
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md sds9 what sds9 does not do implementation status
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md session availability directory sources as implemented sds7
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md session availability directory sources as implemented sds7
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md session availability directory sources as implemented sds7
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md session availability sds5 and sds9 implementation notes
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md session availability sds5 and sds9 implementation notes
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md session availability sds5 and sds9 implementation notes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit agent-harbor/agent-harbor 40601174e (on agents) + gap record milestones/2026-10-16-Sensitive-Data-Sources.milestones.org SDS28
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive data sources md step up budgets masking and audit as implemented sds6 the cli s direct store reads
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive data sources md step up budgets masking and audit as implemented sds6 the cli s direct store reads
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive data sources md step up budgets masking and audit as implemented sds6 the cli s direct store reads
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* sensitive-data-protection: sensitive store key custody md tier 1
+:PROPERTIES:
+:ID: r2b/sensitive-data-protection/sensitive store key custody md tier 1
+:ROUND: r2b
+:CLUSTER: sensitive-data-protection
+:KEY: sensitive store key custody md tier 1
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Sensitive-Store-Key-Custody.md Tier 1 edit (step-up factors held and verified by the service; a factor change is itself a step-up) plus deliverables in SDS21/SDS22/SDS23, from 0e3eb0053df, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: 10 complete
+:PROPERTIES:
+:ID: r2b/session-core/10 complete
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: 10 complete
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: attachment id to the input envelope maintain a per client watermark and assign one durable server side input order
+:PROPERTIES:
+:ID: r2b/session-core/attachment id to the input envelope maintain a per client watermark and assign one durable server side input order
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: attachment id to the input envelope maintain a per client watermark and assign one durable server side input order
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix add an atomic resume with message api using the durable inbox or make ah session prompt the only supported wake and deliver operation and document the different semantics of explicit resume
+:PROPERTIES:
+:ID: r2b/session-core/fix add an atomic resume with message api using the durable inbox or make ah session prompt the only supported wake and deliver operation and document the different semantics of explicit resume
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix add an atomic resume with message api using the durable inbox or make ah session prompt the only supported wake and deliver operation and document the different semantics of explicit resume
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix add provisioning to the normative state machine including failure and recovery transitions or explicitly define it as an internal substate with equivalent guarantees
+:PROPERTIES:
+:ID: r2b/session-core/fix add provisioning to the normative state machine including failure and recovery transitions or explicitly define it as an internal substate with equivalent guarantees
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix add provisioning to the normative state machine including failure and recovery transitions or explicitly define it as an internal substate with equivalent guarantees
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix complete reverse acp event translation wire the variants into sse and require identical semantic event fixtures across acp structured output and supported pty agents
+:PROPERTIES:
+:ID: r2b/session-core/fix complete reverse acp event translation wire the variants into sse and require identical semantic event fixtures across acp structured output and supported pty agents
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix complete reverse acp event translation wire the variants into sse and require identical semantic event fixtures across acp structured output and supported pty agents
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix complete the provider backed provisioning integration and persist the selected starting point id commit and artifact identity on the session gate completion on an end to end test verifying the actual launched filesystem
+:PROPERTIES:
+:ID: r2b/session-core/fix complete the provider backed provisioning integration and persist the selected starting point id commit and artifact identity on the session gate completion on an end to end test verifying the actual launched filesystem
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix complete the provider backed provisioning integration and persist the selected starting point id commit and artifact identity on the session gate completion on an end to end test verifying the actual launched filesystem
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix compose the allowed properties before closing the schema or use draft 2020 12 unevaluatedproperties false at the correct composition level add passing and failing validator fixtures for every variant and for batch ingest
+:PROPERTIES:
+:ID: r2b/session-core/fix compose the allowed properties before closing the schema or use draft 2020 12 unevaluatedproperties false at the correct composition level add passing and failing validator fixtures for every variant and for batch ingest
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix compose the allowed properties before closing the schema or use draft 2020 12 unevaluatedproperties false at the correct composition level add passing and failing validator fixtures for every variant and for batch ingest
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix declare per launcher capabilities for accepting additional turns for one turn launchers queue the follow up for a new execution or return an explicit non consumption result do not count pty write success as an accepted turn
+:PROPERTIES:
+:ID: r2b/session-core/fix declare per launcher capabilities for accepting additional turns for one turn launchers queue the follow up for a new execution or return an explicit non consumption result do not count pty write success as an accepted turn
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix declare per launcher capabilities for accepting additional turns for one turn launchers queue the follow up for a new execution or return an explicit non consumption result do not count pty write success as an accepted turn
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix define a role change request containing the target capability authorization rules expected grant version and immediate effect on active attachments
+:PROPERTIES:
+:ID: r2b/session-core/fix define a role change request containing the target capability authorization rules expected grant version and immediate effect on active attachments
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix define a role change request containing the target capability authorization rules expected grant version and immediate effect on active attachments
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix define a separate final session predicate for credential destruction never equate is terminal with must never resume test credential retention for stopped and interrupted including daemon restarts
+:PROPERTIES:
+:ID: r2b/session-core/fix define a separate final session predicate for credential destruction never equate is terminal with must never resume test credential retention for stopped and interrupted including daemon restarts
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix define a separate final session predicate for credential destruction never equate is terminal with must never resume test credential retention for stopped and interrupted including daemon restarts
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix define distinct not dispatched dispatched and uncertain outcomes fallback is allowed only after proven non dispatch ambiguous delivery must retain the operation id and await deduplication or explicit reconciliation
+:PROPERTIES:
+:ID: r2b/session-core/fix define distinct not dispatched dispatched and uncertain outcomes fallback is allowed only after proven non dispatch ambiguous delivery must retain the operation id and await deduplication or explicit reconciliation
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix define distinct not dispatched dispatched and uncertain outcomes fallback is allowed only after proven non dispatch ambiguous delivery must retain the operation id and await deduplication or explicit reconciliation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix define one canonical share grants schema with org id foreign keys indexes constraints and forced rls policies verify schema and resolver contracts together
+:PROPERTIES:
+:ID: r2b/session-core/fix define one canonical share grants schema with org id foreign keys indexes constraints and forced rls policies verify schema and resolver contracts together
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix define one canonical share grants schema with org id foreign keys indexes constraints and forced rls policies verify schema and resolver contracts together
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix derive privileged origins from authenticated launcher identity distinguish untrusted client declared origin from verified origin and reject forged reserved values
+:PROPERTIES:
+:ID: r2b/session-core/fix derive privileged origins from authenticated launcher identity distinguish untrusted client declared origin from verified origin and reject forged reserved values
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix derive privileged origins from authenticated launcher identity distinguish untrusted client declared origin from verified origin and reject forged reserved values
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix implement and test grantee scoped projections for each endpoint or explicitly restrict the advertised external viewer to the capabilities already implemented
+:PROPERTIES:
+:ID: r2b/session-core/fix implement and test grantee scoped projections for each endpoint or explicitly restrict the advertised external viewer to the capabilities already implemented
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix implement and test grantee scoped projections for each endpoint or explicitly restrict the advertised external viewer to the capabilities already implemented
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix make scope enforcement mandatory on every resolution sse seek and content endpoint require a verified principal for signed in and current membership in the owning organization for org members permit token only access exclusively for explicitly authorized anyone with link views or suggestions
+:PROPERTIES:
+:ID: r2b/session-core/fix make scope enforcement mandatory on every resolution sse seek and content endpoint require a verified principal for signed in and current membership in the owning organization for org members permit token only access exclusively for explicitly authorized anyone with link views or suggestions
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix make scope enforcement mandatory on every resolution sse seek and content endpoint require a verified principal for signed in and current membership in the owning organization for org members permit token only access exclusively for explicitly authorized anyone with link views or suggestions
+:SEVERITY: CRITICAL
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix materialize from the resolved commit in an isolated checkout reset its index and worktree to that commit clean untracked material and verify head index and working tree identity before publishing the cache entry
+:PROPERTIES:
+:ID: r2b/session-core/fix materialize from the resolved commit in an isolated checkout reset its index and worktree to that commit clean untracked material and verify head index and working tree identity before publishing the cache entry
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix materialize from the resolved commit in an isolated checkout reset its index and worktree to that commit clean untracked material and verify head index and working tree identity before publishing the cache entry
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix model pending suggester identity delivery capable roster membership and ephemeral presence separately define which transitions are durable and which generate agent announcements
+:PROPERTIES:
+:ID: r2b/session-core/fix model pending suggester identity delivery capable roster membership and ephemeral presence separately define which transitions are durable and which generate agent announcements
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix model pending suggester identity delivery capable roster membership and ephemeral presence separately define which transitions are durable and which generate agent announcements
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix persist a resume attempt id owner epoch lease expiry and projection checkpoint startup reconciliation must reclaim expired attempts return them to dormant or retry and fence stale workers
+:PROPERTIES:
+:ID: r2b/session-core/fix persist a resume attempt id owner epoch lease expiry and projection checkpoint startup reconciliation must reclaim expired attempts return them to dormant or retry and fence stale workers
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix persist a resume attempt id owner epoch lease expiry and projection checkpoint startup reconciliation must reclaim expired attempts return them to dormant or retry and fence stale workers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix persist keyed input receipts and their original acknowledgements across resume and migration couple receipt state transitions to durable inbox dispatch test crashes before and after acceptance and acknowledgement
+:PROPERTIES:
+:ID: r2b/session-core/fix persist keyed input receipts and their original acknowledgements across resume and migration couple receipt state transitions to durable inbox dispatch test crashes before and after acceptance and acknowledgement
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix persist keyed input receipts and their original acknowledgements across resume and migration couple receipt state transitions to durable inbox dispatch test crashes before and after acceptance and acknowledgement
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix propagate the actual process exit code signal and output metrics from passthroughrecorder through terminalcommandexecutor add failing command signal termination and pipeline regression tests
+:PROPERTIES:
+:ID: r2b/session-core/fix propagate the actual process exit code signal and output metrics from passthroughrecorder through terminalcommandexecutor add failing command signal termination and pipeline regression tests
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix propagate the actual process exit code signal and output metrics from passthroughrecorder through terminalcommandexecutor add failing command signal termination and pipeline regression tests
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix require an authenticated server verified identity for every remote drive session in all deployment modes treat as as a display label only never use it to establish authority reserve implicit local owner authority for a separately authenticated local transport
+:PROPERTIES:
+:ID: r2b/session-core/fix require an authenticated server verified identity for every remote drive session in all deployment modes treat as as a display label only never use it to establish authority reserve implicit local owner authority for a separately authenticated local transport
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix require an authenticated server verified identity for every remote drive session in all deployment modes treat as as a display label only never use it to establish authority reserve implicit local owner authority for a separately authenticated local transport
+:SEVERITY: CRITICAL
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix restrict exact branching to completed coherent fences for arbitrary timestamps expose the actual snapshot time and mark the restore approximate or add a verified filesystem change replay mechanism
+:PROPERTIES:
+:ID: r2b/session-core/fix restrict exact branching to completed coherent fences for arbitrary timestamps expose the actual snapshot time and mark the restore approximate or add a verified filesystem change replay mechanism
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix restrict exact branching to completed coherent fences for arbitrary timestamps expose the actual snapshot time and mark the restore approximate or add a verified filesystem change replay mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix revalidate the grant at every steering or data access operation bind connections to a revocable grant epoch terminate affected streams and recheck authorization before dispatching queued instructions
+:PROPERTIES:
+:ID: r2b/session-core/fix revalidate the grant at every steering or data access operation bind connections to a revocable grant epoch terminate affected streams and recheck authorization before dispatching queued instructions
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix revalidate the grant at every steering or data access operation bind connections to a revocable grant epoch terminate affected streams and recheck authorization before dispatching queued instructions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix separate owner authenticated pty following from externally shared viewing external viewers must receive a server produced permission filtered projection only add end to end tests containing secret bearing pty output
+:PROPERTIES:
+:ID: r2b/session-core/fix separate owner authenticated pty following from externally shared viewing external viewers must receive a server produced permission filtered projection only add end to end tests containing secret bearing pty output
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix separate owner authenticated pty following from externally shared viewing external viewers must receive a server produced permission filtered projection only add end to end tests containing secret bearing pty output
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix specify an explicit narrowly scoped delegated steering grant for authenticated guests subject to owner authority and organizational policy or declare cross organization drive unsupported
+:PROPERTIES:
+:ID: r2b/session-core/fix specify an explicit narrowly scoped delegated steering grant for authenticated guests subject to owner authority and organizational policy or declare cross organization drive unsupported
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix specify an explicit narrowly scoped delegated steering grant for authenticated guests subject to owner authority and organizational policy or declare cross organization drive unsupported
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix store only a keyed digest of each high entropy token reveal the raw token at minting compare digests securely exclude tokens from logs and specify url token exposure controls
+:PROPERTIES:
+:ID: r2b/session-core/fix store only a keyed digest of each high entropy token reveal the raw token at minting compare digests securely exclude tokens from logs and specify url token exposure controls
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix store only a keyed digest of each high entropy token reveal the raw token at minting compare digests securely exclude tokens from logs and specify url token exposure controls
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: fix use a two phase snapshot record requested then committed with the actual provider reference or failed only committed snapshots are branchable define the filesystem mutation fence needed for temporal consistency
+:PROPERTIES:
+:ID: r2b/session-core/fix use a two phase snapshot record requested then committed with the actual provider reference or failed only committed snapshots are branchable define the filesystem mutation fence needed for temporal consistency
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: fix use a two phase snapshot record requested then committed with the actual provider reference or failed only committed snapshots are branchable define the filesystem mutation fence needed for temporal consistency
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: new writer combinations using golden binary fixtures
+:PROPERTIES:
+:ID: r2b/session-core/new writer combinations using golden binary fixtures
+:ROUND: r2b
+:CLUSTER: session-core
+:KEY: new writer combinations using golden binary fixtures
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: authentication
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/authentication
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: authentication
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: built in providers
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/built in providers
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: built in providers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: bulk import
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/bulk import
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: bulk import
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: bulk import and 4 when
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/bulk import and 4 when
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: bulk import and 4 when
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: capture building blocks as implemented
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/capture building blocks as implemented
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: capture building blocks as implemented
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: executor targeting
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/executor targeting
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: executor targeting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: federated session search md 2 5 6 remote native inspection
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/federated session search md 2 5 6 remote native inspection
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: federated session search md 2 5 6 remote native inspection
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: federated session search md 3 1 3 3 4 1 5
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/federated session search md 3 1 3 3 4 1 5
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: federated session search md 3 1 3 3 4 1 5
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: fleet session archive md 2 goals and 5 executor targeting
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/fleet session archive md 2 goals and 5 executor targeting
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: fleet session archive md 2 goals and 5 executor targeting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: fleet session archive md 4 access on a single user server and 5 resume fetch
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/fleet session archive md 4 access on a single user server and 5 resume fetch
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: fleet session archive md 4 access on a single user server and 5 resume fetch
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: fleet session archive md 5 native session in place
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/fleet session archive md 5 native session in place
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: fleet session archive md 5 native session in place
+:SEVERITY: CRITICAL
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: fleet session archive md 6 read only on native stores
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/fleet session archive md 6 read only on native stores
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: fleet session archive md 6 read only on native stores
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: get search sessions
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/get search sessions
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: get search sessions
+:SEVERITY: CRITICAL
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: glossary md executor team tenant
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/glossary md executor team tenant
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: glossary md executor team tenant
+:SEVERITY: CRITICAL
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: native session migration md r2
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/native session migration md r2
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: native session migration md r2
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: native session migration md r2 r7 r8
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/native session migration md r2 r7 r8
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: native session migration md r2 r7 r8
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: native session migration md r5 and non goals
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/native session migration md r5 and non goals
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: native session migration md r5 and non goals
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: query flow
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/query flow
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: query flow
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: ranking
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/ranking
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: ranking
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: residual risks
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/residual risks
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: residual risks
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: screen activity archive md layer 3 storage saa areq8 retention
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/screen activity archive md layer 3 storage saa areq8 retention
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: screen activity archive md layer 3 storage saa areq8 retention
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: screen activity archive md saa areq5 capture building blocks as implemented residual risks
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/screen activity archive md saa areq5 capture building blocks as implemented residual risks
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: screen activity archive md saa areq5 capture building blocks as implemented residual risks
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: search md 14
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/search md 14
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: search md 14
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: sub agents and forks and 8 a direct session as a projection parent
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/sub agents and forks and 8 a direct session as a projection parent
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: sub agents and forks and 8 a direct session as a projection parent
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: tier 2
+:PROPERTIES:
+:ID: r2b/session-import-search-archive/tier 2
+:ROUND: r2b
+:CLUSTER: session-import-search-archive
+:KEY: tier 2
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: 403 from network unavailability on revocation stop serving replicated rows and terminate affected streams for genuine disconnection require an explicit scoped offline grant with expiry keep independently owned device local observations separate bind relayed reads to the caller organization and allowed route rather than relying solely on the daemon credential
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/403 from network unavailability on revocation stop serving replicated rows and terminate affected streams for genuine disconnection require an explicit scoped offline grant with expiry keep independently owned device local observations separate bind relayed reads to the caller organization and allowed route rather than relying solely on the daemon credential
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: 403 from network unavailability on revocation stop serving replicated rows and terminate affected streams for genuine disconnection require an explicit scoped offline grant with expiry keep independently owned device local observations separate bind relayed reads to the caller organization and allowed route rather than relying solely on the daemon credential
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: the fallback serves rows already on the device's disk to callers the daemon authenticates, marked refused
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: a committed update can be missed permanently the pull cursor advances to server time minus 60 seconds but updated at ms is assigned before commit the sse section independently explains why that ordering loses writes trigger a writer timestamps a row at 12 00 00 and commits at 12 01 30 a successful poll at 12 01 29 advances the cursor to 12 00 29 no subsequent pull returns the newly committed row unless another write changes it device database rollback has a recovery protocol restoration of an older hub underneath a client cursor has no corresponding generation handshake here fix consume a commit ordered change log or a consistent snapshot plus durable continuation token include a hub generation and require resnapshot on restore or cursor expiry test a commit delayed beyond 60 seconds and restoration behind an acknowledged cursor a larger overlap only changes the failure threshold
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/a committed update can be missed permanently the pull cursor advances to server time minus 60 seconds but updated at ms is assigned before commit the sse section independently explains why that ordering loses writes trigger a writer timestamps a row at 12 00 00 and commits at 12 01 30 a successful poll at 12 01 29 advances the cursor to 12 00 29 no subsequent pull returns the newly committed row unless another write changes it device database rollback has a recovery protocol restoration of an older hub underneath a client cursor has no corresponding generation handshake here fix consume a commit ordered change log or a consistent snapshot plus durable continuation token include a hub generation and require resnapshot on restore or cursor expiry test a commit delayed beyond 60 seconds and restoration behind an acknowledged cursor a larger overlap only changes the failure threshold
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a committed update can be missed permanently the pull cursor advances to server time minus 60 seconds but updated at ms is assigned before commit the sse section independently explains why that ordering loses writes trigger a writer timestamps a row at 12 00 00 and commits at 12 01 30 a successful poll at 12 01 29 advances the cursor to 12 00 29 no subsequent pull returns the newly committed row unless another write changes it device database rollback has a recovery protocol restoration of an older hub underneath a client cursor has no corresponding generation handshake here fix consume a commit ordered change log or a consistent snapshot plus durable continuation token include a hub generation and require resnapshot on restore or cursor expiry test a commit delayed beyond 60 seconds and restoration behind an acknowledged cursor a larger overlap only changes the failure threshold
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F1 (holds in part): spec commit agent-harbor d6f41cfd4 (specs/Account-Limits-Dashboard.md, on agents); gap record AL56 in milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: a possibly billed attempt has no durable unresolved state settlement starts when a response completes and final usage is extracted a duplicate session id request id is ignored even when its contents differ trigger a provider executes a request but the proxy dies before the final sse usage frame a retry reaches the provider again the ledger cannot establish whether zero one or two attempts were charged nor can it distinguish a corrected usage report from a conflicting replay fix persist a logical request id and a distinct billable attempt id before upstream send record pending settled definitively not sent and usage unknown retain an appropriate hold for unresolved attempts make identical settlement replays no ops quarantine divergent ones and use auditable adjustment entries for reconciliation test process death both after send and after ledger commit but before acknowledgment
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/a possibly billed attempt has no durable unresolved state settlement starts when a response completes and final usage is extracted a duplicate session id request id is ignored even when its contents differ trigger a provider executes a request but the proxy dies before the final sse usage frame a retry reaches the provider again the ledger cannot establish whether zero one or two attempts were charged nor can it distinguish a corrected usage report from a conflicting replay fix persist a logical request id and a distinct billable attempt id before upstream send record pending settled definitively not sent and usage unknown retain an appropriate hold for unresolved attempts make identical settlement replays no ops quarantine divergent ones and use auditable adjustment entries for reconciliation test process death both after send and after ledger commit but before acknowledgment
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a possibly billed attempt has no durable unresolved state settlement starts when a response completes and final usage is extracted a duplicate session id request id is ignored even when its contents differ trigger a provider executes a request but the proxy dies before the final sse usage frame a retry reaches the provider again the ledger cannot establish whether zero one or two attempts were charged nor can it distinguish a corrected usage report from a conflicting replay fix persist a logical request id and a distinct billable attempt id before upstream send record pending settled definitively not sent and usage unknown retain an appropriate hold for unresolved attempts make identical settlement replays no ops quarantine divergent ones and use auditable adjustment entries for reconciliation test process death both after send and after ledger commit but before acknowledgment
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: Q-940 Applied: agent-harbor f344bd3870 (specs/Spend-Circuit-Breakers.md), a5c6358ba4 and 2b99fc7f4f (record), all contained in agents; gap record agent-harbor issues/2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org (added on agents by a5c6358ba4; d034's own 4f3600b9f85 never pushed)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: a session can require approval for a window that no longer constrains it top ups apply to a single window instance but a budget paused session cannot resume without approval the approval procedure even falls back to the trip s recorded ceiling when the policy no longer caps that unit trigger a daily cap trips at 23 59 utc at 00 01 the new window has full headroom but plain resume is still forbidden topping up yesterday s window consumes authority without buying usable capacity fix on window rollover policy removal or an explicit resume request re evaluate all current caps when none blocks clear only the budget hold and record budget constraint expired without an override also replace rolling in configuration descriptions with utc calendar unless trailing windows are implemented
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/a session can require approval for a window that no longer constrains it top ups apply to a single window instance but a budget paused session cannot resume without approval the approval procedure even falls back to the trip s recorded ceiling when the policy no longer caps that unit trigger a daily cap trips at 23 59 utc at 00 01 the new window has full headroom but plain resume is still forbidden topping up yesterday s window consumes authority without buying usable capacity fix on window rollover policy removal or an explicit resume request re evaluate all current caps when none blocks clear only the budget hold and record budget constraint expired without an override also replace rolling in configuration descriptions with utc calendar unless trailing windows are implemented
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a session can require approval for a window that no longer constrains it top ups apply to a single window instance but a budget paused session cannot resume without approval the approval procedure even falls back to the trip s recorded ceiling when the policy no longer caps that unit trigger a daily cap trips at 23 59 utc at 00 01 the new window has full headroom but plain resume is still forbidden topping up yesterday s window consumes authority without buying usable capacity fix on window rollover policy removal or an explicit resume request re evaluate all current caps when none blocks clear only the budget hold and record budget constraint expired without an override also replace rolling in configuration descriptions with utc calendar unless trailing windows are implemented
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re049/new:1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: a workspace ceiling neither measures nor bounds that workspace s spend it reads organization wide spend inherits organization top ups and applies at dispatch but not at the proxy trigger workspace a spends 100 idle workspace b reaches its own 100 threshold without spending anything an organization top up raises b s effective ceiling without changing b s template conversely b s already admitted agent can continue making requests after b s breaker trips fix choose one product contract for a workspace spend cap stamp immutable workspace uid on each attempt maintain workspace rollups and overrides and enforce them at both gates for an organization pressure dispatch rule name it that way in configuration errors and ui do not report organization spend as workspace spend
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/a workspace ceiling neither measures nor bounds that workspace s spend it reads organization wide spend inherits organization top ups and applies at dispatch but not at the proxy trigger workspace a spends 100 idle workspace b reaches its own 100 threshold without spending anything an organization top up raises b s effective ceiling without changing b s template conversely b s already admitted agent can continue making requests after b s breaker trips fix choose one product contract for a workspace spend cap stamp immutable workspace uid on each attempt maintain workspace rollups and overrides and enforce them at both gates for an organization pressure dispatch rule name it that way in configuration errors and ui do not report organization spend as workspace spend
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a workspace ceiling neither measures nor bounds that workspace s spend it reads organization wide spend inherits organization top ups and applies at dispatch but not at the proxy trigger workspace a spends 100 idle workspace b reaches its own 100 threshold without spending anything an organization top up raises b s effective ceiling without changing b s template conversely b s already admitted agent can continue making requests after b s breaker trips fix choose one product contract for a workspace spend cap stamp immutable workspace uid on each attempt maintain workspace rollups and overrides and enforce them at both gates for an organization pressure dispatch rule name it that way in configuration errors and ui do not report organization spend as workspace spend
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F6: already specified (reviewer miss): specs/Spend-Circuit-Breakers.md 'Workspace-Template Circuit Breaker' states the interim org-scope rule (operator decision 2026-11-24, M6-3); no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: account identity historical funding mode served model pricing revision effective time and separate metered versus equivalent amounts define which components each policy sums and whether policy changes are prospective use the same priced fact for telemetry the span currently prices on the current date while the recorder metric prices on the request s date
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/account identity historical funding mode served model pricing revision effective time and separate metered versus equivalent amounts define which components each policy sums and whether policy changes are prospective use the same priced fact for telemetry the span currently prices on the current date while the recorder metric prices on the request s date
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: account identity historical funding mode served model pricing revision effective time and separate metered versus equivalent amounts define which components each policy sums and whether policy changes are prospective use the same priced fact for telemetry the span currently prices on the current date while the recorder metric prices on the request s date
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Spend-Circuit-Breakers.md quota_only edit (subscription cost recorded but kept out of USD caps; spend_ledger_entries.subscription, spend_window_rollups.subscription_microdollars) from e63df64ba8e, and open record issues/2026-11-30-the-proxy-spend-gate-passes-no-subscription-reading-so-quota-only-exempts-nothing-and-the-window-cap-is-never-checked.org from a4155b795af; both never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: approval is durable before resumption is recoverable the normative text promises one transaction the implementation description commits overrides first then changes session rows emits events retracts inbox items and wakes processes a second approval of the same trip is rejected trigger the server dies immediately after the override commits the approver s envelope has been consumed the session remains paused by budget retry can return spend pause already approved and plain resume is forbidden a crash halfway through a campaign can strand only some siblings fix commit an idempotent approval command and durable per session resume work with the override retry by approval id finish outstanding work after restart and re evaluate each sibling s own narrower caps before waking it return separately whether approval committed and whether each target resumed
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/approval is durable before resumption is recoverable the normative text promises one transaction the implementation description commits overrides first then changes session rows emits events retracts inbox items and wakes processes a second approval of the same trip is rejected trigger the server dies immediately after the override commits the approver s envelope has been consumed the session remains paused by budget retry can return spend pause already approved and plain resume is forbidden a crash halfway through a campaign can strand only some siblings fix commit an idempotent approval command and durable per session resume work with the override retry by approval id finish outstanding work after restart and re evaluate each sibling s own narrower caps before waking it return separately whether approval committed and whether each target resumed
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: approval is durable before resumption is recoverable the normative text promises one transaction the implementation description commits overrides first then changes session rows emits events retracts inbox items and wakes processes a second approval of the same trip is rejected trigger the server dies immediately after the override commits the approver s envelope has been consumed the session remains paused by budget retry can return spend pause already approved and plain resume is forbidden a crash halfway through a campaign can strand only some siblings fix commit an idempotent approval command and durable per session resume work with the override retry by approval id finish outstanding work after restart and re evaluate each sibling s own narrower caps before waking it return separately whether approval committed and whether each target resumed
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Spend-Circuit-Breakers.md approval edit (authority and audit rows in one transaction, then a recoverable resumption) from 1207fdd8e59, and open record issues/2026-11-30-a-budget-approval-that-fails-after-its-ledger-commit-leaves-its-sessions-paused-with-no-way-to-resume-them.org from 5ccfc85adb4; both never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: deduplication destroys evidence needed for retroactive opt out a change has one ledger row with one attributed organization it moves to another eligible organization only on a later observation uploaded frames are explicitly not all available for materialization replay trigger a user s sessions in a then b record the same commit while both organizations participate it counts once under a a then opts out b never observes the commit again the design promises that the commit still counts through b but the retained row cannot establish that result fix keep idempotent per organization evidence independently of the deduplicated public change filter that evidence by current publication policy first then deduplicate and choose the earliest eligible timestamp and line counts test both observation orders subsequent opt out and opt in with no new session activity
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/deduplication destroys evidence needed for retroactive opt out a change has one ledger row with one attributed organization it moves to another eligible organization only on a later observation uploaded frames are explicitly not all available for materialization replay trigger a user s sessions in a then b record the same commit while both organizations participate it counts once under a a then opts out b never observes the commit again the design promises that the commit still counts through b but the retained row cannot establish that result fix keep idempotent per organization evidence independently of the deduplicated public change filter that evidence by current publication policy first then deduplicate and choose the earliest eligible timestamp and line counts test both observation orders subsequent opt out and opt in with no new session activity
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: deduplication destroys evidence needed for retroactive opt out a change has one ledger row with one attributed organization it moves to another eligible organization only on a later observation uploaded frames are explicitly not all available for materialization replay trigger a user s sessions in a then b record the same commit while both organizations participate it counts once under a a then opts out b never observes the commit again the design promises that the commit still counts through b but the retained row cannot establish that result fix keep idempotent per organization evidence independently of the deduplicated public change filter that evidence by current publication policy first then deduplicate and choose the earliest eligible timestamp and line counts test both observation orders subsequent opt out and opt in with no new session activity
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F4 (holds): spec commit agent-harbor d880a2132 (specs/Public-Telemetry-Badges.md, on agents); gap record M8 in milestones/2026-10-22-Public-Telemetry-Badges.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: enforcement api carrying applicability freshness reset epoch source and observation time never include superseded rows define a trusted unknown data policy a hard quota policy should defer or rotate to an independently eligible account rather than silently become advisory keep presumed available distinct from provider measured 0
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/enforcement api carrying applicability freshness reset epoch source and observation time never include superseded rows define a trusted unknown data policy a hard quota policy should defer or rotate to an independently eligible account rather than silently become advisory keep presumed available distinct from provider measured 0
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: enforcement api carrying applicability freshness reset epoch source and observation time never include superseded rows define a trusted unknown data policy a hard quota policy should defer or rotate to an independently eligible account rather than silently become advisory keep presumed available distinct from provider measured 0
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Spend-Circuit-Breakers.md primary-window edit (Account-Limits-Dashboard § 'Accounts with no 5-hour limit' decides current windows; superseded rolling_5h not read) from 60be87c7361, and point 2 of the open record issues/2026-11-30-the-proxy-spend-gate-passes-no-subscription-reading-so-quota-only-exempts-nothing-and-the-window-cap-is-never-checked.org (a4155b795af); both never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: global has no safe hosted audience the global screen is installation wide and adds per user activity and subscription equivalent cost on the commercial platform the glossary makes the organization the isolation boundary and team membership an access condition the analytics contract does not say which principal may obtain installation wide data or where filtering occurs relative to aggregation trigger a project viewer requests a global summary on an installation shared by two organizations an authenticated endpoint or cached total can disclose the other organization s activity even without returning a session row fix define session team organization and platform operator scopes separately authorize source rows before grouping key materializations and caches by authorized scope put fleet wide reporting on a separate platform operator route test totals empty results drill downs and cache hits with two organizations and two teams
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/global has no safe hosted audience the global screen is installation wide and adds per user activity and subscription equivalent cost on the commercial platform the glossary makes the organization the isolation boundary and team membership an access condition the analytics contract does not say which principal may obtain installation wide data or where filtering occurs relative to aggregation trigger a project viewer requests a global summary on an installation shared by two organizations an authenticated endpoint or cached total can disclose the other organization s activity even without returning a session row fix define session team organization and platform operator scopes separately authorize source rows before grouping key materializations and caches by authorized scope put fleet wide reporting on a separate platform operator route test totals empty results drill downs and cache hits with two organizations and two teams
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: global has no safe hosted audience the global screen is installation wide and adds per user activity and subscription equivalent cost on the commercial platform the glossary makes the organization the isolation boundary and team membership an access condition the analytics contract does not say which principal may obtain installation wide data or where filtering occurs relative to aggregation trigger a project viewer requests a global summary on an installation shared by two organizations an authenticated endpoint or cached total can disclose the other organization s activity even without returning a session row fix define session team organization and platform operator scopes separately authorize source rows before grouping key materializations and caches by authorized scope put fleet wide reporting on a separate platform operator route test totals empty results drill downs and cache hits with two organizations and two teams
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F2 (holds in part): spec commit agent-harbor 51b589626 (specs/Session-Analytics.md, on agents); gap record M6 in milestones/Session-Analytics.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: historical ledger membership is used to enter an organization s read path the hosted badge service enumerates both current memberships and organizations found in the owner s ledger then reads sessions in that organization s signed request transaction the canonical identity model requires current membership for an acting user on every request trigger a former employee has a commit ledger row in their old organization if current membership is enforced the prescribed read cannot work if that row is accepted instead historical badge evidence has become authority to read tenant session data former members with and without a git row also get different historical coverage fix decide explicitly whether contributions survive departure publish an organization authorized owner scoped badge projection while access exists or specify a narrowly privileged service read independent of user impersonation apply withdrawal and deletion policy to that projection never infer session read authority from an attribution row
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/historical ledger membership is used to enter an organization s read path the hosted badge service enumerates both current memberships and organizations found in the owner s ledger then reads sessions in that organization s signed request transaction the canonical identity model requires current membership for an acting user on every request trigger a former employee has a commit ledger row in their old organization if current membership is enforced the prescribed read cannot work if that row is accepted instead historical badge evidence has become authority to read tenant session data former members with and without a git row also get different historical coverage fix decide explicitly whether contributions survive departure publish an organization authorized owner scoped badge projection while access exists or specify a narrowly privileged service read independent of user impersonation apply withdrawal and deletion policy to that projection never infer session read authority from an attribution row
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: historical ledger membership is used to enter an organization s read path the hosted badge service enumerates both current memberships and organizations found in the owner s ledger then reads sessions in that organization s signed request transaction the canonical identity model requires current membership for an acting user on every request trigger a former employee has a commit ledger row in their old organization if current membership is enforced the prescribed read cannot work if that row is accepted instead historical badge evidence has become authority to read tenant session data former members with and without a git row also get different historical coverage fix decide explicitly whether contributions survive departure publish an organization authorized owner scoped badge projection while access exists or specify a narrowly privileged service read independent of user impersonation apply withdrawal and deletion policy to that projection never infer session read authority from an attribution row
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F5, decision Q-948 applied: agent-harbor d1d634642e (specs/Public-Telemetry-Badges.md) and 7a44df6957 (milestone M9 in milestones/2026-10-22-Public-Telemetry-Badges.milestones.org), both on agents; DRY part 08a58cfef (specs/Hosted-Tenant-Isolation.md, on agents)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: https aliases per installation version the fingerprint migration and test two instances on the same hostname
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/https aliases per installation version the fingerprint migration and test two instances on the same hostname
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: https aliases per installation version the fingerprint migration and test two instances on the same hostname
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: d063 F23: holds (low); no spec edit, no record, no question: the fix design (forge instance identity vs SSH/HTTPS aliasing, fingerprint migration) is unsettled and the report names it a design to work out, not an operator decision; waits in reports/d063/ledger-waiting.json F23 (status_if_filed provisional, plan none)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: milestone completion does not establish production signal coverage otel calls m0 m7 complete but explicitly excludes production active proxy transaction spans rest credential rotation and evidence for snapshot ids on rest command spans its instrument table promises ah spend budget utilization without identifying a producer or defining committed versus reserved spend in its numerator the dashboard separately flags postgresql live and recipe checks that have not run trigger an operator builds an alert on budget utilization or rotation delay the synthetic export succeeds but the relevant production path emits no signal the operator interprets absence as healthy fix publish a signal by deployment matrix distinguishing specified producer implemented observed at collector and unsupported name the budget gauge s authoritative writer denominator reset behavior and missing data semantics gate each supported path on an actual collector assertion and both database legs where applicable preserve the documented deferrals as deferrals not failed tests or completed coverage
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/milestone completion does not establish production signal coverage otel calls m0 m7 complete but explicitly excludes production active proxy transaction spans rest credential rotation and evidence for snapshot ids on rest command spans its instrument table promises ah spend budget utilization without identifying a producer or defining committed versus reserved spend in its numerator the dashboard separately flags postgresql live and recipe checks that have not run trigger an operator builds an alert on budget utilization or rotation delay the synthetic export succeeds but the relevant production path emits no signal the operator interprets absence as healthy fix publish a signal by deployment matrix distinguishing specified producer implemented observed at collector and unsupported name the budget gauge s authoritative writer denominator reset behavior and missing data semantics gate each supported path on an actual collector assertion and both database legs where applicable preserve the documented deferrals as deferrals not failed tests or completed coverage
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: milestone completion does not establish production signal coverage otel calls m0 m7 complete but explicitly excludes production active proxy transaction spans rest credential rotation and evidence for snapshot ids on rest command spans its instrument table promises ah spend budget utilization without identifying a producer or defining committed versus reserved spend in its numerator the dashboard separately flags postgresql live and recipe checks that have not run trigger an operator builds an alert on budget utilization or rotation delay the synthetic export succeeds but the relevant production path emits no signal the operator interprets absence as healthy fix publish a signal by deployment matrix distinguishing specified producer implemented observed at collector and unsupported name the budget gauge s authoritative writer denominator reset behavior and missing data semantics gate each supported path on an actual collector assertion and both database legs where applicable preserve the documented deferrals as deferrals not failed tests or completed coverage
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F26: spec agent-harbor e34392d40 (on agents) OpenTelemetry-Observability-Export.md; gap record issues/2026-11-30-the-otel-budget-utilization-gauge-is-listed-but-nothing-produces-it.org (agent-harbor 2002d93c7, present)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: opt out invalidates database rows not every path that can republish them the badge can be cached publicly for 300 seconds and served stale during revalidation for another 3 600 a rollup records the user configuration revision not the revision of the organization s publication policy trigger an administrator opts out while a worker is building a badge from the previous policy deleting existing rows does not fence that worker s later write an edge may also keep serving the old svg or json without contacting the origin fix give organization publication policy a revision publish a rollup only if every input policy revision is still current invalidate affected in memory entries and purge controlled cdn variants state the maximum exposure after withdrawal and the limit on revoking already downloaded third party copies test an opt out between rollup read and commit not just an origin get after opt out
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/opt out invalidates database rows not every path that can republish them the badge can be cached publicly for 300 seconds and served stale during revalidation for another 3 600 a rollup records the user configuration revision not the revision of the organization s publication policy trigger an administrator opts out while a worker is building a badge from the previous policy deleting existing rows does not fence that worker s later write an edge may also keep serving the old svg or json without contacting the origin fix give organization publication policy a revision publish a rollup only if every input policy revision is still current invalidate affected in memory entries and purge controlled cdn variants state the maximum exposure after withdrawal and the limit on revoking already downloaded third party copies test an opt out between rollup read and commit not just an origin get after opt out
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: opt out invalidates database rows not every path that can republish them the badge can be cached publicly for 300 seconds and served stale during revalidation for another 3 600 a rollup records the user configuration revision not the revision of the organization s publication policy trigger an administrator opts out while a worker is building a badge from the previous policy deleting existing rows does not fence that worker s later write an edge may also keep serving the old svg or json without contacting the origin fix give organization publication policy a revision publish a rollup only if every input policy revision is still current invalidate affected in memory entries and purge controlled cdn variants state the maximum exposure after withdrawal and the limit on revoking already downloaded third party copies test an opt out between rollup read and commit not just an origin get after opt out
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F3 (holds in part): spec commit agent-harbor 7522b184d (specs/Public-Telemetry-Badges.md, on agents); gap record M7 in milestones/2026-10-22-Public-Telemetry-Badges.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: parallel recorders can publish indistinguishable cumulative metric streams each recorder accumulates from its own exporter start several instruments carry role model and campaign but no session or writer identity common span attributes are explicitly not added to metrics the documented host service instance id distinguishes daemon hosts not two recorders of the same role on one host trigger two reviewers in one campaign export cost counters of 3 and 5 to the same collector with identical resource and metric attributes a consumer cannot tell reliably whether 3 5 is one growing counter two independent counters or a restart fix give every cumulative writer a unique resource identity and start time for its lifetime or send deltas to one organization scoped aggregator that owns the cumulative series do not add session ids to every long lived dashboard dimension merely to repair transport identity acceptance test two concurrent same role recorders one restart one retry and an expected fleet total of exactly 8 before subsequent work
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/parallel recorders can publish indistinguishable cumulative metric streams each recorder accumulates from its own exporter start several instruments carry role model and campaign but no session or writer identity common span attributes are explicitly not added to metrics the documented host service instance id distinguishes daemon hosts not two recorders of the same role on one host trigger two reviewers in one campaign export cost counters of 3 and 5 to the same collector with identical resource and metric attributes a consumer cannot tell reliably whether 3 5 is one growing counter two independent counters or a restart fix give every cumulative writer a unique resource identity and start time for its lifetime or send deltas to one organization scoped aggregator that owns the cumulative series do not add session ids to every long lived dashboard dimension merely to repair transport identity acceptance test two concurrent same role recorders one restart one retry and an expected fleet total of exactly 8 before subsequent work
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: parallel recorders can publish indistinguishable cumulative metric streams each recorder accumulates from its own exporter start several instruments carry role model and campaign but no session or writer identity common span attributes are explicitly not added to metrics the documented host service instance id distinguishes daemon hosts not two recorders of the same role on one host trigger two reviewers in one campaign export cost counters of 3 and 5 to the same collector with identical resource and metric attributes a consumer cannot tell reliably whether 3 5 is one growing counter two independent counters or a restart fix give every cumulative writer a unique resource identity and start time for its lifetime or send deltas to one organization scoped aggregator that owns the cumulative series do not add session ids to every long lived dashboard dimension merely to repair transport identity acceptance test two concurrent same role recorders one restart one retry and an expected fleet total of exactly 8 before subsequent work
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F8 (holds): spec commit agent-harbor e6867c7f5 (specs/OpenTelemetry-Observability-Export.md, on agents); gap record M10 in milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: pool boundary and label unavailable values unknown test shared blocks across sessions and projects
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/pool boundary and label unavailable values unknown test shared blocks across sessions and projects
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: pool boundary and label unavailable values unknown test shared blocks across sessions and projects
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F25: spec agent-harbor a09bc10e9 (on agents) Session-Analytics.md; gap record issues/2026-11-30-snapshot-storage-totals-and-the-reclaim-selection-add-up-per-snapshot-exclusive-bytes-which-are-not-additive.org (agent-harbor be0d7e2c8, present)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: recreation and delayed upload
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/recreation and delayed upload
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: recreation and delayed upload
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-942
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: retired gauge series escape every memory bound in the pending series budget amendment a retired series remains in memory until its final export is accepted but counts against neither its named budget nor the shared limit trigger a collector is unavailable while a producer repeatedly creates and retires distinct series each retirement frees capacity for the next series without freeing the previous allocation a feature designed not to endanger a session can exhaust the emitting process fix include pending retirements in a hard process wide byte and series limit bound retention time define which final points may be discarded and expose a separate eviction counter test sustained churn with a collector that never accepts a batch
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/retired gauge series escape every memory bound in the pending series budget amendment a retired series remains in memory until its final export is accepted but counts against neither its named budget nor the shared limit trigger a collector is unavailable while a producer repeatedly creates and retires distinct series each retirement frees capacity for the next series without freeing the previous allocation a feature designed not to endanger a session can exhaust the emitting process fix include pending retirements in a hard process wide byte and series limit bound retention time define which final points may be discarded and expose a separate eviction counter test sustained churn with a collector that never accepts a batch
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: retired gauge series escape every memory bound in the pending series budget amendment a retired series remains in memory until its final export is accepted but counts against neither its named budget nor the shared limit trigger a collector is unavailable while a producer repeatedly creates and retires distinct series each retirement frees capacity for the next series without freeing the previous allocation a feature designed not to endanger a session can exhaust the emitting process fix include pending retirements in a hard process wide byte and series limit bound retention time define which final points may be discarded and expose a separate eviction counter test sustained churn with a collector that never accepts a batch
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re043/Q-949 (d037 F9, ledger-waiting; the text is an operator-approved VAM-M2 amendment; Q-949 has no answer)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: scheduled origin and outcome enforce the intended daily limit from attempts not returned windows report attempted returned reading and usage unknown separately and identify these as collection overhead rather than user session traffic
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/scheduled origin and outcome enforce the intended daily limit from attempts not returned windows report attempted returned reading and usage unknown separately and identify these as collection overhead rather than user session traffic
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: scheduled origin and outcome enforce the intended daily limit from attempts not returned windows report attempted returned reading and usage unknown separately and identify these as collection overhead rather than user session traffic
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F21: holds in part, below the bar (limits of the count stated); no edit; proposed amendment in reports/d063/report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: setting an export destination also confers authority to select a host secret organization and team database layers can choose both an endpoint and credential references including arbitrary environment variable names file references and headers env the rest executor exports a campaign using the root session s resolved table the specified validation checks the syntax or readability of a reference not whether that organization owns the referenced secret trigger on a shared executor with no overriding platform pin an organization configuration writer selects a collector they control and sets an export header to a different credential present in the exporter s environment the exporter can disclose that credential without a single secret appearing in a span content shielding does not protect transport headers fix permit tenant layers to select only tenant owned telemetry secret handles resolve those handles through an organization scoped broker reserve host environment and filesystem references for host controlled configuration bind credential use to an approved destination and tls policy gate hosted release on a two organization test in which neither a host canary nor the other organization s credential can be sent to the test collector
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/setting an export destination also confers authority to select a host secret organization and team database layers can choose both an endpoint and credential references including arbitrary environment variable names file references and headers env the rest executor exports a campaign using the root session s resolved table the specified validation checks the syntax or readability of a reference not whether that organization owns the referenced secret trigger on a shared executor with no overriding platform pin an organization configuration writer selects a collector they control and sets an export header to a different credential present in the exporter s environment the exporter can disclose that credential without a single secret appearing in a span content shielding does not protect transport headers fix permit tenant layers to select only tenant owned telemetry secret handles resolve those handles through an organization scoped broker reserve host environment and filesystem references for host controlled configuration bind credential use to an approved destination and tls policy gate hosted release on a two organization test in which neither a host canary nor the other organization s credential can be sent to the test collector
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: setting an export destination also confers authority to select a host secret organization and team database layers can choose both an endpoint and credential references including arbitrary environment variable names file references and headers env the rest executor exports a campaign using the root session s resolved table the specified validation checks the syntax or readability of a reference not whether that organization owns the referenced secret trigger on a shared executor with no overriding platform pin an organization configuration writer selects a collector they control and sets an export header to a different credential present in the exporter s environment the exporter can disclose that credential without a single secret appearing in a span content shielding does not protect transport headers fix permit tenant layers to select only tenant owned telemetry secret handles resolve those handles through an organization scoped broker reserve host environment and filesystem references for host controlled configuration bind credential use to an approved destination and tls policy gate hosted release on a two organization test in which neither a host canary nor the other organization s credential can be sent to the test collector
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: x2bah6 F09 holds (design, medium) but was never filed: it waits in reports/x2bah6/ledger-waiting.json for a run (tracker bound), no record exists on agent-harbor agents (searched issues/ 2026-11-30), and OpenTelemetry-Observability-Export.md § Trusted-layer export settings still trusts org/team DB layers for headers_env. Q-213 (answered-by-spec) settled only the side question and says F09 'stays waiting for its run'. Neither the report nor a Q answer says what to write, and the fix overturns an operator-approved rule (2026-11-12), so edit-pending vs awaiting-decision is not established
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* usage-limits-and-telemetry: settlement service its organization scoped grants executor to organization fencing read after write contract and unavailable behavior until that gate passes reject activation of unsupported hard policies rather than showing them as active do not fix this by granting the general executor gateway unrestricted table access
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/settlement service its organization scoped grants executor to organization fencing read after write contract and unavailable behavior until that gate passes reject activation of unsupported hard policies rather than showing them as active do not fix this by granting the general executor gateway unrestricted table access
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: settlement service its organization scoped grants executor to organization fencing read after write contract and unavailable behavior until that gate passes reject activation of unsupported hard policies rather than showing them as active do not fix this by granting the general executor gateway unrestricted table access
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (hosted path deferred: SCB Hosted posture milestone, ALD Open Question 16, issue 2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: span identity for a different execution s first turn fix export distinct consistently named task id root session id session id and execution id keep a stable trace for the intended logical root but derive execution and turn spans from a persisted execution incarnation test a task with two roots and a resume under the same session id
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/span identity for a different execution s first turn fix export distinct consistently named task id root session id session id and execution id keep a stable trace for the intended logical root but derive execution and turn spans from a persisted execution incarnation test a task with two roots and a resume under the same session id
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: span identity for a different execution s first turn fix export distinct consistently named task id root session id session id and execution id keep a stable trace for the intended logical root but derive execution and turn spans from a persisted execution incarnation test a task with two roots and a resume under the same session id
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F7 (holds): spec commit agent-harbor fbdc03269 (specs/OpenTelemetry-Observability-Export.md, on agents); gap record M9 in milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: the accepted numeric range and suggested top up do not satisfy the ledger s own arithmetic a cap below 1 8 10 usd can pass the stated range check but overflow signed 64 bit microdollars the suggestion uses the nominal cap whereas approval tests the hard limit percentage trigger 10 000 000 000 000 converts to 10 microdollars and does not fit separately at 75 spent a 100 cap and a 50 hard threshold the suggested 25 yields a 62 50 threshold and is rejected fix parse decimal amounts with checked conversion against the actual storage bound use wider checked intermediate arithmetic for percentages and sums derive the suggested amount from the same strict inequality as approval then add desired headroom return policy change required not a suggested payment for a 0 hard threshold
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/the accepted numeric range and suggested top up do not satisfy the ledger s own arithmetic a cap below 1 8 10 usd can pass the stated range check but overflow signed 64 bit microdollars the suggestion uses the nominal cap whereas approval tests the hard limit percentage trigger 10 000 000 000 000 converts to 10 microdollars and does not fit separately at 75 spent a 100 cap and a 50 hard threshold the suggested 25 yields a 62 50 threshold and is rejected fix parse decimal amounts with checked conversion against the actual storage bound use wider checked intermediate arithmetic for percentages and sums derive the suggested amount from the same strict inequality as approval then add desired headroom return policy change required not a suggested payment for a 0 hard threshold
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: the accepted numeric range and suggested top up do not satisfy the ledger s own arithmetic a cap below 1 8 10 usd can pass the stated range check but overflow signed 64 bit microdollars the suggestion uses the nominal cap whereas approval tests the hard limit percentage trigger 10 000 000 000 000 converts to 10 microdollars and does not fit separately at 75 spent a 100 cap and a 50 hard threshold the suggested 25 yields a 62 50 threshold and is rejected fix parse decimal amounts with checked conversion against the actual storage bound use wider checked intermediate arithmetic for percentages and sums derive the suggested amount from the same strict inequality as approval then add desired headroom return policy change required not a suggested payment for a 0 hard threshold
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F20: spec agent-harbor a40019f8c (on agents) Spend-Circuit-Breakers.md; gap record issues/2026-11-30-the-suggested-budget-top-up-ignores-the-hard-limit-percent-so-approving-it-can-be-refused.org (agent-harbor c3db8e5db, present)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: the hard cap does not bound concurrent in flight spend proxy admission checks committed spend interactive and root sessions reserve nothing an ask or manager turn holds no reservation while running even dispatch serialization is process local trigger at 99 committed against a 100 cap 20 already running sessions each begin a 1 request before any settles all can pass producing 119 committed without violating the specified algorithm this is not merely the final turn overshooting fix before forwarding atomically reserve a conservative maximum for the billable attempt against every applicable scope in a shared store settle actual usage and release the remainder apply this to interactive manager retry and rotated account paths where a maximum cannot be bounded refuse under a hard policy or offer an explicitly named post turn threshold with a documented overshoot bound neither solution requires cutting an admitted stream
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/the hard cap does not bound concurrent in flight spend proxy admission checks committed spend interactive and root sessions reserve nothing an ask or manager turn holds no reservation while running even dispatch serialization is process local trigger at 99 committed against a 100 cap 20 already running sessions each begin a 1 request before any settles all can pass producing 119 committed without violating the specified algorithm this is not merely the final turn overshooting fix before forwarding atomically reserve a conservative maximum for the billable attempt against every applicable scope in a shared store settle actual usage and release the remainder apply this to interactive manager retry and rotated account paths where a maximum cannot be bounded refuse under a hard policy or offer an explicitly named post turn threshold with a documented overshoot bound neither solution requires cutting an admitted stream
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: the hard cap does not bound concurrent in flight spend proxy admission checks committed spend interactive and root sessions reserve nothing an ask or manager turn holds no reservation while running even dispatch serialization is process local trigger at 99 committed against a 100 cap 20 already running sessions each begin a 1 request before any settles all can pass producing 119 committed without violating the specified algorithm this is not merely the final turn overshooting fix before forwarding atomically reserve a conservative maximum for the billable attempt against every applicable scope in a shared store settle actual usage and release the remainder apply this to interactive manager retry and rotated account paths where a maximum cannot be bounded refuse under a hard policy or offer an explicitly named post turn threshold with a documented overshoot bound neither solution requires cutting an admitted stream
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Spend-Circuit-Breakers.md Boundary 1 edit (a hard cap stops new turns; spend can end above it by the turns in flight) from 6783ed7f16a, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER; no gap record needed (code matches)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: the planned endpoint authenticates the reporter not the claimed merge a user credential can submit an observation for their own pr a matching head need not be that pr s head any commit in the user s ledger for the repository can qualify the merge becomes final and earlier caller supplied timestamps are retained trigger a user with an open recorded pr submits a syntactically valid observation naming an unrelated recorded commit and yesterday s timestamp the badge can count a merge even though neither a trusted fetch nor the forge observed it this does not grant forge verified but it changes the public merged total fix bind evidence to the pr s recorded head history and target ref require a trusted fetcher s observation or signed forge delivery for a confirmed merge otherwise label the claim self reported keep it out of the confirmed total and reject merge times preceding the evidenced opening
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/the planned endpoint authenticates the reporter not the claimed merge a user credential can submit an observation for their own pr a matching head need not be that pr s head any commit in the user s ledger for the repository can qualify the merge becomes final and earlier caller supplied timestamps are retained trigger a user with an open recorded pr submits a syntactically valid observation naming an unrelated recorded commit and yesterday s timestamp the badge can count a merge even though neither a trusted fetch nor the forge observed it this does not grant forge verified but it changes the public merged total fix bind evidence to the pr s recorded head history and target ref require a trusted fetcher s observation or signed forge delivery for a confirmed merge otherwise label the claim self reported keep it out of the confirmed total and reject merge times preceding the evidenced opening
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: the planned endpoint authenticates the reporter not the claimed merge a user credential can submit an observation for their own pr a matching head need not be that pr s head any commit in the user s ledger for the repository can qualify the merge becomes final and earlier caller supplied timestamps are retained trigger a user with an open recorded pr submits a syntactically valid observation naming an unrelated recorded commit and yesterday s timestamp the badge can count a merge even though neither a trusted fetch nor the forge observed it this does not grant forge verified but it changes the public merged total fix bind evidence to the pr s recorded head history and target ref require a trusted fetcher s observation or signed forge delivery for a confirmed merge otherwise label the claim self reported keep it out of the confirmed total and reject merge times preceding the evidenced opening
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: wall clock metrics lack rules for budget parking and concurrent waits the activity model describes waiting for user input the breaker creates a distinct dormant nonterminal budget pause wait categories are summed without stating whether overlapping intervals are unioned trigger an agent parks on friday awaiting budget approval then resumes monday a projector using session lifetime minus feedback request intervals can count the weekend as active separately two simultaneous 10 second model requests can become 20 seconds of session wall clock wait fix define an execution scoped interval reducer with explicit budget park feedback provider wait and terminal transitions use interval union for session wall time expose summed request seconds as a different metric keep human feedback latency tied to actual feedback requests replay the same fixture through local analytics and otel
+:PROPERTIES:
+:ID: r2b/usage-limits-and-telemetry/wall clock metrics lack rules for budget parking and concurrent waits the activity model describes waiting for user input the breaker creates a distinct dormant nonterminal budget pause wait categories are summed without stating whether overlapping intervals are unioned trigger an agent parks on friday awaiting budget approval then resumes monday a projector using session lifetime minus feedback request intervals can count the weekend as active separately two simultaneous 10 second model requests can become 20 seconds of session wall clock wait fix define an execution scoped interval reducer with explicit budget park feedback provider wait and terminal transitions use interval union for session wall time expose summed request seconds as a different metric keep human feedback latency tied to actual feedback requests replay the same fixture through local analytics and otel
+:ROUND: r2b
+:CLUSTER: usage-limits-and-telemetry
+:KEY: wall clock metrics lack rules for budget parking and concurrent waits the activity model describes waiting for user input the breaker creates a distinct dormant nonterminal budget pause wait categories are summed without stating whether overlapping intervals are unioned trigger an agent parks on friday awaiting budget approval then resumes monday a projector using session lifetime minus feedback request intervals can count the weekend as active separately two simultaneous 10 second model requests can become 20 seconds of session wall clock wait fix define an execution scoped interval reducer with explicit budget park feedback provider wait and terminal transitions use interval union for session wall time expose summed request seconds as a different metric keep human feedback latency tied to actual feedback requests replay the same fixture through local analytics and otel
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F24: spec agent-harbor eafa5be4d (on agents) Session-Analytics.md; gap record issues/2026-11-30-session-analytics-counts-a-budget-pause-as-active-time-and-adds-overlapping-model-waits.org (agent-harbor 8fda872cd, present)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: agent capability model md mode aware capability model ah session feature commands
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/agent capability model md mode aware capability model ah session feature commands
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: agent capability model md mode aware capability model ah session feature commands
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: glossary md terminal status and terminal outcome
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/glossary md terminal status and terminal outcome
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: glossary md terminal status and terminal outcome
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md graph definition and builder lowering and durable execution
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/graph workflows md graph definition and builder lowering and durable execution
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md graph definition and builder lowering and durable execution
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md lowering and durable execution workflow runs
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/graph workflows md lowering and durable execution workflow runs
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md lowering and durable execution workflow runs
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md workflow runs cancellation and lowering
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/graph workflows md workflow runs cancellation and lowering
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md workflow runs cancellation and lowering
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md workflow runs lowering and durable execution
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/graph workflows md workflow runs lowering and durable execution
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md workflow runs lowering and durable execution
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md workflow runs operation bound sdk tokens
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/graph workflows md workflow runs operation bound sdk tokens
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md workflow runs operation bound sdk tokens
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md database schema scheduler runtime lifecycle controls
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md database schema scheduler runtime lifecycle controls
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md database schema scheduler runtime lifecycle controls
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md interval syntax non goals jitter
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md interval syntax non goals jitter
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md interval syntax non goals jitter
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md misfire policy scheduler runtime
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md misfire policy scheduler runtime
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md misfire policy scheduler runtime
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md one shot trigger at scheduler runtime
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md one shot trigger at scheduler runtime
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md one shot trigger at scheduler runtime
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md rest api surface manager agent tool surface
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md rest api surface manager agent tool surface
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md rest api surface manager agent tool surface
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md rrule syntax scheduling model
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md rrule syntax scheduling model
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md rrule syntax scheduling model
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md scheduler runtime multi host coordination concurrency policy
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md scheduler runtime multi host coordination concurrency policy
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md scheduler runtime multi host coordination concurrency policy
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md scheduler runtime multi host coordination task spec
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/scheduled tasks md scheduler runtime multi host coordination task spec
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md scheduler runtime multi host coordination task spec
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: server initiated workflows md agents to dev promotion steps 1 4
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/server initiated workflows md agents to dev promotion steps 1 4
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: server initiated workflows md agents to dev promotion steps 1 4
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: server initiated workflows md deferred generic level triggered controllers
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/server initiated workflows md deferred generic level triggered controllers
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: server initiated workflows md deferred generic level triggered controllers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: trigger bindings md event envelope and mapping dispatch semantics
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/trigger bindings md event envelope and mapping dispatch semantics
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: trigger bindings md event envelope and mapping dispatch semantics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: trigger bindings md source adapters event envelope and mapping authority revisions and replay
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/trigger bindings md source adapters event envelope and mapping authority revisions and replay
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: trigger bindings md source adapters event envelope and mapping authority revisions and replay
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: workflows md environment setup directives environment variable merging
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/workflows md environment setup directives environment variable merging
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workflows md environment setup directives environment variable merging
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: workflows md workflow commands resolution rules
+:PROPERTIES:
+:ID: r2b/workflow-graphs-and-triggers/workflows md workflow commands resolution rules
+:ROUND: r2b
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workflows md workflow commands resolution rules
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: cli repository selection md algorithm step 5 workspaces md relationship to repository selection
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/cli repository selection md algorithm step 5 workspaces md relationship to repository selection
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: cli repository selection md algorithm step 5 workspaces md relationship to repository selection
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: enabled practices md branching practices landing branch publication
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/enabled practices md branching practices landing branch publication
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: enabled practices md branching practices landing branch publication
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: execution profiles md admission workspace repositories md per repository llm provider and account restrictions
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/execution profiles md admission workspace repositories md per repository llm provider and account restrictions
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: execution profiles md admission workspace repositories md per repository llm provider and account restrictions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: execution profiles md binding budgets
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/execution profiles md binding budgets
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: execution profiles md binding budgets
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: execution profiles md pure preview admission workspace repositories md server side preparation under the admitted contract
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/execution profiles md pure preview admission workspace repositories md server side preparation under the admitted contract
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: execution profiles md pure preview admission workspace repositories md server side preparation under the admitted contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: project materializer v1 schema json snapshot id
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/project materializer v1 schema json snapshot id
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: project materializer v1 schema json snapshot id
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: repo md ah workspace create
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/repo md ah workspace create
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: repo md ah workspace create
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: task resource management md 7 hosted ledger ownership 8 actor liveness and restart
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/task resource management md 7 hosted ledger ownership 8 actor liveness and restart
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: task resource management md 7 hosted ledger ownership 8 actor liveness and restart
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace repositories md tracked branches server side preparation under the admitted contract
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace repositories md tracked branches server side preparation under the admitted contract
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace repositories md tracked branches server side preparation under the admitted contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace templates md built in templates projection details enabled practices md the coordinator practice superseded models md entry 11
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace templates md built in templates projection details enabled practices md the coordinator practice superseded models md entry 11
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace templates md built in templates projection details enabled practices md the coordinator practice superseded models md entry 11
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace templates md projection details webui surface
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace templates md projection details webui surface
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace templates md projection details webui surface
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace templates md server side template apply projection details workspaces md enrollment
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace templates md server side template apply projection details workspaces md enrollment
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace templates md server side template apply projection details workspaces md enrollment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace templates md server side template apply webui implementation details
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace templates md server side template apply webui implementation details
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace templates md server side template apply webui implementation details
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspace templates md write confinement
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspace templates md write confinement
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspace templates md write confinement
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspaces md definition enrollment workspace repositories md configuration source and precedence
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspaces md definition enrollment workspace repositories md configuration source and precedence
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspaces md definition enrollment workspace repositories md configuration source and precedence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspaces md explicit configuration workspace repositories md current state
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspaces md explicit configuration workspace repositories md current state
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspaces md explicit configuration workspace repositories md current state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspaces md multi tenant scoping workspace repositories md identity migration workspace templates md server side template apply
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspaces md multi tenant scoping workspace repositories md identity migration workspace templates md server side template apply
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspaces md multi tenant scoping workspace repositories md identity migration workspace templates md server side template apply
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: workspaces md where enrollment state lives workspace repositories md configuration source and precedence
+:PROPERTIES:
+:ID: r2b/workspaces-and-execution-profiles/workspaces md where enrollment state lives workspace repositories md configuration source and precedence
+:ROUND: r2b
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: workspaces md where enrollment state lives workspace repositories md configuration source and precedence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

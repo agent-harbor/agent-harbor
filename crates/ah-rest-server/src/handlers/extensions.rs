@@ -195,7 +195,7 @@ pub async fn browse_marketplace(
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
 
     let needle = query.q.as_deref().map(str::to_lowercase);
-    let extras = published
+    let catalog = published
         .into_iter()
         .filter(|p| match &needle {
             Some(needle) => {
@@ -207,10 +207,10 @@ pub async fn browse_marketplace(
         .map(to_marketplace_summary)
         .collect();
 
-    Ok(Json(MarketplaceBrowseResponse {
-        registry: root.display().to_string(),
-        extras,
-    }))
+    Ok(Json(MarketplaceBrowseResponse::new(
+        root.display().to_string(),
+        catalog,
+    )))
 }
 
 /// Show an installed Extension's parsed manifest.

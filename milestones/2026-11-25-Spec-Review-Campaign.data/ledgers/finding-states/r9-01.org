@@ -1,0 +1,2344 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* bod-privacy-reliability-integration: integration md commercial stream authenticity and freshness are not yet enforceable
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/integration md commercial stream authenticity and freshness are not yet enforceable
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md commercial stream authenticity and freshness are not yet enforceable
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md entitlement timing remains partly empirical not contractual
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/integration md entitlement timing remains partly empirical not contractual
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md entitlement timing remains partly empirical not contractual
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md staff offboarding is not yet an atomic revocation workflow
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/integration md staff offboarding is not yet an atomic revocation workflow
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md staff offboarding is not yet an atomic revocation workflow
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md the producer side commercialevent contract remains a cross repository prerequisite
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/integration md the producer side commercialevent contract remains a cross repository prerequisite
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md the producer side commercialevent contract remains a cross repository prerequisite
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: metacraft back office database md temporal belief reconstruction remains weaker than some domain claims
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/metacraft back office database md temporal belief reconstruction remains weaker than some domain claims
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: metacraft back office database md temporal belief reconstruction remains weaker than some domain claims
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md plaintext search isolation is not yet a deployed boundary
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/privacy md plaintext search isolation is not yet a deployed boundary
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md plaintext search isolation is not yet a deployed boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md restored vault can report erased compliance destinations as live
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/privacy md restored vault can report erased compliance destinations as live
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md restored vault can report erased compliance destinations as live
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md the erasure replay contract does not fully enumerate external side effects
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/privacy md the erasure replay contract does not fully enumerate external side effects
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md the erasure replay contract does not fully enumerate external side effects
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md readiness dependency failure risks broad control plane unavailability
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/reliability md readiness dependency failure risks broad control plane unavailability
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md readiness dependency failure risks broad control plane unavailability
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md recovery before irreversible side effects depends on incomplete external evidence
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/reliability md recovery before irreversible side effects depends on incomplete external evidence
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md recovery before irreversible side effects depends on incomplete external evidence
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md zero loss failover is specified but promotion safety remains unproven
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/reliability md zero loss failover is specified but promotion safety remains unproven
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md zero loss failover is specified but promotion safety remains unproven
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: restore responsibility is operationally unresolved
+:PROPERTIES:
+:ID: r9/bod-privacy-reliability-integration/restore responsibility is operationally unresolved
+:ROUND: r9
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: restore responsibility is operationally unresolved
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high atomic coverage is not equivalent to capturing all application atomics
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high atomic coverage is not equivalent to capturing all application atomics
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high atomic coverage is not equivalent to capturing all application atomics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high file provenance checks leave a reproducible cross process modification race
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high file provenance checks leave a reproducible cross process modification race
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high file provenance checks leave a reproducible cross process modification race
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high replay can silently diverge on unrecorded kernel output buffers
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high replay can silently diverge on unrecorded kernel output buffers
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high replay can silently diverge on unrecorded kernel output buffers
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high shared memory written by external processes has no completed capture contract
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high shared memory written by external processes has no completed capture contract
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high shared memory written by external processes has no completed capture contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high the jit publication mechanism does not cover all runtime generated executable code
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high the jit publication mechanism does not cover all runtime generated executable code
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high the jit publication mechanism does not cover all runtime generated executable code
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high the normative instruction decoder is not implemented to its specified safety level
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high the normative instruction decoder is not implemented to its specified safety level
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high the normative instruction decoder is not implemented to its specified safety level
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: high the recorder and the recorded program share a security domain
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/high the recorder and the recorded program share a security domain
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: high the recorder and the recorded program share a security domain
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium child process recording is more complete than child process replay
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/medium child process recording is more complete than child process replay
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium child process recording is more complete than child process replay
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: medium the recorder changes observable kernel capabilities without an explicit compatibility contract
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s2/medium the recorder changes observable kernel capabilities without an explicit compatibility contract
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: medium the recorder changes observable kernel capabilities without an explicit compatibility contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr os simulation regimes md 1 1 1a 4 2 mcr replay result feeding md why b is deferred there is no dependable admission decision for a requested replay mode
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr os simulation regimes md 1 1 1a 4 2 mcr replay result feeding md why b is deferred there is no dependable admission decision for a requested replay mode
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr os simulation regimes md 1 1 1a 4 2 mcr replay result feeding md why b is deferred there is no dependable admission decision for a requested replay mode
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr os simulation regimes md 1a 4 linux strong reconstruction depends on disk content whose identity and authority are unspecified here
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr os simulation regimes md 1a 4 linux strong reconstruction depends on disk content whose identity and authority are unspecified here
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr os simulation regimes md 1a 4 linux strong reconstruction depends on disk content whose identity and authority are unspecified here
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr os simulation regimes md 5 1 mcr rr forced placement critique md a 4 c the summary overstates the privilege requirement for ordinary rr style replay
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr os simulation regimes md 5 1 mcr rr forced placement critique md a 4 c the summary overstates the privilege requirement for ordinary rr style replay
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr os simulation regimes md 5 1 mcr rr forced placement critique md a 4 c the summary overstates the privilege requirement for ordinary rr style replay
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr recreation api md 5 1 mcr recreation api v2 md 1 3 2 1 4 the serving table can return the right status while reproducing the wrong syscall
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr recreation api md 5 1 mcr recreation api v2 md 1 3 2 1 4 the serving table can return the right status while reproducing the wrong syscall
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr recreation api md 5 1 mcr recreation api v2 md 1 3 2 1 4 the serving table can return the right status while reproducing the wrong syscall
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr recreation api md 5 2 mcr recreation api v2 md 1 3 4 6 7 the scheduler handoff cannot be expressed by the shown result type
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr recreation api md 5 2 mcr recreation api v2 md 1 3 4 6 7 the scheduler handoff cannot be expressed by the shown result type
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr recreation api md 5 2 mcr recreation api v2 md 1 3 4 6 7 the scheduler handoff cannot be expressed by the shown result type
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr recreation api v2 md 1 3 1 4 2 2 7 decision 5 consume last does not make a failed event atomic
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr recreation api v2 md 1 3 1 4 2 2 7 decision 5 consume last does not make a failed event atomic
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr recreation api v2 md 1 3 1 4 2 2 7 decision 5 consume last does not make a failed event atomic
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr recreation api v2 md 1 4 2 4 recorder internal mmap lookup can select another thread s occurrence
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr recreation api v2 md 1 4 2 4 recorder internal mmap lookup can select another thread s occurrence
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr recreation api v2 md 1 4 2 4 recorder internal mmap lookup can select another thread s occurrence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr ring drain modes md 1 1 5 6b 1 the streaming test measures file growth not a consumable event it also bypasses a real argument delivery defect
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr ring drain modes md 1 1 5 6b 1 the streaming test measures file growth not a consumable event it also bypasses a real argument delivery defect
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr ring drain modes md 1 1 5 6b 1 the streaming test measures file growth not a consumable event it also bypasses a real argument delivery defect
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr ring drain modes md 3 2a 3 5 draining a bounded ring does not bound recorder memory
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr ring drain modes md 3 2a 3 5 draining a bounded ring does not bound recorder memory
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr ring drain modes md 3 2a 3 5 draining a bounded ring does not bound recorder memory
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr ring drain modes md 3 3 3 6 5 the controller lacks a specified ownership and final drain protocol
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr ring drain modes md 3 3 3 6 5 the controller lacks a specified ownership and final drain protocol
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr ring drain modes md 3 3 3 6 5 the controller lacks a specified ownership and final drain protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr ring drain modes md 6b 4 7 1 the unattributed stream has no replay admission rule
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr ring drain modes md 6b 4 7 1 the unattributed stream has no replay admission rule
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr ring drain modes md 6b 4 7 1 the unattributed stream has no replay admission rule
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr snapshot lockstep soundness md 2 1 2 2 3 2 a global turn does not establish a reachable stop position for every live thread
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr snapshot lockstep soundness md 2 1 2 2 3 2 a global turn does not establish a reachable stop position for every live thread
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr snapshot lockstep soundness md 2 1 2 2 3 2 a global turn does not establish a reachable stop position for every live thread
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr snapshot lockstep soundness md 3 1 a repeatable emulator is not an independent correctness oracle
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr snapshot lockstep soundness md 3 1 a repeatable emulator is not an independent correctness oracle
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr snapshot lockstep soundness md 3 1 a repeatable emulator is not an independent correctness oracle
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88b landing md 2 1 the specified bump allocator realloc reads outside the old allocation
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88b landing md 2 1 the specified bump allocator realloc reads outside the old allocation
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88b landing md 2 1 the specified bump allocator realloc reads outside the old allocation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88d landing md 4 1 mcr stage0 mw88e landing md 4 1 4 3 mcr stage0 mw88m landing md 1 the boundary c verifier mistakes memory shape for ownership
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88d landing md 4 1 mcr stage0 mw88e landing md 4 1 4 3 mcr stage0 mw88m landing md 1 the boundary c verifier mistakes memory shape for ownership
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88d landing md 4 1 mcr stage0 mw88e landing md 4 1 4 3 mcr stage0 mw88m landing md 1 the boundary c verifier mistakes memory shape for ownership
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88g landing md 3 1 3 3 6 2 a zero value is not a layout check before patching the child
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88g landing md 3 1 3 3 6 2 a zero value is not a layout check before patching the child
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88g landing md 3 1 3 3 6 2 a zero value is not a layout check before patching the child
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88j landing md 2 2 removing an environment variable injection does not make the late attach store authoritative
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88j landing md 2 2 removing an environment variable injection does not make the late attach store authoritative
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88j landing md 2 2 removing an environment variable injection does not make the late attach store authoritative
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88k landing md 1 2 2 mcr stage0 mw88n landing md 2 1 fatal refusal can consume additional guest events during teardown
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88k landing md 1 2 2 mcr stage0 mw88n landing md 2 1 fatal refusal can consume additional guest events during teardown
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88k landing md 1 2 2 mcr stage0 mw88n landing md 2 1 fatal refusal can consume additional guest events during teardown
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88o landing md 2 4 the parent acts on trace supplied addresses without a complete validation or completeness contract
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88o landing md 2 4 the parent acts on trace supplied addresses without a complete validation or completeness contract
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88o landing md 2 4 the parent acts on trace supplied addresses without a complete validation or completeness contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88o landing md 4 5 the bootstrap page has two different abi addresses
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88o landing md 4 5 the bootstrap page has two different abi addresses
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88o landing md 4 5 the bootstrap page has two different abi addresses
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mcr stage0 mw88o landing md 6 mcr stage0 mw88p landing md 4 9 the proposed acceptance gate has no unambiguous passing baseline
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s3/mcr stage0 mw88o landing md 6 mcr stage0 mw88p landing md 4 9 the proposed acceptance gate has no unambiguous passing baseline
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mcr stage0 mw88o landing md 6 mcr stage0 mw88p landing md 4 9 the proposed acceptance gate has no unambiguous passing baseline
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: evosopen has a real wire format ambiguity and an identified incorrect replay consumer
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/evosopen has a real wire format ambiguity and an identified incorrect replay consumer
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: evosopen has a real wire format ambiguity and an identified incorrect replay consumer
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: file backed data section reconstruction silently trusts replay host contents
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/file backed data section reconstruction silently trusts replay host contents
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: file backed data section reconstruction silently trusts replay host contents
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: native windows replay is fundamentally host affine limiting cloud scalability
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/native windows replay is fundamentally host affine limiting cloud scalability
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: native windows replay is fundamentally host affine limiting cloud scalability
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: reload can silently bypass instrumentation
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/reload can silently bypass instrumentation
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: reload can silently bypass instrumentation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: several known synchronization races remain outside the capture mechanism
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/several known synchronization races remain outside the capture mechanism
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: several known synchronization races remain outside the capture mechanism
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the emulator specific acceptance evidence is incomplete for important executable image paths
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/the emulator specific acceptance evidence is incomplete for important executable image paths
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the emulator specific acceptance evidence is incomplete for important executable image paths
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: thread processor affinity changes are not faithfully replayed
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/thread processor affinity changes are not faithfully replayed
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: thread processor affinity changes are not faithfully replayed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: trace carried executable identity does not establish executable trust
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/trace carried executable identity does not establish executable trust
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: trace carried executable identity does not establish executable trust
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: user32 iswindow replay can accept the wrong live window
+:PROPERTIES:
+:ID: r9/cov-codetracer-specs-spec-recording-backends-s5/user32 iswindow replay can accept the wrong live window
+:ROUND: r9
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: user32 iswindow replay can accept the wrong live window
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: f4 an enrolled snapshot can transfer administrator access to a different instance
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/f4 an enrolled snapshot can transfer administrator access to a different instance
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: f4 an enrolled snapshot can transfer administrator access to a different instance
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos anywhere preflight md 5 1 5 2 fresh challenges do not establish that an enrollment is still current
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos anywhere preflight md 5 1 5 2 fresh challenges do not establish that an enrollment is still current
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos anywhere preflight md 5 1 5 2 fresh challenges do not establish that an enrollment is still current
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos anywhere preflight md 5 1 6 and 6 2 the typed inventory cannot express two mandatory compatibility checks
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos anywhere preflight md 5 1 6 and 6 2 the typed inventory cannot express two mandatory compatibility checks
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos anywhere preflight md 5 1 6 and 6 2 the typed inventory cannot express two mandatory compatibility checks
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos anywhere preflight md 6 reproos anywhere safety contract md 3 4 the disk replacement guarantee exceeds the virtio blk identity evidence
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos anywhere preflight md 6 reproos anywhere safety contract md 3 4 the disk replacement guarantee exceeds the virtio blk identity evidence
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos anywhere preflight md 6 reproos anywhere safety contract md 3 4 the disk replacement guarantee exceeds the virtio blk identity evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos anywhere safety contract md 5 7 durable journaling does not resolve a lost acknowledgement
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos anywhere safety contract md 5 7 durable journaling does not resolve a lost acknowledgement
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos anywhere safety contract md 5 7 durable journaling does not resolve a lost acknowledgement
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos cloud image provider matrix md 3 2 reproos cloud image threat model md 4 3 gce enrollment can contradict os login even with authentic metadata
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos cloud image provider matrix md 3 2 reproos cloud image threat model md 4 3 gce enrollment can contradict os login even with authentic metadata
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos cloud image provider matrix md 3 2 reproos cloud image threat model md 4 3 gce enrollment can contradict os login even with authentic metadata
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos cloud image provider matrix md 3 6 and 5 the hetzner snapshot is not necessarily the disk whose digest was approved
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos cloud image provider matrix md 3 6 and 5 the hetzner snapshot is not necessarily the disk whose digest was approved
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos cloud image provider matrix md 3 6 and 5 the hetzner snapshot is not necessarily the disk whose digest was approved
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos cloud image provider matrix md 5 1 reproos cloud image threat model md kg 1 remote detection and local secret release have different guarantees
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos cloud image provider matrix md 5 1 reproos cloud image threat model md kg 1 remote detection and local secret release have different guarantees
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos cloud image provider matrix md 5 1 reproos cloud image threat model md kg 1 remote detection and local secret release have different guarantees
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos cloud image threat model md 6 9 12 a correctly signed but withdrawn release is not covered by the forged index test
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos cloud image threat model md 6 9 12 a correctly signed but withdrawn release is not covered by the forged index test
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos cloud image threat model md 6 9 12 a correctly signed but withdrawn release is not covered by the forged index test
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high reproos roaming profiles md roam areq6 and acceptance contract verified contribution has no credit settlement contract
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high reproos roaming profiles md roam areq6 and acceptance contract verified contribution has no credit settlement contract
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high reproos roaming profiles md roam areq6 and acceptance contract verified contribution has no credit settlement contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota host configuration md explicit private endpoint policy posix and the shared per user daemon posix a busy host daemon can be replaced while still admitting work
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota host configuration md explicit private endpoint policy posix and the shared per user daemon posix a busy host daemon can be replaced while still admitting work
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota host configuration md explicit private endpoint policy posix and the shared per user daemon posix a busy host daemon can be replaced while still admitting work
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota memory caps md macos a non atomic process tree sample can kill a job for a breach that never happened
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota memory caps md macos a non atomic process tree sample can kill a job for a breach that never happened
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota memory caps md macos a non atomic process tree sample can kill a job for a breach that never happened
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota memory caps md the cap learning and declaring growth a tenant can change another tenant s learned protection
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota memory caps md the cap learning and declaring growth a tenant can change another tenant s learned protection
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota memory caps md the cap learning and declaring growth a tenant can change another tenant s learned protection
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota memory caps md the cap the switch and the per run override and linux a cooperative regression cap is not a tenant resource boundary
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota memory caps md the cap the switch and the per run override and linux a cooperative regression cap is not a tenant resource boundary
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota memory caps md the cap the switch and the per run override and linux a cooperative regression cap is not a tenant resource boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota memory caps md the default narrowed for a launch and linux trap 2 an explicit request bypasses a known collateral kill safeguard
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota memory caps md the default narrowed for a launch and linux trap 2 an explicit request bypasses a known collateral kill safeguard
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota memory caps md the default narrowed for a launch and linux trap 2 an explicit request bypasses a known collateral kill safeguard
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high runquota memory caps md windows and the switch and the per run override the advertised cap is neither the kill threshold nor consistently enforced for numeric overrides
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high runquota memory caps md windows and the switch and the per run override the advertised cap is neither the kill threshold nor consistently enforced for numeric overrides
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high runquota memory caps md windows and the switch and the per run override the advertised cap is neither the kill threshold nor consistently enforced for numeric overrides
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high shared clone pool integrity md 2 3 2 3 3 a temporarily absent borrower can lose its only recoverable history
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high shared clone pool integrity md 2 3 2 3 3 a temporarily absent borrower can lose its only recoverable history
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high shared clone pool integrity md 2 3 2 3 3 a temporarily absent borrower can lose its only recoverable history
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high shared clone pool integrity md 4 1 files a checkout left out present day blob absence is not proof that a file was never checked out
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high shared clone pool integrity md 4 1 files a checkout left out present day blob absence is not proof that a file was never checked out
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high shared clone pool integrity md 4 1 files a checkout left out present day blob absence is not proof that a file was never checked out
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: high shared clone pool integrity md overview and 3 4 a per os user pool is not a tenant confidentiality boundary
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/high shared clone pool integrity md overview and 3 4 a per os user pool is not a tenant confidentiality boundary
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: high shared clone pool integrity md overview and 3 4 a per os user pool is not a tenant confidentiality boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: kg 10 and kg 12 a first boot responder can choose the administrator
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/kg 10 and kg 12 a first boot responder can choose the administrator
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: kg 10 and kg 12 a first boot responder can choose the administrator
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: medium reproos anywhere preflight md status 5 7 reproos anywhere safety contract md 1 and 5 the prototype and target have different wire and approval contracts without a versioned conformance table
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/medium reproos anywhere preflight md status 5 7 reproos anywhere safety contract md 1 and 5 the prototype and target have different wire and approval contracts without a versioned conformance table
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: medium reproos anywhere preflight md status 5 7 reproos anywhere safety contract md 1 and 5 the prototype and target have different wire and approval contracts without a versioned conformance table
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: medium reproos roaming profiles md collection discovery and enrollment and offline operation quota and recovery two first class client states are missing
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/medium reproos roaming profiles md collection discovery and enrollment and offline operation quota and recovery two first class client states are missing
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: medium reproos roaming profiles md collection discovery and enrollment and offline operation quota and recovery two first class client states are missing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: medium runquota host configuration md pools a build declares owner isolation disappears without credentials and ordinary inspection exposes other owners pools
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/medium runquota host configuration md pools a build declares owner isolation disappears without credentials and ordinary inspection exposes other owners pools
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: medium runquota host configuration md pools a build declares owner isolation disappears without credentials and ordinary inspection exposes other owners pools
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: medium runquota shared memory decision md status and what this decision does not rest on runquota memory caps md the overhead rule decision status and measurement status need separate verdicts
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/medium runquota shared memory decision md status and what this decision does not rest on runquota memory caps md the overhead rule decision status and measurement status need separate verdicts
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: medium runquota shared memory decision md status and what this decision does not rest on runquota memory caps md the overhead rule decision status and measurement status need separate verdicts
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: medium shared clone pool integrity md 4 1 and 4 4 a failed refill is reported as proof upstream deleted history
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s1/medium shared clone pool integrity md 4 1 and 4 4 a failed refill is reported as proof upstream deleted history
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: medium shared clone pool integrity md 4 1 and 4 4 a failed refill is reported as proof upstream deleted history
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix define a content addressed submission receipt or operation id explicit lifecycle states and a published read only result channel from interior to edge specify idempotent retry failure retention and authorization for moderation query results
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define a content addressed submission receipt or operation id explicit lifecycle states and a published read only result channel from interior to edge specify idempotent retry failure retention and authorization for moderation query results
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define a content addressed submission receipt or operation id explicit lifecycle states and a published read only result channel from interior to edge specify idempotent retry failure retention and authorization for moderation query results
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix define a durable admission transaction covering the manifest and publication records or specify idempotent recovery that completes missing publication statements before considering an identity fully admitted test crashes after each write and retry
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define a durable admission transaction covering the manifest and publication records or specify idempotent recovery that completes missing publication statements before considering an identity fully admitted test crashes after each write and retry
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define a durable admission transaction covering the manifest and publication records or specify idempotent recovery that completes missing publication statements before considering an identity fully admitted test crashes after each write and retry
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix define a namespace transfer record or statement scope with namespace identity previous owner next owner signatures effective log position and ordering against concurrent publications
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define a namespace transfer record or statement scope with namespace identity previous owner next owner signatures effective log position and ordering against concurrent publications
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define a namespace transfer record or statement scope with namespace identity previous owner next owner signatures effective log position and ordering against concurrent publications
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: 98ed2f30; gap Remix-Registry §Open items (Product Experience M6 / Trust And Reputation)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: fix define exactly which git transport metadata is preserved transformed or unsupported test an upstream with push option dependent and signed push dependent checks do not describe the gateway as transparent for unsupported semantics
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define exactly which git transport metadata is preserved transformed or unsupported test an upstream with push option dependent and signed push dependent checks do not describe the gateway as transparent for unsupported semantics
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define exactly which git transport metadata is preserved transformed or unsupported test an upstream with push option dependent and signed push dependent checks do not describe the gateway as transparent for unsupported semantics
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec f74c6551; code matches (ensureGateway advertises neither)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: fix define separately whether the variable disables future adoption or disables effective routing if the latter provide a safe explicit command or invocation mechanism for bypassing an existing gateway and test already wired checkouts
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define separately whether the variable disables future adoption or disables effective routing if the latter provide a safe explicit command or invocation mechanism for bypassing an existing gateway and test already wired checkouts
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define separately whether the variable disables future adoption or disables effective routing if the latter provide a safe explicit command or invocation mechanism for bypassing an existing gateway and test already wired checkouts
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 6e839846 (§7.4); gap PG-9 deliverable in milestones/Push-Gateway-Wiring-And-Policy.milestones.org (same commit)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: fix define whether authorization bearing signer sets are part of log identity or separately versioned evidence distinguish identity deduplication from authorization upgrades require a test proving that a recovery quorum can establish a retrospective window after an earlier operationally signed copy
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix define whether authorization bearing signer sets are part of log identity or separately versioned evidence distinguish identity deduplication from authorization upgrades require a test proving that a recovery quorum can establish a retrospective window after an earlier operationally signed copy
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix define whether authorization bearing signer sets are part of log identity or separately versioned evidence distinguish identity deduplication from authorization upgrades require a test proving that a recovery quorum can establish a retrospective window after an earlier operationally signed copy
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix distinguish optional gateway adoption from repositories declaring mandatory enforcement for the latter require a working gateway or an upstream enforced equivalent before enabling the push path otherwise explicitly characterize the certificate rule as best effort local protection not mandatory publication enforcement
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix distinguish optional gateway adoption from repositories declaring mandatory enforcement for the latter require a working gateway or an upstream enforced equivalent before enabling the push path otherwise explicitly characterize the certificate rule as best effort local protection not mandatory publication enforcement
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix distinguish optional gateway adoption from repositories declaring mandatory enforcement for the latter require a working gateway or an upstream enforced equivalent before enabling the push path otherwise explicitly characterize the certificate rule as best effort local protection not mandatory publication enforcement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix for a branch with a previously established policy fail closed when upstream anchor freshness cannot be established or use an authenticated monotonic policy floor that survives connectivity failures add a fixture where anchor refresh fails and forward connectivity subsequently succeeds
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix for a branch with a previously established policy fail closed when upstream anchor freshness cannot be established or use an authenticated monotonic policy floor that survives connectivity failures add a fixture where anchor refresh fails and forward connectivity subsequently succeeds
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix for a branch with a previously established policy fail closed when upstream anchor freshness cannot be established or use an authenticated monotonic policy floor that survives connectivity failures add a fixture where anchor refresh fails and forward connectivity subsequently succeeds
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix give each milestone a pinned specification revision implementation commit enumerated test set and observed population recompute exit metrics at closeout mark a milestone verified only when the tests for its current normative contract have passed including negative controls
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix give each milestone a pinned specification revision implementation commit enumerated test set and observed population recompute exit metrics at closeout mark a milestone verified only when the tests for its current normative contract have passed including negative controls
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix give each milestone a pinned specification revision implementation commit enumerated test set and observed population recompute exit metrics at closeout mark a milestone verified only when the tests for its current normative contract have passed including negative controls
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec a941c1d0; PG-0 record already re-measures and keeps step 2 open
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: fix implement the exact two pass replay and complete checkpoint key state validation gate acceptance on the tests represented by falsifiers 7 14 19 20 and 23 including negative controls that restore the old algorithm and produce failures do not count the older replay implementation as satisfying the new contract
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix implement the exact two pass replay and complete checkpoint key state validation gate acceptance on the tests represented by falsifiers 7 14 19 20 and 23 including negative controls that restore the old algorithm and produce failures do not count the older replay implementation as satisfying the new contract
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix implement the exact two pass replay and complete checkpoint key state validation gate acceptance on the tests represented by falsifiers 7 14 19 20 and 23 including negative controls that restore the old algorithm and produce failures do not count the older replay implementation as satisfying the new contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix key gateway identity by a stable collision resistant workspace identifier bound to its canonical root not by basename alone verify identity before reusing or modifying a gateway and test two same basename workspaces against one upstream
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix key gateway identity by a stable collision resistant workspace identifier bound to its canonical root not by basename alone verify identity before reusing or modifying a gateway and test two same basename workspaces against one upstream
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix key gateway identity by a stable collision resistant workspace identifier bound to its canonical root not by basename alone verify identity before reusing or modifying a gateway and test two same basename workspaces against one upstream
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix land pg 8 and pg 9 before claiming enforced coverage exercise every enumerated creation clone development sync pull and health fix path against an actual push asserting that a required policy cannot be bypassed by no verify report coverage separately from gateway serving correctness
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix land pg 8 and pg 9 before claiming enforced coverage exercise every enumerated creation clone development sync pull and health fix path against an actual push asserting that a required policy cannot be bypassed by no verify report coverage separately from gateway serving correctness
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix land pg 8 and pg 9 before claiming enforced coverage exercise every enumerated creation clone development sync pull and health fix path against an actual push asserting that a required policy cannot be bypassed by no verify report coverage separately from gateway serving correctness
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix make hook contract verification part of already current compare both hook bodies and serving contract version fail closed on mismatch and reinstall only through a verified writer add an upgrade test beginning with a pre tc 9d gateway
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix make hook contract verification part of already current compare both hook bodies and serving contract version fail closed on mismatch and reinstall only through a verified writer add an upgrade test beginning with a pre tc 9d gateway
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix make hook contract verification part of already current compare both hook bodies and serving contract version fail closed on mismatch and reinstall only through a verified writer add an upgrade test beginning with a pre tc 9d gateway
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix make projection verification a mandatory assurance level for hosted installations that rely on revocation enforcement or require clients to independently replay enough logged leaves to establish the projection specify minimum witness threshold independence requirements and behavior when witnesses are unavailable
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix make projection verification a mandatory assurance level for hosted installations that rely on revocation enforcement or require clients to independently replay enough logged leaves to establish the projection specify minimum witness threshold independence requirements and behavior when witnesses are unavailable
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix make projection verification a mandatory assurance level for hosted installations that rely on revocation enforcement or require clients to independently replay enough logged leaves to establish the projection specify minimum witness threshold independence requirements and behavior when witnesses are unavailable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix move full hostile record decoding out of the interior define a minimal authenticated admission representation binding every field the registrar acts upon to the exact signed record keep the registrar s parser substantially smaller and independently audited treat g19 and vm confinement g3 as hard prerequisites for edge exposure with a planted parser flaw containment test
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix move full hostile record decoding out of the interior define a minimal authenticated admission representation binding every field the registrar acts upon to the exact signed record keep the registrar s parser substantially smaller and independently audited treat g19 and vm confinement g3 as hard prerequisites for edge exposure with a planted parser flaw containment test
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix move full hostile record decoding out of the interior define a minimal authenticated admission representation binding every field the registrar acts upon to the exact signed record keep the registrar s parser substantially smaller and independently audited treat g19 and vm confinement g3 as hard prerequisites for edge exposure with a planted parser flaw containment test
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix resolve od 10 before promising general federated installation either preserve origin positions and signed origin evidence or define an authenticated origin position mapping for every re logged entry and validate it transitively across mirror hops
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix resolve od 10 before promising general federated installation either preserve origin positions and signed origin evidence or define an authenticated origin position mapping for every re logged entry and validate it transitively across mirror hops
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix resolve od 10 before promising general federated installation either preserve origin positions and signed origin evidence or define an authenticated origin position mapping for every re logged entry and validate it transitively across mirror hops
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix separate operation terminality from runtime recovery obligations on every restart reconcile active generation store fences migration floors and service start eligibility even for terminal operations require a test restarting after a terminal interrupted live migration
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix separate operation terminality from runtime recovery obligations on every restart reconcile active generation store fences migration floors and service start eligibility even for terminal operations require a test restarting after a terminal interrupted live migration
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix separate operation terminality from runtime recovery obligations on every restart reconcile active generation store fences migration floors and service start eligibility even for terminal operations require a test restarting after a terminal interrupted live migration
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix separate per checkout disconnection from gateway destruction delete only after confirming no remaining checkout worktree or managed remote references that gateway add a two checkout unwire test and a concurrent push safety test
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix separate per checkout disconnection from gateway destruction delete only after confirming no remaining checkout worktree or managed remote references that gateway add a two checkout unwire test and a concurrent push safety test
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix separate per checkout disconnection from gateway destruction delete only after confirming no remaining checkout worktree or managed remote references that gateway add a two checkout unwire test and a concurrent push safety test
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix serialize forwarding and gateway ref updates for each affected ref or introduce a publication protocol whose final client result reflects upstream acceptance test concurrent compatible pushes retries process interruption and multi ref batches merely advising users to check upstream does not satisfy a reliable publication api
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix serialize forwarding and gateway ref updates for each affected ref or introduce a publication protocol whose final client result reflects upstream acceptance test concurrent compatible pushes retries process interruption and multi ref batches merely advising users to check upstream does not satisfy a reliable publication api
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix serialize forwarding and gateway ref updates for each affected ref or introduce a publication protocol whose final client result reflects upstream acceptance test concurrent compatible pushes retries process interruption and multi ref batches merely advising users to check upstream does not satisfy a reliable publication api
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: fix specify entitlement bound nullifier derivation and retraction authorization before m5 define the statistical observation unit installation installation day or outcome cohort and compute the interval over consistent units with privacy preserving aggregation tests
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix specify entitlement bound nullifier derivation and retraction authorization before m5 define the statistical observation unit installation installation day or outcome cohort and compute the interval over consistent units with privacy preserving aggregation tests
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix specify entitlement bound nullifier derivation and retraction authorization before m5 define the statistical observation unit installation installation day or outcome cohort and compute the interval over consistent units with privacy preserving aggregation tests
+:SEVERITY: MEDIUM
+:STATE: edit-pending
+:REF: Trust And Reputation M0 deliverable 671c4af0 owns the unit choice; Remix-Registry formula edit follows that choice (nullifiers unlinkable across epochs, so the unit is not obvious)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: fix specify the store provider before freezing m6 store identity and aliasing rules fencing guarantees atomic commit protocol durable transaction records crash point reconciliation and recovery behavior for every partially completed transition require fault injection tests across all commit boundaries
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/fix specify the store provider before freezing m6 store identity and aliasing rules fencing guarantees atomic commit protocol durable transaction records crash point reconciliation and recovery behavior for every partially completed transition require fault injection tests across all commit boundaries
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: fix specify the store provider before freezing m6 store identity and aliasing rules fencing guarantees atomic commit protocol durable transaction records crash point reconciliation and recovery behavior for every partially completed transition require fault injection tests across all commit boundaries
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: non inclusion proofs or segmented snapshots with bounded per decision evidence preserve revocation completeness guarantees when replacing full list transfer
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/non inclusion proofs or segmented snapshots with bounded per decision evidence preserve revocation completeness guarantees when replacing full list transfer
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: non inclusion proofs or segmented snapshots with bounded per decision evidence preserve revocation completeness guarantees when replacing full list transfer
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: plan 6eab5778 (M7 deliverable); spec already records the deferral
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s4: recreate bypass rather than merely demonstrate it
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s4/recreate bypass rather than merely demonstrate it
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: recreate bypass rather than merely demonstrate it
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: a carried directory can pass verification after its access policy has changed acls and extended attributes are excluded from both the archive and the digest for example a source acl can deny the owning group access while granting a named user read access through the acl mask restoring only the numeric mode and group can grant the owning group access instead this is a silent authorization change not just a metadata fidelity issue fix preserve and authenticate supported acls and security attributes or refuse the conversion when they are present at minimum protected state such as a vault or validator key directory must not silently downgrade
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/a carried directory can pass verification after its access policy has changed acls and extended attributes are excluded from both the archive and the digest for example a source acl can deny the owning group access while granting a named user read access through the acl mask restoring only the numeric mode and group can grant the owning group access instead this is a silent authorization change not just a metadata fidelity issue fix preserve and authenticate supported acls and security attributes or refuse the conversion when they are present at minimum protected state such as a vault or validator key directory must not silently downgrade
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: a carried directory can pass verification after its access policy has changed acls and extended attributes are excluded from both the archive and the digest for example a source acl can deny the owning group access while granting a named user read access through the acl mask restoring only the numeric mode and group can grant the owning group access instead this is a silent authorization change not just a metadata fidelity issue fix preserve and authenticate supported acls and security attributes or refuse the conversion when they are present at minimum protected state such as a vault or validator key directory must not silently downgrade
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 79629bb2 (§11.1 "The digest"); gap A13 deliverable (same commit)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: a distribution firewall reload can remove the add on s restriction while the protected workload stays live the spec acknowledges that the distribution loader can flush inet repro and that there is no firewall loader unit if this table is the only thing denying access to a service reloading the base firewall removes that denial without a generation transition a later drift report does not close the exposure interval fix either integrate with the distribution s authoritative reload transaction and test continuous enforcement or refuse to treat this class as an access control boundary on such a base test packets during reload and stop not just table contents after a later apply
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/a distribution firewall reload can remove the add on s restriction while the protected workload stays live the spec acknowledges that the distribution loader can flush inet repro and that there is no firewall loader unit if this table is the only thing denying access to a service reloading the base firewall removes that denial without a generation transition a later drift report does not close the exposure interval fix either integrate with the distribution s authoritative reload transaction and test continuous enforcement or refuse to treat this class as an access control boundary on such a base test packets during reload and stop not just table contents after a later apply
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: a distribution firewall reload can remove the add on s restriction while the protected workload stays live the spec acknowledges that the distribution loader can flush inet repro and that there is no firewall loader unit if this table is the only thing denying access to a service reloading the base firewall removes that denial without a generation transition a later drift report does not close the exposure interval fix either integrate with the distribution s authoritative reload transaction and test continuous enforcement or refuse to treat this class as an access control boundary on such a base test packets during reload and stop not just table contents after a later apply
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: a valid conversion archive can rewind a live validator s slashing history after the initial restore the validator signs again if its state directory is later replaced by an empty directory the receipt no longer matches and the next restore reinstalls the original archive its checksums are correct but it lacks every signature made since conversion one validator on one host can now sign with incomplete history the doppelganger check has a bounded lookback the cited negative test damages the archive so it misses this case fix durably mark the initial restore consumed before signing is enabled after that point a lost or replaced database must hold the validator down until signing history is reconciled with an independently retained sufficiently recent record test an intact old archive after real post restore signatures including after the doppelganger window
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/a valid conversion archive can rewind a live validator s slashing history after the initial restore the validator signs again if its state directory is later replaced by an empty directory the receipt no longer matches and the next restore reinstalls the original archive its checksums are correct but it lacks every signature made since conversion one validator on one host can now sign with incomplete history the doppelganger check has a bounded lookback the cited negative test damages the archive so it misses this case fix durably mark the initial restore consumed before signing is enabled after that point a lost or replaced database must hold the validator down until signing history is reconciled with an independently retained sufficiently recent record test an intact old archive after real post restore signatures including after the doppelganger window
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: a valid conversion archive can rewind a live validator s slashing history after the initial restore the validator signs again if its state directory is later replaced by an empty directory the receipt no longer matches and the next restore reinstalls the original archive its checksums are correct but it lacks every signature made since conversion one validator on one host can now sign with incomplete history the doppelganger check has a bounded lookback the cited negative test damages the archive so it misses this case fix durably mark the initial restore consumed before signing is enabled after that point a lost or replaced database must hold the validator down until signing history is reconciled with an independently retained sufficiently recent record test an intact old archive after real post restore signatures including after the doppelganger window
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: aborting a failed switch can leave a previously disabled distribution service enabled and running generation a has no unitstate requirement b enables and starts the distribution s avahi service then fails an unrelated check reapplying a removes the requirement whose specified removal behavior is to forget it and change nothing the host can report rolled back while continuing to publish a service a never enabled fix distinguish removing a committed requirement from compensating an uncommitted attempt journal the prior enablement and activity before changing them reverse the attempt s changes on abort and report an incomplete rollback if independent changes make compensation unsafe
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/aborting a failed switch can leave a previously disabled distribution service enabled and running generation a has no unitstate requirement b enables and starts the distribution s avahi service then fails an unrelated check reapplying a removes the requirement whose specified removal behavior is to forget it and change nothing the host can report rolled back while continuing to publish a service a never enabled fix distinguish removing a committed requirement from compensating an uncommitted attempt journal the prior enablement and activity before changing them reverse the attempt s changes on abort and report an incomplete rollback if independent changes make compensation unsafe
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: aborting a failed switch can leave a previously disabled distribution service enabled and running generation a has no unitstate requirement b enables and starts the distribution s avahi service then fails an unrelated check reapplying a removes the requirement whose specified removal behavior is to forget it and change nothing the host can report rolled back while continuing to publish a service a never enabled fix distinguish removing a committed requirement from compensating an uncommitted attempt journal the prior enablement and activity before changing them reverse the attempt s changes on abort and report an incomplete rollback if independent changes make compensation unsafe
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: an exec health check has no specified privilege boundary a profile can select a store executable and its arguments the check runs in a transient host systemd unit outside the apply unit s private network namespace the spec verifies the executable s integrity but does not require the transient unit to use an unprivileged identity or the checked service s restrictions a confined service can therefore be paired with a probe that tries to read a root only canary the documented contract does not require that read to fail fix permit only built in probes in unattended applies until there is a broker owned execution profile for custom probes specify its uid capabilities mounts credentials and network access test the probe s effective permissions not the service s unit file
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/an exec health check has no specified privilege boundary a profile can select a store executable and its arguments the check runs in a transient host systemd unit outside the apply unit s private network namespace the spec verifies the executable s integrity but does not require the transient unit to use an unprivileged identity or the checked service s restrictions a confined service can therefore be paired with a probe that tries to read a root only canary the documented contract does not require that read to fail fix permit only built in probes in unattended applies until there is a broker owned execution profile for custom probes specify its uid capabilities mounts credentials and network access test the probe s effective permissions not the service s unit file
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: an exec health check has no specified privilege boundary a profile can select a store executable and its arguments the check runs in a transient host systemd unit outside the apply unit s private network namespace the spec verifies the executable s integrity but does not require the transient unit to use an unprivileged identity or the checked service s restrictions a confined service can therefore be paired with a probe that tries to read a root only canary the documented contract does not require that read to fail fix permit only built in probes in unattended applies until there is a broker owned execution profile for custom probes specify its uid capabilities mounts credentials and network access test the probe s effective permissions not the service s unit file
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: and create a previously absent root owned regular job file that runs a command as root no add on service unit floor exception or package file replacement is involved rejecting dedicated kinds such as linux sudoersrule does not close the equivalent raw file path this contradicts the explicit claim that a tick can change a root command only in a previously waived unit fix make unattended write authority a host local operator grant that the signed profile cannot enlarge treat files consumed as privileged instructions as privileged operations not ordinary configuration test both canonical and compiled profiles against a real cron consumer with no waiver present
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/and create a previously absent root owned regular job file that runs a command as root no add on service unit floor exception or package file replacement is involved rejecting dedicated kinds such as linux sudoersrule does not close the equivalent raw file path this contradicts the explicit claim that a tick can change a root command only in a previously waived unit fix make unattended write authority a host local operator grant that the signed profile cannot enlarge treat files consumed as privileged instructions as privileged operations not ordinary configuration test both canonical and compiled profiles against a real cron consumer with no waiver present
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: and create a previously absent root owned regular job file that runs a command as root no add on service unit floor exception or package file replacement is involved rejecting dedicated kinds such as linux sudoersrule does not close the equivalent raw file path this contradicts the explicit claim that a tick can change a root command only in a previously waived unit fix make unattended write authority a host local operator grant that the signed profile cannot enlarge treat files consumed as privileged instructions as privileged operations not ordinary configuration test both canonical and compiled profiles against a real cron consumer with no waiver present
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: awk the other gets a 404 records unknown and contributes no link both use the same lock derived union path and the same alternatives 1 layout version even when no executable link changes the alternatives record itself differs fix persist verified alternatives metadata when first ingesting each member or bind that metadata into the lock do not publish a degraded union under the complete union s identity require byte for byte equality across cold cache warm cache and withdrawn archive builds
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/awk the other gets a 404 records unknown and contributes no link both use the same lock derived union path and the same alternatives 1 layout version even when no executable link changes the alternatives record itself differs fix persist verified alternatives metadata when first ingesting each member or bind that metadata into the lock do not publish a degraded union under the complete union s identity require byte for byte equality across cold cache warm cache and withdrawn archive builds
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: awk the other gets a 404 records unknown and contributes no link both use the same lock derived union path and the same alternatives 1 layout version even when no executable link changes the alternatives record itself differs fix persist verified alternatives metadata when first ingesting each member or bind that metadata into the lock do not publish a degraded union under the complete union s identity require byte for byte equality across cold cache warm cache and withdrawn archive builds
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: conversion verifies archive integrity but the supplied contract does not authenticate which archive the target was authorized to restore an operator staging two conversions can copy host a s matching state set json and archive to host b the archive hash restored tree digest and account name checks can all pass for a validator that can transfer the wrong signing keys for a vault it can import another service s records the spec delegates transport to anywhere and explicitly says its payload was not exercised fix bind the manifest digest source identity authorized destination and conversion attempt into the acknowledged conversion plan authenticate and encrypt sensitive archives for that destination reject a complete internally consistent bundle copied from another conversion
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/conversion verifies archive integrity but the supplied contract does not authenticate which archive the target was authorized to restore an operator staging two conversions can copy host a s matching state set json and archive to host b the archive hash restored tree digest and account name checks can all pass for a validator that can transfer the wrong signing keys for a vault it can import another service s records the spec delegates transport to anywhere and explicitly says its payload was not exercised fix bind the manifest digest source identity authorized destination and conversion attempt into the acknowledged conversion plan authenticate and encrypt sensitive archives for that destination reject a complete internally consistent bundle copied from another conversion
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: conversion verifies archive integrity but the supplied contract does not authenticate which archive the target was authorized to restore an operator staging two conversions can copy host a s matching state set json and archive to host b the archive hash restored tree digest and account name checks can all pass for a validator that can transfer the wrong signing keys for a vault it can import another service s records the spec delegates transport to anywhere and explicitly says its payload was not exercised fix bind the manifest digest source identity authorized destination and conversion attempt into the acknowledged conversion plan authenticate and encrypt sensitive archives for that destination reject a complete internally consistent bundle copied from another conversion
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: firewall mutations too or refuse unattended remote use of those mutations test with one legitimate path working while the required one is broken
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/firewall mutations too or refuse unattended remote use of those mutations test with one legitimate path working while the required one is broken
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: firewall mutations too or refuse unattended remote use of those mutations test with one legitimate path working while the required one is broken
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: pause intent before publishing the rollback make every agent consult it under the apply lock and make recovery finish the pause before admitting another tick fault inject after the generation commit and between individual marker writes
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/pause intent before publishing the rollback make every agent consult it under the apply lock and make recovery finish the pause before admitting another tick fault inject after the generation commit and between individual marker writes
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: pause intent before publishing the rollback make every agent consult it under the apply lock and make recovery finish the pause before admitting another tick fault inject after the generation commit and between individual marker writes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: recovery can delete the snapshot from which the operator just recovered on a layout restored to a writable copy of snapshot n the old state contains n s pre creation record but the mounted root is not n s original path the next orphan sweep can therefore delete n the spec identifies this as open not an accepted residual fix preserve the source snapshot s identity across copy based restore or suppress orphan deletion until ancestry is reconciled make a real copy based rollback followed by boot recovery an ar4 acceptance test testing a boot directly into n is not equivalent
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/recovery can delete the snapshot from which the operator just recovered on a layout restored to a writable copy of snapshot n the old state contains n s pre creation record but the mounted root is not n s original path the next orphan sweep can therefore delete n the spec identifies this as open not an accepted residual fix preserve the source snapshot s identity across copy based restore or suppress orphan deletion until ancestry is reconciled make a real copy based rollback followed by boot recovery an ar4 acceptance test testing a boot directly into n is not equivalent
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: recovery can delete the snapshot from which the operator just recovered on a layout restored to a writable copy of snapshot n the old state contains n s pre creation record but the mounted root is not n s original path the next orphan sweep can therefore delete n the spec identifies this as open not an accepted residual fix preserve the source snapshot s identity across copy based restore or suppress orphan deletion until ancestry is reconciled make a real copy based rollback followed by boot recovery an ar4 acceptance test testing a boot directly into n is not equivalent
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-19-ar4-root-snapshot-minor-findings-to-resolve-at-landing.md finding 1 (addendum 1a04fa29)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: repro that includes the accepted sequence last issuedat quarantine and pause state after a host has accepted sequence 50 booting a snapshot taken at 40 can make a still unexpired signed 41 acceptable again atomic file replacement protects those records from torn writes not from restoring an older internally consistent copy fix keep security high water marks outside the root snapshot s rollback domain or require authenticated reconciliation with an off host checkpoint before agent applies resume test snapshot recovery after a quarantine and after a signer or recipient key change
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/repro that includes the accepted sequence last issuedat quarantine and pause state after a host has accepted sequence 50 booting a snapshot taken at 40 can make a still unexpired signed 41 acceptable again atomic file replacement protects those records from torn writes not from restoring an older internally consistent copy fix keep security high water marks outside the root snapshot s rollback domain or require authenticated reconciliation with an off host checkpoint before agent applies resume test snapshot recovery after a quarantine and after a signer or recipient key change
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: repro that includes the accepted sequence last issuedat quarantine and pause state after a host has accepted sequence 50 booting a snapshot taken at 40 can make a still unexpired signed 41 acceptable again atomic file replacement protects those records from torn writes not from restoring an older internally consistent copy fix keep security high water marks outside the root snapshot s rollback domain or require authenticated reconciliation with an off host checkpoint before agent applies resume test snapshot recovery after a quarantine and after a signer or recipient key change
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: restore procedure or an explicit forward only recovery plan exercise a migration followed by an unrelated health check failure
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/restore procedure or an explicit forward only recovery plan exercise a migration followed by an unrelated health check failure
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: restore procedure or an explicit forward only recovery plan exercise a migration followed by an unrelated health check failure
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: stage admission does not require the candidate to use the agent architecture whose isolation was measured the legacy full engine agent has root and network access in the same process decodes archives there and writes opened secrets to disk a previous host can demonstrate the split agent controls while the candidate still has this entry point or a registered legacy secrets directory the candidate gets a human threat review but d8 explicitly imposes no admission condition fix add a candidate side check of installed unit definitions executable digests active entry points and legacy secret directories for stages 2 and 3 refuse the legacy configuration unless a named stage specific waiver approves those precise exposures keep d3 separate it is already a stated prerequisite not a missing one
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/stage admission does not require the candidate to use the agent architecture whose isolation was measured the legacy full engine agent has root and network access in the same process decodes archives there and writes opened secrets to disk a previous host can demonstrate the split agent controls while the candidate still has this entry point or a registered legacy secrets directory the candidate gets a human threat review but d8 explicitly imposes no admission condition fix add a candidate side check of installed unit definitions executable digests active entry points and legacy secret directories for stages 2 and 3 refuse the legacy configuration unless a named stage specific waiver approves those precise exposures keep d3 separate it is already a stated prerequisite not a missing one
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: stage admission does not require the candidate to use the agent architecture whose isolation was measured the legacy full engine agent has root and network access in the same process decodes archives there and writes opened secrets to disk a previous host can demonstrate the split agent controls while the candidate still has this entry point or a registered legacy secrets directory the candidate gets a human threat review but d8 explicitly imposes no admission condition fix add a candidate side check of installed unit definitions executable digests active entry points and legacy secret directories for stages 2 and 3 refuse the legacy configuration unless a named stage specific waiver approves those precise exposures keep d3 separate it is already a stated prerequisite not a missing one
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: the parity and conversion gates are narrower than the acceptance wording 12 3 describes parity on a reproos vm decision 32 actually uses a stock guest re identified for the test with srfull writing resources in place a13 separately reinstalls the stock base and copies the carried directory it does not run anywhere s protocol both gates can pass while a real conversion fails to deliver the restore unit or state to the target disk fix label the existing evidence renderer parity and restore rehearsal keep their milestone credit but add a separate qualification gate for destructive production conversion using an accepted reproos image actual anywhere payload independently identified disks and post boot service verification
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/the parity and conversion gates are narrower than the acceptance wording 12 3 describes parity on a reproos vm decision 32 actually uses a stock guest re identified for the test with srfull writing resources in place a13 separately reinstalls the stock base and copies the carried directory it does not run anywhere s protocol both gates can pass while a real conversion fails to deliver the restore unit or state to the target disk fix label the existing evidence renderer parity and restore rehearsal keep their milestone credit but add a separate qualification gate for destructive production conversion using an accepted reproos image actual anywhere payload independently identified disks and post boot service verification
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: the parity and conversion gates are narrower than the acceptance wording 12 3 describes parity on a reproos vm decision 32 actually uses a stock guest re identified for the test with srfull writing resources in place a13 separately reinstalls the stock base and copies the carried directory it does not run anywhere s protocol both gates can pass while a real conversion fails to deliver the restore unit or state to the target disk fix label the existing evidence renderer parity and restore rehearsal keep their milestone credit but add a separate qualification gate for destructive production conversion using an accepted reproos image actual anywhere payload independently identified disks and post boot service verification
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec ec3235f8 (§12.3); gap A13 Not-done item (same commit)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: the remote acknowledgement pins the profile text not the service transitions the operator is approving the anywhere digest covers bootstrap facts artifacts anchors and canonical profile text by contrast the ordinary add on plan id also covers live unit state collision verdicts and units affected by a propagated stop a base unit can become active between review and execution without changing the profile an apply that previously needed no stop can now stop a live service the remote command does not require the second stage 7 1 plan id fix compute and display the projected post bootstrap activation plan and bind it into the acknowledgement where that cannot be computed safely before bootstrap stop after bootstrap and require a second acknowledgement of the actual repro infra plan before applying the service profile
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/the remote acknowledgement pins the profile text not the service transitions the operator is approving the anywhere digest covers bootstrap facts artifacts anchors and canonical profile text by contrast the ordinary add on plan id also covers live unit state collision verdicts and units affected by a propagated stop a base unit can become active between review and execution without changing the profile an apply that previously needed no stop can now stop a live service the remote command does not require the second stage 7 1 plan id fix compute and display the projected post bootstrap activation plan and bind it into the acknowledgement where that cannot be computed safely before bootstrap stop after bootstrap and require a second acknowledgement of the actual repro infra plan before applying the service profile
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: the remote acknowledgement pins the profile text not the service transitions the operator is approving the anywhere digest covers bootstrap facts artifacts anchors and canonical profile text by contrast the ordinary add on plan id also covers live unit state collision verdicts and units affected by a propagated stop a base unit can become active between review and execution without changing the profile an apply that previously needed no stop can now stop a live service the remote command does not require the second stage 7 1 plan id fix compute and display the projected post bootstrap activation plan and bind it into the acknowledgement where that cannot be computed safely before bootstrap stop after bootstrap and require a second acknowledgement of the actual repro infra plan before applying the service profile
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: the rollback floor compares sequence numbers without establishing that they belong to the same target replay state is per target and decision 168 explicitly anticipates new target names the generation record and rollback rule however compare a bare sequence suppose a host moves from target a at sequence 900 to target b at sequence 10 with a signed floor of 10 if b fails confirmation a s 900 satisfies the numeric comparison despite never having contained b s security fix fix record and compare deployment stream or target trust epoch sequence a different stream is incomparable not newer require an explicit handover to authorize a cross stream fallback test this with deliberately inverted sequence magnitudes
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/the rollback floor compares sequence numbers without establishing that they belong to the same target replay state is per target and decision 168 explicitly anticipates new target names the generation record and rollback rule however compare a bare sequence suppose a host moves from target a at sequence 900 to target b at sequence 10 with a signed floor of 10 if b fails confirmation a s 900 satisfies the numeric comparison despite never having contained b s security fix fix record and compare deployment stream or target trust epoch sequence a different stream is incomparable not newer require an explicit handover to authorize a cross stream fallback test this with deliberately inverted sequence magnitudes
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: the rollback floor compares sequence numbers without establishing that they belong to the same target replay state is per target and decision 168 explicitly anticipates new target names the generation record and rollback rule however compare a bare sequence suppose a host moves from target a at sequence 900 to target b at sequence 10 with a signed floor of 10 if b fails confirmation a s 900 satisfies the numeric comparison despite never having contained b s security fix fix record and compare deployment stream or target trust epoch sequence a different stream is incomparable not newer require an explicit handover to authorize a cross stream fallback test this with deliberately inverted sequence magnitudes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: the tested installation contains a helper that the documented release installation does not the static build produces the sandbox launcher and the vm fixtures install it beside repro the spec says the release workflow and bootstrap do not a host installed from a release can therefore fail its first tool bearing profile despite the corresponding vm gate passing the shared launcher link is also outside the ledger and digests fix ship and verify the helper as part of the architecture specific release give its link an explicit owner and integrity rule and gate bootstrap from the published artifact set without fixture installed executables
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/the tested installation contains a helper that the documented release installation does not the static build produces the sandbox launcher and the vm fixtures install it beside repro the spec says the release workflow and bootstrap do not a host installed from a release can therefore fail its first tool bearing profile despite the corresponding vm gate passing the shared launcher link is also outside the ledger and digests fix ship and verify the helper as part of the architecture specific release give its link an explicit owner and integrity rule and gate bootstrap from the published artifact set without fixture installed executables
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: the tested installation contains a helper that the documented release installation does not the static build produces the sandbox launcher and the vm fixtures install it beside repro the spec says the release workflow and bootstrap do not a host installed from a release can therefore fail its first tool bearing profile despite the corresponding vm gate passing the shared launcher link is also outside the ledger and digests fix ship and verify the helper as part of the architecture specific release give its link an explicit owner and integrity rule and gate bootstrap from the published artifact set without fixture installed executables
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 798506a3 (§4.4 ideal); duplicate of issues/2026-10-31-addon-static-artefact-ships-no-sandbox-launcher-for-addon-tools.md (addendum edbd97f5) and 2026-11-02-addontool-launcher-link-is-unledgered-and-survives-uninstall.md
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: var with generation state a prolonged outage can consume the space needed to write recovery markers fix isolate or reserve recovery capacity specify byte and inode budgets for the outbox and define what happens at the limit coalesce repetitive heartbeats before dropping incident evidence make any loss count visible after reconnection test an unavailable sink through actual capacity exhaustion while performing a rollback
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/var with generation state a prolonged outage can consume the space needed to write recovery markers fix isolate or reserve recovery capacity specify byte and inode budgets for the outbox and define what happens at the limit coalesce repetitive heartbeats before dropping incident evidence make any loss count visible after reconnection test an unavailable sink through actual capacity exhaustion while performing a rollback
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: var with generation state a prolonged outage can consume the space needed to write recovery markers fix isolate or reserve recovery capacity specify byte and inode budgets for the outbox and define what happens at the limit coalesce repetitive heartbeats before dropping incident evidence make any loss count visible after reconnection test an unavailable sink through actual capacity exhaustion while performing a rollback
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q2
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: vaultwarden a rule from another activity can target that directory for an ownership or mode change the root tmpfiles operation is outside the requesting service s sandbox the agent s extra management path exclusions do not cover ordinary application data fix authorize both source and destination against service specific roots require explicit operator adoption before changing an existing foreign object s metadata and reject cross service copies by default test with a private directory that exists but has no tmpfiles fragment
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/vaultwarden a rule from another activity can target that directory for an ownership or mode change the root tmpfiles operation is outside the requesting service s sandbox the agent s extra management path exclusions do not cover ordinary application data fix authorize both source and destination against service specific roots require explicit operator adoption before changing an existing foreign object s metadata and reject cross service copies by default test with a private directory that exists but has no tmpfiles fragment
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: vaultwarden a rule from another activity can target that directory for an ownership or mode change the root tmpfiles operation is outside the requesting service s sandbox the agent s extra management path exclusions do not cover ordinary application data fix authorize both source and destination against service specific roots require explicit operator adoption before changing an existing foreign object s metadata and reject cross service copies by default test with a private directory that exists but has no tmpfiles fragment
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: verify can report clean after declared file permissions become unsafe for a declared 0640 root service copy changing it to 0644 is drift to the planner but addon verify and removal compare only content thus a confidentiality regression can remain invisible to the verification evidence used for the rollout clock fix use the same comparison in plan verify boot re assertion and removal for declared mode and group keep the existing tolerance for undeclared metadata test unchanged bytes with a widened mode and with a different group
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/verify can report clean after declared file permissions become unsafe for a declared 0640 root service copy changing it to 0644 is drift to the planner but addon verify and removal compare only content thus a confidentiality regression can remain invisible to the verification evidence used for the rollout clock fix use the same comparison in plan verify boot re assertion and removal for declared mode and group keep the existing tolerance for undeclared metadata test unchanged bytes with a widened mode and with a different group
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: verify can report clean after declared file permissions become unsafe for a declared 0640 root service copy changing it to 0644 is drift to the planner but addon verify and removal compare only content thus a confidentiality regression can remain invisible to the verification evidence used for the rollout clock fix use the same comparison in plan verify boot re assertion and removal for declared mode and group keep the existing tolerance for undeclared metadata test unchanged bytes with a widened mode and with a different group
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 03096d0a (§7.2); gap A13-area deliverable in milestones/ReproOS-Add-On-Mode.milestones.org (same commit)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s6: verify cycle before promotion specify the actual rpi2 upgrade using this path
+:PROPERTIES:
+:ID: r9/cov-reprobuild-specs-spec-s6/verify cycle before promotion specify the actual rpi2 upgrade using this path
+:ROUND: r9
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: verify cycle before promotion specify the actual rpi2 upgrade using this path
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high auxiliary indexes are not compatible with the promised streaming and bounded memory architecture
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high auxiliary indexes are not compatible with the promised streaming and bounded memory architecture
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high auxiliary indexes are not compatible with the promised streaming and bounded memory architecture
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high call context lookup is not well defined for nested calls
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high call context lookup is not well defined for nested calls
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high call context lookup is not well defined for nested calls
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high old ctfs dependency pins can silently turn valid traces into empty recordings
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high old ctfs dependency pins can silently turn valid traces into empty recordings
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high old ctfs dependency pins can silently turn valid traces into empty recordings
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high process spans cannot be represented by the specified single thread interval model
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high process spans cannot be represented by the specified single thread interval model
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high process spans cannot be represented by the specified single thread interval model
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high the tracereader api cannot safely implement an evicting decompression cache as specified
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high the tracereader api cannot safely implement an evicting decompression cache as specified
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high the tracereader api cannot safely implement an evicting decompression cache as specified
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high two incompatible physical layouts are specified for step values
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/high two incompatible physical layouts are specified for step values
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high two incompatible physical layouts are specified for step values
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: medium decompressed chunk sizes and cache budgets are not consistent with the stated performance estimates
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/medium decompressed chunk sizes and cache budgets are not consistent with the stated performance estimates
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: medium decompressed chunk sizes and cache budgets are not consistent with the stated performance estimates
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: medium event range queries rely on an ordering contract that is not sufficiently established
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/medium event range queries rely on an ordering contract that is not sufficiently established
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: medium event range queries rely on an ordering contract that is not sufficiently established
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: nim interning incompatibility produces corrupted function and type data
+:PROPERTIES:
+:ID: r9/ctfs-seek-reader-and-format-evolution/nim interning incompatibility produces corrupted function and type data
+:ROUND: r9
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: nim interning incompatibility produces corrupted function and type data
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: after results for the same commit keep the shared workflow pilot distinct from agent harbor s completed windows migration
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/after results for the same commit keep the shared workflow pilot distinct from agent harbor s completed windows migration
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: after results for the same commit keep the shared workflow pilot distinct from agent harbor s completed windows migration
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: arch alone works on one linux guest and fails on another or a required windows leg waits on a declared pool that cannot start a vm fix derive effective capabilities from host and guest image passthrough configuration runtime health and repository admission an unverifiable guest must not register as eligible replace static label existence with a canary that the intended repo can actually dispatch test both disabled pools and scale to zero healthy pools
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/arch alone works on one linux guest and fails on another or a required windows leg waits on a declared pool that cannot start a vm fix derive effective capabilities from host and guest image passthrough configuration runtime health and repository admission an unverifiable guest must not register as eligible replace static label existence with a canary that the intended repo can actually dispatch test both disabled pools and scale to zero healthy pools
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: arch alone works on one linux guest and fails on another or a required windows leg waits on a declared pool that cannot start a vm fix derive effective capabilities from host and guest image passthrough configuration runtime health and repository admission an unverifiable guest must not register as eligible replace static label existence with a canary that the intended repo can actually dispatch test both disabled pools and scale to zero healthy pools
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: build after setup just the deterministic env policy forbids precisely those invocations for new or migrated workflows the shared workflow being in pilot does not make a host toolchain equivalent to a declared shell trigger a new nix repo copies the standard template a warm persistent runner supplies an undeclared compiler a clean runner fails while both claim to run the same check fix provide one executable pre pilot template using the supported explicit environment command per platform and one migrated template using the shared action run both template families against clean fixture repos and label purely illustrative yaml as such
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/build after setup just the deterministic env policy forbids precisely those invocations for new or migrated workflows the shared workflow being in pilot does not make a host toolchain equivalent to a declared shell trigger a new nix repo copies the standard template a warm persistent runner supplies an undeclared compiler a clean runner fails while both claim to run the same check fix provide one executable pre pilot template using the supported explicit environment command per platform and one migrated template using the shared action run both template families against clean fixture repos and label purely illustrative yaml as such
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: build after setup just the deterministic env policy forbids precisely those invocations for new or migrated workflows the shared workflow being in pilot does not make a host toolchain equivalent to a declared shell trigger a new nix repo copies the standard template a warm persistent runner supplies an undeclared compiler a clean runner fails while both claim to run the same check fix provide one executable pre pilot template using the supported explicit environment command per platform and one migrated template using the shared action run both template families against clean fixture repos and label purely illustrative yaml as such
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: callee examples for anonymous same org private cross org private and mixed sets with named failure behavior when a grant is unavailable do not solve this by inheriting every caller secret
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/callee examples for anonymous same org private cross org private and mixed sets with named failure behavior when a grant is unavailable do not solve this by inheriting every caller secret
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: callee examples for anonymous same org private cross org private and mixed sets with named failure behavior when a grant is unavailable do not solve this by inheriting every caller secret
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 3 2 wrapper selection depends on whether repro happens to be on path not on the selected matrix flavor or whether the sibling supplies that reprobuild target the example also proves only that a build command succeeded not that the consumer used its output trigger a nix compatibility leg on a workstation with repro silently takes the reprobuild route alternatively a newly built recorder exists but the test finds an older one on path fix pass the selected flavor explicitly dispatch through a declared per sibling target map including windows diy and hand the test an absolute verified artifact path in acceptance tests install all wrappers and put a stale recorder first on path each leg must still use its declared wrapper and output
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci shared dev env md 3 2 wrapper selection depends on whether repro happens to be on path not on the selected matrix flavor or whether the sibling supplies that reprobuild target the example also proves only that a build command succeeded not that the consumer used its output trigger a nix compatibility leg on a workstation with repro silently takes the reprobuild route alternatively a newly built recorder exists but the test finds an older one on path fix pass the selected flavor explicitly dispatch through a declared per sibling target map including windows diy and hand the test an absolute verified artifact path in acceptance tests install all wrappers and put a stale recorder first on path each leg must still use its declared wrapper and output
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 3 2 wrapper selection depends on whether repro happens to be on path not on the selected matrix flavor or whether the sibling supplies that reprobuild target the example also proves only that a build command succeeded not that the consumer used its output trigger a nix compatibility leg on a workstation with repro silently takes the reprobuild route alternatively a newly built recorder exists but the test finds an older one on path fix pass the selected flavor explicitly dispatch through a declared per sibling target map including windows diy and hand the test an absolute verified artifact path in acceptance tests install all wrappers and put a stale recorder first on path each leg must still use its declared wrapper and output
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 3 3 ci runs the fleet s reprobuild the windows archive is verified against sha256sums from its prerelease that detects mismatched bytes but as specified does not bind a matching archive and checksum to the approved source commit or builder the linux cache route likewise refers out for its trust policy trigger an actor able to replace both release assets supplies an altered engine and its matching checksum the documented windows verification succeeds fix anchor the expected digest in separately reviewed pin metadata or verify a signed build attestation binding source sha packaging inputs target architecture and authorized builder to the digest treat an integrity or provenance failure as terminal not as a cache miss test substitution of both files together
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci shared dev env md 3 3 ci runs the fleet s reprobuild the windows archive is verified against sha256sums from its prerelease that detects mismatched bytes but as specified does not bind a matching archive and checksum to the approved source commit or builder the linux cache route likewise refers out for its trust policy trigger an actor able to replace both release assets supplies an altered engine and its matching checksum the documented windows verification succeeds fix anchor the expected digest in separately reviewed pin metadata or verify a signed build attestation binding source sha packaging inputs target architecture and authorized builder to the digest treat an integrity or provenance failure as terminal not as a cache miss test substitution of both files together
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 3 3 ci runs the fleet s reprobuild the windows archive is verified against sha256sums from its prerelease that detects mismatched bytes but as specified does not bind a matching archive and checksum to the approved source commit or builder the linux cache route likewise refers out for its trust policy trigger an actor able to replace both release assets supplies an altered engine and its matching checksum the documented windows verification succeeds fix anchor the expected digest in separately reviewed pin metadata or verify a signed build attestation binding source sha packaging inputs target architecture and authorized builder to the digest treat an integrity or provenance failure as terminal not as a cache miss test substitution of both files together
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 5 locating a package s files the repro prefix package normalization is not one to one for example foo bar and foo bar both become repro prefix foo bar the document specifies neither a naming restriction nor collision rejection trigger two catalog contributions with those names are activated together a consumer can receive a valid directory for the wrong package which an existence check will not catch fix reject normalized name collisions at environment construction and name both packages in the error or expose a lookup keyed by exact package identity include punctuation and case collisions in conformance tests
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci shared dev env md 5 locating a package s files the repro prefix package normalization is not one to one for example foo bar and foo bar both become repro prefix foo bar the document specifies neither a naming restriction nor collision rejection trigger two catalog contributions with those names are activated together a consumer can receive a valid directory for the wrong package which an existence check will not catch fix reject normalized name collisions at environment construction and name both packages in the error or expose a lookup keyed by exact package identity include punctuation and case collisions in conformance tests
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 5 locating a package s files the repro prefix package normalization is not one to one for example foo bar and foo bar both become repro prefix foo bar the document specifies neither a naming restriction nor collision rejection trigger two catalog contributions with those names are activated together a consumer can receive a valid directory for the wrong package which an existence check will not catch fix reject normalized name collisions at environment construction and name both packages in the error or expose a lookup keyed by exact package identity include punctuation and case collisions in conformance tests
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md branch filters must name the mainline merge queue triggers two enforcement procedures depend on the event they are supposed to establish a guard placed in a workflow cannot report that the last relevant workflow no longer fires the queue rollout demands a real merge group run before enabling the queue then explicitly says that event never fires without a queue trigger a repo migrates mainlines or opts into its first queue an unchecked mainline can remain silent a compliant operator cannot complete the queue procedure in the stated order fix audit workflow triggers independently against the declared branch role and ruleset inventory bootstrap the queue on a controlled branch or during a reversible canary window compare actual check names and shas then change protection keep a stable required aggregate check across matrix label renames
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md branch filters must name the mainline merge queue triggers two enforcement procedures depend on the event they are supposed to establish a guard placed in a workflow cannot report that the last relevant workflow no longer fires the queue rollout demands a real merge group run before enabling the queue then explicitly says that event never fires without a queue trigger a repo migrates mainlines or opts into its first queue an unchecked mainline can remain silent a compliant operator cannot complete the queue procedure in the stated order fix audit workflow triggers independently against the declared branch role and ruleset inventory bootstrap the queue on a controlled branch or during a reversible canary window compare actual check names and shas then change protection keep a stable required aggregate check across matrix label renames
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md branch filters must name the mainline merge queue triggers two enforcement procedures depend on the event they are supposed to establish a guard placed in a workflow cannot report that the last relevant workflow no longer fires the queue rollout demands a real merge group run before enabling the queue then explicitly says that event never fires without a queue trigger a repo migrates mainlines or opts into its first queue an unchecked mainline can remain silent a compliant operator cannot complete the queue procedure in the stated order fix audit workflow triggers independently against the declared branch role and ruleset inventory bootstrap the queue on a controlled branch or during a reversible canary window compare actual check names and shas then change protection keep a stable required aggregate check across matrix label renames
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md building artifacts from sibling repos the clone policy verifies declared revisions but the activation policy rediscovers directories using d or test path and approves their envrc it never establishes that the directory being executed is the checkout that was verified trigger a persistent workspace has an old or modified adjacent recorder directory a job omits that sibling from its clone list yet detection exports its path and the build loads it fix have the provisioner emit the exclusive job private map of repository id canonical path and verified sha certifying runs must consume that map reject unexpected or dirty directories and symlink escapes and never auto approve an ambient envrc keep adjacent directory discovery for interactive development
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md building artifacts from sibling repos the clone policy verifies declared revisions but the activation policy rediscovers directories using d or test path and approves their envrc it never establishes that the directory being executed is the checkout that was verified trigger a persistent workspace has an old or modified adjacent recorder directory a job omits that sibling from its clone list yet detection exports its path and the build loads it fix have the provisioner emit the exclusive job private map of repository id canonical path and verified sha certifying runs must consume that map reject unexpected or dirty directories and symlink escapes and never auto approve an ambient envrc keep adjacent directory discovery for interactive development
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md building artifacts from sibling repos the clone policy verifies declared revisions but the activation policy rediscovers directories using d or test path and approves their envrc it never establishes that the directory being executed is the checkout that was verified trigger a persistent workspace has an old or modified adjacent recorder directory a job omits that sibling from its clone list yet detection exports its path and the build loads it fix have the provisioner emit the exclusive job private map of repository id canonical path and verified sha certifying runs must consume that map reject unexpected or dirty directories and symlink escapes and never auto approve an ambient envrc keep adjacent directory discovery for interactive development
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md full log preservation in house artifact store standard ci template durable storage is mandatory but missing credentials return success and upload failures become warnings the prescribed uploader runs nix shell on a matrix whose windows legs explicitly lack nix the convenience copy is specified as one day while the standard template requests 30 days trigger an onboarded windows leg completes its mirror cannot start the only archive expires a runner lost before the final step cannot run if always at all fix use a platform independent uploader or independent collector track test result and evidence archived separately require a verified receipt for release evidence and retry ordinary mirrors before the temporary copy expires standardize retention and test windows missing credentials vpn loss and runner death
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md full log preservation in house artifact store standard ci template durable storage is mandatory but missing credentials return success and upload failures become warnings the prescribed uploader runs nix shell on a matrix whose windows legs explicitly lack nix the convenience copy is specified as one day while the standard template requests 30 days trigger an onboarded windows leg completes its mirror cannot start the only archive expires a runner lost before the final step cannot run if always at all fix use a platform independent uploader or independent collector track test result and evidence archived separately require a verified receipt for release evidence and retry ordinary mirrors before the temporary copy expires standardize retention and test windows missing credentials vpn loss and runner death
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md full log preservation in house artifact store standard ci template durable storage is mandatory but missing credentials return success and upload failures become warnings the prescribed uploader runs nix shell on a matrix whose windows legs explicitly lack nix the convenience copy is specified as one day while the standard template requests 30 days trigger an onboarded windows leg completes its mirror cannot start the only archive expires a runner lost before the final step cannot run if always at all fix use a platform independent uploader or independent collector track test result and evidence archived separately require a verified receipt for release evidence and retry ordinary mirrors before the temporary copy expires standardize retention and test windows missing credentials vpn loss and runner death
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md no ci on agents pin promotion requires pins yml on a pr into agents and cache publication is specified on a push to agents the fleet policy forbids both triggers this is not merely an unverified implementation the two prescriptions cannot both be followed trigger a pin bump configured under the branch policy never receives its specified check or populates the cache at the stated stage fix keep work on agents local run candidate build and validation on the promotion pr into dev and publish trusted outputs from the approved revision alternatively document an exact repo exact workflow exception in the owning branching policy specify which outputs if any may be published before approval
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md no ci on agents pin promotion requires pins yml on a pr into agents and cache publication is specified on a push to agents the fleet policy forbids both triggers this is not merely an unverified implementation the two prescriptions cannot both be followed trigger a pin bump configured under the branch policy never receives its specified check or populates the cache at the stated stage fix keep work on agents local run candidate build and validation on the promotion pr into dev and publish trusted outputs from the approved revision alternatively document an exact repo exact workflow exception in the owning branching policy specify which outputs if any may be published before approval
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md no ci on agents pin promotion requires pins yml on a pr into agents and cache publication is specified on a push to agents the fleet policy forbids both triggers this is not merely an unverified implementation the two prescriptions cannot both be followed trigger a pin bump configured under the branch policy never receives its specified check or populates the cache at the stated stage fix keep work on agents local run candidate build and validation on the promotion pr into dev and publish trusted outputs from the approved revision alternatively document an exact repo exact workflow exception in the owning branching policy specify which outputs if any may be published before approval
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md no ci on agents the skip rule distinguishes a developer machine from ci the landing rule makes that same developer machine the required gate for agents the distinction must instead be between an exploratory run and a certifying run trigger an agent lacks a recorder sibling both prerequisite and test print skipped and exit zero nothing in this bundle requires the local certificate producer to reject that result and no agents ci reruns it fix define a certifying execution mode independent of ci true in that mode require the expected suite inventory and materialized prerequisites before issuing a certificate demonstrate that removing the sibling permits an exploratory skip but prevents certification and push acceptance
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md no ci on agents the skip rule distinguishes a developer machine from ci the landing rule makes that same developer machine the required gate for agents the distinction must instead be between an exploratory run and a certifying run trigger an agent lacks a recorder sibling both prerequisite and test print skipped and exit zero nothing in this bundle requires the local certificate producer to reject that result and no agents ci reruns it fix define a certifying execution mode independent of ci true in that mode require the expected suite inventory and materialized prerequisites before issuing a certificate demonstrate that removing the sibling permits an exploratory skip but prevents certification and push acceptance
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md no ci on agents the skip rule distinguishes a developer machine from ci the landing rule makes that same developer machine the required gate for agents the distinction must instead be between an exploratory run and a certifying run trigger an agent lacks a recorder sibling both prerequisite and test print skipped and exit zero nothing in this bundle requires the local certificate producer to reject that result and no agents ci reruns it fix define a certifying execution mode independent of ci true in that mode require the expected suite inventory and materialized prerequisites before issuing a certificate demonstrate that removing the sibling permits an exploratory skip but prevents certification and push acceptance
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md reserved release capacity the text correctly says name routing does not police callers but still uses it to satisfy a requirement that releases not queue behind ordinary ci the named scale set has a cold floor one slot and a shared physical host uniqueness of the name proves neither admission nor physical headroom trigger an unrelated workflow requests the release name or general pools fill the host before the release guest boots the duplicate advertiser test passes in both cases fix route tag releases through an independently authorized release dispatcher or protected reusable workflow that validates caller and tag reserve enforceable host capacity saturate ordinary pools submit an unauthorized lane request then measure whether an authorized release starts within a stated bound apply the same admission reasoning to the claimed benchmark reservation
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md reserved release capacity the text correctly says name routing does not police callers but still uses it to satisfy a requirement that releases not queue behind ordinary ci the named scale set has a cold floor one slot and a shared physical host uniqueness of the name proves neither admission nor physical headroom trigger an unrelated workflow requests the release name or general pools fill the host before the release guest boots the duplicate advertiser test passes in both cases fix route tag releases through an independently authorized release dispatcher or protected reusable workflow that validates caller and tag reserve enforceable host capacity saturate ordinary pools submit an unauthorized lane request then measure whether an authorized release starts within a stated bound apply the same admission reasoning to the claimed benchmark reservation
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md reserved release capacity the text correctly says name routing does not police callers but still uses it to satisfy a requirement that releases not queue behind ordinary ci the named scale set has a cold floor one slot and a shared physical host uniqueness of the name proves neither admission nor physical headroom trigger an unrelated workflow requests the release name or general pools fill the host before the release guest boots the duplicate advertiser test passes in both cases fix route tag releases through an independently authorized release dispatcher or protected reusable workflow that validates caller and tag reserve enforceable host capacity saturate ordinary pools submit an unauthorized lane request then measure whether an authorized release starts within a stated bound apply the same admission reasoning to the claimed benchmark reservation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md resolving the sibling revision the normative rule says to use the lock of the commit under test the record store example instead uses the pr base sha and permits the previous push sha as fallback manual pin replacements are refused only under an optional setting trigger a pr changes both consumer code and its sibling pin from a to b the check tests the pr code against a and goes green the landed combination uses b a merge group candidate has no specified record production path either fix define the tested checkout and lock identity for each event resolve against the exact checked out candidate for synthetic commits specify who creates or derives the matching record refuse missing records and overrides on gating runs record the consumer sha lock digest and actual sibling heads together add a pr fixture where a passes and b fails
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md resolving the sibling revision the normative rule says to use the lock of the commit under test the record store example instead uses the pr base sha and permits the previous push sha as fallback manual pin replacements are refused only under an optional setting trigger a pr changes both consumer code and its sibling pin from a to b the check tests the pr code against a and goes green the landed combination uses b a merge group candidate has no specified record production path either fix define the tested checkout and lock identity for each event resolve against the exact checked out candidate for synthetic commits specify who creates or derives the matching record refuse missing records and overrides on gating runs record the consumer sha lock digest and actual sibling heads together add a pr fixture where a passes and b fails
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md resolving the sibling revision the normative rule says to use the lock of the commit under test the record store example instead uses the pr base sha and permits the previous push sha as fallback manual pin replacements are refused only under an optional setting trigger a pr changes both consumer code and its sibling pin from a to b the check tests the pr code against a and goes green the landed combination uses b a merge group candidate has no specified record production path either fix define the tested checkout and lock identity for each event resolve against the exact checked out candidate for synthetic commits specify who creates or derives the matching record refuse missing records and overrides on gating runs record the consumer sha lock digest and actual sibling heads together add a pr fixture where a passes and b fails
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md standard ci template choosing runs on labels required self hosted coverage matrix the five class ephemeral matrix does not request ephemeral its base labels deliberately match persistent runners too no admission rule separates untrusted pr code from those machines private source the vpn or subsequent credentialed jobs trigger a pr changes a build script its windows x64 leg runs on the persistent machine because the ephemeral pool is disabled withholding github secrets from that pr does not isolate the host fix classify the event and source trust before selecting hardware put untrusted builds in an enforced disposable runner group without private source privileged network access or writable trusted caches run private integration tests only through a separately authorized path bound to the reviewed sha where an isolated required leg is unavailable report it as blocked rather than silently using a persistent host
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md standard ci template choosing runs on labels required self hosted coverage matrix the five class ephemeral matrix does not request ephemeral its base labels deliberately match persistent runners too no admission rule separates untrusted pr code from those machines private source the vpn or subsequent credentialed jobs trigger a pr changes a build script its windows x64 leg runs on the persistent machine because the ephemeral pool is disabled withholding github secrets from that pr does not isolate the host fix classify the event and source trust before selecting hardware put untrusted builds in an enforced disposable runner group without private source privileged network access or writable trusted caches run private integration tests only through a separately authorized path bound to the reviewed sha where an isolated required leg is unavailable report it as blocked rather than silently using a persistent host
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md standard ci template choosing runs on labels required self hosted coverage matrix the five class ephemeral matrix does not request ephemeral its base labels deliberately match persistent runners too no admission rule separates untrusted pr code from those machines private source the vpn or subsequent credentialed jobs trigger a pr changes a build script its windows x64 leg runs on the persistent machine because the ephemeral pool is disabled withholding github secrets from that pr does not isolate the host fix classify the event and source trust before selecting hardware put untrusted builds in an enforced disposable runner group without private source privileged network access or writable trusted caches run private integration tests only through a separately authorized path bound to the reviewed sha where an isolated required leg is unavailable report it as blocked rather than silently using a persistent host
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md which credential for which repo required secrets the policy distributes the app s durable signing key to consumer repositories expressly prohibits narrowing same organization tokens and treats github com as the meaningful boundary the one hour lifetime limits a token not a stolen minting key trigger a compromised action or workflow that legitimately receives the pem can mint fresh tokens and read unrelated private repositories accessible to the installation it need not send a token to another host or compromise a fork pr fix keep the pem in a trusted issuer outside consumer jobs authenticate the requesting workflow authorize its repository event and ref and issue read only tokens for an independently approved sibling set public only clones get no credential make revocation and key rotation testable prove that a job approved for sibling a cannot read sibling b or mint another token
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/ci workflow standards md which credential for which repo required secrets the policy distributes the app s durable signing key to consumer repositories expressly prohibits narrowing same organization tokens and treats github com as the meaningful boundary the one hour lifetime limits a token not a stolen minting key trigger a compromised action or workflow that legitimately receives the pem can mint fresh tokens and read unrelated private repositories accessible to the installation it need not send a token to another host or compromise a fork pr fix keep the pem in a trusted issuer outside consumer jobs authenticate the requesting workflow authorize its repository event and ref and issue read only tokens for an independently approved sibling set public only clones get no credential make revocation and key rotation testable prove that a job approved for sibling a cannot read sibling b or mint another token
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md which credential for which repo required secrets the policy distributes the app s durable signing key to consumer repositories expressly prohibits narrowing same organization tokens and treats github com as the meaningful boundary the one hour lifetime limits a token not a stolen minting key trigger a compromised action or workflow that legitimately receives the pem can mint fresh tokens and read unrelated private repositories accessible to the installation it need not send a token to another host or compromise a fork pr fix keep the pem in a trusted issuer outside consumer jobs authenticate the requesting workflow authorize its repository event and ref and issue read only tokens for an independently approved sibling set public only clones get no credential make revocation and key rotation testable prove that a job approved for sibling a cannot read sibling b or mint another token
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: devops modules as the central input follows aligns inputs inside one resolved flake graph it does not make independently committed flake lock files in different repos resolve the same devops modules revision the cross repo equality and cache hit rationale claims more than the template enforces trigger repo a refreshes its lock after a shared input changes repo b does not both conform but get different nixpkgs the fleet pin section describes an analogous lag in infra fix state the per graph guarantee accurately where fleet wide equality is required compare resolved revisions to a named baseline define permitted lag or recorded holds and test a two repo drift fixture
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/devops modules as the central input follows aligns inputs inside one resolved flake graph it does not make independently committed flake lock files in different repos resolve the same devops modules revision the cross repo equality and cache hit rationale claims more than the template enforces trigger repo a refreshes its lock after a shared input changes repo b does not both conform but get different nixpkgs the fleet pin section describes an analogous lag in infra fix state the per graph guarantee accurately where fleet wide equality is required compare resolved revisions to a named baseline define permitted lag or recorded holds and test a two repo drift fixture
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: devops modules as the central input follows aligns inputs inside one resolved flake graph it does not make independently committed flake lock files in different repos resolve the same devops modules revision the cross repo equality and cache hit rationale claims more than the template enforces trigger repo a refreshes its lock after a shared input changes repo b does not both conform but get different nixpkgs the fleet pin section describes an analogous lag in infra fix state the per graph guarantee accurately where fleet wide equality is required compare resolved revisions to a named baseline define permitted lag or recorded holds and test a two repo drift fixture
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: explicit mode for both the reusable and inline selectors including a job that must stay off each runner type
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/explicit mode for both the reusable and inline selectors including a job that must stay off each runner type
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: explicit mode for both the reusable and inline selectors including a job that must stay off each runner type
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: lib not a flake argument followed by override options trigger the first sibling is present the no sibling case hides the defect fix build a bash array and invoke use flake submodules 1 overrides test zero one multiple and space containing sibling paths and assert which source the resulting shell actually uses
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/lib not a flake argument followed by override options trigger the first sibling is present the no sibling case hides the defect fix build a bash array and invoke use flake submodules 1 overrides test zero one multiple and space containing sibling paths and assert which source the resulting shell actually uses
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: lib not a flake argument followed by override options trigger the first sibling is present the no sibling case hides the defect fix build a bash array and invoke use flake submodules 1 overrides test zero one multiple and space containing sibling paths and assert which source the resulting shell actually uses
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: output overlap test a spaced path and run the target twice with an in tree override the second bundle must contain no prior output
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/output overlap test a spaced path and run the target twice with an in tree override the second bundle must contain no prior output
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: output overlap test a spaced path and run the target twice with an in tree override the second bundle must contain no prior output
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: profile specific outputs separate
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/profile specific outputs separate
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: profile specific outputs separate
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: shared agent instructions md shared build hosts the documented free space floor is a behavioral instruction for users explicitly trusted to override it the text records an actual unrelated infra job dying while writing its log telling the next agent not to repeat the command is not tenant isolation trigger one build disables the floor or simply consumes the remaining shared disk before collection catches up another repo loses its job and potentially its diagnostic evidence fix remove unnecessary host daemon trust from build identities impose enforced storage limits or separate volumes and reserve space for runner control and logs require a two tenant disk pressure test in which the offending build fails but the other job can still finish and archive its evidence
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/shared agent instructions md shared build hosts the documented free space floor is a behavioral instruction for users explicitly trusted to override it the text records an actual unrelated infra job dying while writing its log telling the next agent not to repeat the command is not tenant isolation trigger one build disables the floor or simply consumes the remaining shared disk before collection catches up another repo loses its job and potentially its diagnostic evidence fix remove unnecessary host daemon trust from build identities impose enforced storage limits or separate volumes and reserve space for runner control and logs require a two tenant disk pressure test in which the offending build fails but the other job can still finish and archive its evidence
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: shared agent instructions md shared build hosts the documented free space floor is a behavioral instruction for users explicitly trusted to override it the text records an actual unrelated infra job dying while writing its log telling the next agent not to repeat the command is not tenant isolation trigger one build disables the floor or simply consumes the remaining shared disk before collection catches up another repo loses its job and potentially its diagnostic evidence fix remove unnecessary host daemon trust from build identities impose enforced storage limits or separate volumes and reserve space for runner control and logs require a two tenant disk pressure test in which the offending build fails but the other job can still finish and archive its evidence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: workflow revisions desired engine sha observed deployed sha and install source per run provide distinct replay this run and test current candidate modes before advancing the pin preflight affected consumer tables and platform artifacts close rollout only on deployment evidence with a rollback pin
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/workflow revisions desired engine sha observed deployed sha and install source per run provide distinct replay this run and test current candidate modes before advancing the pin preflight affected consumer tables and platform artifacts close rollout only on deployment evidence with a rollback pin
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: workflow revisions desired engine sha observed deployed sha and install source per run provide distinct replay this run and test current candidate modes before advancing the pin preflight affected consumer tables and platform artifacts close rollout only on deployment evidence with a rollback pin
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: write and try to replace a completed attempt
+:PROPERTIES:
+:ID: r9/policies-ci-build-nix/write and try to replace a completed attempt
+:ROUND: r9
+:CLUSTER: policies-ci-build-nix
+:KEY: write and try to replace a completed attempt
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: an unverified recipe constraint does not fail the publication gate
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/an unverified recipe constraint does not fail the publication gate
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: an unverified recipe constraint does not fail the publication gate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: dependency source of truth migration is not fully delivered
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/dependency source of truth migration is not fully delivered
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: dependency source of truth migration is not fully delivered
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: develop source and variant solving lack a demonstrated end to end invariant
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/develop source and variant solving lack a demonstrated end to end invariant
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: develop source and variant solving lack a demonstrated end to end invariant
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q3 (version source); plan NLF-M12 67af09fe for the end-to-end test
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: fetch url canonicalization can produce an unusable or different repository
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/fetch url canonicalization can produce an unusable or different repository
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: fetch url canonicalization can produce an unusable or different repository
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: frozen pin unsat has no operation level recovery policy
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/frozen pin unsat has no operation level recovery policy
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: frozen pin unsat has no operation level recovery policy
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-12-the-incremental-re-solve-bound-ignores-that-freezing-makes-the-solve-incomplete.md; addendum af709728
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: implemented protocol v2 behavior is not yet supported by a completed platform acceptance gate
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/implemented protocol v2 behavior is not yet supported by a completed platform acceptance gate
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: implemented protocol v2 behavior is not yet supported by a completed platform acceptance gate
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (push-hook-publication-protocol.md Status and "Platform and full-suite gate")
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: lock solving has no verified single execution and cache boundary
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/lock solving has no verified single execution and cache boundary
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: lock solving has no verified single execution and cache boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: multi version safety cannot express provider conflicts or runtime instance equality
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/multi version safety cannot express provider conflicts or runtime instance equality
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: multi version safety cannot express provider conflicts or runtime instance equality
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: named committed locks are outside the settled publication contract
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/named committed locks are outside the settled publication contract
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: named committed locks are outside the settled publication contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: non writing solves can report success with missing develop dependency information
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/non writing solves can report success with missing develop dependency information
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: non writing solves can report success with missing develop dependency information
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar, recorded decision Unified-Locking-And-Hooks §14.3; no edit
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: provenance side table scoping is missing from the multi user cache contract
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/provenance side table scoping is missing from the multi user cache contract
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: provenance side table scoping is missing from the multi user cache contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 3e191c69 (Named-Lock-Files §6.3); code matches (threadvar LockProvenance)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: public tier isolation relies on labels supplied by the publisher
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/public tier isolation relies on labels supplied by the publisher
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: public tier isolation relies on labels supplied by the publisher
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: refresh has two substantially different meanings
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/refresh has two substantially different meanings
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: refresh has two substantially different meanings
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 68fd2346 (CLI/lock/refresh.md); code matches ("mode": "sibling-repin")
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: the canonical lock identity is not specified completely enough to prevent aliasing
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/the canonical lock identity is not specified completely enough to prevent aliasing
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: the canonical lock identity is not specified completely enough to prevent aliasing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: the treatment of dormant unselected packages remains internally unsettled
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/the treatment of dormant unselected packages remains internally unsettled
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: the treatment of dormant unselected packages remains internally unsettled
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q2
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* rb-locking-and-lock-files: two incompatible record formats occupy one lock namespace
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/two incompatible record formats occupy one lock namespace
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: two incompatible record formats occupy one lock namespace
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: unify when possible needs separate rules for generating and consuming locks
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/unify when possible needs separate rules for generating and consuming locks
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: unify when possible needs separate rules for generating and consuming locks
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: version interval observations do not by themselves cover changes to candidate metadata
+:PROPERTIES:
+:ID: r9/rb-locking-and-lock-files/version interval observations do not by themselves cover changes to candidate metadata
+:ROUND: r9
+:CLUSTER: rb-locking-and-lock-files
+:KEY: version interval observations do not by themselves cover changes to candidate metadata
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 3e4cdd97 (Locking-And-Solver strong fingerprint); code matches (solve_path_set.nim observeObject digestOfBody)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-observation-store: client defined sqlite migrations cross the daemon s privilege boundary
+:PROPERTIES:
+:ID: r9/runquota-observation-store/client defined sqlite migrations cross the daemon s privilege boundary
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: client defined sqlite migrations cross the daemon s privilege boundary
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: cross tenant observation access has no defined authorization gate
+:PROPERTIES:
+:ID: r9/runquota-observation-store/cross tenant observation access has no defined authorization gate
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: cross tenant observation access has no defined authorization gate
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: daemon backed observation completeness is knowingly false
+:PROPERTIES:
+:ID: r9/runquota-observation-store/daemon backed observation completeness is knowingly false
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: daemon backed observation completeness is knowingly false
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: durable execution identifiers have no specified allocation or collision protocol
+:PROPERTIES:
+:ID: r9/runquota-observation-store/durable execution identifiers have no specified allocation or collision protocol
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: durable execution identifiers have no specified allocation or collision protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: expensive sizing queries can block the admission authority
+:PROPERTIES:
+:ID: r9/runquota-observation-store/expensive sizing queries can block the admission authority
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: expensive sizing queries can block the admission authority
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: measurement provenance is lost when historical rows move between platforms
+:PROPERTIES:
+:ID: r9/runquota-observation-store/measurement provenance is lost when historical rows move between platforms
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: measurement provenance is lost when historical rows move between platforms
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: nonblocking telemetry delivery is not implementable on every specified transport
+:PROPERTIES:
+:ID: r9/runquota-observation-store/nonblocking telemetry delivery is not implementable on every specified transport
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: nonblocking telemetry delivery is not implementable on every specified transport
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: posix uids are not globally unique tenant identities
+:PROPERTIES:
+:ID: r9/runquota-observation-store/posix uids are not globally unique tenant identities
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: posix uids are not globally unique tenant identities
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: profile saturation silently underestimates large workloads
+:PROPERTIES:
+:ID: r9/runquota-observation-store/profile saturation silently underestimates large workloads
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: profile saturation silently underestimates large workloads
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: redacted and unredacted stores invalidate order independent merge
+:PROPERTIES:
+:ID: r9/runquota-observation-store/redacted and unredacted stores invalidate order independent merge
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: redacted and unredacted stores invalidate order independent merge
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: retention does not specify bounds for the runs table
+:PROPERTIES:
+:ID: r9/runquota-observation-store/retention does not specify bounds for the runs table
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: retention does not specify bounds for the runs table
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: run completion is not represented by a complete lifecycle contract
+:PROPERTIES:
+:ID: r9/runquota-observation-store/run completion is not represented by a complete lifecycle contract
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: run completion is not represented by a complete lifecycle contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: shared learned estimates permit cross user data poisoning
+:PROPERTIES:
+:ID: r9/runquota-observation-store/shared learned estimates permit cross user data poisoning
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: shared learned estimates permit cross user data poisoning
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: sizing adds independent quantiles that do not bound total memory
+:PROPERTIES:
+:ID: r9/runquota-observation-store/sizing adds independent quantiles that do not bound total memory
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: sizing adds independent quantiles that do not bound total memory
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the completed store milestone lacks verified end to end acceptance evidence
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the completed store milestone lacks verified end to end acceptance evidence
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the completed store milestone lacks verified end to end acceptance evidence
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 8597fb89 (spec/RunQuota-Observation-Store.md) + runquota 86f3633 (docs/database.md); gap: acceptance already planned as RQE-M22 test_rqe_m22_capture_gate_passes in milestones/2026-11-06-RunQuota-Everywhere.milestones.org; code keeps capture off by default
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-observation-store: the export default contradicts the required confidentiality policy
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the export default contradicts the required confidentiality policy
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the export default contradicts the required confidentiality policy
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the extension model cannot represent non executed outcomes it promises
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the extension model cannot represent non executed outcomes it promises
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the extension model cannot represent non executed outcomes it promises
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of reprobuild-pm issues/2026-11-29-an-action-served-from-the-cache-runs-no-process-so-its-ext-repro-action-row-has-no-execution-to-key-on.md (confirmed, awaiting owner decision; dated entry fc6eeeeb)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-observation-store: the memory residual is not a valid foreign rss measurement
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the memory residual is not a valid foreign rss measurement
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the memory residual is not a valid foreign rss measurement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the replay algorithm has undefined zero value cases
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the replay algorithm has undefined zero value cases
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the replay algorithm has undefined zero value cases
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 7cb02aca (spec/RunQuota-Protocol-And-Client-Libraries.md QuerySizing); gap: none, runquotad refuses N outside 1..1000000
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-observation-store: the termination schema does not match the completion protocol
+:PROPERTIES:
+:ID: r9/runquota-observation-store/the termination schema does not match the completion protocol
+:ROUND: r9
+:CLUSTER: runquota-observation-store
+:KEY: the termination schema does not match the completion protocol
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 58227fa4 (spec/RunQuota-Observation-Store.md § executions); gap: none, runquota already maps every finish (runquota_daemon.nim terminationOf, schema v9 CHECK)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: an unauthenticated incomplete handshake can terminate the host wide daemon
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/an unauthenticated incomplete handshake can terminate the host wide daemon
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: an unauthenticated incomplete handshake can terminate the host wide daemon
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: connection level flow control does not bound total daemon resource consumption
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/connection level flow control does not bound total daemon resource consumption
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: connection level flow control does not bound total daemon resource consumption
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: cross user inspection authorization is incomplete
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/cross user inspection authorization is incomplete
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: cross user inspection authorization is incomplete
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: daemon restart can invalidate the entire resource ledger while processes remain alive
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/daemon restart can invalidate the entire resource ledger while processes remain alive
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: daemon restart can invalidate the entire resource ledger while processes remain alive
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: frame level protocol limits and correlation rules are underspecified
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/frame level protocol limits and correlation rules are underspecified
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: frame level protocol limits and correlation rules are underspecified
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: incus forwarder lifetime is not equivalent to child process lifetime
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/incus forwarder lifetime is not equivalent to child process lifetime
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: incus forwarder lifetime is not equivalent to child process lifetime
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: jobserver ipc objects are capabilities but their delegation and lifetime rules are incomplete
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/jobserver ipc objects are capabilities but their delegation and lifetime rules are incomplete
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: jobserver ipc objects are capabilities but their delegation and lifetime rules are incomplete
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: machinelink has an incomplete guest authentication and availability model
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/machinelink has an incomplete guest authentication and availability model
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: machinelink has an incomplete guest authentication and availability model
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: pipelining has no sufficiently precise per session serialization contract
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/pipelining has no sufficiently precise per session serialization contract
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: pipelining has no sufficiently precise per session serialization contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the process execution performance gate is not yet supported by sufficient end to end evidence
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/the process execution performance gate is not yet supported by sufficient end to end evidence
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the process execution performance gate is not yet supported by sufficient end to end evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the shared memory trust boundary is an essential architectural dependency not yet reviewable
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/the shared memory trust boundary is an essential architectural dependency not yet reviewable
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the shared memory trust boundary is an essential architectural dependency not yet reviewable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: windows supervisor liveness semantics are not implementation grade
+:PROPERTIES:
+:ID: r9/runquota-protocol-and-admission/windows supervisor liveness semantics are not implementation grade
+:ROUND: r9
+:CLUSTER: runquota-protocol-and-admission
+:KEY: windows supervisor liveness semantics are not implementation grade
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high a producer can permanently wedge the observation ring
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high a producer can permanently wedge the observation ring
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high a producer can permanently wedge the observation ring
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high linux correctness is not dynamically established
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high linux correctness is not dynamically established
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high linux correctness is not dynamically established
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high multi word arbitration does not provide atomic resource vector admission
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high multi word arbitration does not provide atomic resource vector admission
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high multi word arbitration does not provide atomic resource vector admission
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high the published aggregate table lacks a complete interoperable layout
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high the published aggregate table lacks a complete interoperable layout
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high the published aggregate table lacks a complete interoperable layout
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high the release operation escapes the epoch fencing protocol
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high the release operation escapes the epoch fencing protocol
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high the release operation escapes the epoch fencing protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high the request slot publication protocol is not fully specified
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/high the request slot publication protocol is not fully specified
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high the request slot publication protocol is not fully specified
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: medium single consumer ownership of the observation ring is not enforced
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/medium single consumer ownership of the observation ring is not enforced
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium single consumer ownership of the observation ring is not enforced
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: holds in part only as a limitation the spec documents; the ring is rejected (RunQuota-Shared-Memory-Decision.md M22: Reject), so no consumer exists; no edit
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-shared-memory-transport: medium the packed cas multi word claim path leaks capacity on process death
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/medium the packed cas multi word claim path leaks capacity on process death
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium the packed cas multi word claim path leaks capacity on process death
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (RunQuota-Shared-Memory-Structures.md "The boundary this does not cross")
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-shared-memory-transport: medium the ring s completeness guarantee depends on an external integration that is absent
+:PROPERTIES:
+:ID: r9/runquota-shared-memory-transport/medium the ring s completeness guarantee depends on an external integration that is absent
+:ROUND: r9
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium the ring s completeness guarantee depends on an external integration that is absent
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: the ring is not the observation write path (RunQuota-Observation-Store.md, Decision M22 Reject); socket-path accounting is specified and tracked
+:UPDATED: 2026-11-30T19:26:09
+:END:
