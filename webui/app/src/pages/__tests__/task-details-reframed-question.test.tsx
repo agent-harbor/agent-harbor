@@ -337,12 +337,33 @@ describe('a reframed question on the task page', () => {
     renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
     const view = await screen.findByTestId('embedded-session-view');
     const feed = await within(view).findByTestId('center-view-activity-host');
-    fireEvent.click(within(view).getByTestId('embedded-session-view-fullscreen'));
+    const toggle = within(view).getByTestId('embedded-session-view-fullscreen');
+    const box = within(view).getByTestId('embedded-session-view-box');
+    const content = within(view).getByTestId('embedded-session-view-content');
+    // The content has its own height and the box follows it (the size helper
+    // animates the box), never the other way round.
+    expect(box.style.height).toBe('');
+    expect(content.style.height).toBe('320px');
+    fireEvent.click(toggle);
     expect(view.getAttribute('data-size')).toBe('fullscreen');
+    // A dialog that holds the focus: it opens on its own control, and Tab
+    // and Shift+Tab stay inside it.
+    expect(box.getAttribute('role')).toBe('dialog');
+    expect(box.getAttribute('aria-modal')).toBe('true');
+    expect(content.style.height).toBe(`${window.innerHeight}px`);
+    await waitFor(() => expect(document.activeElement).toBe(toggle));
+    for (let step = 0; step < 12; step++) {
+      fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+      expect(box.contains(document.activeElement)).toBe(true);
+    }
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
+    expect(box.contains(document.activeElement)).toBe(true);
     fireEvent.keyDown(within(view).getByTestId('embedded-session-view-region'), {
       key: 'Escape',
     });
     expect(view.getAttribute('data-size')).toBe('fixed');
+    expect(box.hasAttribute('role')).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(toggle));
     expect(within(view).getByTestId('center-view-activity-host')).toBe(feed);
   });
 

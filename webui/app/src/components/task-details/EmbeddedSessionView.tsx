@@ -75,9 +75,11 @@ function focusableAfter(element: HTMLElement): HTMLElement | undefined {
 }
 
 export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Element {
-  const startCollapsed =
+  // Read once, when the view mounts: on a narrow window it *starts*
+  // collapsed (TDP-AREQ26); a later resize leaves the operator's choice alone.
+  const startsCollapsedAtMount =
     typeof window !== 'undefined' && embeddedViewStartsCollapsed(window.innerWidth);
-  const [shown, setShown] = createSignal(!startCollapsed);
+  const [shown, setShown] = createSignal(!startsCollapsedAtMount);
   const [size, setSize] = createSignal<EmbeddedViewSize>('fixed');
   const [entered, setEntered] = createSignal(false);
   const [formHeight, setFormHeight] = createSignal(props.fallbackFormHeight ?? 0);
@@ -101,19 +103,62 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
     onCleanup(() => observer.disconnect());
   });
 
+  // The window's height, for full screen.
+  const [windowHeight, setWindowHeight] = createSignal(
+    typeof window === 'undefined' ? 0 : window.innerHeight,
+  );
+  onMount(() => {
+    const onResize = () => setWindowHeight(window.innerHeight);
+    window.addEventListener('resize', onResize);
+    onCleanup(() => window.removeEventListener('resize', onResize));
+  });
+
+  // The content's own height: the fixed one (the larger of 320 px and 40% of
+  // the form), the form's, or the window's in full screen.
   const height = () => {
     const form = formHeight();
+    if (size() === 'fullscreen') return windowHeight();
     if (size() === 'form' && form > 0) return form;
     return embeddedViewHeight(form);
   };
 
-  // The box's height changes (fixed ⇄ the form's height) at the motion tokens.
+  // Every size change (fixed ⇄ the form's height ⇄ full screen) animates
+  // through the shared size-change helper, at the motion tokens
+  // (Design-System.md "Size changes"): the content has its natural, set
+  // height, and the box follows it.
   createEffect(
     on(shown, value => {
       if (!value || !box || !content) return;
       onCleanup(animateHeightChanges(box, content));
     }),
   );
+
+  // Full screen is a dialog that holds the focus (the popup rules): it opens
+  // on its "Exit full screen" control, Tab stays inside it, Esc leaves it, and
+  // the focus returns to the control that opened it.
+  let fullscreenToggle: HTMLButtonElement | undefined;
+  const setFullscreen = (on: boolean) => {
+    setSize(on ? 'fullscreen' : 'fixed');
+    queueMicrotask(() => fullscreenToggle?.focus({ preventScroll: true }));
+  };
+  const trapTab = (event: KeyboardEvent): boolean => {
+    if (event.key !== 'Tab' || size() !== 'fullscreen' || !box) return false;
+    // The view counts as one stop, as in the form.
+    const stops = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+      element => (element === region || !region?.contains(element)) && !element.closest('[inert]'),
+    );
+    if (stops.length === 0) return false;
+    const active = document.activeElement;
+    const at = stops.findIndex(
+      stop => stop === active || (stop === region && region.contains(active)),
+    );
+    const next = event.shiftKey
+      ? stops[(at <= 0 ? stops.length : at) - 1]
+      : stops[(at + 1) % stops.length];
+    event.preventDefault();
+    next?.focus();
+    return true;
+  };
 
   const leave = () => {
     setEntered(false);
@@ -141,6 +186,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
   // approved (`TERMINAL_LEAVE_EVENT`, TerminalPanel's `isTerminalLeaveKey`).
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.defaultPrevented) return;
+    if (trapTab(event)) return;
     const onRegion = event.target === region;
     if (event.key === 'Escape') {
       const inside = !onRegion && !!region?.contains(event.target as Node);
@@ -150,8 +196,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
         leave();
       } else if (size() === 'fullscreen') {
         event.preventDefault();
-        setSize('fixed');
-        region?.focus({ preventScroll: true });
+        setFullscreen(false);
       }
       return;
     }
@@ -209,12 +254,19 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
           ref={box}
           class="flex flex-col overflow-hidden rounded border border-bdr-subtle bg-surface-page"
           classList={{
-            'fixed inset-0 z-50 m-0 rounded-none border-0': size() === 'fullscreen',
+            'fixed inset-x-0 top-0 z-50 m-0 rounded-none border-0': size() === 'fullscreen',
           }}
-          style={size() === 'fullscreen' ? undefined : { height: `${height()}px` }}
+          role={size() === 'fullscreen' ? 'dialog' : undefined}
+          aria-modal={size() === 'fullscreen' ? 'true' : undefined}
+          aria-label={size() === 'fullscreen' ? `${props.sessionLabel}, full screen` : undefined}
           data-testid="embedded-session-view-box"
         >
-          <div ref={content} class="flex min-h-0 flex-1 flex-col">
+          <div
+            ref={content}
+            class="flex flex-none flex-col"
+            style={{ height: `${height()}px` }}
+            data-testid="embedded-session-view-content"
+          >
             {/* The bar: whose session, the view switch and the size controls.
                 Its controls belong to the form's tab order; the view below
                 them is one Tab stop. */}
@@ -247,12 +299,13 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 {size() === 'form' ? 'Smaller' : 'Taller'}
               </button>
               <button
+                ref={fullscreenToggle}
                 type="button"
                 class="btn btn-ghost btn-sm"
                 aria-pressed={size() === 'fullscreen'}
                 data-testid="embedded-session-view-fullscreen"
                 title={size() === 'fullscreen' ? 'Leave full screen (Esc)' : 'Full screen'}
-                onClick={() => setSize(size() === 'fullscreen' ? 'fixed' : 'fullscreen')}
+                onClick={() => setFullscreen(size() !== 'fullscreen')}
               >
                 {size() === 'fullscreen' ? 'Exit full screen' : 'Full screen'}
               </button>
