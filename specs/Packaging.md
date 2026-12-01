@@ -3679,7 +3679,10 @@ former `--nix` route installed a store path with a hand-written unit and never t
    branch (an anonymous HEAD request), else `unstable`. `<user>` is the invoking user
    (`SUDO_USER`, else `USER`). The snapshot daemon operates only on the datasets and paths listed
    in `snapshotDaemon.allowedZfsDatasets` and `allowedBtrfsPaths`, which are empty (deny-all) by
-   default.
+   default. `[status:proposed]` An `allowedZfsDatasets` element may also be an attribute set
+   `{ dataset; users; groups; }` that only the named users and groups may use, while a string keeps
+   meaning every member of the access group
+   ([Privileged-Daemon.md § Per-principal ZFS dataset scoping](Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)).
 
 2. **Any other Linux host, whether or not it has Nix**: the
    [Native Installation Flow](#native-installation-flow). The native packages bring the system
