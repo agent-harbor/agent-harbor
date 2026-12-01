@@ -59,6 +59,7 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
 | `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
 | `credential-refs`                                                        | **grant**: credential references (never values)                                                                     | intersect                       |
+| `standing-approvals`                                                     | **grant**: list of [standing approvals](#standing-approvals) (connector capability, scope entries, limits, expiry)  | intersect                       |
 | `tools.adapter-installs`, `tools.network-agnostic`, `tools.external-mcp` | **grants**: tool lists                                                                                              | intersect                       |
 | `tools.per-adapter`                                                      | **grant**: tool lists per adapter install                                                                           | intersect per install           |
 | `network`                                                                | `{ mode = none \| allowlist \| brokered \| host, allowlist }`                                                       | narrow                          |
@@ -90,6 +91,34 @@ field and the layer. This is the profile-level form of the sandbox catalog's
 rule that an untrusted layer cannot turn the sandbox off or open egress
 ([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
 untrusted value a configured layer replaced is not the run's.
+
+### Standing approvals
+
+> **Status:** ☐ Amendment, approval pending. It carries out the profile route of
+> decision DI9 of [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
+> on the operator's ruling of 2026-12-01 (relayed by fm-mgr) that the approver's
+> **Always** answer may edit the execution profile.
+
+A **standing approval** records that a person approved a connector capability for
+later sessions: `{ capability, scope, limits, expires }`, where `capability` is a
+connector or tool capability key of the capability policy (not a name of the closed
+vocabulary above), `scope` the scope entries approved, `limits` their limits and
+`expires` an instant the approver set. The field is a grant like `capabilities`:
+
+- it is **intersected** across contributors, so a profile can only restate what the
+  layers above it already allow, and never widens them;
+- it is part of the published revision (sorted, so equal definitions stay one
+  revision), so a change is a **new revision**, applied from the next launch; a
+  running session keeps the revision it is bound to;
+- at launch each entry is issued as a session capability grant **inside the
+  ceiling of that moment** and is dropped, with a note to the operator, when the
+  capability policy no longer allows it. It changes no effect and no ceiling.
+
+**The right.** Writing the field is publishing a revision, which needs the
+permission that publication already needs (`ah execution-profile publish`: the
+permission to manage the team's resources). No new right is added. The
+**Always** answer shows the profile route only to an approver who holds it, and
+the workspace-policy route needs `org.change`.
 
 ### Merge and narrowing rules
 
