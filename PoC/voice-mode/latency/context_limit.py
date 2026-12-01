@@ -51,9 +51,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "conductor"))
+sys.path.insert(0, str(HERE.parent / "keys"))
 
 import bench  # noqa: E402
 import guard  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 
 # numpy, soundfile, scipy and websockets are imported in the functions that
 # use them (utterance_pcm24, one_session), not here: check_context_limit.py
@@ -133,8 +135,12 @@ async def one_session(url: str, instr: str, pcm: np.ndarray) -> dict:
     import websockets  # noqa: PLC0415  (heavy: see the note at the imports)
 
     r = {"timings": [], "status": None, "error": None, "text": "", "audio_s": 0.0, "clients_max": 0}
+    # The inference node's key on the upgrade, when this host has one (IN-AREQ9;
+    # keys/inference_node_key.py), taken before t0 so no timed span changes.
+    headers = auth_headers(url)
     t0 = time.monotonic()
-    async with websockets.connect(url, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
+    async with websockets.connect(url, max_size=32 * 1024 * 1024, open_timeout=30,
+                                  additional_headers=headers) as ws:
         await ws.send(json.dumps({"type": "session.update", "session": {
             "instructions": instr, "turn_detection": None, "x_prefill": "commit"}}))
         for i in range(0, len(pcm), 480):  # 20 ms frames, as the conductor sends them
