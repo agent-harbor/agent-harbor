@@ -383,6 +383,14 @@ resources, the limits, the lifetime, the agent session and the agent's reason (s
 as the agent's claim, never trusted), and for a held request the exact arguments. The
 buttons are the sudo broker's: approve once, approve for the session, deny.
 
+_Amendment (decision NS8), approved 2026-12-01 by ZK (NS8):_ the approver chooses the scope on the
+screen, within the ceiling the policy states for the entry (a default and a ceiling per
+entry); a further answer, **Always**, stores a standing approval where the approver holds
+the right to write it, which is the host's realization of `AllowPersist{User}`. That
+answer is not offered for the high-risk tags, for a `hold` entry or when any scope entry it would store carries such a tag. The host's mechanics:
+[The approver chooses the
+scope](Department-SaaS-Connectors.md#the-approver-chooses-the-scope).
+
 ## The hold, approve and resume exchange
 
 Where no scope can express the decision, the broker holds **an individual request**
@@ -559,6 +567,9 @@ The document as a whole is approved: _Approved 2026-12-01 by ZK (drop-in package
 - **NS7: first adopters.** One service we do not operate, asked to implement the
   vendor requirements, and one command-line tool, to test the optional declarations.
   _Approved 2026-12-01 by ZK (NS7)._
+- **NS8: who chooses the scope of an approval.** The approver chooses among this call,
+  the session and (where permitted) a standing answer; the policy states the default
+  and the ceiling (the DI9 ruling). _Approved 2026-12-01 by ZK (NS8)._
 
 ## Cross-References
 
