@@ -668,6 +668,9 @@ let
           "server"
           "start"
           "--no-access-point-loop"
+          # A hub serves clients for as long as it runs; never exit on idle.
+          "--idle-timeout"
+          "0"
           "--rest-host"
           cfg.rest.host
           "--rest-port"
@@ -1928,7 +1931,7 @@ in
         WorkingDirectory = cfg.stateDir;
         UMask = "0077";
 
-        Restart = "on-failure";
+        Restart = "always";
         RestartSec = 2;
 
         NoNewPrivileges = true;

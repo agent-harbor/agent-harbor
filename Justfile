@@ -5535,8 +5535,9 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
-# Validate that every workflow runs metacraft-github-actions at a full commit
-# SHA, and that setup-dev-env's pin names the ref it was taken from.
+# Validate that every workflow runs metacraft-github-actions' setup-reprobuild
+# and setup-dev-env from a checkout at the `mga-ref` dispatch input (default
+# `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 

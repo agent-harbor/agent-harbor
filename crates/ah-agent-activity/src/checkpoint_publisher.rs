@@ -48,6 +48,16 @@ impl CheckpointPublisher {
         Self::default()
     }
 
+    /// When the next heartbeat is due (epoch milliseconds), if an unchanged
+    /// report is to be repeated; `0` before the first report, which is due
+    /// at once. The runner sleeps to this instead of looking on a timer.
+    pub fn heartbeat_due_ms(&self) -> u64 {
+        match &self.last {
+            Some(_) => self.published_at.saturating_add(HEARTBEAT_MS),
+            None => 0,
+        }
+    }
+
     /// Observes `tracker` at `now_ms` (the runner's clock, epoch milliseconds).
     /// Returns the payload to publish when the blockers changed, else `None`.
     pub fn observe(&mut self, tracker: &ActivityTracker, now_ms: u64) -> Option<serde_json::Value> {
