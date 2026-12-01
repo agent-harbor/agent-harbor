@@ -1256,9 +1256,10 @@ relayed by fm-mgr).
   holds `AH_JWT` and `AH_API_BASE_URL`, the durable command carries only the single-use
   `credential_reference` of a sealed grant, the placement's stored request never holds them, and the
   executor redeems the reference and gives the variables to the resumed agent. The token names the
-  resumed Manager session (the source), whose contract makes it a Manager's (approval: pending: the
+  resumed Manager session (the source), whose contract makes it a Manager's (the
   continuation itself has no execution contract), its `sub` is that session's installer, and it expires
-  at the continuation's lifetime. A continuation of any other session, and a native resume, gets none.
+  at the continuation's lifetime. _Approved 2026-12-01 by ZK (which session a resumed Manager's token
+  names)._ A continuation of any other session, and a native resume, gets none.
   The two fields are a versioned addition to `ResumeAgent`: an executor redeems them from
   `sessions.resume` version 1.1.0 on ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)), and the hub
   sends them only to an executor that advertises `^1.1`; an executor that advertises 1.0.0 is sent the
