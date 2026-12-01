@@ -1918,7 +1918,7 @@ mode explicitly is M14. Several server paths also assume a single process
 (startup reconciliation of every running session, the in-memory executor
 router and presence registry, in-process live event fan-out, and state in
 local files). Running two replicas of one server on one database is planned
-in [2026-12-01-Fleet-Hub-HA.milestones.org](../milestones/2026-12-01-Fleet-Hub-HA.milestones.org).
+in [2026-12-01-Hub-HA-On-PostgreSQL.milestones.org](../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org) (§ 10).
 
 The managed-service layer (admin API, billing, portal, hosted migrations
 and their row-level-security tests) is in the private `platform` repository.
@@ -1968,6 +1968,186 @@ billing, and executor-isolation vulnerabilities with reproductions (the
 commercial side of this is planned in the platform repo). The cross-tenant
 attack matrix (`cross_tenant_attack_matrix`) and the per-gate `nixos_test_*`
 cases in the milestones all execute here.
+
+<a id="10-hub-high-availability-on-postgresql"></a>
+
+<!-- cspell:words Patroni Cybertec's fscrypt gocryptfs -->
+
+## 10. Hub high availability on PostgreSQL
+
+A hub (the server in single-owner mode) can run as two active-active
+replicas on one PostgreSQL database, with a streaming standby. It reuses
+this document's design: durable leases, the outbox, database-claimed shards
+and fenced external effects. The plan, with the gap analysis against M1-M11,
+is
+[2026-12-01-Hub-HA-On-PostgreSQL.milestones.org](../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org).
+How a particular deployment places these pieces on hosts (hosts, names,
+cutover window, backups) belongs to that deployment, not to this spec.
+
+The requirements below were proposed on 2026-12-01 and await the operator's
+approval. Their ids (`FHA-AREQ<n>`) are kept from the first draft, which
+numbered them; FHA-AREQ10, FHA-AREQ11, FHA-AREQ13 and FHA-AREQ14 are not
+product requirements: 10 and 11 were deployment choices, 13 was withdrawn,
+and 14's general rule is part of FHA-AREQ6.
+
+### FHA-AREQ1: Two active-active hub replicas on one PostgreSQL database `[status:proposed]`
+
+Two replicas of `ah server` in single-owner mode share one PostgreSQL
+database. Each serves every route, and either one alone carries the full
+load at HPA-AREQ2's targets.
+Rationale: one hub process is a single point of failure for every session,
+daemon and LLM proxy that depends on it.
+Observation: the two-replica tests of the plan's milestones FHA-M8 to FHA-M10
+and FHA-M13 pass, with one replica killed at random under the hot-path
+harness load.
+
+### FHA-AREQ2: A primary with a streaming standby `[status:proposed]`
+
+The hub supports a PostgreSQL primary with a streaming-replication standby
+on a separate host. Replication is synchronous while the standby is
+connected and asynchronous while it is not. Failover is automatic, through a
+quorum-based manager (Patroni with etcd is the supported reference). No
+transaction the hub saw committed is lost in a failover. The hub reaches
+the current primary through a local router that follows the manager's
+health check (sqlx does not accept libpq multi-host URLs).
+Rationale: two hub replicas on one database instance only move the single
+point of failure.
+Observation: the NixOS VM test that kills the primary under load promotes
+the standby within 30 s, and every write committed before the kill is
+present after it.
+
+### FHA-AREQ3: The hub holds no state outside its database `[status:proposed]`
+
+This is MRP9's invariant. In-memory structures (topics, the roster, the inbox
+set, the account-limits view) are caches that rebuild from rows plus the
+database's change channel. Every local file the server keeps today in
+PostgreSQL mode becomes a table, or a shared secret that the deployment
+delivers to every replica. Planning and admission state (the planner owner,
+the limit book, admission, claim ids, reservations) are rows.
+Rationale: a replica that can be killed and replaced must hold nothing the
+other replica cannot read.
+Observation: the server runs the e2e suite with its state directory
+read-only, and MRP9's restart-from-database test passes on PostgreSQL.
+
+### FHA-AREQ4: A hub upgrade is a rolling restart `[status:proposed]`
+
+Each replica is drained, upgraded and restarted in turn. Schema migrations
+are expand/contract, so versions N and N+1 run on one schema. The upgrade
+fails no client request and drops no live event.
+Rationale: upgrades are the most frequent outage of a single hub.
+Observation: the previous release passes the e2e smoke suite against the
+new schema, and the two-replica drain test fails no request and leaves no
+stream with a gap.
+
+### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:proposed]`
+
+`ah server db migrate` copies a hub's SQLite database (SQLCipher included)
+into PostgreSQL. It verifies each table by count and content hash, copies a
+delta since a watermark, and runs in reverse for a rollback. A cutover is
+one planned stop whose length the tool measures in a rehearsal on a copy
+first. The deployment sets the bound; the tool reports the measured time
+and the per-table verification.
+Rationale: an existing hub's history must move without loss, and the stop
+must be predictable.
+Observation: a fixture with every table populated round-trips SQLite →
+PostgreSQL → SQLite with equal hashes, and a table without a delta rule
+makes the tool refuse.
+
+### FHA-AREQ6: Encryption at rest: SQLCipher on single-host setups; unencrypted PostgreSQL on dedicated hosts is recommended for HA `[status:proposed]`
+
+- A single-host hub on SQLite keeps SQLCipher. Its threat, other software
+  on the same machine reading the hub's data, is real where the hub shares
+  a machine with the user's other software.
+- In an HA setup the hub and the database run on dedicated hosts where no
+  user runs other software. Database-level encryption is not needed there,
+  and the unencrypted PostgreSQL is the recommended configuration: no
+  application-level sealing, no TDE, no patched server, and PostgreSQL's
+  own full-text search.
+- Such a deployment still uses disk encryption under the data directory,
+  the WAL and the backup staging, unlocked at boot from a key the host
+  holds. Backups are encrypted by the backup tool with a separate key, and
+  every connection uses TLS with `verify-full`.
+- A deployment that cannot dedicate its database hosts uses the option in
+  FHA-AREQ15.
+
+Rationale: SQLCipher was chosen to keep other software on the same machine
+from reading the data; dedicated database hosts remove that threat, and
+encrypting at the database level would cost search and operations for no
+gain there (operator, 2026-12-01).
+Observation: `docs/PostgreSQL-Deployment.md` § "Encryption at rest" states
+this, and the HA NixOS module's defaults match it.
+
+### FHA-AREQ7: Losing one replica fails no client request `[status:proposed]`
+
+A replica crash, kill or power loss fails no client request. Clients retry
+on the other replica, and every non-idempotent request carries an
+idempotency key the server deduplicates in the database. Live streams
+resume by sequence number with no gap and no duplicate. Events are
+published to subscribers only after the append's own commit, and never wait
+for the session index.
+Rationale: "no outage" means no failed requests, not a short one.
+Observation: the hot-path harness, which counts sequence-number gaps and
+duplicates per stream, shows zero failed requests, gaps and duplicates
+across a replica kill.
+
+### FHA-AREQ8: Singleton jobs under database leases with fencing terms `[status:proposed]`
+
+The planner owner, the claim executor, inventory per cloud account,
+pre-warm, history sync, the account-limits import and crash recovery each
+run under a database lease with a fencing term (M11, M14, M17). Every
+external effect they take carries the term.
+Rationale: with two replicas every leaderless loop runs twice.
+Observation: with two replicas, each singleton's effects carry one term at a
+time, and killing the holder moves the job within one lease period.
+
+### FHA-AREQ9: The LLM proxy runs as a pair with account-aware client failover `[status:proposed]`
+
+From the operator's LLM-HA request (2026-11-13):
+
+- Clients hold an ordered list of proxy URLs with their CA pins. They fail
+  over when the primary does not answer and fail back calmly. They never
+  fall back to direct provider access.
+- Every request names the session's bound account, so the fallback proxy
+  adopts the sticky binding.
+- Each proxy selects and switches accounts on its own while the hub is
+  down.
+- The proxy registration is cached on each device, so a launch does not
+  need the hub.
+- A proxy can run stateless: its state directory on tmpfs, its credentials
+  and token answers loaded into RAM at start, no SQLite or WAL.
+
+Rationale: the proxy is on every LLM request's path.
+Observation: with the primary proxy killed, and again with the hub also
+stopped, running sessions keep their bound accounts on the fallback, and no
+LLM request fails after the client's retry.
+
+### FHA-AREQ12: Continuous backups and point-in-time recovery `[status:proposed]`
+
+The hub's PostgreSQL database supports continuous off-host backups (base
+backups plus the WAL archive) and point-in-time recovery. M20's restore
+barrier keeps restored replicas from acting on stale leases.
+Rationale: replication protects against a lost host, not against a bad
+write.
+Observation: the NixOS VM test restores a pgBackRest backup to a point in
+time on a fresh node, and the restored replicas start behind the restore
+barrier.
+
+### FHA-AREQ15: Optional storage-level encryption for deployments that cannot dedicate their database hosts `[status:proposed]`
+
+An HA deployment can run Percona Server for PostgreSQL with `pg_tde`. This
+is the SQLCipher analogue: pages are encrypted on disk, and the keyed
+server reads plaintext. Every table uses `tde_heap`, and WAL encryption is
+on. pgBackRest runs with Percona's archive wrappers and its own repository
+encryption. Patroni streaming replication and PostgreSQL's full-text search
+are unchanged. The option is a NixOS module switch with its own tests; it
+is not the default.
+Rationale: some deployments cannot keep other software off their database
+hosts. Of the options surveyed on 2026-12-01, only `pg_tde` is open source
+and works with Patroni, pgBackRest and PostgreSQL FTS. Cybertec's and EDB's
+TDE need subscriptions, and fscrypt and gocryptfs do not keep plaintext
+from software already running on the host.
+Observation: the option's NixOS VM tests (failover, backup and restore, no
+marker string in the data files or WAL, history-store conformance) pass.
 
 ## Cross-links
 
