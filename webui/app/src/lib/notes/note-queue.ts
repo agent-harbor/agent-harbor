@@ -28,6 +28,8 @@ export interface PendingNote {
   capturedAt: string;
   /** Where it was captured, e.g. `phone-shortcut` or `phone-app`. */
   surface: string;
+  /** The page in focus when it was captured (a same-origin path), when there was one. */
+  context?: string;
   /** The recording, as 16-bit mono PCM WAV. */
   wav: Uint8Array;
   /** Upload attempts so far. */
@@ -161,6 +163,7 @@ export async function uploadPendingNotes(
           'X-AH-Note-Id': note.id,
           'X-AH-Captured-At': note.capturedAt,
           'X-AH-Surface': note.surface,
+          ...(note.context ? { 'X-AH-Note-Context': note.context } : {}),
           'X-AH-Requested-With': 'webui',
         },
         // A copy backed by a plain ArrayBuffer: IndexedDB may hand back a view

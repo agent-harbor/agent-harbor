@@ -33,7 +33,8 @@
  * the control note, with a working queue, is "Noted" and queued; then, with
  * queue writes failing, a second note is not "Noted": the page says it was not
  * saved and keeps it in memory. When the network returns both reach the hub
- * and the page says "Noted". The failing writes are this test's one stand-in:
+ * and the page says "Noted"; both carry the page in focus it was opened from
+ * (`?from=`). The failing writes are this test's one stand-in:
  * a script added before the page loads makes `IDBObjectStore.put` throw
  * `QuotaExceededError` once the test sets a flag, because no browser setting
  * fills the quota on demand.
@@ -369,7 +370,10 @@ test('phn_m4_note_queue_write_failure', async ({ browserName }) => {
     const page = await context.newPage();
     page.on('pageerror', error => log.record(`pageerror: ${String(error)}`));
     await page.goto(await workstation.loginUrl());
-    await page.goto(`${base}/notes/new`, { waitUntil: 'domcontentloaded' });
+    // Opened from a page of the app: that page goes with each note as its context.
+    await page.goto(`${base}/notes/new?from=${encodeURIComponent('/tasks/42')}`, {
+      waitUntil: 'domcontentloaded',
+    });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 120_000,
     });
@@ -401,6 +405,14 @@ test('phn_m4_note_queue_write_failure', async ({ browserName }) => {
     await expect.poll(listed, { timeout: 60_000 }).toBe(2);
     await expect(page.getByTestId('new-note-noted')).toHaveText('Noted');
     await expect(page.getByTestId('new-note-unsaved')).toHaveCount(0);
+    // Both carry the page in focus (Communication-Channels § Rough Notes).
+    const { notes } = await (
+      await page.request.get(`${base}/api/v1/voice/notes?status=all`)
+    ).json();
+    expect(notes.map((n: { context: string | null }) => n.context)).toEqual([
+      '/tasks/42',
+      '/tasks/42',
+    ]);
     log.record('control queued; the unsaved note was kept in memory and uploaded');
     await context.close();
   } finally {
