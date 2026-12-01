@@ -304,6 +304,8 @@ pkgs.testers.runNixOSTest {
         db1.wait_for_unit("ah-hub-db-hub-role.service")
         db1.wait_for_unit("ah-hub-db-backup-stanza.service")
         pg(db1, "CREATE TABLE ledger (id serial PRIMARY KEY, note text NOT NULL)")
+        # The hub owns its tables (its migrations run as its own role).
+        pg(db1, "ALTER TABLE ledger OWNER TO agent_harbor")
         pgbackrest(db1, "check")
         db1.succeed("systemctl start ah-hub-db-backup-full.service")
         info = pgbackrest(db1, "info")
@@ -363,11 +365,14 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the router routes to the node only after the hook has succeeded"):
         restored.succeed("touch ${barrierDir}/allow")
+        allowed_at = time.monotonic()
         restored.wait_until_succeeds("test -e ${barrierDir}/started", timeout=600)
         while restored.execute("test -e ${barrierDir}/done")[0] != 0:
             assert not router_ok(), "the router routed to the node while its barrier hook was running"
             time.sleep(1)
         hub.wait_until_succeeds("${common.hubPsql "SELECT 1"}", timeout=60)
+        print(f"restore: the hub reached the restored database {time.monotonic() - allowed_at:.1f} s "
+              "after the hook was allowed (one pgBackRest restore and recovery, plus the test hook's 20 s)")
         runs = restored.succeed("cat ${barrierDir}/runs")
         last = runs.strip().splitlines()[-1]
         assert f"--horizon {target}" in last and f"horizon={target}" in last, last
