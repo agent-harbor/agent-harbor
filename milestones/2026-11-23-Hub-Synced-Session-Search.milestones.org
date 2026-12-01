@@ -202,6 +202,18 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
+- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+  nixos-ci-bare-003). Today =PgContentStore=
+  (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
+  bundle import (=import_target=, =upsert_imported_session=,
+  =bundle_session_ids=) and to the backfill sync state (=sync_state=,
+  =apply_envelope_page=, =store_sync_read=); add them there, with the same
+  tests as the SQLite store. The hourly =ah session import --upload= is not
+  affected: it goes through the session index, which PostgreSQL serves.
+- [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
+  the hits and their order agree across the two stores but the bm25 scores
+  differ; the HSS3 JSON output must not promise a score that is comparable
+  across hubs unless that issue is fixed.
 *** Verification
 - test_name: chat sync idempotence
   description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
