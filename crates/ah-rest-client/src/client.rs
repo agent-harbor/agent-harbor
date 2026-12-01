@@ -722,14 +722,14 @@ impl RestClient {
     /// Read a scope's enabled Extra defaults (EX17): the enabled set AT the scope
     /// (each entry carrying its `extensions.<name>.options.<key>` overrides + the
     /// EX16 disabled state) plus the computed effective UNION across scopes.
-    /// Backs `GET /api/v1/extras/defaults`.
+    /// Backs `GET /api/v1/extensions/defaults`.
     pub async fn get_extra_defaults(
         &self,
-        scope: ExtraOptionsScope,
+        scope: ExtensionOptionsScope,
         workspace_id: Option<&str>,
         repo_id: Option<i64>,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
-        let mut url = self.base_url.join("/api/v1/extras/defaults")?;
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
+        let mut url = self.base_url.join("/api/v1/extensions/defaults")?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("scope", scope.as_str());
@@ -745,12 +745,12 @@ impl RestClient {
 
     /// Edit a scope's enabled Extra defaults (EX17): add/remove Extras (removals
     /// win) with optional per-scope option overrides, writing the `extras` config
-    /// fragment and returning the updated view. Backs `PUT /api/v1/extras/defaults`.
+    /// fragment and returning the updated view. Backs `PUT /api/v1/extensions/defaults`.
     pub async fn set_extra_defaults(
         &self,
-        request: &SetExtraDefaultsRequest,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
-        self.put("/api/v1/extras/defaults", request).await
+        request: &SetExtensionDefaultsRequest,
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
+        self.put("/api/v1/extensions/defaults", request).await
     }
 
     /// Get the deprecated task-level workspace diff.
@@ -2081,6 +2081,43 @@ impl RestClient {
             url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
         );
         self.delete(&path).await
+    }
+
+    /// One notification of the inbox with its deliveries
+    /// (`GET /api/v1/notifications/{id}`, `specs/Notification-Routing.md`).
+    /// Reads only. Returned as JSON: the notification types belong to the
+    /// routing crate, which this client does not depend on.
+    pub async fn get_notification(&self, id: &str) -> RestClientResult<serde_json::Value> {
+        let path = format!(
+            "/api/v1/notifications/{}",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// The notification `id` and the earlier, still open notifications of
+    /// its correlation, oldest first
+    /// (`GET /api/v1/notifications/{id}/correlated`). Reads only.
+    pub async fn get_correlated_notifications(
+        &self,
+        id: &str,
+    ) -> RestClientResult<Vec<serde_json::Value>> {
+        let path = format!(
+            "/api/v1/notifications/{}/correlated",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// Acknowledge a notification
+    /// (`POST /api/v1/notifications/{id}/acknowledge`).
+    pub async fn acknowledge_notification(&self, id: &str) -> RestClientResult<()> {
+        let path = format!(
+            "/api/v1/notifications/{}/acknowledge",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        let _: serde_json::Value = self.post(&path, &serde_json::json!({})).await?;
+        Ok(())
     }
 
     /// Get a specific session together with its lifecycle liveness state.
@@ -3690,7 +3727,7 @@ impl RestClient {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],

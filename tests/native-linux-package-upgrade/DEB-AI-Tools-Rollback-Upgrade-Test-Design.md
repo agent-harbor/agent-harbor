@@ -86,7 +86,7 @@ The host harness accepts
   pointer. The proof requires the daemon PID/version to remain the original N
   daemon after the failed package-manager attempt, and evidence that this fault
   fired: the successor's `daemon hot-upgrade fault injection: failing during
-  pre-drain runner adoption validation` message, in the apt/dpkg output or in a
+pre-drain runner adoption validation` message, in the apt/dpkg output or in a
   daemon log captured from that attempt. A maintainer-script or dpkg failure
   without that message does not demonstrate the fault and fails the proof.
 

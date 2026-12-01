@@ -12,11 +12,14 @@
 #   <batch>        e.g. batch-001
 #   <host>         a fleet host name (`fleet-campaign hosts`)
 #   <slug>         short name: the window becomes confirm-<slug>@spec-review
-#   <cap>          unconfirmed-issue bound per project (default 10, the guide's default)
+#   <cap>          unconfirmed-issue bound per project (default 10, the guide's default); the number of
+#                  findings checked is the batch's file_first size (make_filing_packages.py --cap)
 #
 # What it does, in order, stopping at the first failure: copy the batch, the guide drafts and the
 # earlier filing reports to ~/spec-review-filing/<slug> on the host; fill the brief template
 # (experiment/filing-briefs/confirm-batch.md); `fleet-campaign launch` the session with it.
+# BRIEF=<file> in the environment launches another kind of session (reconcile.md, apply-decisions.md) from
+# the same kind of batch directory: `candidates.json` with `clusters` and `file_first`.
 # It never runs `ah ask` and never touches a spec.
 set -euo pipefail
 
@@ -41,6 +44,7 @@ dest="spec-review-filing/$slug"
 window="confirm-$slug"
 
 n_clusters=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["clusters"]))' "$src/candidates.json")
+n_first=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["file_first"]))' "$src/candidates.json")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -57,8 +61,8 @@ rsync -a --delete "$tmp/stage/" "$host:$dest/"
 
 sed -e "s|{{WINDOW}}|$window@spec-review|g" -e "s|{{PROJECT}}|$proj|g" \
   -e "s|{{BATCH_DIR}}|~/$dest|g" -e "s|{{N_CLUSTERS}}|$n_clusters|g" \
-  -e "s|{{CAP}}|$cap|g" -e "s|{{SLUG}}|$slug|g" \
-  "$here/experiment/filing-briefs/confirm-batch.md" >"$tmp/brief.md"
+  -e "s|{{CAP}}|$cap|g" -e "s|{{N_FIRST}}|$n_first|g" -e "s|{{SLUG}}|$slug|g" \
+  "${BRIEF:-$here/experiment/filing-briefs/confirm-batch.md}" >"$tmp/brief.md"
 if grep -q '{{' "$tmp/brief.md"; then
   echo "unfilled placeholder in the brief" >&2
   exit 2

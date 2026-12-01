@@ -109,9 +109,9 @@ describe('renders department connectors catalog and write-gated proposal approva
     vi.clearAllMocks();
   });
 
-  it('keeps the Extras tab first and loads the connector catalog only when its tab opens', async () => {
+  it('keeps the Extensions tab first and loads the connector catalog only when its tab opens', async () => {
     renderMarketplace();
-    const extras = screen.getByRole('tab', { name: 'Extras' });
+    const extras = screen.getByRole('tab', { name: 'Extensions' });
     expect(extras.getAttribute('aria-selected')).toBe('true');
     expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe(extras.id);
     expect(listSaasConnectors).not.toHaveBeenCalled();

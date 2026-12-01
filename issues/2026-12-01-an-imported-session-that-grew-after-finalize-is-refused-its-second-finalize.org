@@ -1,0 +1,61 @@
+#+TITLE: An imported session that grew after its finalize is refused its second finalize (409 already finalized)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the fleet hub (macbook-2012) running pin 25.3 (=f7b0ea0c78=) and the import from nixos-ci-bare-001 (=ah= 0.6.17), hourly runs of 2026-12-01 00:25 and 02:40
+  :area: =crates/ah-rest-server/src/handlers/session_import.rs= (registration and =append= reopening a finalized recording), the recording finalize route
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Registering an existing key whose recording is finalized reopens the recording" and the =append= row of the registration table; FSA8
+  :END:
+
+* Observed
+
+  nixos-ci-bare-001's hourly import reported two Claude Code sessions as
+  failed, both with:
+
+  #+begin_example
+  the server refused the finalize with 409 Conflict:
+  {"error":"session already finalized","acknowledged_seq":1042,
+   "existing_final_event_seq":786,"received_final_event_seq":1042}
+  #+end_example
+
+  So the recording had been finalized at event 786 by an earlier run, the
+  native file then grew, the server acknowledged the appended events up to
+  1042, and the finalize of the grown recording was refused because the
+  recording was still final at 786. The run then exits non-zero (=Error: 2
+  session(s) failed to upload=), and every later run repeats it.
+
+* Expected
+
+  §3: registering an existing key whose recording is finalized, or an
+  =append= of a grown file, reopens the recording ("=append= reopens a
+  finalized recording before it stores the grown values … and raises the
+  generation"), so that the native file's new events are appended and
+  "finalizing again re-indexes the session". The second finalize at 1042
+  should succeed. A recording whose events beyond its final event were
+  acknowledged while it stayed final contradicts that: either the reopen did
+  not happen, or a finalize of the earlier upload marked the reopened
+  recording final again, which §3 says the events lock prevents.
+
+* Notes
+
+  Found from the hourly-import logs during FSA8's fleet census (read-only).
+  Not yet reproduced in a test. Read against the current tree, the code
+  looks as §3 requires: the =append= registration reopens under the
+  session's events lock before it stores the grown values and raises the
+  generation (=handlers/session_import.rs=), =RecordingsIndexStore::reopen=
+  clears =finalized=, =final_event_seq= and =finalized_at=, and the append
+  and finalize routes check the recording generation under the same lock
+  (=handlers/recording.rs=). So the cause needs a reproduction (or the hub's
+  logs for the two sessions): a finalize or an append path that skips the
+  generation check, a stored state written by an older pin, or one of
+  tonight's hub hotfixes. =ah-rest-server='s =session_import_api= already
+  covers growth after a finalize
+  (=single_user_register_reregister_append_and_grow=) and the race
+  (=a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording=),
+  so the next evidence is the hub's log and =recordings_index= /
+  =imported_sessions= rows for the two sessions, which only the hub's owner
+  (agent-upgrades) can read now that its =daemon.sqlite= is encrypted. The hub was restarted and patched several
+  times on 2026-11-30 and 2026-12-01, so the first step is a test of the
+  sequence (import, finalize, grow, import again) against the current tree.

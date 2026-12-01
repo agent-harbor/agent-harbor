@@ -45,7 +45,7 @@
 //! accept the dummy proxy key for a custom endpoint) and never issues a request,
 //! so it can neither surface a captured request (test 2) nor run the scripted
 //! probe (test 4). This mirrors how the sibling EX4b flagship
-//! (`extras_live_launch.rs`) treats OpenCode specially in this harness.
+//! (`extensions_live_launch.rs`) treats OpenCode specially in this harness.
 //!
 //! ## The headless-approval seam
 //!
@@ -646,7 +646,7 @@ async fn run_preamble_cell(agent: AgentType, ah_bin: &Path) -> Result<()> {
             let systems: Vec<String> = on
                 .requests
                 .iter()
-                .filter_map(ah_agents::extras_fixture::extract_system_prompt)
+                .filter_map(ah_agents::extensions_fixture::extract_system_prompt)
                 .collect();
             bail!(
                 "{:?}: the domain preamble marker {:?} did NOT surface in any captured system \
@@ -672,7 +672,7 @@ async fn run_preamble_cell(agent: AgentType, ah_bin: &Path) -> Result<()> {
 /// Matrixed across the agents that reliably emit a proxy-captured request through
 /// the launcher path here: **Codex** and **Claude Code**. OpenCode is EXCLUDED
 /// from this capture-based cell — as documented for the sibling EX4b flagship
-/// (`extras_live_launch.rs`), `ah opencode --llm-api …` does not reliably emit a
+/// (`extensions_live_launch.rs`), `ah opencode --llm-api …` does not reliably emit a
 /// proxy-captured request in this environment, so there is nothing to assert the
 /// preamble's presence/absence over. OpenCode is still exercised end-to-end by the
 /// exec-driven tests (1/3/4), which key off a real result marker rather than a

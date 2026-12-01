@@ -757,3 +757,16 @@ Entry format:
 - Category: tool-defect
 - Project-agnostic? yes.
 - Follow-up: bundles stay under about 1.0M characters; `split_oversize.py` splits by measured file size and lists single files too large to split.
+
+## 2026-11-30: deferred driver reused session slugs after rows were removed (tool defect, mine)
+
+After the bare-001 out-of-memory kill I removed three rows from `driver-state.tsv` and restarted the driver.
+It numbered new sessions by row count, so `d082`, `d083` and `d084` were issued twice. A reused slug makes
+`launch_filing.sh` replace the earlier session's host directory (`rsync --delete`) and makes
+`collect_report.sh` overwrite its report. Effects: the live `d083` codetracer session lost its work
+directory (it restored its four lost commits and saved a partial report: 23 of 30 findings checked); the
+reprobuild-specs launch under the same name failed to start; the first `d084` (metacraft-specs batch-005)
+report was overwritten and is lost (its spec commits are landed; its verdict files are not kept). Fix:
+`next_number` takes the largest slug used, with a test; the duplicate rows were renamed (`d082b`, `d084b`),
+and codetracer batch-023 and reprobuild-specs batch-008 were requeued under new slugs. Category: tool defect
+(state handling).

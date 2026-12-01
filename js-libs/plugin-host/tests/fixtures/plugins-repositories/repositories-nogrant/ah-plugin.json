@@ -1,0 +1,9 @@
+{
+  "id": "repositories-nogrant",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "panel", "title": "Repositories probe without the grant" }] },
+  "capabilities": { "sessions": ["read"], "data": ["read"], "network": ["github.com"] }
+}

@@ -3,7 +3,8 @@
 * Document
 :PROPERTIES:
 :current_milestone: HSS1
-:manager: session-search-mgr
+:manager: @session-search-mgr
+:next_steps: HSS1 is the current milestone; see its entry below. (Added 2026-11-29 so the milestone lint passes; the manager may replace it.)
 :last_updated: 2026-11-23
 :executive_summary: Operator request 2026-11-17: every agent session and chat from every device is indexed on the hub and searchable from any device: in the WebUI (search box in the storybook position of the dashboard and task-details pages) and in a CLI with sophisticated query operators for humans and agents. Scope decided: OSS hub (tenant zero, macbook-2012) first; commercial tenants later.
 :END:
@@ -53,7 +54,7 @@ decisions below are recorded there.
 
 ** HSS1: Hub deployed with FSA13 and the whole fleet's history uploaded
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: FSA13 in the dotfiles =agent-harbor= pin
 :complexity: medium
 :END:
@@ -72,7 +73,7 @@ decisions below are recorded there.
 
 ** HSS2: Extend the shared filter language for session search
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: FSA5
 :complexity: large
 :END:
@@ -101,7 +102,7 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 
 ** HSS3: CLI for humans and agents
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: HSS2
 :complexity: medium
 :END:
@@ -121,7 +122,7 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 
 ** HSS4: WebUI search box with the ? completion practice
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: HSS2
 :complexity: large
 :END:
@@ -148,7 +149,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 
 ** HSS5: Indexing by default
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: FSA8
 :complexity: medium
 :END:
@@ -167,7 +168,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 
 ** HSS6: On-demand chat sync and browser-automation chats
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: FSA12
 :complexity: large
 :END:
@@ -187,7 +188,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 
 ** HSS7: Acceptance runbook on the hub
 :PROPERTIES:
-:status: pending
+:status: planned
 :depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
 :complexity: medium
 :END:
@@ -196,3 +197,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   and by WebUI, with the same hits.
 - [ ] Runbook in =docs/= of agent-harbor and a note in dotfiles
   =docs/agent-harbor-deployment.md=.
+*** Verification
+- test_name: a session found from a second device
+  description: From a second device, the CLI and the WebUI find a session that ran on another host, with the same hits. (Restated from the first deliverable on 2026-11-29 so the milestone lint passes; the manager may replace it.)
+  status: pending
