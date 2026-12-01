@@ -1,4 +1,4 @@
-<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota runquotad RUNQUOTA -->
 
 ## AH Configuration
 
@@ -5130,6 +5130,32 @@ Behavior:
 - Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Sandbox RunQuota endpoint
+
+`[status:proposed]` Proposed 2026-12-01. Not yet approved.
+
+```toml
+[sandbox.runquota]
+endpoint = "/run/runquota/class-ci.sock"  # the host daemon's socket to carry into every sandbox (no default)
+class = "ci"                              # RUNQUOTA_CLASS, for hosts that serve no class sockets (no default)
+```
+
+- **`endpoint`** names the one RunQuota socket that every sandbox on this
+  host carries in
+  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-the-hosts-runquota-endpoint-statusproposed)).
+  It makes the sandbox's width a lease range
+  ([§ 21](Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)).
+  It is unset by default, and no endpoint is carried then.
+- **`class`** sets `RUNQUOTA_CLASS` for the sandbox's clients. Set it only
+  where the endpoint is the daemon's shared socket and the class cannot come
+  from a class socket. This is macOS today.
+
+Both keys are **daemon-wide**. They are read from the system and managed
+layers only, never from a user, workspace or database layer, the environment,
+a flag or a REST request
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). The reason is
+that a socket a caller could choose is a socket a caller could plant.
 
 #### Host-relative resource defaults
 

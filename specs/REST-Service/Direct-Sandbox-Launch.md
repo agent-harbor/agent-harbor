@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-14
 ---
 
-<!-- cspell:words GARM GOSTI JIT pgid starttime -->
+<!-- cspell:words GARM GOSTI JIT pgid starttime runquota runquotad RUNQUOTA overcommitting -->
 <!-- JJZCI is not a word: it is a fragment the tokenizer finds inside the
      base64 `cleanupToken` example below, so it is ignored here rather than
      added to the shared dictionary. -->
@@ -607,6 +607,72 @@ or, resolved by the server at launch:
 
 What a starting point should _contain_ for a given kind of job is decided by the
 caller (the starting point's project and its `build-command`), not by this API.
+
+### Leases in the host's RunQuota domain `[status:proposed]`
+
+> Proposed 2026-12-01, for the deliverable that makes every Linux
+> and macOS CI runner a sandbox job. Not yet approved.
+
+A CI host runs one RunQuota daemon. Its sandbox jobs and the agent builds
+beside them lease from that one daemon, which keeps the host busy without
+overcommitting its memory. A job reaches the daemon when the host configures
+an endpoint (`[sandbox.runquota] endpoint`,
+[Configuration](../Configuration.md#sandbox-runquota-endpoint)). The rules
+are those of every `ah sandbox` launch
+([Local-Sandboxing-on-Linux § 5.4.2](../Sandboxing/Local-Sandboxing-on-Linux.md#542-the-hosts-runquota-endpoint-statusproposed)).
+
+**Which endpoint.** Only the host's configuration names the endpoint, never
+a request.
+
+- A request whose `env` names a variable Agent Harbor sets for the job's
+  RunQuota client is refused with `422 invalid-sandbox-option`, naming the
+  variable. These are `RUNQUOTA_SOCKET`, `RUNQUOTA_ENDPOINT_OWNER_UID`,
+  `RUNQUOTA_ENDPOINT_GROUP`, `RUNQUOTA_ENDPOINT_SCOPE`, `RUNQUOTA_CLASS`,
+  `RUNQUOTA_CGROUP_ROOT` and `RUNQUOTA_AGENT_SESSION_SCOPE`.
+- `RUNQUOTA_SESSION` stays the job's own. Agent Harbor sets none, because a
+  runner exists before its job is assigned. The job's first step names the
+  session (`ci/<owner>/<repo>/<run>.<attempt>/<job>`; for example,
+  metacraft-github-actions' `setup-dev-env` does this).
+
+**Which class.** The class comes from the endpoint: a `class-ci.sock`
+endpoint grants class `ci`. Where the host serves no class sockets (macOS
+today), the configuration's `class` is set as `RUNQUOTA_CLASS`.
+
+**Width.** A runner's width is a lease range, not its vCPU count.
+
+- A step asks for `--width 1:<cores>`, where `<cores>` is the count the job
+  sees: the host's cores, because a sandbox has no CPU affinity mask. It runs
+  at the width it is granted.
+- With an endpoint configured, the request's `cpuMax` and `memoryMax` no
+  longer size the job. They bound only the job's processes that hold no lease
+  ([Local-Sandboxing-on-Linux § 21](../Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)).
+  A leased tree is held to its grant instead.
+- The whole job stays under `memory.max` = the
+  [host-relative](../Configuration.md#host-relative-resource-defaults)
+  `memory-max`.
+- Without an endpoint, `cpuMax` and `memoryMax` keep their meaning as the
+  job's hard limits.
+
+**Tests.** These live in `crates/ah-cli/tests/sandbox_jobs_rest.rs` and
+`sandbox_runquota_linux.rs`. Each runs against a `runquotad` the test starts
+and owns, and fails before the change:
+
+- `t_ah_sandbox_ci_step_holds_host_lease`: a job's step that runs
+  `runquota run -- sleep` shows its lease in the daemon's
+  `runquota leases --json`. The step's session is `ci/...`, and its class is
+  `ci`; the session is joined through `sessions --json` and
+  `status --json`.
+- `t_ah_sandbox_runquota_endpoint_not_replaceable`: inside the job, the
+  endpoint cannot be unlinked, renamed or bound over.
+- `t_ah_rest_env_cannot_name_runquota_variables`: a request that sets
+  `RUNQUOTA_SOCKET` is refused with `422`.
+- `t_ah_sandbox_leased_step_runs_at_granted_width`: for each N in
+  1..cores, a step granted N CPUs consumes about N CPUs of CPU time per second
+  of wall time. This holds even with `cpuMax` below N.
+- `t_ah_sandbox_unleased_step_stays_within_cpu_max`: a busy loop on every
+  core that holds no lease is throttled to `cpuMax`.
+- `t_ah_sandbox_job_cannot_raise_its_bounds`: writes to the `cpu.max` and
+  `memory.max` of the job's own cgroups fail inside the job.
 
 ### Get
 
