@@ -10260,9 +10260,6 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
-        "required": [
-          "question"
-        ],
         "properties": {
           "attachments": {
             "type": [
@@ -10299,7 +10296,7 @@
             "items": {
               "$ref": "#/components/schemas/FeedbackOption"
             },
-            "description": "Options for multiple choice (required when type is \"options\")"
+            "description": "Options for multiple choice (an \"options\" request carries these or\n`questions`, not both)"
           },
           "origin": {
             "oneOf": [
@@ -10314,7 +10311,17 @@
           },
           "question": {
             "type": "string",
-            "description": "The question or message to present to the user"
+            "description": "The question or message to present to the user. Required except on a\nrelated-options request (`questions`), whose own questions carry the\ntext; there it defaults to the first question's text\n([`Self::display_question`])."
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
           "sessionId": {
             "type": [
@@ -14995,6 +15002,83 @@
           }
         }
       },
+      "FeedbackQuestion": {
+        "type": "object",
+        "description": "One question of a related-options request.",
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short name for the question, unique in the request; `requires`\nreferences and the response's `answers` name the question by it."
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestionOption"
+            },
+            "description": "The options offered, in the order they are shown."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question text."
+          }
+        }
+      },
+      "FeedbackQuestionOption": {
+        "type": "object",
+        "description": "One option of a [`FeedbackQuestion`].",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What choosing it implies."
+          },
+          "label": {
+            "type": "string",
+            "description": "The option's label, unique within its question."
+          },
+          "requires": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackRequires",
+                "description": "The choices this option needs: one `\"<header>: <label>\"`, or a list of\nthem of which any one will do."
+              }
+            ]
+          }
+        }
+      },
+      "FeedbackRequires": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A single required choice, `\"<header>: <label>\"`."
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Several choices, any one of which satisfies the requirement."
+          }
+        ],
+        "description": "The `requires` of an option: one reference, or a list of which any one will do."
+      },
       "FeedbackResponse": {
         "type": "object",
         "description": "Feedback request details response.\n\nGET /api/v1/tasks/{id}/feedback/{fid} response",
@@ -15115,6 +15199,16 @@
           "question": {
             "type": "string",
             "description": "The question or message presented to the user"
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
           },
           "respondedBy": {
             "type": [

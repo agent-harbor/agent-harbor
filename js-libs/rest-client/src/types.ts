@@ -3673,6 +3673,44 @@ export interface FeedbackOption {
 }
 
 /**
+ * The `requires` of a related option: one `"<header>: <label>"`, or a list of
+ * them of which any one will do (specs/Agent-Feedback.md § "Related options").
+ */
+export type FeedbackRequires = string | string[];
+
+/** One option of a related question. */
+export interface FeedbackQuestionOption {
+  /** The option's label, unique within its question */
+  label: string;
+  /** What choosing it implies */
+  description?: string;
+  /** The choices it needs (any one of a list) */
+  requires?: FeedbackRequires;
+}
+
+/**
+ * One of up to four related questions an `options` request asks together
+ * (specs/Agent-Feedback.md § "Related options").
+ */
+export interface FeedbackQuestion {
+  /** Short name, unique in the request; references and answers use it */
+  header: string;
+  /** The question text */
+  question: string;
+  /** Whether more than one option may be chosen */
+  multiSelect?: boolean;
+  /** The options, in the order they are shown */
+  options: FeedbackQuestionOption[];
+}
+
+/**
+ * The response to a related-options request: the chosen labels per header.
+ */
+export interface FeedbackAnswersResponse {
+  answers: Record<string, string[]>;
+}
+
+/**
  * Request for human feedback.
  */
 export interface FeedbackRequest {
@@ -6885,10 +6923,12 @@ export interface FeedbackLinks {
 export interface CreateFeedbackRequest {
   /** Type of feedback being requested */
   type?: FeedbackType;
-  /** The question or message */
-  question: string;
+  /** The question or message (optional when `questions` carries the text) */
+  question?: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together, instead of `options` */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
@@ -7022,6 +7062,8 @@ export interface FeedbackResponseItem {
   question: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together (specs/Agent-Feedback.md § "Related options") */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
