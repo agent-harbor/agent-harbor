@@ -36,7 +36,6 @@ import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar'
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
 import { Relocatable } from './Relocatable';
-import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
 import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
@@ -76,7 +75,7 @@ import {
   PageStatusBar,
   StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
-import { LlmTrafficTab } from './LlmTrafficTab';
+import { SessionViewSwitch } from './SessionViewSwitch';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
@@ -146,8 +145,6 @@ function isSessionCompleted(status: string | undefined): boolean {
 }
 
 /** A tab of the centre's view switch: a segment of the shared segmented control. */
-const CENTER_TAB_CLASS = 'segmented-item';
-
 function ExportButton(props: {
   label: string;
   title: string;
@@ -768,7 +765,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <EmbeddedSessionView
         sessionLabel={askerLabel(reframed())}
         view={embeddedView()}
-        onView={setEmbeddedView}
+        viewSwitch={
+          <SessionViewSwitch
+            view={embeddedView()}
+            onView={setEmbeddedView}
+            sessionId={askerId()}
+            loadLlmTrafficAvailability={loadLlmTrafficAvailability}
+            guiStyle={guiStyle}
+            label={`${askerLabel(reframed())}: view`}
+            testIdPrefix="embedded-session-view"
+          />
+        }
         onShownChange={setEmbeddedShown}
         historyFrom={isAsync() ? asked() : undefined}
         activity={
@@ -924,73 +931,29 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
   // end of the instructions card's bottom row (the operator, 2026-11-19).
+  const guiStyle = {
+    get level() {
+      return verbosity();
+    },
+    get saved() {
+      return savedVerbosity();
+    },
+    onChange: setVerbosity,
+    onSave: () => {
+      saveVerbositySetting(verbosity());
+      setSavedVerbosity(verbosity());
+    },
+  };
   const viewSwitch = () => (
-    <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
-      <div class="segmented flex-none">
-        <div
-          class="flex items-stretch gap-0.5"
-          role="tablist"
-          aria-label="Center panel view"
-          data-testid="center-view-tabs"
-        >
-          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25), `[[E] GUI]`:
-              the style box in front of "GUI" opens the style menu; "GUI"
-              itself switches views. */}
-          <span
-            class={`${CENTER_TAB_CLASS} gap-0 p-0`}
-            data-selected={centerView() === 'activity'}
-            role="presentation"
-          >
-            <GuiStyleMenuButton
-              level={verbosity()}
-              saved={savedVerbosity()}
-              onChange={setVerbosity}
-              onSave={() => {
-                saveVerbositySetting(verbosity());
-                setSavedVerbosity(verbosity());
-              }}
-              guiShown={centerView() === 'activity'}
-              onShowGui={() => switchCenterView('activity')}
-            />
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerView() === 'activity'}
-              data-testid="center-view-tab-activity"
-              title="GUI: the conversation and the agent's activity, rendered"
-              onClick={() => switchCenterView('activity')}
-              class="self-stretch py-0.5 pl-1 pr-2.5"
-            >
-              GUI
-            </button>
-          </span>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'terminal'}
-            data-testid="center-view-tab-terminal"
-            title="TUI: the agent's own terminal interface"
-            onClick={() => switchCenterView('terminal')}
-            class={CENTER_TAB_CLASS}
-          >
-            TUI
-          </button>
-          {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
-              with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-          <Present when={focusedSessionId()}>
-            {sessionId => (
-              <LlmTrafficTab
-                sessionId={sessionId()}
-                loadAvailability={loadLlmTrafficAvailability}
-                selected={centerView() === 'raw-llm'}
-                onSelect={() => switchCenterView('raw-llm')}
-                class={CENTER_TAB_CLASS}
-              />
-            )}
-          </Present>
-        </div>
-      </div>
-    </div>
+    <SessionViewSwitch
+      view={centerView()}
+      onView={switchCenterView}
+      sessionId={focusedSessionId()}
+      loadLlmTrafficAvailability={loadLlmTrafficAvailability}
+      guiStyle={guiStyle}
+      label="Center panel view"
+      testIdPrefix="center-view"
+    />
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
   // at the right end of the instructions card's bottom row (the operator,

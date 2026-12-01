@@ -20,7 +20,7 @@
  *   (the terminal keeps its xterm and its socket).
  */
 
-import { For, Show, createEffect, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
+import { Show, createEffect, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
 import { animateHeightChanges } from '@agent-harbor/webui-shared/lib/motion';
 
 import {
@@ -36,18 +36,13 @@ import { TERMINAL_LEAVE_EVENT } from './TerminalPanel';
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
 
-const VIEW_TABS: readonly { kind: SessionViewKind; label: string; title: string }[] = [
-  { kind: 'activity', label: 'GUI', title: "GUI: the conversation and the agent's activity" },
-  { kind: 'terminal', label: 'TUI', title: "TUI: the agent's own terminal interface" },
-  { kind: 'raw-llm', label: 'LLM', title: "LLM: the session's LLM traffic" },
-];
-
 export interface EmbeddedSessionViewProps {
   /** The asking session's name ("Show <session>"). */
   sessionLabel: string;
   /** The view shown: the operator's last used one (the GUI feed at first). */
   view: SessionViewKind;
-  onView: (view: SessionViewKind) => void;
+  /** The view switch: the page's one `SessionViewSwitch`, pointed at this view. */
+  viewSwitch: JSX.Element;
   /** The GUI feed, scrolled to the asking question. */
   activity: JSX.Element;
   /** The terminal (the page's one xterm moves in here) or the session's history in it. */
@@ -243,31 +238,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                   )}
                 </Show>
               </span>
-              <div class="segmented flex-none">
-                <div
-                  class="flex items-stretch gap-0.5"
-                  role="tablist"
-                  aria-label={`${props.sessionLabel}: view`}
-                  data-testid="embedded-session-view-tabs"
-                >
-                  <For each={VIEW_TABS}>
-                    {tab => (
-                      <button
-                        type="button"
-                        role="tab"
-                        class="px-2 py-0.5"
-                        aria-selected={props.view === tab.kind}
-                        data-selected={props.view === tab.kind}
-                        title={tab.title}
-                        data-testid={`embedded-session-view-tab-${tab.kind}`}
-                        onClick={() => props.onView(tab.kind)}
-                      >
-                        {tab.label}
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </div>
+              {props.viewSwitch}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"

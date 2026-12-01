@@ -250,6 +250,13 @@ describe('a reframed question on the task page', () => {
     expect(column.contains(panel)).toBe(true);
     const created = terminals.created;
     const tabs = await screen.findByTestId('embedded-session-view-tabs');
+    // The column's own switch, shared: the segmented tabs, the GUI style
+    // menu and the LLM tab with its availability.
+    expect(within(tabs).getByTestId('embedded-session-view-tab-terminal').classList).toContain(
+      'segmented-item',
+    );
+    expect(within(tabs).getByTestId('activity-verbosity')).toBeTruthy();
+    expect(within(tabs).getByTestId('embedded-session-view-tab-raw-llm')).toBeTruthy();
     // Opens on the GUI feed at first.
     expect(
       within(tabs).getByTestId('embedded-session-view-tab-activity').getAttribute('aria-selected'),
