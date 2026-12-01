@@ -47,8 +47,11 @@
 
 * Plan
 
-  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10. Two options, decided with
-  selection-and-accounts (the proxy is the feed's sending side):
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10. selection-and-accounts (the proxy is
+  the feed's sending side) chose option 1 on 2026-12-01. Its four conditions
+  for the proxy's sender are in FHA-M10: a duplicate key is answered as taken;
+  a busy hub answers 503 or 429, never a final 4xx; one batched insert per
+  post; no 200 for an uncommitted tail. The options were:
 
   1. Recommended: *persisted usage rows.* The posting handler commits each
      record as a row, unique on =(org, session, request_id)=, before it
