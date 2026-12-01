@@ -4,224 +4,273 @@ status: Proposed
 last_updated: 2026-12-01
 ---
 
-<!-- cspell:words dlsym dladdr linkonce interposer interposers replacee NODELETE NOLOAD -->
+<!-- cspell:words dlsym dladdr linkonce interposer interposers replacee NODELETE NOLOAD Bsymbolic vDSO -->
 
 # Stackable Hooks Coordination ABI (version 1)
 
-> **Status:** Proposed, 2026-12-01. Not approved. It pins the layouts the
-> `stackable-hooks` crate has shipped since v0.6.16 and adds one symbol
-> (`__STACKABLE_ABI_VERSION`) and a conformance suite. Nothing here is
-> implemented beyond what `crates/stackable-hooks` already does, except where
-> a section says **new**.
+> **Status:** Proposed, 2026-12-01. Not approved.
+>
+> This document pins the registry layouts that the `stackable-hooks` crate has
+> shipped since v0.6.16, the "today" behaviour. Changes that version 1
+> requires and that no build ships yet are marked **new**. Each **new** item
+> changes `crates/stackable-hooks`, and is implemented only after approval.
 
 ## Summary
 
-Several libraries can hook the same C library functions in one process: Agent
-Harbor's command-trace shim and AgentHarborFS interpose shim, and a library
-from another project, such as a build tool's filesystem monitor preloaded into
-the commands it runs. When each library interposes a function on its own, the
-loader chains them in load order. Then each library's own internal calls run
-the other libraries' hooks, the real function may be resolved to another
-library's hook, and the process can recurse until its stack overflows.
-`crates/stackable-hooks/DESIGN.md` records these failures for two copies of
-one library.
+Several libraries can hook the same C library functions in one process:
 
-`stackable-hooks` avoids this with a shared registry: per hooked function, one
-canonical list of hook nodes that every participating library registers into,
-and one dispatcher that runs the list in priority order and then calls the real
-function once. So far the registry's layout has been an internal detail of the
-Rust crate. This document makes it an ABI. A library that is **not** built from
-the Rust crate, for example one written in Nim, can then take part by
-implementing exactly what is written here. Each library's hooks then run once
-per call, in priority order, and the real function is reached once.
+- Agent Harbor's command-trace shim and its AgentHarborFS interpose shim;
+- a library from another project, such as a build tool's filesystem monitor
+  that is preloaded into the commands it runs.
+
+If each library interposes on its own, the loader chains them in load order.
+Each library's internal calls then run the other libraries' hooks, the "real"
+function may resolve to another library's hook, and the process can recurse
+until its stack overflows. `crates/stackable-hooks/DESIGN.md` records these
+failures for two copies of one library.
+
+`stackable-hooks` avoids this with a shared registry: for each hooked function,
+one canonical list of hook nodes, which every participating library registers
+into. A dispatcher runs the list in priority order and then calls the real
+function once.
+
+Until now the registry has been an internal detail of the Rust crate. This
+document makes it an ABI. A library **not** built from the Rust crate, for
+example one written in Nim, can take part by implementing what is written here.
 
 ### Scope
 
-- Linux with glibc (`LD_PRELOAD`) and macOS (`DYLD_INSERT_LIBRARIES`,
-  `__DATA,__interpose`).
-- Windows (Detours, `crates/stackable-hooks/src/detours_windows.rs`) is **not**
-  covered by version 1; see "Open questions".
-- The copy election between two copies of **one** library on macOS
-  (`__DATA,__stk_copy_role`, DESIGN.md "macOS: several copies of one library")
-  is internal to that library. A participant with a different install name is
-  never a copy, and stays active beside it. Version 1 does not make the copy
-  election part of the ABI.
+- **Covered:** Linux with glibc (`LD_PRELOAD`), and macOS (`DYLD_INSERT_LIBRARIES`
+  with `__DATA,__interpose`).
+- **Not covered by version 1:** Windows (Detours,
+  `crates/stackable-hooks/src/detours_windows.rs`). See "Open questions".
+- **Internal to one library:** the copy election between two copies of **one**
+  library (DESIGN.md "macOS: several copies of one library", and "Linux",
+  items 2–3). A participant with a different install name or file is never a
+  copy of another.
+- **Outside the registry:** these symbols, which `exec_trampolines.rs` exports
+  directly: `execl`, `execle`, `execlp`, `system`, `popen`, `pclose`,
+  `wordexp`, `_IO_popen` and `__libc_system`. In version 1, a participant
+  **must not** define them.
 
 ## Terms
 
-- **Participant**: a shared library loaded into a process that registers hooks
-  through this ABI.
-- **Hooked function** `F`: a C library function, named by its C symbol (`open`,
-  `execve`, `write`, …).
-- **Registry of `F`**: the `Shared_F` structure (§ 1) whose instance all
-  participants use.
-- **Dispatcher of `F`**: the code that the platform's loader routes calls of `F`
-  to, which walks the registry (§ 3).
-- **Hook prototype of `F`**: the C prototype of `F`, with a node pointer added in
-  front (§ 2).
+| Term | Meaning |
+| ---- | ------- |
+| Participant | A shared library that registers hooks through this ABI. It must be preloaded **by absolute path**, or loaded with `dlopen` by absolute path. |
+| Identity | A participant's file name on Linux. Its install name (`LC_ID_DYLIB`) file name on macOS. Two loaded participants with one identity are **copies** of each other. |
+| `F` | A hooked C library function, named by its C symbol. |
+| Registry of `F` | The `Shared_F` instance that all participants use (§ 1). |
+| Dispatcher of `F` | The code the loader routes calls of `F` to (§ 3). |
 
 ## 1. The registry of a hooked function
 
-Every participant that hooks `F` defines, with default visibility and external
-linkage, a data symbol named `__STACKABLE_SHARED_F` with this C layout:
+Every participant that hooks `F` defines a data symbol named `__STACKABLE_SHARED_F`,
+with default visibility and external linkage, laid out in C as:
 
 ```c
 typedef struct Node_F Node_F;
-
 struct Node_F {
-    Node_F  *next;      /* next node, lower priority; NULL ends the list */
+    Node_F  *next;      /* next node; NULL ends the list */
     R      (*hook)(Node_F *self, /* F's parameters, § 2 */ ...);
     int32_t  priority;  /* lower runs first */
-};                      /* padded to pointer alignment, as a C compiler pads it */
+};                      /* padded to pointer alignment by the C compiler */
 
 typedef struct {
-    pthread_mutex_t lock;  /* serialises writers */
+    pthread_mutex_t lock;  /* serialises writers; PTHREAD_MUTEX_INITIALIZER */
     Node_F         *head;  /* first node, or NULL */
     void           *real;  /* cached address of the real F, or NULL */
 } Shared_F;
 ```
 
-`pthread_mutex_t` is the platform's type, statically initialised with
-`PTHREAD_MUTEX_INITIALIZER`. `head` and `real` start as `NULL`.
+**The canonical instance.** A participant finds the registry with
+`dlsym(RTLD_DEFAULT, "__STACKABLE_SHARED_F")`. If that returns `NULL`, it uses its
+own. All participants therefore share the instance of the first object, in
+global search order, that defines the symbol.
 
-**The canonical instance.** A participant finds the registry it uses with
-`dlsym(RTLD_DEFAULT, "__STACKABLE_SHARED_F")`. If that returns `NULL`, it uses
-its own instance. All participants therefore use the instance of the first
-object, in the loader's global search order, that defines the symbol. A
-participant resolves the canonical instance once per function and may cache it.
-On Linux the Rust crate places the instance in a `.gnu.linkonce.b.*` section.
-This is not part of the ABI: only the symbol's name and layout are.
+**Registering a node.** A participant registers each hook as one `Node_F`.
+It does this from a load-time constructor. Registration:
 
-**Registering a node.** A participant registers each hook as one `Node_F` that
-it owns. It does this from a load-time constructor, before its first hooked call
-can be dispatched to that hook. Registration:
+1. Take `lock`.
+2. If `head` is `NULL`, or `node->priority <= head->priority`: set
+   `node->next = head`, then publish `node` as `head`.
+3. Otherwise walk from `head` while `current->next` is not `NULL` and
+   `current->next->priority < node->priority`. Then set
+   `node->next = current->next`, and publish `node` as `current->next`.
+4. Release `lock`.
 
-1. take `lock`;
-2. if `head` is `NULL`, or the new node's `priority` is less than or equal to
-   `head->priority`, set `node->next = head` and then `head = node`;
-3. otherwise walk from `head` while `current->next` is not `NULL` and
-   `current->next->priority < node->priority`, then set
-   `node->next = current->next` and then `current->next = node`;
-4. release `lock`.
+The list runs in ascending priority. Among equal priorities, a node registered
+later runs **before** the ones already there.
 
-So the list runs in ascending priority. Among equal priorities, a node
-registered later runs **before** the ones already there. That is today's order,
-and version 1 pins it. Default priority is `0`. Priority `1000` is reserved for
-the propagation hooks (§ 5).
+The following priorities are reserved:
 
-**Nodes are never removed and never modified after they are linked.** A
-participant that registers anything stays loaded for the life of the process.
-A preloaded library is never unloaded. A participant loaded with `dlopen`
-reopens itself with `RTLD_NOLOAD | RTLD_NODELETE` before it registers.
-Dispatchers walk the list without taking `lock`, so a writer fills in a node
-completely before the single store that links it.
+| Priority | Reserved for |
+| -------- | ------------ |
+| `0` | the default |
+| `1000` | the propagation hooks (§ 5) |
+| `INT32_MAX` | the pass-through stub nodes that every Agent Harbor participant registers on Linux (§ 6) |
+
+**Publication (new).** Dispatchers walk the list without taking `lock`.
+
+- **Today:** both the store that links a node and the loads that walk the list
+  are plain memory accesses. A node registered while another thread
+  dispatches (a participant loaded with `dlopen` into a running process) can
+  be seen before its `next` field is.
+- **Version 1:** the linking store is a **release** store. Every load of `head`
+  and `next` on a walk is an **acquire** load. This is the rule the propagation
+  registry already follows (§ 5).
+
+Nodes are never removed, and never modified once linked.
+
+**Lifetime (new).** A participant that registers anything must stay mapped for
+the life of the process. A preloaded library is never unloaded.
+
+- **Today:** `DESIGN.md` says a participant loaded with `dlopen` reopens itself
+  with `RTLD_NOLOAD | RTLD_NODELETE` before it registers anything, but no code
+  does this. A `dlclose` of such a participant leaves dangling nodes.
+- **Version 1:** every participant does this before its first registration.
 
 **The real function.** `real` caches the address of the real `F` (§ 4). A
-participant that finds it `NULL` resolves it and stores the result. Two
-participants that race store the same value. A participant never stores the
-address of a participant's hook or dispatcher there.
+participant that finds it `NULL` resolves it, and stores the address with a
+release store. It never stores the address of any participant's definition.
 
 ## 2. Hook prototypes
 
-A node's `hook` is called with the C calling convention as
-`R hook(Node_F *self, P1 p1, …, Pn pn)`. `R` and `P1…Pn` are `F`'s return and
-parameter types from the platform's C headers. Every participant that hooks `F`
-uses the same prototype, because nodes from different participants share one
-list.
+A node's `hook` is called with the C calling convention, as
+`R hook(Node_F *self, P1, …, Pn)`. `R` and `P1…Pn` are `F`'s return and
+parameter types from the platform's C headers. Every participant that hooks
+`F` uses the same prototype, because nodes from different participants share
+one list.
 
-A variadic `F` takes a fixed prototype instead. The variadic tail becomes the
-parameter below, which every participant uses whether or not the call passed it.
-The dispatcher reads the tail the way the platform's calling convention passes
-it. On macOS arm64, where variadic arguments go on the stack, the Rust crate's
-`__stackable_variadic_dispatch_F` trampolines load the argument from `[sp]`
-before branching to the dispatcher.
+A variadic `F` takes the fixed prototype below instead:
 
-| `F`                     | Fixed prototype (after `Node_F *self`)                                | Why                                                             |
-| ----------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `open`, `open64`        | `const char *path, int flags, int mode`                               | `mode_t` is promoted to `int` through `...`                     |
-| `openat`, `openat64`    | `int dirfd, const char *path, int flags, int mode`                    | as above                                                        |
-| `fcntl`                 | `int fd, int cmd, unsigned long arg`                                  | the argument is an `int` or a pointer; `int` truncates pointers |
+| `F` | Fixed prototype (after `Node_F *self`) | Note |
+| --- | -------------------------------------- | ---- |
+| `open`, `open64` | `const char *path, int flags, int mode` | `mode_t` is promoted to `int` through `...` |
+| `openat`, `openat64` | `int dirfd, const char *path, int flags, int mode` | as above |
+| `fcntl` | `int fd, int cmd, unsigned long arg` | the argument is an `int` or a pointer, and `int` would truncate a pointer |
+| `clone` (Linux) | `int (*fn)(void *), void *stack, int flags, void *arg, pid_t *ptid, void *tls, pid_t *ctid` | glibc's full argument list |
 
-A function that version 1 does not list here and that is variadic cannot be
-hooked through this ABI until a later version adds it.
+A variadic function that version 1 does not list cannot be hooked through this
+ABI.
+
+**macOS on arm64** passes variadic arguments on the stack. Both directions
+therefore use assembly shims:
+
+- **Entry:** the Rust crate's `__stackable_variadic_dispatch_F` loads the
+  argument from `[sp]` before it branches to the dispatcher.
+- **Exit:** a call of the real `F` passes the argument back as a stack
+  variadic, through `__stackable_call_macos_variadic_{open,openat,fcntl}`.
+
+A foreign participant does the same in both directions.
 
 ## 3. Dispatch and the chain
 
-The platform's loader routes each call of `F` to exactly one dispatcher (§ 6
-says which one on each platform). The dispatcher:
+The loader routes each call of `F` to exactly one dispatcher. § 6 says which
+one, per platform. The dispatcher:
 
-1. gets the canonical registry;
-2. if hooks are not yet enabled in its library, or the current thread is already
-   inside a hook of its library (its re-entry guard, below), or `head` is
-   `NULL`: calls the real `F` and returns its result;
-3. otherwise raises its re-entry guard, calls `head->hook(head, args…)`, lowers
-   the guard, and returns the hook's result.
+1. **macOS only:** if its library is an inactive copy (DESIGN.md "Several
+   copies"), it calls the real `F`, resolved and cached privately rather than
+   in the registry, and returns.
+2. Gets the canonical registry.
+3. Calls the real `F` and returns if any of these holds:
+   - its library's hooks are not yet enabled;
+   - the current thread is inside a hook of **its** library (its re-entry
+     guard, below);
+   - `head` is `NULL`.
+4. Otherwise it raises its re-entry guard, calls `head->hook(head, args…)`,
+   lowers the guard, and returns the hook's result.
 
-A hook continues the chain by calling its `self->next->hook(self->next, args…)`,
-or the real `F` when `self->next` is `NULL`. A hook may also return without
-continuing, and may change the arguments it passes on.
+**Continuing the chain.** A hook continues the chain by calling
+`self->next->hook(self->next, args…)`, or the real `F` when `self->next` is
+`NULL`. A hook may return without continuing, and may change the arguments it
+passes on. If the continuing library's hooks are disabled, the continuation
+skips the rest of the chain and calls the real `F`.
 
-**Re-entry guard.** Each participant keeps its own per-thread hook depth. The
-dispatcher raises its own library's depth around the chain. When a hook
-continues the chain, its library lowers its own depth by one for the length of
-that call, so the rest of the chain still runs. This has two consequences that
-every participant has to handle:
+**Enabling.** Each library has its own "enabled" flag, which its constructor
+sets. The flag that counts is the **dispatching** library's. On Linux that is
+the first-loaded participant, whose constructor typically runs last among the
+preloads. Hooked calls made during the other participants' constructors
+therefore bypass the chain. That is today's behaviour, and version 1 keeps it.
 
-- A participant's internal calls of a hooked function, made from inside its
-  hook (opening its daemon's socket, writing a log line), are routed to the
-  dispatcher like any other call. They skip the chain **only** when the
-  dispatching library's guard is raised at that moment. Whether it is depends on
-  which library dispatched and on where in the chain the call was made.
-  **Each participant protects its own hooks** against its own internal calls,
-  with its own per-thread guard checked at the top of each of its hooks.
-- **A participant may see another participant's internal calls.** For example,
-  a filesystem monitor's hooks may observe the command-trace shim connecting to
-  its daemon's socket. A participant that must tell those calls apart identifies
-  them by their target. Version 1 shares no cross-library "inside a hook" flag.
-  Agent Harbor names its own daemon endpoint and libraries to other monitors
-  through the environment instead (see `specs/Command-Execution-Tracing.md`
-  and "Interaction with build-tool monitors" below).
+**Re-entry guard.** Each participant keeps its own per-thread hook depth:
 
-A hook body that fails (in the Rust crate, a panic caught at the hook boundary)
-calls the real `F` with the arguments it received and returns that result, so a
-failing hook does not take the call down.
+- the dispatcher raises its library's depth around the chain;
+- a hook that continues the chain lowers its library's depth by one for the
+  length of that call, so the rest of the chain runs.
+
+Two consequences follow, and every participant must handle them:
+
+- **A participant protects its own hooks.** Its internal calls of a hooked
+  function, made from inside its hook, reach a dispatcher like any other call.
+  They skip the chain only when the dispatching library's guard is up at that
+  moment. That depends on which library dispatched and on where in the chain
+  the call was made. So each participant checks its own per-thread guard at
+  the top of each of its hooks.
+- **A participant sees other participants' internal calls.** A filesystem
+  monitor's hooks will observe, for example, the command-trace shim opening
+  its daemon's socket. Version 1 has no cross-library "inside a hook" flag.
+  The monitor tells such calls apart by their target, through the variable in
+  "Interaction with build-tool monitors".
+
+**Failures.** A hook must not unwind across the C boundary. Agent Harbor's
+release builds use `panic = "abort"`, so a failing Agent Harbor hook ends the
+process. Its source has a `catch_unwind` fallback to the real function, but
+that runs only in unwinding builds.
 
 ## 4. Resolving the real function
 
-The real `F` is the first definition of `F`, in the loader's search order, that
-does not belong to a participant. A participant's own definitions of `F`, its
-dispatcher and the trampolines never count, whichever participant loaded first.
+The real `F` is the first definition of `F`, in the loader's search order,
+that belongs to no participant.
 
-- **Linux:** with one participant loaded, `dlsym(RTLD_NEXT, "F")` from that
-  participant. With several, skip every object that defines
-  `__STACKABLE_SHARED_F` and take the first definition loaded after the last of
-  them. The Rust crate walks glibc's link map (`dladdr1` with `RTLD_DL_LINKMAP`,
-  then `dlsym` on each later object's `dlopen(RTLD_NOLOAD)` handle; DESIGN.md
-  "Linux", item 2). An object counts as a participant when it exports
-  `__STACKABLE_PROPAGATION_REGISTRY` (§ 5). The participant that owns the
-  registry resolves `real` **in the constructor** that registers its first hook
-  of `F`, not on the first call. A function the C library lacks stays
-  unresolved, and its first call fails with `ENOSYS`. The reason is glibc's
-  loader lock: DESIGN.md "Linux", item 2.
-- **macOS:** follow the `__interpose` tuples. Each participant's tuple for `F`
-  has a replacee bound with every earlier interposer applied. Starting from a
-  participant's own tuple, keep replacing the replacee with that of the tuple
-  whose replacement it is, while it lies in a participant. The first address
-  outside a participant is the real `F`. With one participant loaded, scan the
-  images for `_F` and skip the interpose trampolines (`resolve_by_scanning`).
+**Linux:**
+
+- **One participant loaded:** `dlsym(RTLD_NEXT, "F")` from it.
+- **Several participants loaded:**
+  - Skip every object that defines `__STACKABLE_SHARED_F`, and take the first
+    definition loaded after the **last** of them. To find it, walk glibc's
+    link map: `dladdr1` with `RTLD_DL_LINKMAP`, then `dlsym` on each later
+    object's `dlopen(RTLD_NOLOAD)` handle (DESIGN.md "Linux", item 2).
+  - The number of participants is counted **once**, in a constructor, as the
+    objects that export `__STACKABLE_PROPAGATION_REGISTRY` (§ 5). The main
+    program and the vDSO are excluded. A participant loaded later with
+    `dlopen` is not counted.
+- **When `real` is resolved:** the participant whose registry is the canonical
+  one resolves `real` in the constructor that registers its first hook of `F`,
+  because glibc's loader lock makes a first-call resolution deadlock-prone
+  (DESIGN.md "Linux", item 2).
+- **A function the C library lacks** stays unresolved. Its first call aborts
+  the process, except where a hook checks for the function first and answers
+  `ENOSYS`: `execveat`, `pidfd_spawn` and `pidfd_spawnp` do.
+
+**macOS:**
+
+- **Today:** a participant that is alone among its copies scans the images for
+  `_F` and skips its own image's trampolines. With copies, it follows the
+  `__interpose` tuples back through **copies of itself only**.
+  - When an **earlier participant of another identity** interposes `F`, the
+    walk stops at that participant's dispatcher and treats it as the real
+    function. A scan can stop at another image's interposer too.
+- **Version 1 (new):** walk back through **every** participant's tuple. A
+  participant is any `MH_DYLIB` image that has a non-empty `__interpose`
+  section and exports `__STACKABLE_PROPAGATION_REGISTRY`. Start from the
+  participant's own tuple. While the replacee lies in a participant, replace
+  it with that participant's tuple's replacee for `F`. The first address
+  outside every participant is the real `F`. Without this rule, a second
+  participant's dispatcher is called as "real" and runs the chain again.
 
 ## 5. The propagation registry
 
-A participant that wants its library preloaded into child processes registers
-its path in one process-wide list. Every participant exports, with default
-visibility, a data symbol `__STACKABLE_PROPAGATION_REGISTRY`. This export is
-also how other participants count it as a participant (§ 4):
+A participant that wants itself preloaded into child processes registers its
+path in one process-wide list. Every participant exports a data symbol named
+`__STACKABLE_PROPAGATION_REGISTRY`, with default visibility, even if it never
+links a node. Exporting it is what counts the participant as one (§ 4).
 
 ```c
 typedef struct PropagationNode PropagationNode;
 struct PropagationNode {
     PropagationNode *next;
-    const char      *library_path;  /* absolute, NUL-terminated, never freed */
+    const char      *library_path;  /* dladdr's dli_fname; never freed */
     _Atomic bool     enabled;       /* one byte */
 };
 typedef struct {
@@ -230,160 +279,242 @@ typedef struct {
 } PropagationRegistry;
 ```
 
-- The canonical instance is the one `dlsym(RTLD_DEFAULT, …)` returns, as in § 1.
+**The list:**
+
+- The canonical instance is the one `dlsym(RTLD_DEFAULT, …)` returns.
 - A participant's node is private to it and **must not** be exported. An
-  exported node is interposed like any other symbol, so a second copy links the
-  first copy's node to itself and every walk loops (DESIGN.md "Propagation
-  Registry").
-- A writer takes `lock`, sets `node->next` to the current head, and publishes
-  the node with a release store to `head`. If the node is already in the list,
-  it is not inserted again. Readers load `head` with acquire, walk without the
-  lock, and stop after 64 nodes.
-- `library_path` is the participant's own file, from `dladdr` on one of its
-  symbols. `enabled` is the participant's own choice and changes only by its
-  own hand.
-- The propagation hooks (`execve`, `execveat`, `execvpe`, `posix_spawn`,
-  `posix_spawnp`, priority `1000`) add every enabled path that the child's
-  preload variable does not already name. They keep the existing entries
-  unchanged and in their order (`specs/Command-Execution-Tracing.md`, "Runtime
-  Modes"). A participant that does its own propagation keeps its node disabled
-  and leaves the list alone.
-- An `exec*` hook can run in the child of a `vfork`, which shares its parent's
-  memory. In that case a hook allocates nothing from the heap, takes no lock,
-  and makes only async-signal-safe calls (DESIGN.md "`vfork` Considerations").
-  This applies to every participant's exec hooks, not only to propagation.
+  exported node is interposed: a second copy links the first copy's node to
+  itself, and every walk loops (DESIGN.md "Propagation Registry").
+- **Writers** take `lock`, skip a node already in the list, set `node->next` to
+  the head, and publish the node with a release store to `head`.
+- **Readers** load `head` with acquire, walk without the lock, and stop after
+  64 nodes.
+- An inactive copy (macOS) links no node.
+
+**The propagation hooks** run at priority `1000`:
+
+- **On both platforms:** `execve`, `execv`, `execvp`, `posix_spawn`,
+  `posix_spawnp`.
+- **On Linux also:** `execvpe`, `execveat`, `fexecve`, `pidfd_spawn`,
+  `pidfd_spawnp`.
+
+**The child's preload variable:**
+
+- **Some node enabled:** the child keeps every existing entry of its preload
+  variable, unchanged and in order. Each enabled path is appended unless an
+  entry names it already (`specs/Command-Execution-Tracing.md`, "Runtime
+  Modes").
+- **No node enabled:** the hooks **strip every registered path**, enabled or
+  not, from the child's preload variable. A foreign participant that links a
+  disabled node is therefore removed from the children of a process in which
+  nothing propagates.
+- **Rule for foreign participants:** one that does its own propagation links
+  **no** node. It still exports the registry symbol.
+- **Leave marker:** a child marked to leave the session loses every registered
+  path, unless the process is armed (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION`;
+  `specs/Command-Execution-Tracing.md` § 8).
+- **Armed processes:** in an armed process the environment is rebuilt through
+  `latched_env`. Pinned variable groups are restored, `LD_AUDIT` is dropped, and
+  an exec the rebuild cannot allocate for is refused with `ENOMEM`. These are
+  Agent Harbor's own rules. A foreign participant's exec hooks must leave
+  those variables alone.
+
+**`vfork` children.** An `exec*` hook can run in the child of a `vfork`, which
+shares its parent's memory. There a hook allocates nothing from the heap, takes
+no lock, and makes only async-signal-safe calls. This applies to every
+participant's exec hooks. Today, the stripping path above allocates; it is a
+known gap (DESIGN.md "`vfork` Considerations").
 
 ## 6. Platform specifics
 
 ### Linux (glibc)
 
-For each hooked `F`, a participant that provides a dispatcher exports, with
-default visibility:
+For each hooked `F`, a participant exports these symbols with default
+visibility:
 
-| Symbol                                                         | Meaning                                                                                  |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `F`                                                            | its definition of `F`; calls `__stackable_dispatch_F`                                     |
-| `__stackable_dispatch_F(args…)`                                | the dispatcher (§ 3)                                                                     |
-| `__stackable_get_shared_F(void) → Shared_F *`                  | the canonical registry (§ 1)                                                             |
-| `__stackable_call_real_F(Shared_F *, args…)`                   | resolves `real` if `NULL` (§ 4), then calls it                                           |
-| `__stackable_call_next_F(Node_F *self, args…)`                 | runs `self->next` (or `head` when `self` is `NULL`), or the real `F` past the list's end |
-| `__stackable_register_dynamic_F(int32_t priority, hook) → Node_F *` | allocates a node and registers it (§ 1)                                                  |
+| Symbol | Meaning |
+| ------ | ------- |
+| `F` | its definition of `F`; it calls `__stackable_dispatch_F` |
+| `__STACKABLE_SHARED_F` | its registry instance (§ 1) |
+| `__stackable_dispatch_F(args…)` | the dispatcher (§ 3) |
+| `__stackable_get_shared_F(void) → Shared_F *` | the canonical registry |
+| `__stackable_call_real_F(Shared_F *, args…)` | resolves `real` if it is `NULL` (§ 4), then calls it |
+| `__stackable_call_next_F(Node_F *self, args…)` | runs `self->next`, or `head` when `self` is `NULL`, or the real `F` past the end |
+| `__stackable_register_dynamic_F(int32_t priority, hook) → Node_F *` | allocates a node and registers it (§ 1) |
 
-ELF interposition binds every object's references to these names to the
-**first** loaded object that defines them. So the first participant's
-dispatcher, resolver and helpers serve every participant, including a foreign
-one loaded later. A foreign participant's definitions, when it loads first, in
-turn serve Agent Harbor's shims. That is why all of them are ABI and not only
-the registry. A participant may also define no dispatcher at all, and register
-only through `__stackable_register_dynamic_F` of a participant that does.
+**Which participant's helper runs is not guaranteed.**
 
-When a later participant's exported `F` is reached as a function that an
-earlier, older participant resolved as "real", it passes the call straight to
-the real `F` and does not dispatch again (DESIGN.md "Linux", item 3).
+- ELF interposition binds a call that goes through the PLT or GOT to the
+  **first** loaded definition.
+- A participant's calls to its own helpers may be inlined, or bound locally.
+  Agent Harbor's release builds use thin LTO with one codegen unit.
+
+So every participant's helpers must behave **identically**, and the only state
+they share is the registries, reached through `dlsym`.
+
+**What a foreign participant must not do:** link with `-Bsymbolic`, give these
+symbols hidden or protected visibility, or rely on semantic interposition
+being off. Any of these makes its first-bound definitions unreachable to the
+others.
+
+**Stub hooks.** Every Agent Harbor participant registers a pass-through stub
+node at `INT32_MAX` on each of: `getpid`, `fork`, `clone`, `write`, `writev`,
+`dup`, `dup2`, `dup3`, `close`, `fcntl`, `sendmsg`, `wait`, `waitpid`, `wait4`,
+`waitid`, `exit`, `_exit`. It therefore exports `F` and the registry for each
+of them.
+
+**The later-copy rule** (DESIGN.md "Linux", item 3). A participant that finds,
+on the first call of its `F` while several participants are counted, that an
+object **earlier** in the link map defines `__STACKABLE_SHARED_F`, passes every
+call of its own `F` straight to the real `F`. It caches that decision
+privately. A call reaching a later participant's `F` was bound there as some
+earlier participant's "real" function, and that participant's dispatcher has
+already run the chain.
 
 ### macOS
 
-Each participant that hooks `F` places one `{replacement, replacee}` tuple in
-`__DATA,__interpose`, with its dispatcher (or variadic trampoline) as the
-replacement. dyld chains the tuples in load order. Every image's calls reach the
-participant loaded **last**, and each participant's own calls reach an earlier
-one. Each participant's dispatcher therefore runs the **same** canonical
-registry, and the real function is found as in § 4. The helper functions are
-exported as on Linux, but dyld's two-level namespace binds each participant to
-its own helpers. Only the registry symbols (§ 1, § 5) are shared, through
-`dlsym(RTLD_DEFAULT, …)`.
+**Interposing.** Each participant that hooks `F` places one
+`{replacement, replacee}` tuple in `__DATA,__interpose`. The replacement is
+its dispatcher, or its variadic entry shim (§ 2). dyld chains the tuples in
+load order:
 
-## 7. The version symbol (new)
+- every image's calls reach the participant loaded **last**;
+- each participant's own calls reach an earlier one.
 
-Every participant exports, with default visibility, a read-only 32-bit unsigned
-integer named `__STACKABLE_ABI_VERSION`, whose value is the version of this
-document it implements: `1`.
+**Shared state.** Every dispatcher runs the same canonical registry. The
+registries (§ 1, § 5) are shared through `dlsym(RTLD_DEFAULT, …)`.
 
-From its first constructor, before it registers any node or propagation entry,
-a participant reads the canonical value with
-`dlsym(RTLD_DEFAULT, "__STACKABLE_ABI_VERSION")`:
+**Exported symbols.** A participant exports `__STACKABLE_SHARED_F`,
+`__stackable_dispatch_F`, `__stackable_get_shared_F` and
+`__stackable_call_real_F`. On arm64 it also exports the variadic shims of § 2.
+It does **not**:
 
-- **equal** to its own: it proceeds;
-- **absent**, and some loaded object exports `__STACKABLE_PROPAGATION_REGISTRY`:
-  an Agent Harbor participant from v0.6.16 up to the release that adds this
-  symbol, whose layouts are version 1's. It proceeds;
-- **absent**, and no object exports the propagation registry: it is the first
-  participant. It proceeds;
-- **different**: it **refuses**. It registers no node and no propagation entry.
-  Its dispatchers call the real function, as an inactive copy's do. It writes
-  one line to standard error naming both versions and its own path, and reports
-  the refusal through `stackable_hooks_abi_refused()` (a new exported function
-  returning `1` after a refusal, `0` otherwise). A foreign participant provides
-  the same function, so that its host tool can turn a refusal into a failure of
-  the action it monitors.
+- export `__stackable_call_next_F`;
+- define `__stackable_register_dynamic_F`;
+- define `F` itself.
 
-The version changes with any change to a layout, a symbol name or a rule in
-§§ 1–6. A participant implements exactly one version.
+dyld's two-level namespace binds each participant to its own helpers. So
+"register through another participant's `register_dynamic`" is a Linux-only
+option.
+
+## 7. Versions (new)
+
+Every participant exports a read-only 32-bit unsigned integer named
+`__STACKABLE_ABI_VERSION`, with default visibility. Its value is the version of
+this document that the participant implements: `1`.
+
+**The check.** From its first constructor, before it registers any node or
+propagation entry, a participant checks every **other** loaded participant
+whose identity differs from its own. Copies of itself are the copy election's
+concern. To find them, it:
+
+1. enumerates the objects that export `__STACKABLE_PROPAGATION_REGISTRY`
+   (`dl_iterate_phdr` on Linux; dyld's image list on macOS);
+2. reads each one's `__STACKABLE_ABI_VERSION` through that object's own handle:
+   `dlsym` on its `dlopen(path, RTLD_NOLOAD)` handle. It never uses
+   `RTLD_DEFAULT`, which would return the first definition only.
+
+If every other participant reports its own version, it proceeds. If any
+reports another version, **or none** (an Agent Harbor build from before
+version 1, whose behaviour is not pinned), it **refuses**.
+
+**A refusing participant:**
+
+- registers no node and links no propagation node;
+- **forwards** each call of its definitions to the next definition in load
+  order: its own tuple's replacee on macOS, `dlsym(RTLD_NEXT)` on Linux. It
+  never calls the real function directly, so a refusal never takes the other
+  participants' hooks out of the path, even when the refusing participant is
+  the dispatcher every call reaches;
+- writes one line to standard error, naming its path, its version and the
+  other participant's path and version;
+- reports the refusal to its own host through its own channel. A monitor can,
+  for example, fail the action it watches. No exported query function is
+  defined, because on Linux one would be interposed to the first loaded
+  participant's.
+
+**When the version changes:** with any change to a layout, a symbol name or a
+rule in §§ 1–6. A participant implements exactly one version.
 
 ## 8. Conformance suite (new)
 
-`tests/stackable-hooks-conformance` holds a test program and two reference
-participants built from the Rust crate: `ref-a`, and `ref-v2`, a build that
-reports version `2`. `just test-stackable-hooks-conformance <library>` runs
-every check against a library under test (`LUT`), and with no argument against
-`ref-a` itself. The `LUT` hooks the reference function set (`write`, `open`,
-`openat`, `fcntl`, `close`, `execve`, `posix_spawn`) through this ABI, with the
-priorities and behaviour the suite tells it through `STACKABLE_CONFORMANCE_*`
-variables. The suite prints one line per check per load order. It runs
-on Linux (glibc, x86_64 and aarch64) and on macOS (arm64). Each check runs with
-the `LUT` loaded **before** and **after** `ref-a`, and once more with the `LUT`
-loaded by `dlopen`:
+**Contents.** `tests/stackable-hooks-conformance` holds:
 
-| Check                     | Passes when                                                                                                                        |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| C1 one registry           | `ref-a` and the `LUT` resolve the same `Shared_F` for every function in the set                                                    |
-| C2 order                  | with priorities interleaved across the two (−1, 0, 0, 1), the hooks run once each, in § 1's order, for each load order             |
-| C3 chain across libraries | a `LUT` hook's continuation reaches `ref-a`'s next node, and the reverse                                                           |
-| C4 real once              | the real function runs exactly once per call; `real` names neither participant                                                    |
-| C5 own re-entry           | a hook that calls the same function internally does not recurse, and its own call is not observed by its own hook                 |
-| C6 foreign re-entry       | `ref-a`'s internal call from its hook is observed by the `LUT` at most once and never recurses (§ 3, second consequence)           |
-| C7 lifetime               | a `dlopen`ed `LUT` stays mapped after `dlclose`, and its nodes stay valid                                                          |
-| C8 propagation            | a child started with `execve` and with `posix_spawn` loads each enabled participant exactly once, with the parent's other preload entries kept in their order |
-| C9 vfork child            | `vfork` + `execve` with both participants' exec hooks completes and propagates, under a heap allocator that aborts on use in the child |
-| C10 threads               | eight threads calling the set while a `LUT` is `dlopen`ed: no lost node, no crash, each hook runs once per call after it is linked |
-| C11 version               | `ref-v2` beside `ref-a` refuses (one diagnostic line, `stackable_hooks_abi_refused() == 1`, no hook of it runs), in both orders   |
+- a test program;
+- two reference participants built from the Rust crate: `ref-a`, and `ref-v2`,
+  which reports version `2`.
 
-The suite is the test for this document: each check fails on a participant that
-breaks the rule it names. C11 fails today, because no participant exports the
-version symbol yet.
+**Running it.** `just test-stackable-hooks-conformance <library>` runs every
+check against a library under test (`LUT`). With no argument, it runs against
+a second identity of `ref-a`.
+
+**What the `LUT` hooks.** Through this ABI, it hooks `write`, `open`, `openat`,
+`fcntl`, `close`, `execve` and `posix_spawn`, with the priorities and behaviour
+that the `STACKABLE_CONFORMANCE_*` variables set.
+
+**Platforms.** Linux (glibc, x86_64 and aarch64), and macOS (arm64).
+
+**Load orders.** Each check runs three times: with the `LUT` loaded before
+`ref-a`, loaded after it, and loaded with `dlopen`. The suite prints one line
+per check per load order.
+
+| Check | Passes when |
+| ----- | ----------- |
+| C1 one registry | `ref-a` and the `LUT` use the same `Shared_F` for each function in the set |
+| C2 order | with priorities −1, 0, 0 and 1 interleaved across the two libraries, each hook runs exactly once per call, in § 1's order |
+| C3 chain across libraries | a `LUT` hook's continuation reaches `ref-a`'s next node, and the reverse |
+| C4 real once | the real function runs exactly once per call, and `real` names neither participant (on macOS this fails today, § 4) |
+| C5 own re-entry | a hook that calls its own function internally neither recurses nor observes its own call |
+| C6 foreign re-entry | `ref-a`'s internal call from its hook reaches the `LUT`'s hook at most once, and never recurses (§ 3) |
+| C7 lifetime | a `LUT` loaded with `dlopen` stays mapped after `dlclose`, and its nodes stay valid (fails today, § 1) |
+| C8 propagation | a child started with `execve` or `posix_spawn` loads each enabled participant exactly once, with the parent's other preload entries kept in order; a participant that links no node is not stripped |
+| C9 vfork child | `vfork` followed by `execve`, with both participants' exec hooks, completes and propagates, under an allocator that aborts if called in the child |
+| C10 threads | eight threads calling the set while a `LUT` is loaded with `dlopen`: no lost node and no crash, and each hook runs once per call after it is linked |
+| C11 version | `ref-v2` beside `ref-a`, in both orders: `ref-v2` refuses (one diagnostic line, none of its hooks runs) and `ref-a`'s hooks still run once per call |
+
+**Expected results today.** C4 (macOS), C7 and C11 fail on today's crate. C10
+may fail on aarch64. Each check fails on a participant that breaks the rule it
+names.
 
 ## Interaction with build-tool monitors
 
 A build tool's filesystem monitor that participates through this ABI sees the
-calls that Agent Harbor's shims make from inside their hooks (§ 3). Agent Harbor
-names its own daemon endpoint and its libraries to such a monitor through one
-environment variable. A monitor reads it in its own namespace. In every sandbox
-and session it starts, Agent Harbor sets
-`REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<absolute socket path>;client=<absolute library path>[;client=…]`.
-The endpoint is the command-trace socket (`AH_CMDTRACE_SOCKET`), and there is
-one `client` for each library Agent Harbor preloads. The variable's grammar and
-the monitor's checks belong to the monitor's own specification. Agent Harbor
-guarantees that its paths contain neither `;` nor `=`.
+calls Agent Harbor's shims make from inside their hooks (§ 3). Agent Harbor
+names its own daemon endpoint and libraries to such a monitor through one
+environment variable, which the monitor reads in its own namespace.
+
+In every sandbox and session it starts, Agent Harbor sets:
+
+`REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<absolute socket path>;client=<absolute library path>[;client=…]`
+
+- The endpoint is the command-trace socket (`AH_CMDTRACE_SOCKET`).
+- There is one `client` entry for each library Agent Harbor preloads.
+- Agent Harbor guarantees that these paths contain neither `;` nor `=`.
+
+The variable's grammar and the monitor's checks belong to the monitor's own
+specification.
 
 ## Open questions
 
-1. **Windows.** The Detours backend has its own registry (`detours_windows.rs`).
-   Agent Harbor sandboxes on Windows are now in scope for CI runners. Whether a
-   foreign monitor on Windows coordinates through a version 1 equivalent there is
-   not decided here.
+1. **Windows.** The Detours backend has its own registry
+   (`detours_windows.rs`). Agent Harbor sandboxes on Windows are now in scope
+   for CI runners. This document does not decide whether a foreign monitor on
+   Windows coordinates through a version-1 equivalent there.
 2. **A shared re-entry flag.** § 3's second consequence makes every monitor
    filter the other participants' internal calls by target. A version 2 could
-   export one per-thread "inside any participant's hook" depth instead. This is
+   export one per-thread "inside any participant's hook" depth instead. It is
    not proposed now, because it changes the dispatch rule for Agent Harbor's
-   shims too.
+   shims as well.
 
 ## References
 
 - `crates/stackable-hooks/DESIGN.md`: the implementation's design, with the
-  failure history behind each rule.
+  failure history behind each rule. Its "Library lifetime" paragraph describes
+  `RTLD_NODELETE` pinning that the code does not do (§ 1).
 - `specs/Command-Execution-Tracing.md`: "Runtime Modes", "Several copies of
   the shim", § 8 "Propagation Cannot Be Escaped".
 - glibc `dlsym(3)`, `RTLD_NEXT` / `RTLD_DEFAULT`:
-  <https://man7.org/linux/man-pages/man3/dlsym.3.html>
-- dyld interposing (`__DATA,__interpose`): Apple's `dyld` source, `dyld-*/src`,
+  <https://man7.org/linux/man-pages/man3/dlsym.3.html>; `dl_iterate_phdr(3)`:
+  <https://man7.org/linux/man-pages/man3/dl_iterate_phdr.3.html>
+- dyld interposing (`__DATA,__interpose`): Apple's dyld source,
   <https://github.com/apple-oss-distributions/dyld>
