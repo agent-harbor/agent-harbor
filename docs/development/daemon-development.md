@@ -4,11 +4,13 @@ This guide explains how to efficiently develop and test changes to the `ah-fs-sn
 
 ## Problem
 
-The daemon requires root privileges to perform chroot, apply Seatbelt policies, and execute sandboxed processes with proper isolation. During development, constantly entering your sudo password for every rebuild slows down iteration.
+The daemon requires root privileges to perform chroot, apply Seatbelt policies, and execute sandboxed processes with proper isolation. During development, constantly entering your sudo password for every daemon start slows down iteration.
 
-## Solution: Passwordless Sudo for Development
+## Solution: A Root-Owned Copy per Worktree
 
-We provide a **safe, scoped** sudo configuration that allows specific daemon-related commands to run without password prompts during development.
+Each worktree has a root-owned installed copy of the daemon, and only that copy runs as root without a password. Starting, stopping and restarting the daemon needs no password; refreshing the copy from a new build does. No process that runs as you can become root through it (see [Security Considerations](#security-considerations)).
+
+> ☐ Not built yet: `just setup-daemon-dev-sudo` still names the daemon binaries in the build directory ([issue](../../issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org)).
 
 ### One-Time Setup
 
@@ -22,16 +24,17 @@ You'll be prompted for your password **one time** during installation.
 
 **What this does:**
 
-- Creates `/etc/sudoers.d/agent-harbor-dev` with NOPASSWD entries for:
-  - Running the daemon binary (`target/debug/ah-fs-snapshots-daemon`)
-  - Stopping and starting a launchd-managed daemon (`launchctl stop`/`start`)
-- **Security**: These permissions are scoped to exact command paths (no wildcards)
+- Creates the worktree's root-owned directory `/usr/local/libexec/agent-harbor-dev/<worktree-id>/`, where `<worktree-id>` is the first 16 hex digits of the SHA-256 of the worktree's path (`ah_workspace_id` in `scripts/lib/cargo-target-root.sh`).
+- Creates `/etc/sudoers.d/agent-harbor-dev-<worktree-id>` with one NOPASSWD entry: that directory's `ah-fs-snapshots-daemon`, with the arguments `just restart-daemon-dev` passes.
 - **Validation**: The script validates sudoers syntax before installation to prevent lockout
+
+Run it once in each worktree that starts a daemon.
 
 **To remove later:**
 
 ```bash
-sudo rm /etc/sudoers.d/agent-harbor-dev
+sudo rm /etc/sudoers.d/agent-harbor-dev-<worktree-id>
+sudo rm -r /usr/local/libexec/agent-harbor-dev/<worktree-id>
 ```
 
 ### Development Commands
@@ -46,12 +49,13 @@ just restart-daemon-dev
 
 This command:
 
-1. Stops any running daemon instances
+1. Stops this worktree's running daemon
 2. Rebuilds the daemon in debug mode (`cargo build -p ah-fs-snapshots-daemon`)
-3. Starts the new daemon instance with proper configuration
-4. Verifies the daemon is responsive
+3. When the build differs from the installed copy, refreshes the copy with `sudo install -o root -g wheel -m 0755`, which asks for your password
+4. Starts the installed copy with proper configuration
+5. Verifies the daemon is responsive
 
-**No password prompt!**
+A restart whose build matches the installed copy asks for no password.
 
 #### Restart in release mode (for performance testing)
 
@@ -87,7 +91,7 @@ Tails the daemon log file at `~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon
 
 2. **Make changes** to daemon code in `crates/ah-fs-snapshots-daemon/`
 
-3. **Restart daemon** (no password):
+3. **Restart daemon** (your password only when the build changed):
 
    ```bash
    just restart-daemon-dev
@@ -109,12 +113,9 @@ Tails the daemon log file at `~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon
 
 ### What Gets Passwordless Access?
 
-Only these specific commands are allowed without password:
+Only each worktree's installed copy of the daemon, `/usr/local/libexec/agent-harbor-dev/<worktree-id>/ah-fs-snapshots-daemon`, with the arguments `just restart-daemon-dev` passes, runs without a password. `just setup-daemon-dev-sudo` creates that directory and its `NOPASSWD` rule once per worktree. `just restart-daemon-dev` refreshes the copy from a new build with `sudo install -o root -g wheel -m 0755`, which asks for your password. No `NOPASSWD` rule names a file you can write.
 
-- `sudo /path/to/target/debug/ah-fs-snapshots-daemon [args]`
-- `sudo /path/to/target/release/ah-fs-snapshots-daemon [args]`
-  (if `$CARGO_TARGET_DIR` is set, the actual build path is under it instead of `target/`)
-- `sudo launchctl [stop|start|list] *agent-harbor*`
+A session that works on the daemon itself, and so must rebuild and reinstall it without a prompt, is given broader sudo rights by the operator for that session only, through a separate sudoers drop-in removed when the session ends.
 
 **Everything else still requires your password.** General `sudo` access is NOT granted.
 
@@ -128,12 +129,11 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 
 ### Security Considerations
 
-**Safe for local development:**
+**What it grants:**
 
-- Commands are scoped to exact binary paths within your repo
-- No wildcards or general access
-- Only applies to your user account
-- Standard system commands still require password
+- Root for the installed daemon copy only, with fixed arguments. The copy and its directory are owned by root, so a process running as your user (a build script, a test fixture, a coding agent) can run that daemon but cannot replace it.
+- Replacing the copy needs your password, so a new build reaches root only when you approve it.
+- Other commands still require your password.
 
 **Not for production:**
 
@@ -160,7 +160,7 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 **Password still being requested**
 
 - Verify sudoers file syntax: `sudo visudo -c -f /etc/sudoers.d/agent-harbor-dev`
-- Check that the binary path in sudoers matches your actual build path
+- Check that the path in this worktree's sudoers file matches its installed copy (`/usr/local/libexec/agent-harbor-dev/<worktree-id>/`)
 - Ensure you're on macOS (these commands are macOS-only)
 
 ### Manual Daemon Control (Without Just)

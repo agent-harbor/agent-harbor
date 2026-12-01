@@ -2088,6 +2088,9 @@
     - The check fails on each signal when that signal is made unhealthy on
       the fleet end-to-end harness (a spinning client, a slow route, an
       executor that does not reconnect, a session marked stopped).
+    - The Compatibility signal passes on a canary host that keeps a session
+      whose runner stays on the stable pin (OD-14, `runner behind`), and
+      fails when that runner's pin is outside the compatibility window.
     - The first rollout's record: each stage's gate report, soak and
       promotion; the drill's =ah upgrade status= before and after.
 

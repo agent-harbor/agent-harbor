@@ -141,10 +141,18 @@ pub struct ExecutionProfileBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RestObjectSchema>")]
     pub task_executor: Option<RestObject>,
-    /// Extra (practice) overrides in REST `extras` spelling.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The per-task Extension overrides, in the REST `extensions` spelling
+    /// (`CreateTaskRequest::extensions`).
+    ///
+    /// The key was `extras` before the Extensions rebrand. A configuration
+    /// file's old key is renamed when its layer loads, and `ah config` warns of
+    /// it (`ah_config_types::extensions::rename_retired_extras_keys`). A
+    /// published revision is never rewritten, because its id is the hash of
+    /// its document, so the old key is still accepted when one is read (this
+    /// alias); a new revision is written with `extensions` only.
+    #[serde(default, alias = "extras", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RestObjectSchema>")]
-    pub extras: Option<RestObject>,
+    pub extensions: Option<RestObject>,
     /// The Manager's auto-answer categories (REST `manager.autoAnswer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<Vec<String>>,

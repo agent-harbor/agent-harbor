@@ -17,7 +17,7 @@
 //! credentials are sealed is not part of this listing.
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
-use ah_extensions::schema::{ConnectorPolicy, Credential, ExtraManifest};
+use ah_extensions::schema::{ConnectorPolicy, Credential, ExtensionManifest};
 use ah_rest_api_contract::connector_catalog::{
     ConnectorAccessModeNode, ConnectorCatalogExtension, ConnectorCatalogResponse,
     ConnectorDeclaredCredentialNode, ConnectorPolicyNode, ConnectorWriteGatedToolNode,
@@ -57,7 +57,7 @@ fn option_reference(argument: &str) -> Option<&str> {
 /// `manifest` that takes a `--mode` argument: a literal argument is a fixed
 /// mode; a `${options.<key>}` argument is selectable, defaulting to the
 /// option's default, with the option's `enum` values as the choices.
-pub fn access_mode(manifest: &ExtraManifest) -> Option<ConnectorAccessModeNode> {
+pub fn access_mode(manifest: &ExtensionManifest) -> Option<ConnectorAccessModeNode> {
     let argument = manifest
         .mcp_servers
         .iter()
@@ -120,7 +120,7 @@ fn declared_credential_node(credential: &Credential) -> ConnectorDeclaredCredent
 /// The wire entry of a connector or preset Extension.
 pub fn connector_extension(
     name: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     source: &ExtensionSource,
 ) -> ConnectorCatalogExtension {
     ConnectorCatalogExtension {
@@ -146,7 +146,7 @@ pub fn connector_extension(
 /// `credentials` as wire nodes when `manifest` is a connector (it has a
 /// `[connector_policy]`), else none.
 fn declared_credentials(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     credentials: &[Credential],
 ) -> Vec<ConnectorDeclaredCredentialNode> {
     if manifest.connector_policy.is_none() {
@@ -184,7 +184,7 @@ pub fn connector_catalog(
 /// chain. `GET /api/v1/extensions` lists from it and the capability registry
 /// is built from it, so both see the same connectors.
 pub fn served_extension_store() -> InstalledWithBuiltins {
-    InstalledWithBuiltins::with_default_ah_lib(crate::ah_extras::store::extras_store_roots())
+    InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots())
 }
 
 /// The capability registry (APR-AREQ7) of a server whose connectors are the
@@ -225,7 +225,7 @@ pub async fn load_capability_registry() -> anyhow::Result<ah_rest_api_contract::
 mod tests {
     use super::*;
 
-    fn manifest(toml_text: &str) -> ExtraManifest {
+    fn manifest(toml_text: &str) -> ExtensionManifest {
         toml::from_str(toml_text).expect("manifest parses")
     }
 

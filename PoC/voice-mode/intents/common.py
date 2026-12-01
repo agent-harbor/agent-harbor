@@ -34,9 +34,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / "brief"))
 sys.path.insert(0, str(HERE.parent / "latency"))
+sys.path.insert(0, str(HERE.parent / "keys"))
 
 import guard  # noqa: E402  (host_load, server_load: read-only probes)
 import llm  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 
 LLM_HOST = "gpu-server-001.home.arpa"
 STT_HOST = "gpu-server-002.home.arpa"
@@ -132,8 +134,10 @@ def transcribe(wav: Path, prompt: str | None, url: str = STT_URL, model: str = S
     if prompt:
         field("prompt", prompt)
     body = b"".join(parts) + f"--{boundary}--\r\n".encode()
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
     req = urllib.request.Request(f"{url.rstrip('/')}/v1/audio/transcriptions", data=body,
-                                 headers={"content-type": f"multipart/form-data; boundary={boundary}"})
+                                 headers={"content-type": f"multipart/form-data; boundary={boundary}",
+                                          **auth_headers(url)})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return (json.load(r).get("text") or "").strip()
 

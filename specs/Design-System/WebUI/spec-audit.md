@@ -312,7 +312,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   Header model, which has no such slot. **Proposed:** "The account menu's
   entries are in the hamburger menu (TDP-AREQ8); there is no upper-right account
   menu", or give it a slot.
-  **Done (2026-11-24):** `NotificationPanel` and `GlobalSearchPanel` were removed; `AccountMenu` stays until its entries move to the hamburger menu.
+  **Done (2026-11-24):** `NotificationPanel` and `GlobalSearchPanel` were removed; `AccountMenu` was removed on 2026-11-26 (no route mounted it); its entries are to be built into the hamburger menu (TOP-36).
 - **TOP-21.** **Requires:** the Manager chevron a ≥ 24 px target, its popover
   without a coloured border. **Spec:** § Keyboard Shortcuts Footer (Ctrl+M
   popup) is silent. **Proposed:** "The Manager chevron is a ≥ 24 px target; its

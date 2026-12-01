@@ -33,11 +33,13 @@
 //!
 //! [`decide`] is pure; the supervisor writes the line it returns.
 
+use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
 use ah_extensions::capability::{
     CapabilityAccess, CapabilityName, CapabilityScope, IntentSessionReach,
 };
 use ah_intents::{
-    Decision, ExtensionIdentity, Form, Grant, LinkPolicy, Origin, ScopeNeed, parse_intent,
+    Decision, ExtensionIdentity, Form, Grant, Intent, LinkPolicy, Origin, ScopeNeed, SessionPopup,
+    parse_intent,
 };
 use ah_plugin_protocol::messages::{
     INTENT_ERROR_INVALID, INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE, INTENT_RESULT_METHOD,
@@ -127,8 +129,48 @@ pub enum IntentLine {
         tenant: Option<String>,
         result: Box<IntentResultParams>,
     },
+    /// A granted popup or account switch of the viewer's own session, the
+    /// `viewed` path (`specs/Intents.md` § Where the layer runs). The caller
+    /// sends `intent` down `viewer`'s stream of `tenant`, and answers with
+    /// `result` (`ok`) when it did, or refuses it `unavailable` when the
+    /// viewer is not listening.
+    Deliver {
+        tenant: String,
+        viewer: String,
+        intent: ViewerIntent,
+        result: Box<IntentResultParams>,
+    },
     /// Nothing can be answered: the line names no request id.
     Drop,
+}
+
+/// The session an intent names, for the forms whose grant is per session.
+fn intent_session(intent: &Intent) -> Option<&str> {
+    match intent {
+        Intent::SessionPopup { session, .. } | Intent::AccountSwitch { session, .. } => {
+            Some(session.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// The viewer-facing form of a granted intent: the popup or the account
+/// switch a session viewer applies. `None` for any other form.
+pub fn viewer_intent(intent: &Intent) -> Option<ViewerIntent> {
+    match intent {
+        Intent::SessionPopup { popup, .. } => Some(ViewerIntent::Popup {
+            popup: match popup {
+                SessionPopup::Cost => ViewerPopup::Cost,
+                SessionPopup::Context => ViewerPopup::Context,
+                SessionPopup::Account => ViewerPopup::Account,
+                SessionPopup::Version => ViewerPopup::Version,
+            },
+        }),
+        Intent::AccountSwitch { to, .. } => Some(ViewerIntent::SwitchAccount {
+            to: to.as_ref().map(|to| to.as_str().to_string()),
+        }),
+        _ => None,
+    }
 }
 
 /// Decide an `intent/run` line from its routing tag (`scope`, `tenant`) and
@@ -244,25 +286,44 @@ pub fn decide(
         held,
     ) {
         (Decision::Run, _) => {
-            info!(
-                plugin,
-                tenant,
-                extension = %linked.extension,
-                capability,
-                "intent origin=extension decision=run: granted, no delivery path yet"
-            );
-            IntentLine::Answer {
-                tenant: tenant_tag.clone(),
-                result: Box::new(IntentResultParams::refused(
-                    request_id,
-                    plugin,
+            // The `viewed` path: the grant covers the session the widget's
+            // viewer shows, so the intent is about that viewer's own session
+            // and goes back down its stream. Any other session needs the
+            // `any` path, which M9h has not built yet.
+            let viewed = viewer_session
+                .as_deref()
+                .is_some_and(|shown| intent_session(&intent) == Some(shown));
+            match (viewed, viewer_intent(&intent), request.viewer.clone()) {
+                (true, Some(viewer_intent), Some(viewer)) => {
+                    info!(
+                        plugin,
+                        tenant,
+                        extension = %linked.extension,
+                        capability,
+                        "intent origin=extension decision=run: granted, to the requesting viewer"
+                    );
+                    IntentLine::Deliver {
+                        tenant: tenant.to_string(),
+                        viewer,
+                        intent: viewer_intent,
+                        result: Box::new(IntentResultParams {
+                            request_id: request_id.to_string(),
+                            plugin: plugin.to_string(),
+                            ok: true,
+                            error: None,
+                            extra: serde_json::Map::new(),
+                        }),
+                    }
+                }
+                _ => answer(
                     INTENT_ERROR_UNAVAILABLE,
                     format!(
-                        "plugin {plugin} (Extension {}) holds {capability}, but no surface \
-                         this server can deliver to shows the target yet",
+                        "plugin {plugin} (Extension {}) holds {capability}, but the intent is \
+                         not about the session its viewer shows, which needs the any path \
+                         (M9h, not built yet)",
                         linked.extension
                     ),
-                )),
+                ),
             }
         }
         (_, Err(reason)) => answer(
@@ -277,6 +338,26 @@ pub fn decide(
             format!("plugin {plugin}: {capability} is not offered to Extensions"),
         ),
     }
+}
+
+/// Deliver a granted intent of the `viewed` path to `viewer` and give its
+/// requester the answer: `result` (`ok`) when the viewer's stream took it, or
+/// `unavailable` when no stream of that viewer is listening.
+pub fn answer_viewed(
+    tenant: &str,
+    viewer: &str,
+    intent: &ViewerIntent,
+    result: IntentResultParams,
+) -> IntentResultParams {
+    if crate::plugin_frames::plugin_frame_hub().push_viewer_intent(tenant, viewer, intent) {
+        return result;
+    }
+    IntentResultParams::refused(
+        &result.request_id,
+        &result.plugin,
+        INTENT_ERROR_UNAVAILABLE,
+        format!("the viewer {viewer} that showed the widget is no longer listening"),
+    )
 }
 
 /// The `intent/result` line written to the host's stdin, tagged with the
@@ -307,6 +388,7 @@ mod tests {
                 assert!(!result.ok, "nothing is delivered before M9e");
                 result.error.as_ref().map(|e| e.code.as_str())
             }
+            IntentLine::Deliver { .. } => panic!("an unlinked plugin delivers nothing"),
             IntentLine::Drop => None,
         }
     }
@@ -395,6 +477,7 @@ mod tests {
             IntentLine::Answer { result, .. } => {
                 result.error.map(|e| e.code).unwrap_or_else(|| "ok".to_string())
             }
+            IntentLine::Deliver { .. } => "deliver".to_string(),
             IntentLine::Drop => "drop".to_string(),
         }
     }

@@ -18,7 +18,13 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { NOTES_ROUTE, uploadPendingNotes, type NoteStore, type PendingNote } from '../note-queue';
+import {
+  NOTES_ROUTE,
+  uploadForBackgroundSync,
+  uploadPendingNotes,
+  type NoteStore,
+  type PendingNote,
+} from '../note-queue';
 
 function memoryStore(initial: PendingNote[] = []): NoteStore & { notes: Map<string, PendingNote> } {
   const notes = new Map(initial.map(n => [n.id, n]));
@@ -149,5 +155,32 @@ describe('uploadPendingNotes', () => {
       retained: ['a'],
       refused: [],
     });
+  });
+});
+
+describe("uploadForBackgroundSync (the worker's pass)", () => {
+  it('resolves when every note is acknowledged', async () => {
+    const store = memoryStore([note('a', '2026-11-27T10:00:00Z')]);
+    const { fetchFn } = recordingFetch(() => 201);
+    await expect(uploadForBackgroundSync(store, { fetch: fetchFn })).resolves.toMatchObject({
+      uploaded: ['a'],
+    });
+    expect(store.notes.size).toBe(0);
+  });
+
+  it('rejects while a note is kept for a retry, so the browser syncs again later', async () => {
+    const store = memoryStore([note('a', '2026-11-27T10:00:00Z')]);
+    const { fetchFn } = recordingFetch(() => new Error('offline'));
+    await expect(uploadForBackgroundSync(store, { fetch: fetchFn })).rejects.toThrow('1 note');
+    expect(store.notes.has('a')).toBe(true);
+  });
+
+  it('resolves for a refused note: retrying the same request cannot help', async () => {
+    const store = memoryStore([note('a', '2026-11-27T10:00:00Z')]);
+    const { fetchFn } = recordingFetch(() => 400);
+    await expect(uploadForBackgroundSync(store, { fetch: fetchFn })).resolves.toMatchObject({
+      refused: ['a'],
+    });
+    expect(store.notes.get('a')?.refused).toBe(true);
   });
 });

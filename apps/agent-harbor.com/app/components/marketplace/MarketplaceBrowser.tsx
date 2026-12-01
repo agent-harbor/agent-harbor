@@ -4,8 +4,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Client-side Marketplace browser: fetches the published-Extra catalog from the
- * Agent Harbor REST server (`GET /api/v1/marketplace/extras`) and renders the
+ * Client-side Marketplace browser: fetches the published-Extension catalog from the
+ * Agent Harbor REST server (`GET /api/v1/marketplace/extensions`) and renders the
  * search box + capability-review catalog. This app is a static export, so the
  * data is fetched in the browser rather than server-side. The presentational
  * rendering lives in the framework-agnostic `MarketplaceCatalog` so it can be
@@ -14,7 +14,7 @@
 
 import * as React from 'react';
 import MarketplaceCatalog from './MarketplaceCatalog';
-import type { MarketplaceBrowseResponse, MarketplaceExtraSummary } from './types';
+import type { MarketplaceBrowseResponse, MarketplaceExtensionSummary } from './types';
 
 /**
  * Resolve the REST API base URL. Prefers a build-time
@@ -36,7 +36,7 @@ function apiBaseUrl(): string {
 type LoadState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
-  | { status: 'ready'; extras: MarketplaceExtraSummary[]; registry: string };
+  | { status: 'ready'; extras: MarketplaceExtensionSummary[]; registry: string };
 
 export default function MarketplaceBrowser() {
   const [query, setQuery] = React.useState('');
@@ -83,14 +83,14 @@ export default function MarketplaceBrowser() {
     <div>
       <div className="mb-6">
         <label htmlFor="marketplace-search" className="sr-only">
-          Search Extras
+          Search Extensions
         </label>
         <input
           id="marketplace-search"
           type="search"
           value={query}
           onChange={event => setQuery(event.target.value)}
-          placeholder="Search Extras by name or description…"
+          placeholder="Search Extensions by name or description…"
           className="w-full rounded-lg border border-white/10 bg-black/30 px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:border-brand focus:outline-none"
         />
       </div>

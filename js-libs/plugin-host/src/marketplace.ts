@@ -100,6 +100,11 @@ export function requestedCapabilities(caps: unknown): string[] {
   if (Array.isArray(c['sessions']) && (c['sessions'] as unknown[]).includes('read')) {
     out.push('sessions.read');
   }
+  // Protocol 1.7: read-only repository state of the tenant, prompted for on its
+  // own.
+  if (Array.isArray(c['repositories']) && (c['repositories'] as unknown[]).includes('read')) {
+    out.push('repositories.read');
+  }
   return out;
 }
 

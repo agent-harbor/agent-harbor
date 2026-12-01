@@ -110,7 +110,7 @@ export interface CommandLineProps {
   variant?: 'card' | 'inline';
   /** Draw the `$` prompt (default true). */
   prompt?: boolean;
-  /** Extra classes on the root. */
+  /** Extension classes on the root. */
   class?: string;
   /** Inline after the command (and its stop button): e.g. a short status cue. */
   trailing?: JSX.Element;

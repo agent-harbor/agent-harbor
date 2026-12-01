@@ -219,7 +219,8 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261107000500_spend_ledger`), which no hosted path reads or writes
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
-/// Session-Handles milestone M7, and the recording summaries
+/// Session-Handles milestone M7, with the responsibilities bound to them
+/// (`20261129000100_session_responsibilities`), and the recording summaries
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
@@ -239,7 +240,10 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
 /// mounts, the cloud-session watcher's state
 /// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
-/// in a device's own database, and the recorded workspace circuit-breaker states
+/// in a device's own database, the cloud-session launcher's account records
+/// and launch log (`20261130000100_cloud_launcher`), shared through the same
+/// open-server routes or kept on the device, and the recorded workspace
+/// circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet, and
 /// the VCS activity metrics' commit cache and last report
@@ -251,7 +255,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 51] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "agents",
     "runtimes",
     "operations",
@@ -279,6 +283,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 51] = [
     "cloud_session_watch",
     "cloud_session_events",
     "cloud_event_sink_checkpoints",
+    "cloud_account_records",
+    "cloud_launches",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -286,6 +292,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 51] = [
     "spend_window_rollups",
     "spend_budget_overrides",
     "session_handles",
+    "session_responsibilities",
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",
@@ -5301,6 +5308,9 @@ impl DefaultServerDependencies {
         // Notification-Routing A.10a/A.10b: the live client attention state the
         // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
         let notification_screens = ah_notification_routing::InMemoryScreens::new();
+        // A.10d: the live clients' notification streams, and the `screen`
+        // sink that rings the client the user is at.
+        let notification_screen_hub = ah_notification_routing::ScreenHub::new();
         let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
             notification_routes.as_ref().map(|store| {
                 // A.10a: `presence_state` route filters read the live attention state.
@@ -5729,6 +5739,9 @@ impl DefaultServerDependencies {
         // any request).
         if let (Some(store), Some(resolver)) = (&notification_routes, &notification_resolver) {
             crate::notification_reach::register_channel_sinks(&channel_router, &notification_sinks);
+            notification_sinks.register(Arc::new(ah_notification_routing::ScreenSink::new(
+                notification_screen_hub.clone(),
+            )) as Arc<dyn ah_notification_routing::Sink>);
             let channels: Arc<dyn ah_notification_routing::ChannelPresence> =
                 Arc::new(crate::notification_reach::BindingChannelPresence::new(
                     background_chat_bindings.clone(),
@@ -6075,6 +6088,7 @@ impl DefaultServerDependencies {
             db,
             background_db,
             badge_service_pool,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys,
             session_index: Default::default(),
@@ -6307,6 +6321,8 @@ impl DefaultServerDependencies {
             notification_webpush,
             // Notification-Routing A.10a — the live attention state the tracker reads.
             notification_screens,
+            // Notification-Routing A.10d — the per-client notification streams.
+            notification_screen_hub,
             notification_awaiters,
             // AMPA v1.1 E.2 — manifest store starts empty.  The
             // discovery loader (E.4) will populate it at startup;
@@ -6517,7 +6533,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
+    let entitlement_source = crate::extensions_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,

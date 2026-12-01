@@ -4,16 +4,22 @@
  *
  * `/notes/new`, the rough-note capture (specs/Phone-PWA.md § Voice Notes on
  * the Phone). The manifest's "New voice note" shortcut opens it as
- * `/notes/new?source=shortcut`.
+ * `/notes/new?source=shortcut`. The route only wires the page's services into
+ * its ViewModel (WTA-AREQ4).
  */
 
 import { useSearchParams } from '@solidjs/router';
 import type { JSX } from 'solid-js';
 
-import { NewNotePage } from '../../../components/notes/NewNotePage';
+import { NewNotePageView } from '../../../pages/notes/NewNotePageView';
+import { createNewNotePageVM } from '../../../pages/notes/new-note-page-vm';
+import { useNewNotePageServices } from '../../../pages/notes/services-context';
 
 export default function NewNoteRoute(): JSX.Element {
   const [params] = useSearchParams();
-  const surface = params['source'] === 'shortcut' ? 'phone-shortcut' : 'phone-app';
-  return <NewNotePage surface={surface} />;
+  const source = params['source'];
+  const vm = createNewNotePageVM(useNewNotePageServices(), {
+    source: typeof source === 'string' ? source : undefined,
+  });
+  return <NewNotePageView vm={vm} />;
 }

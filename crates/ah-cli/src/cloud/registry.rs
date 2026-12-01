@@ -35,11 +35,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_domain_types::cloud_account::{
+    CLOUD_ACCOUNT_MAX_RECORDS, CloudAccountRecord, CloudAccountUsageRecord, CloudPreflightRecord,
+    InvalidAccountRecord,
+};
 use ah_domain_types::cloud_session::{
     CLOUD_SESSIONS_MAX_RECORDS, CLOUD_SESSIONS_PATH, CloudSessionFilter, CloudSessionRecord,
     CloudSessionsExchange, InvalidRecord, MergeConflict,
 };
-use ah_local_db::{CloudSessionStore, DEFAULT_TENANT_ID, Database, PoolConfig};
+use ah_local_db::{
+    CloudAccountRecordStore, CloudSessionStore, DEFAULT_TENANT_ID, Database, PoolConfig,
+};
 use serde::Serialize;
 
 use crate::server_access::ServerAccessContext;
@@ -82,6 +88,14 @@ pub trait RegistryHub: Send + Sync {
 
     /// The hub's records that pass `filter`.
     async fn list(&self, filter: &CloudSessionFilter) -> Result<Vec<CloudSessionRecord>, HubError>;
+
+    /// The hub's preflight records and usage readings of `account` (CLD-M3,
+    /// spec § "Records in the registry"). A hub that keeps none answers
+    /// none, which is the default.
+    async fn list_account(&self, account: &str) -> Result<CloudSessionsExchange, HubError> {
+        let _ = account;
+        Ok(CloudSessionsExchange::default())
+    }
 }
 
 /// [`RegistryHub`] over a configured server's REST client.
@@ -180,6 +194,20 @@ impl RegistryHub for RestRegistryHub {
         self.request::<CloudSessionsExchange, ()>(reqwest::Method::GET, &path, None)
             .await
             .map(|answer| answer.records)
+    }
+
+    async fn list_account(&self, account: &str) -> Result<CloudSessionsExchange, HubError> {
+        let query = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("account", account);
+            query.finish()
+        };
+        self.request::<CloudSessionsExchange, ()>(
+            reqwest::Method::GET,
+            &format!("/api/v1{CLOUD_SESSIONS_PATH}?{query}"),
+            None,
+        )
+        .await
     }
 }
 
@@ -320,6 +348,10 @@ pub enum RegistryError {
     /// The record may not be stored; nothing was written.
     #[error(transparent)]
     Invalid(InvalidRecord),
+    /// A preflight record or usage reading may not be stored; nothing was
+    /// written.
+    #[error(transparent)]
+    InvalidAccount(InvalidAccountRecord),
     /// The local database failed, or could not be opened.
     #[error("the local cloud-session registry: {0}")]
     Database(ah_local_db::Error),
@@ -330,6 +362,7 @@ impl From<ah_local_db::Error> for RegistryError {
         match error {
             ah_local_db::Error::CloudSessionConflict(conflict) => Self::Conflict(conflict),
             ah_local_db::Error::CloudSessionInvalid(invalid) => Self::Invalid(invalid),
+            ah_local_db::Error::CloudAccountInvalid(invalid) => Self::InvalidAccount(invalid),
             other => Self::Database(other),
         }
     }
@@ -419,6 +452,65 @@ impl Registry {
 
     fn store(&self) -> CloudSessionStore<'_> {
         CloudSessionStore::new(self.db.pool())
+    }
+
+    fn accounts(&self) -> CloudAccountRecordStore<'_> {
+        CloudAccountRecordStore::new(self.db.pool())
+    }
+
+    /// Write preflight records and usage readings (CLD-M3, spec § "Records
+    /// in the registry"): merged into the local table first, all or nothing,
+    /// then shared with the hub like the session records.
+    pub async fn record_account(
+        &self,
+        records: &[CloudAccountRecord],
+    ) -> Result<Sharing, RegistryError> {
+        self.accounts().merge(&self.org_id, records, now_ms()).await?;
+        self.share_pending().await
+    }
+
+    /// Read `account`'s records from the hub, when one is configured and
+    /// answers, into the local table (so the launcher decides from what every
+    /// host recorded). A hub that cannot be reached, or an answer that does
+    /// not store, leaves the local copy as it is and is answered as the
+    /// reason; it never fails the command.
+    pub async fn refresh_account(&self, account: &str) -> Result<Option<String>, RegistryError> {
+        let hub = match &self.hub {
+            HubSetting::None => return Ok(None),
+            HubSetting::Unresolvable(reason) => return Ok(Some(reason.clone())),
+            HubSetting::Hub(hub) => hub,
+        };
+        if let Sharing::NotYetShared { reason } = self.share_pending().await? {
+            tracing::warn!(%reason, "cloud registry: records not yet shared");
+        }
+        let answer = match hub.list_account(account).await {
+            Ok(answer) => answer,
+            Err(error) => return Ok(Some(error.to_string())),
+        };
+        let records = account_records_of(&answer);
+        match self.accounts().merge_from_hub(&self.org_id, &records, now_ms()).await {
+            Ok(_) => Ok(None),
+            Err(ah_local_db::Error::CloudAccountInvalid(invalid)) => Ok(Some(format!(
+                "the hub's account records are not storable: {invalid}"
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The local preflight records of `account`, newest first.
+    pub async fn preflights(
+        &self,
+        account: &str,
+    ) -> Result<Vec<CloudPreflightRecord>, RegistryError> {
+        Ok(self.accounts().preflights(&self.org_id, account).await?)
+    }
+
+    /// The local usage reading of `account`.
+    pub async fn usage(
+        &self,
+        account: &str,
+    ) -> Result<Option<CloudAccountUsageRecord>, RegistryError> {
+        Ok(self.accounts().usage(&self.org_id, account).await?)
     }
 
     /// Write `record`: merge it into the local table first, then share every
@@ -530,6 +622,30 @@ impl Registry {
                 }
             }
         }
+        let pending = self.accounts().unshared(&self.org_id).await?;
+        for chunk in pending.chunks(CLOUD_ACCOUNT_MAX_RECORDS) {
+            match self.send_accounts(hub.as_ref(), chunk).await? {
+                Sent::Done => {}
+                Sent::Unreachable(reason) => return Ok(Sharing::NotYetShared { reason }),
+                Sent::Refused(_) => {
+                    for record in chunk {
+                        match self.send_accounts(hub.as_ref(), std::slice::from_ref(record)).await?
+                        {
+                            Sent::Done => {}
+                            Sent::Unreachable(reason) => {
+                                return Ok(Sharing::NotYetShared { reason });
+                            }
+                            Sent::Refused(reason) => refused.push(reason),
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() && !self.accounts().unshared(&self.org_id).await?.is_empty() {
+            // The hub answered without them (a hub built before CLD-M3): they
+            // stay unshared until it is upgraded.
+            refused.push("the hub did not take the preflight records or usage readings".to_owned());
+        }
         Ok(if refused.is_empty() {
             Sharing::Shared
         } else {
@@ -537,6 +653,36 @@ impl Registry {
                 reason: refused.join("; "),
             }
         })
+    }
+
+    /// One exchange of account records with `hub`, merging the answer back.
+    async fn send_accounts(
+        &self,
+        hub: &dyn RegistryHub,
+        records: &[CloudAccountRecord],
+    ) -> Result<Sent, RegistryError> {
+        let mut batch = CloudSessionsExchange::default();
+        for record in records {
+            match record {
+                CloudAccountRecord::Preflight(p) => batch.preflights.push(p.clone()),
+                CloudAccountRecord::Usage(u) => batch.usage.push(u.clone()),
+            }
+        }
+        let answer = match hub.exchange(&batch).await {
+            Ok(answer) => answer,
+            Err(error @ HubError::Unreachable { .. }) => {
+                return Ok(Sent::Unreachable(error.to_string()));
+            }
+            Err(error @ HubError::Refused { .. }) => return Ok(Sent::Refused(error.to_string())),
+        };
+        let merged = account_records_of(&answer);
+        match self.accounts().merge_from_hub(&self.org_id, &merged, now_ms()).await {
+            Ok(_) => Ok(Sent::Done),
+            Err(ah_local_db::Error::CloudAccountInvalid(invalid)) => Ok(Sent::Refused(format!(
+                "the hub's answer is not storable: {invalid}"
+            ))),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// One exchange of `records` with `hub`, merging the answer back.
@@ -547,6 +693,7 @@ impl Registry {
     ) -> Result<Sent, RegistryError> {
         let batch = CloudSessionsExchange {
             records: records.to_vec(),
+            ..CloudSessionsExchange::default()
         };
         let answer = match hub.exchange(&batch).await {
             Ok(answer) => answer,
@@ -620,4 +767,16 @@ impl Registry {
             hub_unavailable,
         })
     }
+}
+
+/// The preflight records and usage readings of an exchange, as the store
+/// takes them.
+fn account_records_of(exchange: &CloudSessionsExchange) -> Vec<CloudAccountRecord> {
+    exchange
+        .preflights
+        .iter()
+        .cloned()
+        .map(CloudAccountRecord::Preflight)
+        .chain(exchange.usage.iter().cloned().map(CloudAccountRecord::Usage))
+        .collect()
 }
