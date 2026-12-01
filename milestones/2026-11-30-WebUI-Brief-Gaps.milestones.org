@@ -290,13 +290,14 @@
     - [ ] The task page passes the session's real processing state to the card (today =TaskDetailsPageView= passes =isProcessing={false}=), and a queued instruction shows as a pending row until the agent takes it.
 
 *** Verification
-    - test_name: a_pointer_user_can_queue_an_instruction_while_the_agent_works
-      description: The card with =isProcessing= true and text typed; clicking the primary button calls the submit handler and not =onStop=, and a separate Stop button calls =onStop=. Control: with an empty text area the slot's button is Stop and calls =onStop=.
-      status: pending
+    - test_name: sends a typed instruction while processing, with Stop beside it
+      file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
+      description: The card with =isProcessing= true and text typed; clicking the primary button calls the submit handler and not =onStop=, and a separate Stop button calls =onStop=. Control: the existing "shows Stop label in the danger style when processing" (empty text area).
+      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with "expected spy to not be called at all, but actually been called 1 times" (=onStop= on the primary click). The fix flips it to =it=.
 
 *** Key Source Files
     - webui/shared/src/components/task-details/InstructionsCard.tsx - the Go/Stop handler.
     - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - =isProcessing={false}=.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's card.
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
