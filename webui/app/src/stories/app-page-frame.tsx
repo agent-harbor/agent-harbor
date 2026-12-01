@@ -19,6 +19,7 @@ import { createStandInExecutorSummary } from '../stand-ins/executors';
 import { FakeInboxProvider, type StandInInboxOptions } from '../stand-ins/inbox';
 import { createStandInWorkspaceSidebarServices } from '../stand-ins/sidebar';
 import { createFakeWorkspaceSwitcher } from '../stand-ins/workspaces';
+import type { CallsServices } from '../lib/voice/calls/rings';
 
 export function AppPageFrame(props: {
   children: JSX.Element;
@@ -30,6 +31,8 @@ export function AppPageFrame(props: {
   inboxItems?: InboxItem[];
   /** How the stand-in inbox's read goes (loading, failed, a server not read). */
   inbox?: StandInInboxOptions;
+  /** The calls stand-in's services: the shell rings from them (WCALL-AREQ1); absent: no ring. */
+  calls?: CallsServices;
 }): JSX.Element {
   // One executor-summary service for the shell: its top bar's executor
   // button and its sidebar's fleet pulse read the same stand-in fleet.
@@ -46,6 +49,7 @@ export function AppPageFrame(props: {
         search={{ complete: async () => [], onSelect: () => {} }}
         executors={executors}
         sidebar={createStandInWorkspaceSidebarServices({ executors })}
+        {...(props.calls ? { calls: props.calls } : {})}
       >
         {props.children}
       </AppShellView>
