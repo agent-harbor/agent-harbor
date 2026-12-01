@@ -342,6 +342,57 @@ publishes the table (step summary and artifact) and a `REGRESSION` line, but
 does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
 it blocking.
 
+##### HPA-AREQ4: A steady-state CPU budget, held by continuous profiling `☐ Proposed 2026-11-30`
+
+Asked for by the operator on 2026-11-30 (relayed by agent-upgrades). The hub is
+a chat server: a connected client that does nothing costs almost nothing, and
+the work a request does is proportional to what it returns, not to the hub's
+history. HPA-AREQ2's whole-hub CPU target (≤ 0.5 core at the reference
+workload) is the sum; this budget is its parts, so a regression shows which
+part grew. Each line is CPU time on the reference hardware, measured by the
+load harness of HPA-AREQ3 with only that dimension varied, and checked in
+production from the continuous profiler.
+
+| Budget line                                                                          | Value                         | What a chat server meets it with                                                                  |
+| ------------------------------------------------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Idle floor**: no clients, no sessions running, all timers and background jobs      | ≤ 0.01 core (1 %)             | timers that sleep; background work paced and done once                                            |
+| **Idle followers**: per 1,000 connected SSE followers that receive nothing           | ≤ 0.02 core                   | a parked task per connection; keep-alive frames every ≥ 15 s                                      |
+| **Idle long-lived connections**: per 1,000 daemon/executor channels between messages | ≤ 0.02 core                   | as above                                                                                          |
+| **Append**: per appended event accepted (≤ 4 KB)                                     | ≤ 50 µs                       | one write, one in-memory topic update, no re-read                                                 |
+| **Fan-out**: per event delivered to one live subscriber                              | ≤ 10 µs                       | the frame encoded once per event, written per socket                                              |
+| **List running**: per `GET /sessions` for the running sessions                       | ≤ 0.5 ms                      | served from the roster in memory, `O(running)`                                                    |
+| **List history page**: per page of 50                                                | ≤ 2 ms                        | an indexed keyset page, `O(page)`, never `O(history)`                                             |
+| **Poll**: per account-limits, inbox or registration poll that finds nothing new      | ≤ 0.2 ms                      | answered from memory against a version the client already holds                                   |
+| **Catch-up**: per follower that reconnects already at the head                       | ≤ 0.1 ms                      | the at-head fast path: no read of the store or the recording                                      |
+| **Start-up**: from process start to every budget line above holding                  | ≤ 60 s at the reference shape | no eager rebuild of history; deploy-time work paced, live sessions first, the rest lazily on read |
+
+At the reference workload these sum to well under HPA-AREQ2's 0.5 core.
+Production on 2026-11-30 (0.6.17, about 600 mostly idle clients) ran at
+1.9–2.8 cores, throttled at its CPU quota: one to two orders of magnitude over.
+
+**Process.** One hub-performance lane works from the hub's continuous profile
+(the fleet monitoring host's profiler, the `agent-harbor-profile`
+dashboard) in two phases:
+
+1. _Continuous_, while any budget line is missed: rank the hub's self-time
+   frames over a steady hour, file each unnecessary one as an issue with its
+   frame and its share, fix the largest, re-rank after the fix lands, and
+   repeat until every line holds.
+2. _Scheduled_, once every line holds: a periodic flame-graph review, and one
+   after every hub deploy, expecting new code to bring a regression now and
+   then. Each finding is filed and fixed. A finding that breaks a budget line
+   puts the lane back in phase 1 until the line holds again.
+
+The switch is mechanical: the same harness numbers and production profile
+decide it, not a judgment call.
+
+**Format changes.** A change to a stored, derived format (a fold version, a
+summary or wait-state schema) states which older versions stay readable. Rows
+of those versions are resumed, not rebuilt. When a rebuild is unavoidable, it
+is eager only for live sessions; ended and imported sessions are rebuilt
+lazily, when someone lists or opens them, newest first, so a format change
+costs nothing for the long tail nobody reads (PIN 25.3, 2026-11-30).
+
 #### The enrollment channel (server ⇄ executor)
 
 The bidirectional channel between server and executor is **the
@@ -840,6 +891,40 @@ serves (on its own listener), with the WebUI's page. The server serves no
 - `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
 - `GET /api/v1/version` → build/version metadata for clients and diagnostics. It needs no authentication and no tenant, in every deployment mode, so a client can ask any hub it knows the address of. The answer is `200` with `{"version": "<string>", "build_info": {"pkg_version", "git_sha", "git_branch", "git_dirty", "git_describe", "build_profile", "build_timestamp", "is_release"}}`: `version` is the server build's version as `ah --version` prints it, without the parenthesised build details (`0.6.17`, or `0.6.17-dev+a1b2c3d.main` for a development build), `pkg_version` the Cargo package version, and the `git_*` fields `null` (`git_dirty` `false`) when the build embeds no Git metadata. The session viewer's version popup shows `version` ([Session-Viewer-Status-Bar.md § Version popup](../Session-Viewer-Status-Bar.md#version-popup)).
 - `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
+
+  _Proposed amendment 2026-11-30 (Note 727; gap (c) of a client's
+  session-driving gap analysis): the published contract describes routes,
+  not only types._ Until now the published contract,
+  `public-repo/api/openapi.json`, carried 934 schemas and `"paths": {}`. A
+  client generated from it, or one checking which routes exist, found none.
+  From now on:
+  - The contract crate's document (`ah_rest_api_contract::openapi_schema()`,
+    which the published file is dumped from) declares the routes a client
+    drives a session with, each with its method, parameters, request and
+    response types and status codes:
+    - `POST /api/v1/tasks`
+    - `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}`
+    - `GET /api/v1/sessions/{id}/events` (SSE) and
+      `GET /api/v1/sessions/{id}/events/history`
+    - `POST /api/v1/sessions/{id}/prompt`
+    - `POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    - `POST /api/v1/sessions/{id}/stop`
+    - `GET /api/v1/session-lifecycle/events` (SSE)
+    - `GET /api/v1/inbox`
+
+    The input, permission-answer and interrupt routes join the list once
+    their contract types exist (gaps (b) and (a)).
+
+  - The routes are described in the contract crate, beside their types, so
+    the published file stays the Apache-2.0 contract and is generated
+    without building the server. `GET /api/v1/openapi.json` serves the
+    server's own document with the contract's routes merged in.
+  - Every `$ref` in the published document names a schema it defines.
+  - A test of the server checks that each path and method the contract
+    publishes is mounted, so the document never promises a route the
+    server does not serve. A route added to the contract without a handler
+    fails that test.
+
 - `GET /docs/` → Swagger UI for the generated schema.
 
 #### Platform Capabilities
@@ -1433,6 +1518,10 @@ Returns the task records visible to the current tenant. Filters are optional:
 - `limit`: maximum records to return, 0 to 10000.
 - `offset`: pagination offset.
 
+The server reads the sessions only of the tasks it returns, or of those a
+filter must examine, never every session of the tenant: an unfiltered page
+costs the same however long the tenant's history is.
+
 Response `200 OK`:
 
 ```json
@@ -1871,6 +1960,49 @@ the machine and its last-seen time).
 
 - `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
 - `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held. It is the only way to abandon a session: the inbox has no dismiss action. An optional JSON body `{ "reason": "..." }` (`DeleteSessionRequest`) names why; no body, an empty body, `{}`, `{ "reason": null }` and a blank reason (only whitespace) delete without a reason, and any other body is `400 Bad Request` with nothing deleted; a deleted session leaves every channel (the session list and detail, the inbox, session search and the chat history), a recording-only session included, and is not created again (a direct session's re-registration and recording upload answer `410 Gone`, below); a deleted sub-session's reason is published, as unverified text, to its parent as its `session.finished` when the deleting caller can see that parent (operator decision NI-OD6, 2026-11-10; [Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
+
+#### Interrupt the Current Turn
+
+_Proposed 2026-11-30 (Note 727; gap (a) of a client's session-driving gap
+analysis), awaiting approval of the text. The operator approved building it
+on 2026-11-30 (Note 731) and will review this text and the code in the
+landing queue._ A client that drives a session needs the
+"Esc to interrupt" of an agent's own terminal: stop the turn the agent is
+working on and keep the session. Today no route does this. `stop` and
+`DELETE` end the session. The ACP gateway's `session/cancel` stops the
+session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
+`acp_request` only writes a log line.
+
+- `POST /api/v1/sessions/{id}/interrupt` interrupts the agent's current
+  turn. The session stays. The agent returns to its prompt, as after
+  "Esc to interrupt", and the session waits for its next prompt (an
+  `awaiting_input` of kind `turn_ended`).
+  - **How.** The server sends the session's recorder `InterruptTurn` over
+    the recorder's control link (`specs/Auto-Daemonization.md`). The
+    recorder interrupts the agent the way the agent's own front-end does:
+    - for an agent it drives over ACP, the ACP `session/cancel`
+      notification for the agent's session;
+    - for an agent in a terminal, the agent's interrupt keys from its
+      registry entry (`Escape` for Claude Code and Codex). An agent with
+      no interrupt keys in the registry is not interrupted, and the route
+      says so.
+  - **A direct session** is interrupted by its origin, as a prompt to it
+    is delivered: down the origin's reverse stream, request kind
+    `interrupt`.
+  - **Answer.** `200` with
+    `{"sessionId", "accepted", "reason"?, "message"?}`. `accepted: true`
+    means the recorder took the interrupt, not that the agent stopped. The
+    agent's return to its prompt shows on the session's event stream. When
+    nothing took the interrupt, `accepted` is `false` with a `reason`:
+    - `not_running`: the session has no turn under way;
+    - `no_recorder`: no recorder of the session is connected;
+    - `not_interruptible`: the agent has no known way to be interrupted.
+  - **Permissions and consent.** The same as `POST
+/api/v1/sessions/{id}/prompt`: the caller must be able to prompt the
+    session. A Manager's credential needs the session's consent to
+    `continue`.
+  - The route is in the published contract's session-driving routes
+    (§ Health and Version).
 
 #### Pause / Resume
 
@@ -3445,7 +3577,12 @@ envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` o
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
 `note`, and `credential`: which local-owner proof decided, `approver_token`,
 `gui_token` or `webui_session`, absent for a signed-in principal and on
-decisions recorded before it existed), `escalations[]`, and `execution`:
+decisions recorded before it existed), `escalations[]`, ☐ the approved
+`target` (the integration action, or the Extension, and the executor
+credentials the call would use;
+[Department-SaaS-Connectors.md → Approval Proposals](../Department-SaaS-Connectors.md#approval-proposals),
+"The approved target"; not built:
+[record](../../issues/2026-11-30-an-approved-connector-proposal-runs-against-whatever-target-is-configured-at-send-time-not-the-one-its-approver-saw.org)), and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -3458,6 +3595,13 @@ decisions recorded before it existed), `escalations[]`, and `execution`:
 `GET /api/v1/proposals` lists proposals oldest first, filtered by `?department=`
 and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that is
 not `prop_` and a ULID, `404` for none).
+
+**Who may read.** ☐ Proposed (2026-11-30; not built:
+[record](../../issues/2026-11-30-any-caller-of-the-tenant-reads-every-connector-proposal-and-its-receipt-not-only-the-bound-session-and-its-deciders.org)). A proposal, its receipt included, is readable by the
+session it is bound to (its session capability token, `AhSessionToken`) and by
+the people who may decide it (the category's escalation chain and its grant
+holders, identified as under "Who may decide" below). Any other session's `GET`
+answers `404`, and `list` omits the proposal.
 
 `POST /api/v1/proposals/{id}/approve` and `…/reject` take `{ "note": "…" }`; a
 rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
@@ -5254,6 +5398,25 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
 
 <a id="ui-actions-on-session-files"></a>
 
+_Proposed amendment 2026-11-30 (Note 727; gap (b) of a client's
+session-driving gap analysis): the RunningAgent permission route answers the
+gate too._ `POST /api/v1/sessions/{sessionId}/permissions/{reqId}` with
+`{"allow": true | false}` is the answer to a permission gate the session is
+held on. Until now it wrote a log line and answered `accepted: true`, and the
+gate stayed held. From now on:
+
+- It answers the gate exactly as this route answers it with
+  `{"response": {"confirm": <allow>}}`. `{reqId}` is the gate's `request`.
+  `true` chooses the gate's `allow_once` option, or else another option that
+  allows. `false` chooses `reject_once`, or else another option that rejects.
+  An approval never chooses `allow_always` ahead of `allow_once`.
+- The response is `200` with
+  `{"session_id", "req_id", "allow", "accepted", "reason"?, "message"?}`.
+  `accepted`, `reason` and `message` are this route's: `accepted: false` with
+  `question_not_held` or `no_recorder` when nothing took the answer.
+- Manager consent is unchanged: the act is deciding a permission, which
+  needs `permissions`.
+
 ##### UI actions on a session's files
 
 ☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
@@ -6664,8 +6827,11 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
   must cover the act, with the categories read as the Manager's own consent
   boundary reads them: answering a question needs `questions` (or `all`), deciding a
   permission needs `permissions` (or `all`), and prompting the session needs
-  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
-  `continue` included. The refusal is `403` and names consent.
+  `continue` (or any category that implies it). A session with no block, an empty set or `none`
+  takes no Manager act at all, a bare `continue` included. A session whose set is `continue` takes
+  only `continue`: a prompt that urges the session on and decides nothing
+  ([Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values)).
+  The refusal is `403` and names consent.
 
 The token is owner-scoped in its tenant, but a request authenticated by a token that
 carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,

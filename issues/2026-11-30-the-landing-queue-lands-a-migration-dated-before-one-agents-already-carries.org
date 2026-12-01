@@ -1,0 +1,75 @@
+#+TITLE: The landing queue lands a migration dated before one agents already carries, and released databases refuse it as back-dated
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor =agents=, merges ed6681815a and a19f9e27a7 by the landing queue on nixos-ci-bare-004; reported by agent-upgrades
+  :area: =scripts/land_queue.py= (what the queue checks before it gates), =crates/ah-local-db/migrations/=
+  :END:
+
+* Observed
+
+  - 2026-11-30 01:55 +02:00: the queue landed =obs-m6-alert-digest-impl=
+    (merge ed6681815a). It added migration =20261129000100_session_responsibilities=
+    to both =crates/ah-local-db/migrations/= (SQLite) and
+    =crates/ah-local-db/migrations/postgres/=. Production applied it.
+  - 2026-11-30 16:17 +02:00: the queue landed =status-bar-m9g= (merge
+    a19f9e27a7). It added =20261128000300_task_request_extensions_key=, in
+    both directories. That version is below =20261129000100=, which was
+    already on =agents=.
+  - The 25.3 hub's start guard refused the new migration as back-dated
+    (=is back-dated=). That held up the hub's retry.
+
+  The session wrote its migration on 2026-11-28, when it was the newest. Its
+  own checks compared it with the =agents= the session had then. Nothing
+  compared it again with the =agents= it was landing on. The queue's gate
+  is the pre-push lint, which runs no tests. The migration pin test
+  (=docs/Database-Migrations.md= rule 2) is not part of the gate, and it is
+  only as current as the pusher's =origin/agents=.
+
+* Expected
+
+  =docs/Database-Migrations.md=:
+  - rule 2: migrations are forward-only;
+  - rule 3: "The version of a new migration must exceed the maximum existing
+    version in its directory".
+
+  The queue is the only place that knows which =agents= a branch actually
+  lands on. So it refuses to land a candidate that adds a migration whose
+  version is not greater than the highest one =agents= already has in the
+  same directory. It bounces that candidate with the remedy: rename the
+  migration to a version after that maximum.
+
+* Resolution
+
+  =scripts/land_queue.py= checks every candidate when it collects it, after
+  R1-R3 and before any merge or gate. The tests are in
+  =scripts/test_land_queue.py=, in the section "migration order".
+
+  - For each migration directory, an *added* migration is one whose path is
+    in the snapshot but not in the base. A migration the branch got by
+    merging =agents=, or one whose comments it edited (rule 1), is not new.
+  - An added migration whose version is not greater than the highest version
+    the base has in the same directory makes the candidate bounce as
+    =migration-order=. A directory the base has no migrations in accepts
+    any version.
+  - The bounce is one line, and that line says what to do: "rename the
+    migration to a version after <max>, in each of its directories". It also
+    names the back-dated versions and their directories.
+  - The directories are a per-instance setting (=--migration-dir=,
+    repeatable). Their default is
+    =crates/ah-local-db/migrations= and its =postgres/= subdirectory for
+    =--repo agent-harbor=, and none for any other repository. So
+    codetracer's and reprobuild's instances are unchanged.
+
+* Next steps
+
+  - =20261128000300= itself is already on =agents=. Repairing it is the hub
+    owner's call, not the queue's: rename it, or add it to
+    =BACK_DATED_ALLOWANCE= with the operator's approval, as rule 2 did for
+    =20261107000500=.
+  - The check compares against the base each round. Two candidates in one
+    batch that each add a migration above the base land together, and the
+    runner applies pending migrations in version order, so their relative
+    order does not matter.

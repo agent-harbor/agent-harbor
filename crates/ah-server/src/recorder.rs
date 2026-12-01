@@ -553,6 +553,25 @@ impl RecordingAggregator {
         self
     }
 
+    /// Judge at startup only `candidates`, the recordings the daemon's start
+    /// found before it served anything
+    /// ([`capture_startup_reconciliation_candidates`]), instead of those
+    /// present when this aggregator was built: the daemon's REST API answers
+    /// before it builds its aggregator, and a session launched in between is
+    /// not left over from a previous run (`specs/Auto-Daemonization.md`, the
+    /// start's recovery of sessions awaiting a recorder). Call it before the
+    /// aggregator is cloned; on a shared one it changes nothing.
+    #[must_use]
+    pub fn with_startup_reconciliation_candidates(mut self, candidates: BTreeSet<String>) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => inner.startup_reconciliation_candidates = candidates,
+            None => tracing::warn!(
+                "the startup reconciliation candidates were given to a shared aggregator; it keeps the ones it found when it was built"
+            ),
+        }
+        self
+    }
+
     /// Borrow the underlying registry. Useful for callers that want to
     /// finalize sessions explicitly; not used by `handle_connection`.
     pub fn registry(&self) -> &AhrEventWriterRegistry {
@@ -2514,7 +2533,15 @@ async fn read_lifecycle_off_worker(events_path: std::path::PathBuf) -> Option<Re
         .flatten()
 }
 
-fn capture_startup_reconciliation_candidates(recordings_dir: &std::path::Path) -> BTreeSet<String> {
+/// The session recordings in `recordings_dir` now: the sessions a daemon's
+/// startup reconciliation may judge as left over by a previous run. A daemon
+/// takes this stock before it serves anything (its REST API, its sockets) and
+/// hands it to its aggregator
+/// ([`RecordingAggregator::with_startup_reconciliation_candidates`]), so a
+/// session launched while it starts is not one of them.
+pub fn capture_startup_reconciliation_candidates(
+    recordings_dir: &std::path::Path,
+) -> BTreeSet<String> {
     let Ok(entries) = std::fs::read_dir(recordings_dir) else {
         return BTreeSet::new();
     };
@@ -6350,6 +6377,75 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Interrupted],
             "startup reconciliation should append exactly one interrupted marker"
+        );
+    }
+
+    /// Issue `issues/2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed.org`:
+    /// the daemon's REST API answers before its recording aggregator is
+    /// built, so a task posted as soon as `/healthz` answers launches a
+    /// session whose recording exists when the aggregator takes stock. The
+    /// start takes stock before it serves anything
+    /// ([`capture_startup_reconciliation_candidates`]), and the grace judges
+    /// only those sessions: the one launched during the start is left as it
+    /// is. Vacuity guard: a stock taken when the aggregator is built lists
+    /// both sessions; control: the previous run's session is still marked.
+    ///
+    /// @tag ah-server daemon-startup
+    /// @spec specs/Auto-Daemonization.md
+    #[tokio::test]
+    async fn startup_reconciliation_leaves_a_session_launched_during_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = "sess-left-by-the-previous-run";
+        let previous = RecordingAggregator::new(tmp.path().to_path_buf());
+        previous.write_event(left, &SessionEvent::status(SessionStatus::Running, 1));
+        previous.registry().flush_session(left);
+        drop(previous);
+
+        // The start takes stock before its REST API answers.
+        let candidates = capture_startup_reconciliation_candidates(tmp.path());
+
+        // A task posted as soon as `/healthz` answers: its session records
+        // before the aggregator exists.
+        let launched = "sess-launched-during-the-start";
+        let rest = RecordingAggregator::new(tmp.path().to_path_buf());
+        rest.write_event(launched, &SessionEvent::status(SessionStatus::Running, 2));
+        rest.registry().flush_session(launched);
+        drop(rest);
+        assert_eq!(
+            capture_startup_reconciliation_candidates(tmp.path()),
+            BTreeSet::from([launched.to_string(), left.to_string()]),
+            "vacuity guard: a stock taken when the aggregator is built lists both"
+        );
+
+        let aggregator = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+        )
+        .with_startup_reconciliation_candidates(candidates);
+        assert_eq!(
+            aggregator.mark_stale_recordings_interrupted_for_tests().await,
+            1,
+            "only the previous run's session is judged"
+        );
+
+        let statuses = |session_id: &str| -> Vec<SessionStatus> {
+            reconstruct_session_events(&events_ahr_path(tmp.path(), session_id))
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            statuses(left),
+            vec![SessionStatus::Running, SessionStatus::Interrupted]
+        );
+        assert_eq!(
+            statuses(launched),
+            vec![SessionStatus::Running],
+            "the session launched during the start was marked interrupted"
         );
     }
 

@@ -28,8 +28,9 @@
   (2026-11-20). The public source mirror lags npm (it is at `0.7.2`); releases
   are cut roughly weekly (`0.7.3` 10-30, `0.7.6` 11-05, `0.7.7` 11-12, `0.7.8`
   11-19, `0.7.9` 11-20).
-- Version tested: none yet (research read the `0.7.2` source and the docs for
-  `0.7.x`).
+- Version tested: `0.7.6` (§ "Measured behaviour") and `0.7.9` (the
+  native-TUI question row, § "Agent-Question Automation & Capability-Model
+  Obligations"); the `0.7.2` source and the `0.7.x` docs were read.
 - Runtime: Node.js `>=22.19 <23 || >=24 <27` _(npm `engines`)_; native
   dependency `better-sqlite3`. The one-line installer
   (`curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`) installs
@@ -316,7 +317,8 @@ _(source: `packages/local-runtime-v2/src/service/mcp/`)_
 _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
 
 1. **MiniMax account OAuth** (`mcode login` — region `cn` default, or
-   `--region global`; browser sign-in with a loopback callback). Stored in a
+   `--region global`; the user signs in in a browser through the device
+   authorization grant described below). Stored in a
    **plain file store** (no OS keychain; `createCredentialStore` returns
    `FileStore`):
    `<data-dir>/auth/<buildEnv>/<region>/<MCODE_OAUTH_CLIENT_ID>/auth.json`
@@ -377,13 +379,19 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 ```yaml
 # ah:credentials
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
-native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
+native_paths:
+  [
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth-state.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.lock',
+    '~/.minimax/config.yaml',
+  ]
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
 rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
-subscription_backed: true # both the OAuth login and the Token Plan key draw the plan's credits
+subscription_backed: true # the OAuth login and the Token Plan key draw the plan's credits; a BYOK provider bills its own account
 multi_executor: unknown
 ```
 
@@ -455,8 +463,10 @@ region=cn`, an optional field of the onboarding descriptor). A China key
    than those two is refused before any request.
 3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
    `MINIMAX_API_KEY` for all four ids.
-4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
-   four providers offer.
+4. `opencode_policy_model_for_provider` pins the `minimax` family's default
+   model under the account's own member, `<member>/MiniMax-M3` (a China plan
+   key launches `minimax-cn-coding-plan/MiniMax-M3`), which all four
+   providers offer.
 
 ## Agent Harbor Output Options Mapping
 

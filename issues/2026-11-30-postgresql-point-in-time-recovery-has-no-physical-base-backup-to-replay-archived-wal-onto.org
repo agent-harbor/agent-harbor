@@ -1,0 +1,59 @@
+#+TITLE: PostgreSQL point-in-time recovery has no physical base backup to replay archived WAL onto
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (gap read from the scripts; the restore test below is not written)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 2ae42b5d7a (reading)
+  :area: deploy/postgres/BACKUP-SETUP.md (Base Backups and WAL); docs/PostgreSQL-Backup-Recovery.md (PITR); scripts/pg-backup.sh; scripts/pg-restore.sh (=restore_pitr=); scripts/archive-wal.sh; deploy/postgres backup CronJobs
+  :kind: missing-feature
+  :severity: high
+  :source: spec-review campaign 2026-11 (batch d032, F25, cluster cov-agent-harbor-misc-s1), operator decision 2026-11-30 (Q-937)
+  :END:
+
+* Observed (by reading)
+
+  The deployment archives WAL (=wal_level=replica=, =archive_mode=on=,
+  =archive_timeout=300=), but its only backups are =pg_dump= SQL dumps
+  (=pg-backup.sh --type=full|tenant=, =agent_harbor_full_*.sql.zst=).
+  PostgreSQL replays archived WAL only onto a physical base backup, so no
+  procedure can recover anything written after the last dump.
+  =scripts/pg-restore.sh= =restore_pitr()= says "PITR must be performed
+  manually" and "Restore the base backup (use --type=full)", i.e. a dump.
+  =scripts/archive-wal.sh= deletes archived WAL by age
+  (=WAL_RETENTION_DAYS=), and the documented bucket lifecycle expires every
+  object after 30 days, so WAL a retained base backup needs can be gone.
+
+* Expected
+
+  =deploy/postgres/BACKUP-SETUP.md= § "Base Backups and WAL": a daily
+  =pg_basebackup -D - -Ft -X none= with its label, start and stop LSN and
+  timeline stored beside it; WAL retained from the start LSN of the oldest
+  retained base backup, never by age alone; SQL dumps kept as exports only;
+  a restore test that unpacks the newest base backup into an empty data
+  directory, replays to a =recovery_target_time= after it, and finds a row
+  written after the base backup. =docs/PostgreSQL-Backup-Recovery.md= §
+  PITR restores a base backup, never a dump, and starts targeted recovery
+  with =recovery.signal=.
+
+* Fix
+
+  1. A base-backup job (script and CronJob/timer) with =pg_basebackup=, or
+     WAL-G or pgBackRest if the operator accepts the dependency (the
+     second choice the decision left open), writing the backup and its
+     label, LSNs and timeline, and uploading them.
+  2. Retention by chain: remove the age-based deletion from
+     =scripts/archive-wal.sh=; a pruning step that deletes a base backup
+     and the WAL before the next one; scope the bucket lifecycle to SQL
+     dumps.
+  3. =scripts/pg-restore.sh= =--type=pitr=: unpack a base backup into an
+     empty =PGDATA=, set =restore_command= and the target, write
+     =recovery.signal=.
+  4. Test: start PostgreSQL with archiving, take a base backup, write a
+     marker row, force a WAL switch, restore into a fresh data directory
+     to a time after the marker, and assert the row is there. Control: a
+     restore of the SQL dump taken before the marker lacks the row.
+
+* Confirmation
+
+  Not yet confirmed by a test; the test is step 4 above.

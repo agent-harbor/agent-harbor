@@ -2865,3 +2865,42 @@ browser cookie stores, including the WebUI's =ah_ui_session=.
 - test_name: the_sandbox_hides_personal_browser_profiles_on_windows
   description: The Windows counterpart, on the Windows fleet.
   status: pending
+
+** SDS29: A governed source confines the session's egress
+:PROPERTIES:
+:status: planned
+:depends_on: SDS7
+:complexity: medium
+:END:
+
+Implements the egress half of SDS-AREQ4
+([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § Session
+availability, "Egress of a governed source"; operator decision 2026-11-30,
+question Q-941). Today the grant is checked against the session's LLM account
+only (=session_affinity.rs=, =disjoint-data-source-policy=): a session granted a
+source restricted to =custom:home-llm= may still have open network egress and
+send the source's content anywhere over a shell or HTTP.
+
+*** Deliverables
+
+- [ ] The grant check (launch and sub-session, beside the
+  =disjoint-data-source-policy= check) compares a governed source's allowed
+  LLMs with the session's resolved sandbox egress
+  (=egress_allowlist_hosts=/=egress_allowlist_ips= and the network mode): egress
+  wider than those LLMs' endpoints plus the profile's explicit allowlist refuses
+  the grant, naming the source and the profile.
+- [ ] =accept-open-egress = true= on a grant (execution profile and launch
+  grant) admits it anyway; the flag is shown where the grant is shown
+  (=ah agent start= summary, the session's detail) and written to the data-access
+  audit with the grant.
+- [ ] The configuration reference and the =[data-sources]= example comment
+  name the confinement.
+
+*** Verification
+
+- test_name: a_governed_source_is_refused_to_a_session_with_open_egress
+  description: A session granted a directory source whose =allowed-accounts= is =["custom:home-llm"]= is refused at launch when its profile allows general network egress; the refusal names the source and the profile. Control: the same grant with egress confined to the custom provider's endpoint launches.
+  status: pending
+- test_name: accept_open_egress_admits_the_grant_and_is_audited
+  description: The refused launch above with =accept-open-egress = true= starts, and the data-access audit records the grant with the flag.
+  status: pending

@@ -143,6 +143,7 @@
 
 *** Deliverables
     - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
+      2026-11-30: § Arbitration, the window opens when the first hit reaches the hub (found by VA-P3); approved by ZK (voice-apps q9), applied in 17be140b29
 
 *** Verification
     - test_name: just lint-specs
@@ -206,20 +207,23 @@
 
 ** VA-P2: Verifier bench (rules, agent, rules-then-agent)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VA-P1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
-    - [ ] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+    - [X] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
+      Question 2 § 3.4's, verbatim, fixed in p2-preregistration.md (thresholds approved 2026-11-30 by ZK, voice-apps q9; reasoning arm chosen by ZK, q10)
+    - [X] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+      2026-11-30 (results/va-p2-2026-11-30.md): the gated cell (rules-then-agent, reasoning off, clean large-v3) is not viable: 30 of 40, 5 of 36 wrong accepts, p90 1.86 s. With reasoning on, accuracy reaches 39 of 40 with 1-3 of 36 wrong, but p90 is 20-27 s. Every wrong accept is a later or asked intention; the guesthouse sense is never accepted. Follow-ups listed there need their own pre-registration.
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p2_results.py
       description: Recomputes the confusion matrices and the intervals
-      threshold: to be pre-registered and approved before the run
-      status: pending
+      threshold: approved 2026-11-30 by ZK (voice-apps q9)
+      status: passed
+      note: the bench ran and the scorer recomputes every cell; the gated cell is not viable
 
 ** VA-P3: The trigger pipeline on fixtures
    :PROPERTIES:

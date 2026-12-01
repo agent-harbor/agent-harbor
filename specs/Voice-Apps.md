@@ -233,8 +233,11 @@ session the verdict starts, or in the counter row when the verdict is `not`.
 
 One utterance may be heard by several microphones, for example in rooms that share open air. The
 hub treats hits of the same trigger from different endpoints within **1.5 s** of each other as one
-candidate. It verifies the excerpt with the highest spotter score, with signal level as the
-tie-break, and tells the other endpoints to drop theirs.
+candidate. It decides 1.5 s after the first of them reaches it, not 1.5 s after the hit: an endpoint
+reports a hit only once its VAD has closed the segment, so the same utterance can reach the hub from
+another room after the first endpoint's window would have ended. It verifies the excerpt with the
+highest spotter score, with signal level as the tie-break, and tells the other endpoints to drop
+theirs. _Found by VA-P3's arbitration test; approved 2026-11-30 by ZK (voice-apps q9)._
 
 The output endpoint is chosen separately: the app's declared output endpoint if it is online,
 otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or

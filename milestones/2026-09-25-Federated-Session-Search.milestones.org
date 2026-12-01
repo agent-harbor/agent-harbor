@@ -245,7 +245,9 @@
 
 *** Deliverables
     - [ ] Wire `ah search --sessions <query>` and `ah session search <query>` to route through local resident daemon.
-    - [ ] Support filters: `--agent`, `--server`, `--executor`, `--include-native`, `--limit`, `--format json|text`.
+    - [ ] Support the options of [[file:../specs/CLI/search.md][specs/CLI/search.md]] § `ah search`: `--agent`, `--server <NAME|URL|all|none>` (default `all`; today the command asks one server, without `--server` this machine's daemon), `--executor`, `--include-native`, `--timeout`, `--limit`, `--format text|table|json`.
+    - [ ] Merge the hits of several upstream servers into one ranked result.
+    - [ ] State the search's scope in the output: the servers and executors that answered, and those that did not answer within `--timeout`.
     - [ ] Ensure offline local search parity: when no remote servers are enrolled (or workstation is offline), commands discover local native agent sessions seamlessly.
     - [ ] Format terminal output with clear visual distinctions between first-class Agent Harbor sessions and external native sessions.
     - [ ] Display snapshot availability status in session list and inspection outputs.
@@ -257,6 +259,10 @@
 
     - test_name: test_cli_search_sessions_works_offline_with_local_native_sessions
       description: Verifies that running `ah search --sessions` in offline/local-only mode discovers local Claude and Codex sessions and formats them correctly.
+      status: pending
+
+    - test_name: test_cli_search_sessions_reports_nodes_that_did_not_answer
+      description: Verifies that `ah search --sessions` against two servers, one of which does not answer within `--timeout`, prints the other's hits and names the one that did not answer.
       status: pending
 
     - test_name: test_cli_search_sessions_json_output_includes_native_metadata
