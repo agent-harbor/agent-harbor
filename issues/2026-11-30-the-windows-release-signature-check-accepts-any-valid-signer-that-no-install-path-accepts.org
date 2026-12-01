@@ -1,0 +1,57 @@
+#+TITLE: The Windows release signature check accepts any valid, timestamped signer, while every install path accepts only the project's publisher
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: scripts/verify-windows-installer-signatures.ps1, install/install.ps1
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =verify-windows-installer-signatures.ps1= requires =Status= Valid and a
+  =TimeStamperCertificate= and only logs the signer's subject; it compares
+  no organization or EKU. =install/install.ps1= (=Get-AhSignatureVerdict=)
+  and the updater accept only =O=Schelling Point Labs Inc= plus the
+  identity EKU (=$AhPublisherIdentityEku=, empty today, so they refuse
+  every MSI). A release signed by the wrong profile passes CI and is then
+  refused by every install path.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-production-code-signing.md= Step 8
+  item 4: the release check applies the installer's publisher predicate,
+  whose constants live only in =install/install.ps1=.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =a060931d4= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'Subject\|Organization\|EKU\|TimeStamperCertificate' -- scripts/verify-windows-installer-signatures.ps1 | head -8
+  scripts/verify-windows-installer-signatures.ps1:49:    if ($null -eq $Signature.TimeStamperCertificate) {
+  scripts/verify-windows-installer-signatures.ps1:66:        else { Write-Host "Valid, timestamped: $($f.Name) (signer $($sig.SignerCertificate.Subject))" }
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =VerifyInstallerSignatures.Tests.ps1=: a file whose valid,
+  timestamped signature has a different subject organization is reported
+  as a problem; one with the project's organization is not. Windows only.

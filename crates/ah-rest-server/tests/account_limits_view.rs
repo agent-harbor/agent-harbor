@@ -376,33 +376,65 @@ async fn a_binding_only_change_is_seen_through_its_notice() {
     assert_eq!(binding["at_ms"], at_ms);
 }
 
-/// RA-M1b S4b: a SQLite database has no watcher, because while a daemon runs
-/// it is the file's only writer and announces what it writes. A commit by
-/// another connection that does not announce itself (the daemon-down fallback
-/// of a proxy, nobody serving then) is therefore not polled for: the view stays
-/// as it was and rebuilds nothing, however long the reads go on. A write that
-/// announces itself is seen at once (`an_in_process_write_is_seen_by_the_next_read`).
+/// A commit by another connection that does not announce itself (another
+/// process writing the file: RA-M1b S4b makes the daemon its only writer,
+/// but a writer that is not announced must still be seen) reaches the list
+/// within the freshness bound: the probe reads `data_version` at most every
+/// `SQLITE_FRESHNESS_INTERVAL` and the organization is rebuilt in the
+/// background. Production hotfix 191b9fa4d5's
+/// `another_processs_write_is_seen_after_the_ttl`, carried to the view
+/// (agent-upgrades, 2026-11-30).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sqlite_view_does_not_poll_for_other_connections_commits() {
+async fn another_connections_commit_is_seen_within_the_freshness_bound() {
     let server = start_server().await;
     assert_eq!(five_hour_used(&server.list().await), Some(20.0));
     let other = AccountLimitStore::new(server.other_db.pool());
     let full_before = server.view().full_rebuilds();
-    let targeted_before = server.view().targeted_rebuilds();
     record(&other, WindowKind::Rolling5h, 77.0, now_ms()).await;
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
-        assert_eq!(
-            five_hour_used(&server.list().await),
-            Some(20.0),
-            "a commit nobody announced was picked up by polling"
+    let bound = ah_rest_server::account_limits::view::SQLITE_FRESHNESS_INTERVAL * 2
+        + Duration::from_secs(3);
+    let written = Instant::now();
+    loop {
+        if five_hour_used(&server.list().await) == Some(77.0) {
+            break;
+        }
+        assert!(
+            written.elapsed() < bound,
+            "another connection's commit was not seen within {bound:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(server.view().full_rebuilds(), full_before, "no rebuild");
+    assert!(
+        server.view().full_rebuilds() > full_before,
+        "seen through a background rebuild"
+    );
+}
+
+/// A storm of concurrent reads of an organization the view does not hold
+/// yet (a restart's first reads) builds its view once: the reads share the
+/// one rebuild in flight. Production hotfix 191b9fa4d5's
+/// `a_hundred_concurrent_reads_of_one_organization_read_the_store_once`,
+/// carried to the view that superseded its read cache (HHP-M3, R4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hundred_concurrent_cold_reads_build_the_view_once() {
+    let server = Arc::new(start_server().await);
+    let built = server.view().full_rebuilds();
+    let reads = (0..100)
+        .map(|_| {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move { five_hour_used(&server.list().await) })
+        })
+        .collect::<Vec<_>>();
+    for read in reads {
+        assert_eq!(
+            read.await.expect("the read"),
+            Some(20.0),
+            "every read answers"
+        );
+    }
     assert_eq!(
-        server.view().targeted_rebuilds(),
-        targeted_before,
-        "no rebuild"
+        server.view().full_rebuilds() - built,
+        1,
+        "100 concurrent cold reads, one rebuild"
     );
 }

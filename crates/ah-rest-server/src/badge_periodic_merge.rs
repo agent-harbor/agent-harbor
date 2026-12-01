@@ -1371,8 +1371,9 @@ impl MergeGit for MirrorGit {
 /// reading the sessions of `state`'s store and writing its badge ledger;
 /// delivering through the configuration's
 /// [`crate::config::ServerConfig::badge_observation_delivery`] when the
-/// daemon installed one. `None` on a multi-tenant server (no fetcher runs
-/// there, RSF-M2) and on the real-hosted plane, whose ledger is reached
+/// daemon installed one. `None` on a multi-tenant server (its fetcher runs
+/// in the `NetworkOnly` mode, RSF-M2, and the detector is a single-tenant
+/// consumer) and on the real-hosted plane, whose ledger is reached
 /// through the badge service pool and whose sessions are inspected nowhere
 /// on the server.
 pub fn start_periodic_merge_detector(

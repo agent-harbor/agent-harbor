@@ -1,0 +1,85 @@
+#+TITLE: A theme or motion choice left pending under one account is written to the next account that signs in on the same browser
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ fa5ce87ce
+  :area: webui/app/src/lib/account-preference-sync.ts, webui/shared/src/lib/ui-settings.ts
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d117), checked by an independent reader 2026-12-01
+  :END:
+
+* Observed
+
+  The pending mark of an account preference (=ah.ui.theme.pending=,
+  =ah.ui.motion.pending=, =ah.ui.motionSpeed.pending=) is a device-wide
+  ='1'= in =localStorage= (=saveUiSyncPending= in
+  =webui/shared/src/lib/ui-settings.ts=). It records that a write is owed,
+  not which account it is owed to. =runSync= in
+  =account-preference-sync.ts= sends the device's copy whenever the mark is
+  set, before it reads the account.
+
+  So: account A chooses a theme while the hub does not answer (offline, a
+  timeout, a 5xx), which keeps the mark (THM-8d). A signs out, and account
+  B signs in on the same browser. The first sync writes A's choice into
+  B's preferences and B's own saved value is lost. The same holds for
+  =ui.motion= and =ui.motionSpeed= (THM-8l), once the hub keeps those
+  fields.
+
+  Until the spec change below, the text itself was contradictory: THM-8b
+  step 2 put the pending mark above the account's value, while THM-8i said
+  "The next account to sign in on the device wins (THM-8b, 3)". The code
+  follows THM-8b and THM-8d.
+
+* Expected
+
+  =specs/Design-System/Themes.md= THM-8b step 2, THM-8d and THM-8i (as of
+  =c1bf0213a=): the pending mark names the account the choice was made
+  under (the hub and the signed-in user's id, or the hub alone where it has
+  no users). A sync sends the device's copy only to that account. A mark
+  made under another account is dropped unsent, and the signed-in
+  account's value wins.
+
+* Evidence
+
+  Measured by search on 2026-12-01 against =fa5ce87ce= (=origin/agents=).
+  No build and no test ran. The first search shows the three spec rules
+  before the change. The other two show that the mark carries no account.
+
+  #+begin_example
+  $ git grep -n 'pending mark, THM-8d\|ah.ui.theme.pending\|next account to sign in' fa5ce87ce -- specs/Design-System/Themes.md
+  fa5ce87ce:specs/Design-System/Themes.md:330:     pending mark, THM-8d): the device's copy, which is sent first.
+  fa5ce87ce:specs/Design-System/Themes.md:348:  (`ah.ui.theme.pending`) and writes the account's value. The answer
+  fa5ce87ce:specs/Design-System/Themes.md:376:  The next account to sign in on the device wins (THM-8b, 3).
+  $ git grep -n 'pending(): boolean\|setPending(pending: boolean)\|if (device.pending())' fa5ce87ce -- webui/app/src/lib/account-preference-sync.ts
+  fa5ce87ce:webui/app/src/lib/account-preference-sync.ts:63:  pending(): boolean;
+  fa5ce87ce:webui/app/src/lib/account-preference-sync.ts:64:  setPending(pending: boolean): void;
+  fa5ce87ce:webui/app/src/lib/account-preference-sync.ts:167:    if (device.pending()) {
+  $ git grep -n -A2 'export function saveUiSyncPending' fa5ce87ce -- webui/shared/src/lib/ui-settings.ts
+  fa5ce87ce:webui/shared/src/lib/ui-settings.ts:240:export function saveUiSyncPending(name: string, pending: boolean): void {
+  fa5ce87ce:webui/shared/src/lib/ui-settings.ts-241-  try {
+  fa5ce87ce:webui/shared/src/lib/ui-settings.ts-242-    if (pending) globalThis.localStorage?.setItem(pendingKey(name), '1');
+  #+end_example
+
+  An independent reader, given only the finding and the documents, upheld
+  it (kind contradiction, severity medium). The specification was
+  corrected to the intended design in =c1bf0213a= (branch
+  =spec-review/d117=).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. No failing test was
+  added: the sync's device interface has no notion of an account
+  (=pending(): boolean=), so a test that tells a mark made under A from one
+  made under B needs the interface the fix introduces. The regression test
+  the fix owes, in =webui/app/src/lib/__tests__/account-preference-sync.test.ts=:
+  with a stand-in service, a choice whose write fails under account A
+  leaves a mark; after a sync as account B, nothing was written to B and
+  B's value is shown. A control repeats the steps as A, and the pending
+  choice is sent.

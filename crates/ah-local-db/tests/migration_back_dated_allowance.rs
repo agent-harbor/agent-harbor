@@ -109,8 +109,16 @@ fn upgrade_versions(migrator: &Migrator) -> Vec<i64> {
         .collect()
 }
 
-fn assert_allowance_is_the_spend_ledger_only() {
-    assert_eq!(BACK_DATED_ALLOWANCE, &[SPEND_LEDGER]);
+/// The second tolerated version (2026-11-30): the task-request Extensions key
+/// rewrite, numbered below `20261129000100_session_responsibilities`.
+const TASK_REQUEST_EXTENSIONS_KEY: i64 = 20261128000300;
+
+fn assert_allowance_is_exactly_the_approved_versions() {
+    assert_eq!(
+        BACK_DATED_ALLOWANCE,
+        &[SPEND_LEDGER, TASK_REQUEST_EXTENSIONS_KEY]
+    );
+    assert!(!BACK_DATED_ALLOWANCE.contains(&TELEMETRY_BADGE_ORGS));
 }
 
 // ---------------------------------------------------------------- SQLite
@@ -157,7 +165,7 @@ async fn sqlite_tracking_row(connection: &mut SqliteConnection, version: i64) ->
 
 #[tokio::test]
 async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrade() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
 
@@ -207,9 +215,43 @@ async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrad
     }
 }
 
+/// The production fleet hub's database after pin 25.3: every migration of
+/// this tree applied except the task-request Extensions key rewrite, which
+/// sorts below the applied `20261129000100_session_responsibilities`. An
+/// in-place upgrade must apply it rather than refuse it as back-dated.
+#[tokio::test]
+async fn sqlite_database_at_pin_25_3_gains_the_task_request_extensions_key_rewrite() {
+    assert_allowance_is_exactly_the_approved_versions();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    run_sqlite_migrations(
+        &mut connection,
+        &without(&SQLITE_MIGRATOR, TASK_REQUEST_EXTENSIONS_KEY),
+    )
+    .await
+    .expect("apply every migration but the Extensions key rewrite");
+    let before = sqlite_recorded_versions(&mut connection).await;
+    assert!(!before.contains(&TASK_REQUEST_EXTENSIONS_KEY));
+    assert!(
+        before.iter().any(|version| *version > TASK_REQUEST_EXTENSIONS_KEY),
+        "a later version is applied, so the rewrite is back-dated"
+    );
+
+    run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR)
+        .await
+        .expect("an in-place upgrade applies the allowed back-dated rewrite");
+    let after = sqlite_recorded_versions(&mut connection).await;
+    assert!(after.contains(&TASK_REQUEST_EXTENSIONS_KEY));
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "only the rewrite was applied"
+    );
+}
+
 #[tokio::test]
 async fn sqlite_database_with_the_spend_ledger_recorded_is_left_unchanged() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
     run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR)
@@ -241,7 +283,7 @@ async fn sqlite_database_with_the_spend_ledger_recorded_is_left_unchanged() {
 
 #[tokio::test]
 async fn sqlite_other_back_dated_migrations_are_still_refused() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
     // Everything but the telemetry badge migration: it is pending below the
@@ -337,7 +379,7 @@ async fn postgres_tracking_row(connection: &mut PgConnection, version: i64) -> (
 
 #[tokio::test]
 async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgrade() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let (admin, database, mut connection) = fresh_postgres_database("upgrade").await;
 
     run_postgres_migrations(&mut connection, &older_build(&POSTGRES_MIGRATOR))
@@ -381,7 +423,7 @@ async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgr
 
 #[tokio::test]
 async fn postgres_database_with_the_spend_ledger_recorded_is_left_unchanged() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let (admin, database, mut connection) = fresh_postgres_database("unchanged").await;
     run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR)
         .await
@@ -413,7 +455,7 @@ async fn postgres_database_with_the_spend_ledger_recorded_is_left_unchanged() {
 
 #[tokio::test]
 async fn postgres_other_back_dated_migrations_are_still_refused() {
-    assert_allowance_is_the_spend_ledger_only();
+    assert_allowance_is_exactly_the_approved_versions();
     let (admin, database, mut connection) = fresh_postgres_database("refused").await;
     run_postgres_migrations(
         &mut connection,

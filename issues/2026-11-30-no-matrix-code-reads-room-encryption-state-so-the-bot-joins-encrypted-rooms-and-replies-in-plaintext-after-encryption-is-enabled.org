@@ -1,0 +1,55 @@
+#+TITLE: No Matrix code reads room encryption state, so the bot joins encrypted rooms and replies in plaintext after encryption is enabled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/matrix_inbound.rs, crates/ah-bot-manager/src/adapters/matrix, docs/operations/matrix-cutover.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The worker auto-joins every invitation (=client.join_room= for each pending
+  invite) and =send_message= PUTs a plaintext =m.room.message= into whatever room
+  the dispatch names. No code reads =m.room.encryption=, so a bound room that
+  turns encryption on keeps its binding: incoming events arrive as
+  =m.room.encrypted= without a body and are silently ignored, and a reply
+  composed before the change is sent in plaintext into the now-encrypted room.
+
+* Expected
+
+  =docs/operations/matrix-cutover.md= § 1.1, as amended in this batch (commit
+  =15d742b78=): the bot "reads a room's state before joining and declines an
+  invite to an encrypted room", suspends a binding whose room gains
+  =m.room.encryption= and records the reason in =health.last_error=, and
+  "sends nothing into an encrypted room".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it in part (gap, medium): binding an already-encrypted room through
+  =/connect= is not reachable, because the command itself arrives encrypted.
+
+  #+begin_example
+  $ git grep -n 'm\.room\.encryption' 0ea27574f -- crates; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  Searched =issues/= and its history for =m.room.encryption=: no record.
+
+* Related
+
+  - =milestones/Matrix-Channel.milestones.org= ("Initial v1 requires unencrypted rooms"; E2EE support is a separate future initiative).
+
+* Confirmation
+
+  The search demonstrates that no state is read. The test the fix owes, beside
+  the Matrix M2 tests with a mocked homeserver: a bound room whose state gains
+  =m.room.encryption= between two syncs, with a reply pending; the assertions
+  are that the reply is not sent, the binding is suspended and
+  =health.last_error= names the room. Variant: an invite to a room whose state
+  already carries =m.room.encryption= is not joined. Control: an unencrypted
+  room is joined and answered.

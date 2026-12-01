@@ -41,7 +41,9 @@ The recipe creates generated `ah-incus-deb-base-*` and
 validates Ubuntu 24.04 and apt prerequisites, creates a base snapshot, writes
 `env.sh`, and can preserve the base in keep mode for a workload runner. The
 rollback workload accepts an externally supplied `AH_INCUS_DEB_BASE_ENV_FILE`
-or calls `prepare-incus-deb-package-base.sh --keep` and owns cleanup of the
+(under the base's exclusive lease, as
+[Incus-DEB-Upgrade-Test-Design.md](Incus-DEB-Upgrade-Test-Design.md#prepared-base-snapshot)
+states) or calls `prepare-incus-deb-package-base.sh --keep` and owns cleanup of the
 generated base and bridge.
 
 ## Workload Runner

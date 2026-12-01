@@ -121,9 +121,16 @@ agents without a capture are to be completed when that capture is recorded
 | `plan_mode`         | plan text, approval request, mode indicator                                           | the plan in full, the mode in the header or status                                                |
 | `todos`             | list with per-item status                                                             | the list with statuses, updated in place                                                          |
 | `cost_context`      | tokens used, context percentage, cost                                                 | the same values, or "unknown" per AFID-AREQ7                                                      |
-| `idle`              | input box empty, completion summary (`Baked for 1s`)                                  | a completed marker with the duration                                                              |
+| `idle`              | input box empty, completion summary (`Baked for 1s`)                                  | a completed marker with the duration, only where the turn hands control back to the user          |
 | `resumed`           | the restored transcript                                                               | the same transcript, same order                                                                   |
 | `final_reply`       | assistant message                                                                     | attributed as the assistant's reply, not a thought                                                |
+
+A turn that ends with stop reason `tool_use` hands nothing back: the agent is
+about to run the tool, and the native TUI keeps showing it at work. The
+activity view shows that turn's end as a turn boundary inside the running
+task, with its token counts, and never with the completed marker or success
+styling. Only a turn end the native TUI shows as finished (`end_turn`, or a
+stop that returns the prompt to the user) is an `idle` moment.
 
 ### Checklist format
 

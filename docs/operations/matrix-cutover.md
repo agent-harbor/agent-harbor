@@ -45,10 +45,16 @@ unencrypted. A future `Matrix-Channel-E2EE.milestones.org` initiative
 will add olm/megolm support (per-device keys, key backup, verification
 flows). Until then:
 
-- The bot cannot be invited to rooms with `m.room.encryption` state.
-  Attempts to join such rooms will succeed, but every received event
-  will be `m.room.encrypted` with no `body` field → mention detection
-  fails silently → no agent invocation fires.
+- The bot works only in rooms without `m.room.encryption` state, and
+  enforces it. It reads a room's state before joining and declines an
+  invite to an encrypted room. When a bound room's state gains
+  `m.room.encryption` (encryption is turned on, which cannot be
+  undone), the worker suspends the room's binding, records the reason
+  in the install's `health.last_error`, and dispatches nothing more
+  from that room. Before every send it checks the room's state again
+  and sends nothing into an encrypted room, so a reply composed before
+  the change is dropped rather than sent in plaintext. The tenant
+  rebinds in a fresh unencrypted room.
 - Tenants MUST be told up front that AH-bound rooms are unencrypted.
   Document this in your tenant onboarding flow.
 - Do NOT install the bot into rooms that previously enabled
@@ -279,9 +285,12 @@ To install in appservice mode:
      rooms: []
    ```
 
-   Restart Synapse. The homeserver will now POST transactions to
+   Restart Synapse. The homeserver will now `PUT` transactions to
    `https://ah.example.com/_matrix/app/v1/transactions/{txn_id}`
-   carrying `Authorization: Bearer <as_token>`.
+   carrying `Authorization: Bearer <hs_token>` (the Matrix
+   Application Service API: the `hs_token` authenticates the
+   homeserver to the application service, and the `as_token`
+   authenticates the application service to the homeserver).
 
 2. On AH, register the install:
 
@@ -304,8 +313,10 @@ To install in appservice mode:
 "appservice"`. The supervisor's worker for this row does NOT
      run a /sync loop — it parks on its cancel token.
    - The transactions endpoint validates incoming bearer tokens
-     against this stored `appservice_token` and dispatches each event
-     via the per-install dispatcher (same code path as /sync).
+     against this stored `hs_token` and dispatches each event via the
+     per-install dispatcher (same code path as /sync). AH sends the
+     stored `appservice_token` (the registration's `as_token`) on its
+     own requests to the homeserver.
    - 401 on token mismatch; 200 on success.
 
 4. M3 does NOT yet ship the per-tenant virtual-user surface
@@ -395,10 +406,20 @@ on completion lets other installs proceed. Raise this if you operate
 ### since-token persistence
 
 The supervisor persists every /sync response's `next_batch` to
-`install_metadata.matrix_since_token`. On restart, the worker resumes
-from the stored token so events that arrived during the downtime are
-backfilled by the homeserver. Operators do not need to take any
-action — the recovery is automatic.
+`install_metadata.matrix_since_token`, and only after every event of
+that response has been dispatched or durably queued: an event whose
+dispatch failed keeps the cursor where it was, so the next sync
+returns it again. On restart, the worker resumes from the stored
+token.
+
+A sync after downtime can return a room's timeline with
+`limited: true`: the homeserver sent only the newest events and left a
+gap before them. For such a room the worker pages back with
+`GET /_matrix/client/v3/rooms/{roomId}/messages?dir=b&from=<prev_batch>`
+until it reaches an event it has already processed, dispatches the
+missed events oldest first, and deduplicates every event by its
+`event_id`, so an event seen twice is dispatched once. Operators do
+not need to take any action: the recovery is automatic.
 
 ### Federation considerations
 

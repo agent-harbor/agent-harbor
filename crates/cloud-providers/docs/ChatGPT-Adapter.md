@@ -30,7 +30,7 @@ this design and complete all milestones with their associated automated tests.
 | `Canvas`           | Yes       | Plus/Pro      | Collaborative editing       |
 | `ModelSelection`   | Yes       | Free          | GPT-4o, GPT-4o mini, o1, o3 |
 | `ChatHistory`      | Yes       | Free          | Sidebar with conversations  |
-| `ChatExport`       | Yes       | Free          | Settings → Data Controls    |
+| `ChatExport`       | Yes       | Free          | Conversation read from page |
 | `ChatSharing`      | Yes       | Free          | Share chat link             |
 
 ## Selectors
@@ -372,10 +372,25 @@ async fn test_chatgpt_new_chat() {
 
 **Implementation**:
 
-1. Type prompt into input field
-2. Click send button
-3. Wait for streaming to complete (stop button disappears)
-4. Extract response text
+1. Record the assistant turns already on the page; none of them can be the
+   answer to this prompt
+2. Type prompt into input field and click send
+3. Confirm the submission: the prompt has left the composer and appears as a
+   new user turn, or generation has started. Until then nothing was sent; the
+   adapter may retry the send. Once a send may have been received but is not
+   confirmed, it is not retried until the page shows whether the prompt
+   arrived, so a prompt is never submitted twice
+4. Wait for a new assistant turn after that user turn, then for it to finish:
+   the stop button has gone and the turn shows the service's finished-message
+   controls (copy, regenerate)
+5. Extract the text of that turn
+
+The answer is that new turn and only that turn. When no new turn finishes
+within the timeout, the result is `ChatError::Timeout`, never an empty or
+earlier answer. When generation was stopped (by `stop_generation`, the service
+or a lost session) before the turn finished, the result is the stopped outcome
+of [ChatInterface-Design.md § Streaming Event Model](ChatInterface-Design.md#4-streaming-event-model),
+not a completed answer.
 
 **Test**: `test_chatgpt_submit_prompt`
 
@@ -411,7 +426,8 @@ async fn test_chatgpt_submit_prompt() {
 - [ ] Clicks send button
 - [ ] Waits for response completion
 - [ ] Extracts response text correctly
-- [ ] Handles timeout gracefully
+- [ ] Never returns an earlier assistant turn as the answer
+- [ ] Reports a timeout or a stopped generation as such, not as a response
 
 ---
 
@@ -425,8 +441,10 @@ async fn test_chatgpt_submit_prompt() {
 
 1. Set up DOM mutation observer
 2. Submit prompt
-3. Yield `ChatStreamEvent::TextDelta` for each text mutation
-4. Yield `ChatStreamEvent::Completed` when stop button disappears
+3. Yield `TextDelta` and `TextReplace` events as [ChatInterface-Design.md § DOM Observation Strategy](ChatInterface-Design.md#dom-observation-strategy) describes
+4. Yield `ChatStreamEvent::Completed` only when the new turn finishes as
+   M-ChatGPT-4 step 4 defines; yield `Stopped` when generation stopped before
+   that, and `Failed` when no new turn appeared or the timeout passed
 
 **Test**: `test_chatgpt_streaming`
 
@@ -451,7 +469,7 @@ async fn test_chatgpt_streaming() {
     // - Received Started event
     // - Received multiple TextDelta events
     // - Received Completed event
-    // - TextDeltas concatenate to valid response
+    // - TextDeltas since the last TextReplace concatenate to the final response
 
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Started { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Completed { .. })));
@@ -465,7 +483,7 @@ async fn test_chatgpt_streaming() {
 
 - [ ] Yields Started event
 - [ ] Yields TextDelta events during generation
-- [ ] Yields Completed event when done
+- [ ] Yields Completed only for a finished new turn; Stopped or Failed otherwise
 - [ ] Stream can be collected into full response
 
 ---
@@ -589,10 +607,10 @@ async fn test_chatgpt_agent_mode() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    if !adapter.supports(ChatFeature::AgentMode) {
-        println!("Agent mode not available on this account");
-        return;
-    }
+    assert!(
+        adapter.supports(ChatFeature::AgentMode),
+        "this test runs only on an account with agent mode"
+    );
 
     // Get ChatGPT-specific interface
     let chatgpt = adapter.as_chatgpt_service();
@@ -601,15 +619,24 @@ async fn test_chatgpt_agent_mode() {
 
     let stream = adapter.submit_prompt(
         &page,
-        "Create a simple Python script that prints 'Hello, World!'",
+        "Run this Python code with your code tool and report only what it prints: print(6 * 7 + 1000)",
         &SubmitOptions::default(),
     ).await?;
 
     let events: Vec<_> = stream.collect().await;
 
-    // Should see tool calls for code execution
+    // The task can only be answered by running the code
     let has_tool_calls = events.iter().any(|e| matches!(e, ChatStreamEvent::ToolCallStart { .. }));
-    // Note: May not always trigger tools depending on task
+    assert!(has_tool_calls, "agent mode must run the code through a tool");
+    let mut text = String::new();
+    for e in &events {
+        match e {
+            ChatStreamEvent::TextDelta { content } => text.push_str(content),
+            ChatStreamEvent::TextReplace { content } => text = content.clone(),
+            _ => {}
+        }
+    }
+    assert!(text.contains("1042"), "the reply must carry the tool's output");
 }
 ```
 
@@ -675,41 +702,48 @@ async fn test_chatgpt_deep_research() {
 
 ### M-ChatGPT-10: Chat Export
 
-**Goal**: Trigger chat export via settings.
+**Goal**: Export one conversation through `export_chat`.
 
 **Dependencies**: M-ChatGPT-0
 
 **Implementation**:
 
-1. Navigate to Settings → Data Controls
-2. Click export button
-3. Verify export was triggered (confirmation message)
+1. Open the chat by its ID
+2. Scroll back until its first message is loaded, and read every turn with
+   `enumerate_messages`
+3. Serialize the turns in the requested `ExportFormat`; set `complete` only when
+   the first message and the composer after the last turn were both reached
 
-**Test**: `test_chatgpt_export_trigger`
+**Test**: `test_chatgpt_export_chat`
 
 ```rust
 #[tokio::test]
-async fn test_chatgpt_export_trigger() {
+async fn test_chatgpt_export_chat() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    // Navigate to export page
-    page.goto("https://chatgpt.com/settings/DataControls").await?;
+    // A chat with known content, made by this test
+    let mut session = adapter.new_chat(&page).await?;
+    let stream = session
+        .submit("Reply with the word EXPORT-MARKER-1 and nothing else.", &SubmitOptions::default())
+        .await?;
+    stream.collect::<Vec<_>>().await;
+    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
 
-    // Find and verify export button exists
-    let export_button = page.query_selector("button:has-text(\"Export\")").await?;
-    assert!(export_button.is_some(), "Export button should be visible");
+    let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Json).await?;
 
-    // Note: We don't actually click to avoid sending emails
-    // Just verify the functionality is accessible
+    assert_eq!(exported.chat_id, chat_id);
+    assert!(exported.complete, "a two-turn chat must be read whole");
+    let turns: Vec<serde_json::Value> = serde_json::from_str(&exported.content)?;
+    assert_eq!(turns.len(), 2, "the prompt and the reply, and nothing from other chats");
+    assert!(exported.content.contains("EXPORT-MARKER-1"));
 }
 ```
 
 **Acceptance Criteria**:
 
-- [ ] Navigates to export settings
-- [ ] Locates export button
-- [ ] (Optional) Triggers export
+- [ ] Exports the requested chat only, in each `ExportFormat`
+- [ ] Never opens the account data-export settings
 
 ## ChatGPT-Specific Interface
 

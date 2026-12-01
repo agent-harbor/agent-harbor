@@ -380,17 +380,19 @@ Memory Storage
 ## Known Limitations
 
 1. **Block Device Required**: FSKit requires a block device even for in-memory filesystems
-2. **No Sudo-less Mounting**: Regular users may need sudo for mount operations
-3. **Sandboxing**: Programmatic mounting from sandboxed apps limited
-4. **No FSClient Mount API**: Must use `/sbin/mount` command-line tool
-5. **Extension Location**: Must be in /Applications for activation
+2. **Sandboxing**: Programmatic mounting from sandboxed apps limited
+3. **No FSClient Mount API**: Must use `/sbin/mount` command-line tool
+4. **Extension Location**: Must be in /Applications for activation
+
+Mounting needs no root: the calling user runs `mount -F` once the extension is activated
+([FSKit-Integration-Points.md](FSKit-Integration-Points.md)). Where the extension is not
+activated, automatic mode selection uses the Interpose mode instead and logs why.
 
 ## Future Improvements
 
 1. **FSKit API Enhancement**: Apple is working on proper mount API for sandboxed apps
 2. **FSPathURLResource**: Better support for non-block-device resources
 3. **Programmatic Mounting**: FSClient mount API when available
-4. **Helper Tool**: Consider privileged helper tool for sudo-less mounting
 
 ## References
 

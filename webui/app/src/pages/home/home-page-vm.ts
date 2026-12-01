@@ -9,7 +9,7 @@
  * decided from its services alone (WTA-AREQ3).
  */
 
-import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 import {
   createShownSidebars,
@@ -46,6 +46,7 @@ import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
+import type { ConversationTurnLike } from '../../lib/conversation-events';
 
 export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
   { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
@@ -80,6 +81,31 @@ export interface FiredMessage {
   /** The page of what it started, once it started. */
   href?: string;
   error?: string | undefined;
+}
+
+/**
+ * A Manager conversation's turn as the activity feed draws it: the
+ * operator's are the viewer's own (`self`), the Manager's the agent's.
+ */
+function feedTurn(turn: Turn): ConversationTurnLike {
+  return {
+    id: turn.seq,
+    author: turn.author === 'operator' ? 'self' : turn.author === 'manager' ? 'agent' : 'system',
+    text: turn.text,
+    at: turn.at,
+    // The fork that served a Manager turn (TDP-AREQ17): a chip under the message.
+    ...(turn.forkSessionId
+      ? {
+          links: [
+            {
+              href: `/tasks/${encodeURIComponent(turn.forkSessionId)}`,
+              label: turn.forkSessionId,
+              title: 'The fork that served this turn',
+            },
+          ],
+        }
+      : {}),
+  };
 }
 
 /** No agent is configured for a coding task: the message says what to do. */
@@ -311,6 +337,8 @@ export function createHomePageVM(
   );
 
   const turns = () => view.turns;
+  /** The turns as the activity feed draws them (`ConversationFeed`). */
+  const feedTurns = createMemo(() => view.turns.map(feedTurn));
   /** The Manager owes a reply: the last turn is the operator's. */
   const awaitingReply = () => view.turns.at(-1)?.author === 'operator';
 
@@ -487,7 +515,7 @@ export function createHomePageVM(
           : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
       branch: chosen?.branch || repo?.defaultBranch || 'main',
       agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
-      ...(options?.extras ? { extras: options.extras } : {}),
+      ...(options?.extensions ? { extensions: options.extensions } : {}),
       accountChoices: options?.accountChoices ?? [],
       ...(options?.fleetServer
         ? {
@@ -615,6 +643,7 @@ export function createHomePageVM(
     /** The open conversation does not exist (any more). */
     missing,
     turns,
+    feedTurns,
     awaitingReply,
     sending,
     draft,

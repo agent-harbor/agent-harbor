@@ -1,0 +1,23 @@
+#+TITLE: Daemon reverse streams and executor presence are held per process
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-rest-server/src/daemon_channel.rs, executor_presence.rs; crates/ah-cli/src/agent/access_point.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M9)
+  :END:
+
+* Observed
+
+  Daemon reverse streams (=daemon_channel.rs:333=), executor presence (=executor_presence.rs:769=), =StaticExecutorRouter= and =DynamicHostRegistry= (=access_point.rs:2870=) live in one process's memory. The reconciler's liveness check reads that registry (=crates/ah-cli/src/agent/reconciler.rs:1749=).
+
+* Expected
+
+  A request on replica A reaches a daemon or executor connected to replica B, and A's reconciler never reaps B's executors. Presence is rows with the owning node and a lease; cross-replica requests go through M5's durable command queue or a forward picked by the owner row (FHA-AREQ1).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M9; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

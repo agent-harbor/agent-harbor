@@ -28,8 +28,9 @@
   (2026-11-20). The public source mirror lags npm (it is at `0.7.2`); releases
   are cut roughly weekly (`0.7.3` 10-30, `0.7.6` 11-05, `0.7.7` 11-12, `0.7.8`
   11-19, `0.7.9` 11-20).
-- Version tested: none yet (research read the `0.7.2` source and the docs for
-  `0.7.x`).
+- Version tested: `0.7.6` (§ "Measured behaviour") and `0.7.9` (the
+  native-TUI question row, § "Agent-Question Automation & Capability-Model
+  Obligations"); the `0.7.2` source and the `0.7.x` docs were read.
 - Runtime: Node.js `>=22.19 <23 || >=24 <27` _(npm `engines`)_; native
   dependency `better-sqlite3`. The one-line installer
   (`curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`) installs
@@ -243,7 +244,7 @@ list is not documented _(measure in M1)_.
 
   ```yaml
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
-  permissionMode: bypassPermissions # default | auto | bypassPermissions | off
+  permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
   ```
 
@@ -288,10 +289,11 @@ _(source: `packages/shared/src/local-runtime-paths.ts`,
 ## What is the format of the persistent chat sessions?
 
 JSONL (`messages.jsonl`) plus a SQLite index. The record schema (pi message
-shape with MiniMax extensions) and whether a trimmed `messages.jsonl` is
-accepted without also rewriting `ledger.jsonl` and the index are _(measure in
-M1/M4)_. The index makes session writing (M10) harder than for pure-JSONL
-agents.
+shape with MiniMax extensions), the rows a written or trimmed session needs,
+and the absolute paths in `manifest.json` that a writer rewrites are in
+[MiniMax-Code-Session-File-Format.md](../../docs/research/MiniMax-Code-Session-File-Format.md#writing-a-session-measured-m10):
+`messages.jsonl` is authoritative for the model, and a new session id needs
+its `runtime-state.sqlite` rows.
 
 ## Reverse‑engineering policy for session formats
 
@@ -315,7 +317,8 @@ _(source: `packages/local-runtime-v2/src/service/mcp/`)_
 _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
 
 1. **MiniMax account OAuth** (`mcode login` — region `cn` default, or
-   `--region global`; browser sign-in with a loopback callback). Stored in a
+   `--region global`; the user signs in in a browser through the device
+   authorization grant described below). Stored in a
    **plain file store** (no OS keychain; `createCredentialStore` returns
    `FileStore`):
    `<data-dir>/auth/<buildEnv>/<region>/<MCODE_OAUTH_CLIENT_ID>/auth.json`
@@ -376,13 +379,19 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 ```yaml
 # ah:credentials
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
-native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
+native_paths:
+  [
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth-state.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.lock',
+    '~/.minimax/config.yaml',
+  ]
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
 rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
-subscription_backed: true # both the OAuth login and the Token Plan key draw the plan's credits
+subscription_backed: true # the OAuth login and the Token Plan key draw the plan's credits; a BYOK provider bills its own account
 multi_executor: unknown
 ```
 
@@ -454,18 +463,26 @@ region=cn`, an optional field of the onboarding descriptor). A China key
    than those two is refused before any request.
 3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
    `MINIMAX_API_KEY` for all four ids.
-4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
-   four providers offer.
+4. `opencode_policy_model_for_provider` pins the `minimax` family's default
+   model under the account's own member, `<member>/MiniMax-M3` (a China plan
+   key launches `minimax-cn-coding-plan/MiniMax-M3`), which all four
+   providers offer.
 
 ## Agent Harbor Output Options Mapping
 
-| AH Options                    | Agent Native Option                         | Notes                                |
-| ----------------------------- | ------------------------------------------- | ------------------------------------ |
-| `--output-format=text`        | `mcode [prompt]` (TUI)                      | Full TUI                             |
-| `--output-format=basic-text`  | `mcode exec --output-format text`           | Final text only; no live line stream |
-| `--output-format=json`        | `mcode exec --output-format json`           | One `ExecResult`                     |
-| `--output-format=stream-json` | `mcode exec --output-format stream-json`    | NDJSON events                        |
-| `--non-interactive`           | `mcode exec --permission full` (or `smart`) | `ask` is refused headless            |
+| AH Options                    | Agent Native Option                      | Notes                                |
+| ----------------------------- | ---------------------------------------- | ------------------------------------ |
+| `--output-format=text`        | `mcode [prompt]` (TUI)                   | Full TUI                             |
+| `--output-format=basic-text`  | `mcode exec --output-format text`        | Final text only; no live line stream |
+| `--output-format=json`        | `mcode exec --output-format json`        | One `ExecResult`                     |
+| `--output-format=stream-json` | `mcode exec --output-format stream-json` | NDJSON events                        |
+| `--non-interactive`           | `mcode exec --permission smart`          | `ask` is refused headless            |
+
+The permission level follows the launch's restriction, never its output
+format or interactivity: `--permission full` and `permissionMode:
+bypassPermissions` only for an unrestricted launch (Agent Harbor owns
+containment, and the launch has no tool allow-list); every other launch
+keeps `smart`, which refuses risky calls headless instead of approving them.
 
 | Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
 | ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
@@ -598,10 +615,22 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
 
 - The public source lags npm by several releases; fixtures and parsers must be
   validated against the npm build AH pins, not the source mirror.
-- `mcode login` defaults to the **China** region; AH must always pass the
-  region explicitly.
+- `mcode login` and the runtime both default to the **China** region. AH
+  derives the region from the session's account (its `region` companion,
+  `global` when absent) and passes it on every launch surface: `--region` to
+  `mcode login` and `mcode acp login`, and `MAVIS_REGION` (`en` for `global`,
+  `cn` for `cn`) in the environment of every `mcode` run, TUI, `exec` and
+  ACP alike, including custom-provider launches. `MCODE_REGION` does not
+  select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
+- A run's outcome comes from its events, not its exit status, because a run
+  can abort in teardown (§ Measured behaviour). A run that emitted
+  `exec.completed` (over ACP, a completed prompt) is complete whatever its
+  exit. A run that ended before its first `turn.started` failed before doing
+  anything and may be retried. A run that ended after `turn.started` without
+  a terminal event is indeterminate: AH records it so, with its `runId`,
+  `turnId` and last event, and never replays it automatically.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
   this must be disabled or isolated under AH-pinned versions.
 - The desktop app shares `~/.minimax`; the synthetic data dir avoids

@@ -1,0 +1,57 @@
+#+TITLE: An approved connector proposal runs against whatever target is configured at send time, not the one its approver saw
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (gap read from the code; the test below is not written)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ e1e0728668 (code reading)
+  :area: specs/Department-SaaS-Connectors.md (Approval Proposals, "The approved target"); specs/REST-Service/API.md (Proposals); crates/ah-rest-server/src/handlers/proposals.rs (=execution_target=, =stdio_target=); crates/ah-rest-server/src/operation_effects.rs
+  :kind: missing-feature
+  :severity: medium
+  :source: spec-review campaign 2026-11 (batch d028, F22), operator decision 2026-11-30 (Q-934)
+  :END:
+
+* Observed (by reading the code)
+
+  The proposal store (=connector_proposals=, migration
+  =20261113000900_connector_proposals=) and the REST =Proposal= carry the
+  connector, the tool, the arguments and the routing, and no identity of
+  the target the call will run against. =execution_target= and
+  =stdio_target= in =crates/ah-rest-server/src/handlers/proposals.rs=
+  resolve the integration action registered under the tool's name, or the
+  connector's stdio server from the server's own Extension store, at send
+  time. An operator who re-registers the action, upgrades the Extension or
+  reseals its executor credential between the proposal and its approval
+  changes what the approved call runs against, and nothing refuses it: only
+  a removed connector or rule does.
+
+* Expected
+
+  =specs/Department-SaaS-Connectors.md= § "Approval Proposals", "The
+  approved target": the proposal records its target when it is held (the
+  integration action's name and a digest of its URL and headers, or the
+  Extension's id and manifest digest, and the name and vault version of each
+  executor credential); =ah proposals show= prints it; before every send the
+  server compares it with its store and vault and refuses a difference
+  before anything is claimed (=409=, receipt =dispatch_failed=, the reason
+  naming what changed), after which the proposal can only be rejected.
+
+* Fix
+
+  1. The proposal store: a target column (both dialects), written when the
+     call is held, and =target= on the REST =Proposal=
+     (=crates/ah-rest-api-contract=).
+  2. The send path (=operation_effects.rs=, before the claim): recompute
+     the target from the store and the vault, compare, refuse on a
+     difference with the reason, and leave the proposal rejectable only.
+  3. =ah proposals show=: print the target.
+  4. Test (=crates/ah-rest-server=): hold a proposal against a registered
+     action, change the action's URL, approve; assert =409=, a
+     =dispatch_failed= receipt naming the action, and that the receiver
+     got no request. Variants: an Extension manifest change, an executor
+     credential's new vault version. Control: the same approval with the
+     target unchanged performs the effect once.
+
+* Confirmation
+
+  Not yet confirmed by a test; the test is step 4 above.

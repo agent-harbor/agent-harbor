@@ -1,0 +1,34 @@
+#+TITLE: Drop the marketplace extras alias once the website calls the extensions route
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= (milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org=)
+  :area: =crates/ah-rest-server/src/server.rs= (the =/marketplace/extras= route), =apps/agent-harbor.com/app/components/marketplace/=
+  :END:
+
+* Observed
+
+  M9g renamed the Marketplace browse route to =GET /api/v1/marketplace/extensions=.
+  The deployed agent-harbor.com website's marketplace browser
+  (=apps/agent-harbor.com/app/components/marketplace/MarketplaceBrowser.tsx=)
+  still calls =GET /api/v1/marketplace/extras= until it is redeployed, so the
+  server keeps that path as an alias of the new route, the only one the
+  operator's rule allows for it ("no aliases unless a client needs one";
+  manager, 2026-11-27). REST-Service/API.md § Extensions names the alias and
+  its client.
+
+  The website's source in this repository calls the new route and reads the
+  browse response's =extensions= field since 2026-12-01 (=status-bar-m9g2=;
+  before then it still called the old route, though this issue said
+  otherwise). Until the website is redeployed the server also sends the
+  catalog under the old field name, =extras= (manager, 2026-12-01).
+
+* What closes it
+
+  Once the website build that calls =/api/v1/marketplace/extensions= is
+  deployed, remove the =/marketplace/extras= route from =server.rs=, the old
+  =extras= field of =MarketplaceBrowseResponse= (and its TypeScript mirrors),
+  the alias note from REST-Service/API.md, and the alias's =ALLOWED= entries in
+  =crates/ah-extensions/tests/no_extras_surface.rs= (M9g deliverable 3).

@@ -124,6 +124,9 @@ ah-fs-snapshots = { workspace = true }
 # (`resume_machinery::ProductionZfsCloneRemounter`).
 ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# `repositories.read` (RSF-M3): canonicalize a plugin's forge URL and remove
+# user info from the fetcher's error text (`plugin_repositories`).
+ah-git-remote-identity = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
 # Hub Hot-Path Performance HHP-M1: request timing and the `/metrics` export.
@@ -191,6 +194,13 @@ ah-session-subset = { workspace = true }
 # VAM-M1: the VCS activity metrics consumer of the repository state fetcher
 # (`vcs_activity_consumer`).
 ah-vcs-activity = { workspace = true }
+# The stored session reports' outcomes are held in memory and kept current
+# by a watcher on their directory (`report_outcomes`, Hub Hot-Path
+# Performance L5): inotify on Linux, FSEvents on macOS (not kqueue: see
+# ah-identity-provider's note on `macos_fsevent`).
+notify = { version = "8", default-features = false, features = [
+  "macos_fsevent",
+] }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }

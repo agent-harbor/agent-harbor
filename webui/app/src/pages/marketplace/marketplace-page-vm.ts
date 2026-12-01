@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The Marketplace page's ViewModel (EX17; Department SaaS Connectors M6): the
- * open tab (Extras, Department Connectors), arrow-key movement between the
+ * open tab (Extensions, Department Connectors), arrow-key movement between the
  * tabs as the WAI-ARIA tabs pattern specifies, and the page's services.
  */
 
@@ -11,10 +11,10 @@ import { createSignal } from 'solid-js';
 
 import type { MarketplaceServices } from './services';
 
-export type MarketplaceTab = 'extras' | 'department-connectors';
+export type MarketplaceTab = 'extensions' | 'department-connectors';
 
 export const MARKETPLACE_TABS: ReadonlyArray<{ id: MarketplaceTab; label: string }> = [
-  { id: 'extras', label: 'Extras' },
+  { id: 'extensions', label: 'Extensions' },
   { id: 'department-connectors', label: 'Department Connectors' },
 ];
 
@@ -30,7 +30,7 @@ export function createMarketplacePageVM(
   services: MarketplaceServices,
   options: { tab?: MarketplaceTab } = {},
 ): MarketplacePageVM {
-  const [tab, setTab] = createSignal<MarketplaceTab>(options.tab ?? 'extras');
+  const [tab, setTab] = createSignal<MarketplaceTab>(options.tab ?? 'extensions');
   return {
     tab,
     setTab,

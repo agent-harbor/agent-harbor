@@ -47,6 +47,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::Theme;
 use crate::view_model::context_breakdown::CostSegment;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
+use crate::workspace_tools::WorkspaceTool;
 
 /// The gutter of a session whose agent is not in [`STATUS_ROW_INSETS`], and
 /// of the Agent Activity view and structured sessions
@@ -155,8 +156,9 @@ pub enum WidgetKind {
     Shared,
     /// `N% ctx` (SVSB-AREQ3).
     Context,
-    /// `t Shell  g Changes  e Editor` (SVSB-AREQ13). A template may name it;
-    /// no view supplies the widget yet, so it takes no space.
+    /// `t Shell  g Changes  e Editor`, one chip per configured workspace
+    /// tool (SVSB-AREQ13, [`StatusWidget::tools`]); with no tool configured
+    /// the view supplies none and it takes no space.
     Tools,
     /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
     Switch,
@@ -863,6 +865,72 @@ impl<K> StatusWidget<K> {
         }
     }
 
+    /// The `tools` widget (SVSB-AREQ13): one chip per configured workspace
+    /// tool in `chips`' order, each its key (accent) and its label (text)
+    /// as a shortcut widget draws them, `t Shell  g Changes  e Editor`, the
+    /// chips set apart by [`TOOL_CHIP_SEPARATOR`]. Every chip is a click
+    /// target `hit(tool)` over exactly its own cells; the blanks between
+    /// chips are no target. A chip with no key (the post-record and replay
+    /// viewers, or a key the user unbound) shows its label alone.
+    ///
+    /// The compact form is the keys only, `t g e` (§ "When the row is too
+    /// narrow", step 5), each key still its chip's target; a keyless chip
+    /// keeps its label there. A widget none of whose chips has a key has no
+    /// compact form: `Shell  Changes  Editor` is its only one. A key typed
+    /// after the leader makes the widget one of the leader commands the
+    /// caption is shown for (SVSB-AREQ14). `None` when no tool is
+    /// configured: the widget takes no space.
+    pub fn tools(
+        chips: &[ToolChip],
+        theme: &Theme,
+        hit: impl Fn(WorkspaceTool) -> K,
+    ) -> Option<Self> {
+        if chips.is_empty() {
+            return None;
+        }
+        let key_style = Style::default().fg(theme.accent);
+        let label_style = Style::default().fg(theme.text);
+        let gap = |pieces: &mut Vec<Piece<K>>, separator: &str| {
+            if !pieces.is_empty() {
+                pieces.push(Piece::new(separator, label_style, None));
+            }
+        };
+        let mut full = Vec::with_capacity(chips.len() * 3);
+        let mut compact = Vec::with_capacity(chips.len() * 2);
+        let mut any_key = false;
+        let mut needs_leader = false;
+        for chip in chips {
+            let key = chip.key.key.trim();
+            let label = chip.tool.label();
+            gap(&mut full, TOOL_CHIP_SEPARATOR);
+            gap(&mut compact, " ");
+            if key.is_empty() {
+                full.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+                compact.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+            } else {
+                any_key = true;
+                needs_leader |= chip.key.after_leader;
+                full.push(Piece::new(
+                    format!("{key} "),
+                    key_style,
+                    Some(hit(chip.tool)),
+                ));
+                full.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+                compact.push(Piece::new(key, key_style, Some(hit(chip.tool))));
+            }
+        }
+        let mut forms = vec![full];
+        if any_key {
+            forms.push(compact);
+        }
+        Some(Self {
+            kind: WidgetKind::Tools,
+            name: None,
+            forms,
+            needs_leader,
+        })
+    }
+
     /// The session's current model (SVSB-AREQ14) in the text color, by its
     /// name (`assets/model-names.json`: `claude-opus-4-7` is "Opus 4.7"); a
     /// click on it opens the cost popup. `None` for an empty name.
@@ -922,6 +990,33 @@ pub const NEW_LABEL: &str = "New conversation";
 /// See [`NEXT_LABEL`].
 pub const HELP_LABEL: &str = "All shortcuts";
 
+/// The blanks between two chips of the `tools` widget's full form
+/// (`t Shell  g Changes  e Editor`, `specs/Session-Viewer-Status-Bar.md`
+/// § Segments): the chips are one widget, so they are not set apart by `•`.
+pub const TOOL_CHIP_SEPARATOR: &str = "  ";
+
+/// One chip of the `tools` widget (SVSB-AREQ13): a configured workspace tool
+/// and the key that opens it, as its shortcut widget shows it. In the live
+/// recorder the key is the tool's follower, typed after the leader (`t`,
+/// `g`, `e`, the user's `keys:open-workspace-*`); the post-record and replay
+/// viewers, which open the tools only from their chips, give none
+/// ([`ToolChip::keyless`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolChip {
+    pub tool: WorkspaceTool,
+    pub key: ShortcutKey,
+}
+
+impl ToolChip {
+    /// The chip of `tool` with no key: its label alone.
+    pub fn keyless(tool: WorkspaceTool) -> Self {
+        Self {
+            tool,
+            key: ShortcutKey::default(),
+        }
+    }
+}
+
 /// What a view offers of the shortcut widgets, with the keys each shows
 /// (SVSB-AREQ14), resolved from the user's bindings by the view's owner. A
 /// command the view does not offer is `None` and its widget takes no space.
@@ -937,6 +1032,9 @@ pub struct StatusShortcuts {
     /// The leader as the operator types it (`Ctrl+6`), in a view with a
     /// leader: the caption `<leader> then key`.
     pub leader: Option<String>,
+    /// The `tools` widget's chips, one per configured workspace tool
+    /// (SVSB-AREQ13); empty, and the widget not shown, while none is.
+    pub tools: Vec<ToolChip>,
 }
 
 impl StatusShortcuts {
@@ -950,6 +1048,7 @@ impl StatusShortcuts {
             new: new.map(ShortcutKey::bare),
             help: Some(ShortcutKey::bare(HELP_KEY)),
             leader: None,
+            tools: Vec::new(),
         }
     }
 
@@ -971,11 +1070,14 @@ pub struct ShortcutHits<K> {
     pub new: K,
     pub help: K,
     pub leader: K,
+    /// The target of a `tools` chip, by its tool: what the tool's key does
+    /// (SVSB-AREQ13).
+    pub tool: fn(WorkspaceTool) -> K,
 }
 
 /// The shortcut widgets `shortcuts` offers (the bell, Next in inbox, New
-/// conversation, All shortcuts and the leader caption), each a click target
-/// from `hits`; the template places them.
+/// conversation, All shortcuts, the workspace tools' chips and the leader
+/// caption), each a click target from `hits`; the template places them.
 pub fn shortcut_widgets<K: Clone>(
     shortcuts: &StatusShortcuts,
     theme: &Theme,
@@ -999,6 +1101,7 @@ pub fn shortcut_widgets<K: Clone>(
             .help
             .as_ref()
             .map(|key| StatusWidget::shortcut(WidgetKind::Help, key, HELP_LABEL, theme, hits.help)),
+        StatusWidget::tools(&shortcuts.tools, theme, hits.tool),
         StatusWidget::leader(&captions, theme, hits.leader),
     ]
 }
@@ -1712,6 +1815,16 @@ mod tests {
             new: Some(ShortcutKey::after_leader("n")),
             help: Some(ShortcutKey::after_leader("?")),
             leader: Some("Ctrl+6".to_string()),
+            tools: Vec::new(),
+        }
+    }
+
+    /// A tool chip's hit name in these tests.
+    fn tool_hit(tool: WorkspaceTool) -> &'static str {
+        match tool {
+            WorkspaceTool::Terminal => "tool:terminal",
+            WorkspaceTool::Changes => "tool:changes",
+            WorkspaceTool::Editor => "tool:editor",
         }
     }
 
@@ -1722,6 +1835,7 @@ mod tests {
             new: "new",
             help: "help",
             leader: "leader",
+            tool: tool_hit,
         }
     }
 
@@ -2309,5 +2423,153 @@ mod tests {
             "{text}"
         );
         assert!(words(&cells).contains("45% ctx"), "{text}");
+    }
+
+    // ── The `tools` widget (SVSB-AREQ13) ──
+
+    /// The live recorder's chips of `tools`, by their default followers
+    /// after the leader.
+    fn live_chips(tools: &[WorkspaceTool]) -> Vec<ToolChip> {
+        tools
+            .iter()
+            .map(|&tool| ToolChip {
+                tool,
+                key: ShortcutKey::after_leader(match tool {
+                    WorkspaceTool::Terminal => "t",
+                    WorkspaceTool::Changes => "g",
+                    WorkspaceTool::Editor => "e",
+                }),
+            })
+            .collect()
+    }
+
+    /// A row of `tools`' widget alone, right-aligned after a spacer, with the
+    /// leader caption docked after it.
+    fn tools_row(chips: &[ToolChip]) -> StatusRow<&'static str> {
+        let theme = Theme::default();
+        let shortcuts = StatusShortcuts {
+            leader: Some("Ctrl+6".to_string()),
+            tools: chips.to_vec(),
+            ..StatusShortcuts::default()
+        };
+        let mut widgets = shortcut_widgets(&shortcuts, &theme, hits());
+        let leader = widgets.pop().flatten();
+        let tools = widgets.pop().flatten();
+        StatusRow::new(1, [], [tools, leader])
+    }
+
+    /// No configured tool, no widget: it takes no space and no separator,
+    /// and the caption it would be shown for is not shown for it.
+    #[test]
+    fn the_tools_widget_with_no_tool_configured_takes_no_space() {
+        let theme = Theme::default();
+        assert!(StatusWidget::tools(&[], &theme, tool_hit).is_none());
+        let (cells, hits) = render(40, &tools_row(&[]));
+        assert_eq!(text(&cells).trim(), CAPTION, "{:?}", text(&cells));
+        assert!(hits.iter().all(|(hit, _)| *hit == "leader"), "{hits:?}");
+    }
+
+    /// The full form lists the configured tools only, in the order given,
+    /// each its key then its label; every chip is a hit zone over exactly
+    /// its own cells, and the blanks between chips are none.
+    #[test]
+    fn the_tools_widget_lists_each_chip_with_its_own_hit_zone() {
+        let chips = live_chips(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+        let (cells, hits) = render(60, &tools_row(&chips));
+        let row = text(&cells);
+        assert!(
+            row.ends_with(&format!("t Shell  e Editor  {CAPTION} ")),
+            "{row:?}"
+        );
+        assert!(!row.contains("Changes"), "{row:?}");
+        let zones: Vec<(&str, String)> = hits
+            .iter()
+            .filter(|(hit, _)| hit.starts_with("tool:"))
+            .map(|(hit, rect)| (*hit, text_at(&cells, *rect)))
+            .collect();
+        assert_eq!(
+            zones,
+            [
+                ("tool:terminal", "t ".to_string()),
+                ("tool:terminal", "Shell".to_string()),
+                ("tool:editor", "e ".to_string()),
+                ("tool:editor", "Editor".to_string()),
+            ]
+        );
+        // The two blanks between `Shell` and `e` belong to no zone.
+        let shell = hits.iter().find(|(_, rect)| text_at(&cells, *rect) == "Shell").unwrap().1;
+        for x in shell.x + shell.width..shell.x + shell.width + 2 {
+            assert!(
+                hits.iter().all(|(_, rect)| x < rect.x || x >= rect.x + rect.width),
+                "column {x} is a target"
+            );
+        }
+    }
+
+    /// Too narrow for the chips, the widget takes its compact form, the keys
+    /// only (`t g e`, step 5), each key still its chip's target, before it is
+    /// given up; it is one of the leader commands, so the caption drops with
+    /// it.
+    #[test]
+    fn the_tools_widget_compacts_to_its_keys_then_drops_with_the_caption() {
+        let chips = live_chips(&WorkspaceTool::ALL);
+        let row = tools_row(&chips);
+        let full = format!("t Shell  g Changes  e Editor  {CAPTION_SHORT}");
+        let compact = format!("t g e  {CAPTION_SHORT}");
+        // Wide enough for the full form with the short caption, then one
+        // column less.
+        let width = u16::try_from(full.width() + 2).unwrap();
+        let (cells, _) = render(width, &row);
+        assert_eq!(text(&cells).trim(), full);
+        let (cells, hits) = render(width - 1, &row);
+        assert_eq!(text(&cells).trim(), compact);
+        let keys: Vec<(&str, String)> = hits
+            .iter()
+            .filter(|(hit, _)| hit.starts_with("tool:"))
+            .map(|(hit, rect)| (*hit, text_at(&cells, *rect)))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("tool:terminal", "t".to_string()),
+                ("tool:changes", "g".to_string()),
+                ("tool:editor", "e".to_string()),
+            ]
+        );
+        // One column short of the compact form: nothing is left, the caption
+        // having gone with the last leader command.
+        let narrowest = u16::try_from(compact.width() + 2).unwrap();
+        let (cells, _) = render(narrowest, &row);
+        assert_eq!(text(&cells).trim(), compact);
+        let (cells, _) = render(narrowest - 1, &row);
+        assert_eq!(text(&cells).trim(), "", "{:?}", text(&cells));
+    }
+
+    /// Keyless chips (the post-record and replay viewers) show their labels
+    /// alone and have no compact form; they are no leader commands, so no
+    /// caption is shown for them. A chip whose key the user unbound keeps
+    /// its label in the compact form.
+    #[test]
+    fn keyless_chips_show_their_labels_and_have_one_form() {
+        let theme = Theme::default();
+        let keyless: Vec<ToolChip> =
+            WorkspaceTool::ALL.into_iter().map(ToolChip::keyless).collect();
+        let widget = StatusWidget::tools(&keyless, &theme, tool_hit).expect("a widget");
+        assert_eq!(widget.forms.len(), 1, "one form");
+        assert!(!widget.needs_leader);
+        let row = StatusRow::new(1, [], [Some(widget)]);
+        let (cells, _) = render(40, &row);
+        assert_eq!(text(&cells).trim(), "Shell  Changes  Editor");
+
+        let mut mixed = live_chips(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+        mixed[1].key = ShortcutKey::after_leader("");
+        let widget = StatusWidget::tools(&mixed, &theme, tool_hit).expect("a widget");
+        assert!(widget.needs_leader, "`t` is typed after the leader");
+        let row = StatusRow::new(1, [], [Some(widget)]);
+        let wide = "t Shell  Editor";
+        let (cells, _) = render(u16::try_from(wide.width() + 2).unwrap(), &row);
+        assert_eq!(text(&cells).trim(), wide);
+        let (cells, _) = render(u16::try_from(wide.width() + 1).unwrap(), &row);
+        assert_eq!(text(&cells).trim(), "t Editor");
     }
 }

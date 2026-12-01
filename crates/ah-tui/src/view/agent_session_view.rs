@@ -1822,8 +1822,9 @@ pub fn render_agent_session(
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
         // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The
         // shortcut widgets are the view's (SVSB-AREQ14; the live recorder's
-        // are its native view's), and the shared and tools widgets are not
-        // built yet. The switch affordance and the ACP label are mutually
+        // are its native view's), the `tools` chips among them
+        // (SVSB-AREQ13), and the shared widget is not built yet. The switch
+        // affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
         //      (Session-Viewer-UI-Extensions M2), a clickable
@@ -1928,6 +1929,7 @@ pub fn render_agent_session(
                 new: AgentSessionMouseAction::NewConversation,
                 help: AgentSessionMouseAction::ShowAllShortcuts,
                 leader: AgentSessionMouseAction::EnterLeader,
+                tool: AgentSessionMouseAction::OpenWorkspaceTool,
             },
         ));
         available.extend(contributed_status_widgets(

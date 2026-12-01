@@ -317,7 +317,7 @@ pub struct InternalSession {
     /// tears the agent down), and a relaunch after the server restarted. `None`
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extras_request: Option<StoredExtrasRequest>,
+    pub extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings (`CreateTaskRequest::manager`: its
     /// `--auto-answer` set and `--auto-answer-timing`), stored with the session
     /// so the evaluation scheduler applies the item's boundary and timing mode
@@ -360,14 +360,14 @@ pub struct ProvisionedWorkspaceCleanup {
     pub workspace_cache_home: Option<std::path::PathBuf>,
 }
 
-/// A session's stored Extensions request ([`InternalSession::extras_request`]).
+/// A session's stored Extensions request ([`InternalSession::extensions_request`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum StoredExtrasRequest {
+pub enum StoredExtensionsRequest {
     /// The request as the task sent it.
     Request {
         /// The request.
-        request: ah_rest_api_contract::ExtrasRequest,
+        request: ah_rest_api_contract::ExtensionsRequest,
     },
     /// A request was stored but cannot be read back. A launch of the session
     /// is refused with this reason rather than run without the Extensions the
@@ -378,11 +378,13 @@ pub enum StoredExtrasRequest {
     },
 }
 
-impl StoredExtrasRequest {
+impl StoredExtensionsRequest {
     /// What a task's `extras` stores: nothing for an absent or empty request.
-    pub fn from_task_request(extras: Option<&ah_rest_api_contract::ExtrasRequest>) -> Option<Self> {
+    pub fn from_task_request(
+        extras: Option<&ah_rest_api_contract::ExtensionsRequest>,
+    ) -> Option<Self> {
         extras
-            .filter(|request| **request != ah_rest_api_contract::ExtrasRequest::default())
+            .filter(|request| **request != ah_rest_api_contract::ExtensionsRequest::default())
             .map(|request| Self::Request {
                 request: request.clone(),
             })
@@ -538,8 +540,8 @@ struct PersistedSessionRuntimeParts {
     starting_point_selection: Option<StartingPointSelection>,
     /// The task's tool allow-list ([`Session::allowed_tools`]).
     allowed_tools: Option<Vec<String>>,
-    /// The task's Extensions request ([`InternalSession::extras_request`]).
-    extras_request: Option<StoredExtrasRequest>,
+    /// The task's Extensions request ([`InternalSession::extensions_request`]).
+    extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The provisioned workspace's cleanup handle
@@ -726,16 +728,16 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 map.insert(PERSISTED_REPORTED_UPGRADE_KEY.to_string(), marks);
             }
         }
-        match internal.extras_request.as_ref() {
-            Some(StoredExtrasRequest::Request { request }) => {
+        match internal.extensions_request.as_ref() {
+            Some(StoredExtensionsRequest::Request { request }) => {
                 map.insert(
-                    "extras_request".to_string(),
+                    "extensions_request".to_string(),
                     serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
                 );
             }
-            Some(StoredExtrasRequest::Unreadable { error }) => {
+            Some(StoredExtensionsRequest::Unreadable { error }) => {
                 map.insert(
-                    "extras_request".to_string(),
+                    "extensions_request".to_string(),
                     serde_json::json!({ "unreadable": error }),
                 );
             }
@@ -794,7 +796,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .get("output")
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
-    let extras_request = persisted_extras_request(value.get("extras_request"));
+    let extensions_request = persisted_extensions_request(value.get("extensions_request"));
     // Settings that do not read back are logged and read as none, which the
     // evaluation scheduler takes as the narrowest boundary (only `continue`).
     let manager_request = value
@@ -854,7 +856,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         project_id,
         starting_point_selection,
         allowed_tools,
-        extras_request,
+        extensions_request,
         manager_request,
         provisioned_workspace_cleanup,
         llm_provider,
@@ -867,31 +869,33 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
 
 /// Read a persisted Extensions request back, failing CLOSED like
 /// [`persisted_allowed_tools`]: absent is no request, and a present value that
-/// is not an `ExtrasRequest` is [`StoredExtrasRequest::Unreadable`], which
+/// is not an `ExtensionsRequest` is [`StoredExtensionsRequest::Unreadable`], which
 /// refuses the session's launch, never "no Extensions".
-fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtrasRequest> {
+fn persisted_extensions_request(
+    raw: Option<&serde_json::Value>,
+) -> Option<StoredExtensionsRequest> {
     let value = match raw {
         None | Some(serde_json::Value::Null) => return None,
         Some(value) => value,
     };
     if let Some(error) = value.get("unreadable").and_then(|e| e.as_str()) {
-        return Some(StoredExtrasRequest::Unreadable {
+        return Some(StoredExtensionsRequest::Unreadable {
             error: error.to_string(),
         });
     }
-    // `ExtrasRequest` admits unknown fields and defaults every one, so an
+    // `ExtensionsRequest` admits unknown fields and defaults every one, so an
     // object of the wrong shape would read as the empty request: require an
     // object whose keys are the request's own.
     let known = value.as_object().is_some_and(|object| {
         object.keys().all(|key| matches!(key.as_str(), "with" | "without" | "roles"))
     });
-    match serde_json::from_value::<ah_rest_api_contract::ExtrasRequest>(value.clone()) {
-        Ok(request) if known => Some(StoredExtrasRequest::Request { request }),
-        Ok(_) => Some(StoredExtrasRequest::Unreadable {
+    match serde_json::from_value::<ah_rest_api_contract::ExtensionsRequest>(value.clone()) {
+        Ok(request) if known => Some(StoredExtensionsRequest::Request { request }),
+        Ok(_) => Some(StoredExtensionsRequest::Unreadable {
             error: "the stored Extensions request has fields an Extensions request does not"
                 .to_string(),
         }),
-        Err(error) => Some(StoredExtrasRequest::Unreadable {
+        Err(error) => Some(StoredExtensionsRequest::Unreadable {
             error: format!("the stored Extensions request cannot be read: {error}"),
         }),
     }
@@ -2112,8 +2116,8 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
-                        request.extras.as_ref(),
+                    extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+                        request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
@@ -2727,6 +2731,34 @@ type DeliveryProjectionKey = (String, usize, String);
 type DeliveryProjectionLatch = Arc<tokio::sync::OnceCell<()>>;
 type DeliveryProjectionRegistry =
     tokio::sync::Mutex<HashMap<DeliveryProjectionKey, DeliveryProjectionLatch>>;
+
+/// Whether `event` is a terminal status the session's history (`events`, in
+/// store order) already ends its status events with: a session's transition
+/// into a final status is written once, however many of its status writers
+/// (a REST update, the status its recorder publishes, the teardown that
+/// writes its row) report it (issue
+/// `2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed`).
+/// A status between them (a resume after a stop) makes a later terminal
+/// status a new transition, written again.
+pub(crate) fn repeats_the_terminal_status(
+    events: Option<&Vec<SessionEvent>>,
+    event: &SessionEvent,
+) -> bool {
+    let SessionEvent::Status(status) = event else {
+        return false;
+    };
+    if !status.status.is_terminal() {
+        return false;
+    }
+    events
+        .and_then(|events| {
+            events.iter().rev().find_map(|earlier| match earlier {
+                SessionEvent::Status(earlier) => Some(&earlier.status),
+                _ => None,
+            })
+        })
+        .is_some_and(|last| last == &status.status)
+}
 
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
@@ -3872,7 +3904,7 @@ impl DatabaseSessionStore {
             observed_timeline: None, // Timeline is populated when command tracing is enabled
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
-            extras_request: persisted.extras_request,
+            extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
@@ -4470,11 +4502,14 @@ impl DatabaseSessionStore {
 
     /// Append one event to every session representation before allowing the
     /// next producer for that session to proceed.
+    /// Store and broadcast `event`; `false` when it was dropped as a repeat
+    /// of the terminal status the session's history already ends its status
+    /// events with ([`repeats_the_terminal_status`]).
     async fn append_and_broadcast_event(
         &self,
         session_id: &str,
         event: SessionEvent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let (event_kind, tool_id) = classify_event_for_timing(&event);
         tracing::debug!(
             target: "ah_timing",
@@ -4492,6 +4527,17 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+
+        // Under the append lock, so two writers of the same terminal status
+        // cannot both pass the check.
+        if repeats_the_terminal_status(self.events.read().await.get(session_id), &event) {
+            tracing::debug!(
+                session_id = %session_id,
+                event = ?event,
+                "DatabaseSessionStore: dropping a repeat of the session's terminal status"
+            );
+            return Ok(false);
+        }
 
         let event_idx;
         {
@@ -4559,7 +4605,7 @@ impl DatabaseSessionStore {
         }
         self.event_observers.notify(session_id, &event);
 
-        Ok(())
+        Ok(true)
     }
 
     /// Broadcast an event whose durable/cache projections are already
@@ -4771,7 +4817,9 @@ impl DatabaseSessionStore {
     }
 
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.append_and_broadcast_event(session_id, event.clone()).await?;
+        if !self.append_and_broadcast_event(session_id, event.clone()).await? {
+            return Ok(());
+        }
 
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
@@ -4797,7 +4845,7 @@ impl DatabaseSessionStore {
                 serde_json::to_string(event).unwrap_or_default(),
                 event.timestamp(),
             );
-            self.append_and_broadcast_event(&parent_id, wrapped).await?;
+            let _ = self.append_and_broadcast_event(&parent_id, wrapped).await?;
         }
         Ok(())
     }
@@ -5191,8 +5239,8 @@ impl DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
-                        request.extras.as_ref(),
+                    extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+                        request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
@@ -7407,28 +7455,28 @@ mod tests {
     async fn a_stored_extensions_request_survives_the_session_record() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
-        let request = ah_rest_api_contract::ExtrasRequest {
-            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
-            ..ah_rest_api_contract::ExtrasRequest::default()
+        let request = ah_rest_api_contract::ExtensionsRequest {
+            with: vec![ah_rest_api_contract::ExtensionsWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtensionsRequest::default()
         };
         let mut task = test_request(None);
-        task.extras = Some(request.clone());
+        task.extensions = Some(request.clone());
         let id = store.create_session(&task).await?.pop().expect("session id");
         // A fresh store over the same database reads the record, not a cache.
         let reread = DatabaseSessionStore::new(Arc::clone(&db));
         let mut internal = reread.get_session(&id).await?.expect("session");
         assert_eq!(
-            internal.extras_request,
-            Some(StoredExtrasRequest::Request { request })
+            internal.extensions_request,
+            Some(StoredExtensionsRequest::Request { request })
         );
-        internal.extras_request = Some(StoredExtrasRequest::Unreadable {
+        internal.extensions_request = Some(StoredExtensionsRequest::Unreadable {
             error: "lost".to_string(),
         });
         reread.update_session(&id, &internal).await?;
         let again = DatabaseSessionStore::new(Arc::clone(&db));
         assert_eq!(
-            again.get_session(&id).await?.expect("session").extras_request,
-            Some(StoredExtrasRequest::Unreadable {
+            again.get_session(&id).await?.expect("session").extensions_request,
+            Some(StoredExtensionsRequest::Unreadable {
                 error: "lost".to_string()
             })
         );
@@ -7438,7 +7486,7 @@ mod tests {
                 .get_session(&plain)
                 .await?
                 .expect("session")
-                .extras_request,
+                .extensions_request,
             None
         );
         Ok(())
@@ -7486,18 +7534,18 @@ mod tests {
     /// `Unreadable` (the launch is refused), never "no Extensions".
     #[test]
     fn a_persisted_extensions_request_reads_back_and_fails_closed() {
-        assert_eq!(persisted_extras_request(None), None);
+        assert_eq!(persisted_extensions_request(None), None);
         assert_eq!(
-            persisted_extras_request(Some(&serde_json::Value::Null)),
+            persisted_extensions_request(Some(&serde_json::Value::Null)),
             None
         );
-        let request = ah_rest_api_contract::ExtrasRequest {
-            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
-            ..ah_rest_api_contract::ExtrasRequest::default()
+        let request = ah_rest_api_contract::ExtensionsRequest {
+            with: vec![ah_rest_api_contract::ExtensionsWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtensionsRequest::default()
         };
         assert_eq!(
-            persisted_extras_request(Some(&serde_json::to_value(&request).unwrap())),
-            Some(StoredExtrasRequest::Request {
+            persisted_extensions_request(Some(&serde_json::to_value(&request).unwrap())),
+            Some(StoredExtensionsRequest::Request {
                 request: request.clone()
             })
         );
@@ -7509,8 +7557,8 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    persisted_extras_request(Some(&bad)),
-                    Some(StoredExtrasRequest::Unreadable { .. })
+                    persisted_extensions_request(Some(&bad)),
+                    Some(StoredExtensionsRequest::Unreadable { .. })
                 ),
                 "{bad} must read as unreadable"
             );
@@ -7927,7 +7975,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
@@ -9781,7 +9829,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
@@ -9994,6 +10042,65 @@ mod tests {
         DatabaseSessionStore::apply_session_filters(&mut cached, &either);
         assert_eq!(cached.len(), 1, "the in-memory filter reads the list too");
 
+        Ok(())
+    }
+
+    /// A session's transition into a final status is written once, though
+    /// its status writers report it three times: a REST transition, the
+    /// status its recorder publishes, a second transition (issue
+    /// `2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed`).
+    /// Negative control: a resume in between makes a later `failed` a new
+    /// transition, written again.
+    ///
+    /// @tag ah-rest-server sessions
+    /// @spec specs/Session-Lifecycle.md
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_terminal_status_reported_three_times_is_written_once() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id);
+
+        let any = [
+            SessionStatus::Queued,
+            SessionStatus::Running,
+            SessionStatus::Failed,
+        ];
+        store
+            .transition_session_status(&session_id, &any, SessionStatus::Failed)
+            .await?;
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Failed, 2))
+            .await?;
+        store
+            .transition_session_status(&session_id, &any, SessionStatus::Failed)
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(
+            statuses(&events),
+            vec![SessionStatus::Queued, SessionStatus::Failed],
+            "a repeated terminal status was written again"
+        );
+
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Running, 3))
+            .await?;
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Failed, 4))
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(
+            statuses(&events),
+            vec![
+                SessionStatus::Queued,
+                SessionStatus::Failed,
+                SessionStatus::Running,
+                SessionStatus::Failed
+            ],
+            "a terminal status after a resume is a new transition"
+        );
         Ok(())
     }
 

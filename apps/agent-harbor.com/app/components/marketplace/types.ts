@@ -4,32 +4,32 @@
  *
  * Marketplace catalog types for the browse page. These mirror the
  * `@agent-harbor/rest-client` contract types `MarketplaceBrowseResponse` /
- * `MarketplaceExtraSummary` (which in turn mirror the Rust contract in
+ * `MarketplaceExtensionSummary` (which in turn mirror the Rust contract in
  * `crates/ah-rest-api-contract/src/types.rs`). They are re-declared locally so
  * this static-export marketing app does not take a workspace dependency on the
  * client library (the `browseMarketplace` client method is exercised in the
  * rest-client Vitest suite); the browse page fetches the same
- * `GET /api/v1/marketplace/extras` endpoint directly.
+ * `GET /api/v1/marketplace/extensions` endpoint directly.
  */
 
-/** One MCP server an Extra contributes — the network-egress audit surface. */
-export interface ExtraMcpServerInfo {
+/** One MCP server an Extension contributes — the network-egress audit surface. */
+export interface ExtensionMcpServerInfo {
   name: string;
   transport: string;
   url?: string;
   command?: string;
 }
 
-/** One credential an Extra requires — the secret-access audit surface. */
-export interface ExtraCredentialInfo {
+/** One credential an Extension requires — the secret-access audit surface. */
+export interface ExtensionCredentialInfo {
   name: string;
   kind: string;
   scopes?: string[];
   injectAs?: string;
 }
 
-/** A single published Extra summarized for the browse/catalog surface. */
-export interface MarketplaceExtraSummary {
+/** A single published Extension summarized for the browse/catalog surface. */
+export interface MarketplaceExtensionSummary {
   name: string;
   versions?: string[];
   latestVersion: string;
@@ -38,13 +38,13 @@ export interface MarketplaceExtraSummary {
   privileged: boolean;
   contentAddress: string;
   skills?: string[];
-  mcpServers?: ExtraMcpServerInfo[];
-  credentials?: ExtraCredentialInfo[];
+  mcpServers?: ExtensionMcpServerInfo[];
+  credentials?: ExtensionCredentialInfo[];
   plugins?: string[];
 }
 
-/** Response for `GET /api/v1/marketplace/extras`. */
+/** Response for `GET /api/v1/marketplace/extensions`. */
 export interface MarketplaceBrowseResponse {
   registry: string;
-  extras?: MarketplaceExtraSummary[];
+  extensions?: MarketplaceExtensionSummary[];
 }

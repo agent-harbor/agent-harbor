@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`, implementing the WorkspaceTools port M1 defined (replacing UnconfiguredWorkspaceTools in record.rs); then M4 the tools widget
+  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`, implementing the WorkspaceTools port M1 defined (replacing UnconfiguredWorkspaceTools in record.rs); the status row's tools chips (M4) then appear and open through it. Open question for the manager: who injects the port into the post-record viewer (`agent_session_loop::build_viewer_session`) and the `.ahr` replay viewer (`ReplayViewer::set_workspace_tools`), which M4 gave a port slot but production leaves unconfigured
   :last_updated: 2026-11-29
   :current_milestone: M3
-  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment).
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment). M4 done: the status row's tools widget shows one chip per tool the viewer's WorkspaceTools port says is configured (`t Shell  g Changes  e Editor` in the live recorder, keyless in the post-record and replay viewers), and a click opens the tool through the follower's path; no production port configures a tool until M3.
   :manager: @ah-fleet-mgmt
   :END:
 
@@ -436,29 +436,99 @@
 
 ** M4: The status row's `tools` widget
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Content for the reserved `WidgetKind::Tools` (`{tools}`, already in the parser, the three default templates, the compact form and the drop order, from the status-row plan's 7f2627d9bd): one chip per configured workspace tool
-    - [ ] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-AREQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
-    - [ ] Each chip registers a hit zone; a click does what the follower does
+    - [X] Content for the reserved `WidgetKind::Tools` (`{tools}`, already in the parser, the three default templates, the compact form and the drop order, from the status-row plan's 7f2627d9bd): one chip per configured workspace tool
+    - [X] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-AREQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
+    - [X] Each chip registers a hit zone; a click does what the follower does
+
+*** Spec Changes
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
+      summary: Status correction, and a record of the built behaviour on one point the spec was silent on; no specified behaviour changes. The `tools` widget is now said to be built but not yet live: the viewers draw it and take its clicks from their WorkspaceTools port, and no production viewer is given a port that configures a tool until the `[workspace-tools]` implementation lands (M3). The Tools row's compact column records, as built, that keyless chips (post-record and replay viewers) have no compact form: the spec was silent, and whether they should is an open question for the operator, so the cell states the current behaviour, not a decision. Its click column says a chip does what its `keys:open-workspace-*` key does.
+      commits: this commit
+      approval: editorial
 
 *** Verification
     - test_name: status_row_tools_widget_lists_configured_tools
       file: crates/ah-tui/tests/status_row_layout.rs
-      description: With terminal and editor configured the Agent Activity row's right group reads t Shell  e Editor
-      status: pending
+      description: With terminal and editor configured the live recorder's Agent Activity row's right group reads `t Shell  e Editor  F4 Switch to Claude TUI  Ctrl+6 then key` and the native live row's `t Shell  e Editor  Ctrl+6 then key` (exact rows at 202 columns); narrowed one column at a time from 202 until the widget and New conversation are both gone, the widget takes its compact form `t e` (keys only) one column short of its full form, before it drops, and drops before New conversation
+      status: passing
+      vacuity_guard: The rows are compared whole, cell by cell, against rows built from the spec's groups; the narrowing walk asserts that the full form, the compact form and New conversation are each shown at some width, and the compact form at the first width the full form is not
+      negative_control: The same session with no tool configured shows no chip; its right group is the switch and the caption alone
+      falsifying_mutation: Making `StatusWidget::tools` return `None` turns the test red at the first row (verified 2026-11-29)
+      allowed_mocks: `RecordingTools`, a fake of the WorkspaceTools port that answers which tools are configured and records the openings (justified in the file's header)
     - test_name: status_row_tools_widget_click_opens_the_tool
       file: crates/ah-tui/tests/status_row_layout.rs
-      description: A click on e Editor calls the WorkspaceTools port for the editor
-      status: pending
+      description: A click on `e Editor` (its key's cell and its label's) asks the WorkspaceTools port for (Editor, OpenOrFocus), the call leader `e` makes, in both views of the live recorder, without the leader and with the click taken (`Composited`, nothing forwarded to the agent); `t Shell` opens the terminal; the blanks between the chips are no target
+      status: passing
+      vacuity_guard: Leader `e` is first shown to make exactly that call, and each click's recorded call is compared with it
+      negative_control: With the editor not configured the row has no Editor chip, and clicks over the cells it took ask for no editor
+      falsifying_mutation: Removing the `OpenWorkspaceTool` arm of the native view's click dispatch in `SwitchableSession::handle_mouse_click` turns the test red (the click then returns `Native`), and so does removing the Agent Activity view's arm (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
     - test_name: status_row_tools_widget_has_no_keys_without_a_leader
       file: crates/ah-tui/tests/status_row_layout.rs
-      description: The post-record viewer's row shows Shell  Changes  Editor without keys
-      status: pending
+      description: The post-record viewer's row (both its views) shows `Shell  Changes  Editor` before the switch affordance, with no key and no leader caption (exact rows at 202 columns), and a click on `Changes` asks the port for (Changes, OpenOrFocus)
+      status: passing
+      vacuity_guard: Exact whole rows; the click's recorded call is asserted
+      negative_control: With no tool configured the row is the one without the widget, exactly
+      falsifying_mutation: Dropping the post-record branch of `SwitchableSession::refresh_live_status` (the keyless chips) turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
+    - test_name: the_tools_chips_carry_no_keys_and_a_click_opens_the_tool
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The `.ahr` replay viewer over a real recording shows keyless chips `Shell  Editor` before its caption; leader `e` still opens nothing (LRK-AREQ9); clicks between the chips ask for nothing and a click on `Editor` asks the port for (Editor, OpenOrFocus) and opens no popup
+      status: passing
+      vacuity_guard: The ordinary row with its caption is asserted before and after the leader; the recorded calls are asserted after each step
+      negative_control: Before a port is set the row has no chip
+      falsifying_mutation: Making `ReplayViewer::handle_mouse` take a chip's click without calling `open_workspace_tool` turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (justified in the file's header)
+    - test_name: the_tools_widget_with_no_tool_configured_takes_no_space
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: No chip, no widget: `StatusWidget::tools(&[])` is `None` and the row holds the caption alone
+      status: passing
+    - test_name: the_tools_widget_lists_each_chip_with_its_own_hit_zone
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Only the chips given are drawn, each key and label a hit zone of its tool over exactly its cells; the blanks between chips are no target
+      status: passing
+    - test_name: the_tools_widget_compacts_to_its_keys_then_drops_with_the_caption
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: One column short of the full form the widget is `t g e`, each key its chip's target; one column short of that it drops and the caption with it (the last leader command gone)
+      status: passing
+    - test_name: keyless_chips_show_their_labels_and_have_one_form
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Keyless chips read `Shell  Changes  Editor`, have one form and are no leader command; a chip whose key is unbound keeps its label in the compact form
+      status: passing
+    - test_name: open_workspace_tool_asks_the_port_only_for_a_configured_tool
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: The shared opening path hands a configured tool to the port with the opening asked for and reports an unconfigured one without calling it
+      status: passing
+
+*** Implementation Details
+    **The widget.** `StatusWidget::tools(chips, theme, hit)` (`crates/ah-tui/src/view/status_bar.rs`) builds the `tools` widget from `ToolChip`s (`tool: WorkspaceTool`, `key: ShortcutKey`), `None` for no chip, so the widget takes no space. Its full form is each chip's key (accent) then its label (`WorkspaceTool::label`: Shell, Changes, Editor), the chips two blanks apart (`TOOL_CHIP_SEPARATOR`: one widget, so no `•`); its compact form is the keys only, single-spaced (`t g e`), which the status-row plan's step 5 already selects (`Level::Form(1)`). A keyless chip shows its label alone, in the compact form too; a widget with no key at all has one form only, so `Shell  Changes  Editor` never shortens (the spec was silent; see Spec Changes). A key typed after the leader makes the widget a leader command (`needs_leader`), so the caption is shown for it and drops with the last of them, by the status-row plan's existing rule. Every key and label piece is a hit zone of its chip's tool; the separators are none. No layout, drop-order or tier logic changed.
+
+    **Where the chips come from.** `StatusShortcuts` gains `tools: Vec<ToolChip>` and `ShortcutHits` gains `tool: fn(WorkspaceTool) -> K`; `shortcut_widgets` adds the widget before the caption, so both renderers (`session_viewer.rs` `native_status_row` with `SessionViewerMouseAction::OpenWorkspaceTool`, `agent_session_view.rs` with `AgentSessionMouseAction::OpenWorkspaceTool`) get it with no code of their own. Configured-ness comes only from each viewer's WorkspaceTools port (`configured()`), asked before every frame:
+    - Live recorder (`SwitchableSession::for_live_recording`): `refresh_live_status` sets `live_tool_chips(keymap, configured)` on both views, each chip's key the tool's follower as the leader-mode row names it (`command_key_label` of `keys:open-workspace-*`, after the leader).
+    - Post-record viewer (`SwitchableSession::new`, `agent_session_loop::build_viewer_session`): the same function's non-live branch sets `keyless_tool_chips(configured)` on both views, replacing only the chips.
+    - `.ahr` replay viewer: `ReplayViewer` gains a port (`set_workspace_tools`, default `UnconfiguredWorkspaceTools`), and its `render` adds `keyless_tool_chips` to `replay_status_shortcuts`.
+    M2's `[workspace-tools]` resolution (`WorkspaceToolsKeys::resolve`) is not read by any viewer: the port is the one source of configured-ness, because a chip must open through the port, and a chip a viewer could not open would contradict TWT-AREQ2. In production every viewer still has `UnconfiguredWorkspaceTools` (the live recorder's injection in `record.rs` is untouched; the post-record and replay viewers set none), so no chip appears until M3's implementation is injected.
+
+    **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-AREQ9): the chips are its only way to a tool, as SVSB-AREQ13 says.
+
+*** Key Source Files
+    - crates/ah-tui/src/view/status_bar.rs - `StatusWidget::tools`, `ToolChip`, `TOOL_CHIP_SEPARATOR`, `StatusShortcuts::tools`, `ShortcutHits::tool`, `shortcut_widgets`; unit tests
+    - crates/ah-tui/src/workspace_tools.rs - `open_workspace_tool`, the shared opening path
+    - crates/ah-tui/src/live_keys.rs - `live_tool_chips`, `keyless_tool_chips`
+    - crates/ah-tui/src/switchable.rs - `refresh_live_status` (chips in every mode), `open_workspace_tool`, the chip clicks in `handle_mouse_click`
+    - crates/ah-tui/src/viewer.rs - `ReplayViewer::set_workspace_tools`, its chips and their clicks
+    - crates/ah-tui/src/view_model/session_viewer_model.rs, crates/ah-tui/src/view_model/agent_session_model.rs - `OpenWorkspaceTool` mouse actions
+    - crates/ah-tui/src/view/session_viewer.rs, crates/ah-tui/src/view/agent_session_view.rs - the chips' hit type
+    - crates/ah-tui/tests/status_row_layout.rs - the milestone's three tests, with the `RecordingTools` fake
+    - crates/ah-tui/tests/replay_viewer_leader.rs - the replay viewer's chips
+    - specs/Session-Viewer-Status-Bar.md - status of SVSB-AREQ13 (built, not yet live), keyless chips' compact form
 
 *** Modules to Study & Entry Points
     - crates/ah-tui/src/view/status_bar.rs — `WidgetKind::from_name`, default templates, `DEFAULT_DROP_ORDER`

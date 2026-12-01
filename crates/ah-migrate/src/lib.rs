@@ -753,6 +753,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_session_events`: its event log;
 /// * `cloud_event_sink_checkpoints`: what each sink received.
 ///
+/// The cloud-session launcher's records (Claude-Code-Web.md § Design:
+/// preflight, launcher and depletion policy, CLD-M3; migration
+/// `20261130000100_cloud_launcher`):
+///
+/// * `cloud_account_records`: preflight results and usage readings, shared
+///   through `/api/v1/cloud-sessions` by the open server only;
+/// * `cloud_launches`: the host gate's launch log, kept in a device's own
+///   database and served by no route.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -767,6 +776,9 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `direct_sessions`: the device each direct session was registered from.
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
+/// * `session_responsibilities`: the responsibility labels bound to handles
+///   (Session-Handles.md SH-AREQ9; migration
+///   `20261129000100_session_responsibilities`), served where handles are.
 ///
 /// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
 /// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
@@ -880,7 +892,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 51] = [
+const UNSERVED_TENANT_TABLES: [&str; 54] = [
     "agents",
     "runtimes",
     "operations",
@@ -908,6 +920,8 @@ const UNSERVED_TENANT_TABLES: [&str; 51] = [
     "cloud_session_watch",
     "cloud_session_events",
     "cloud_event_sink_checkpoints",
+    "cloud_account_records",
+    "cloud_launches",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -915,6 +929,7 @@ const UNSERVED_TENANT_TABLES: [&str; 51] = [
     "spend_window_rollups",
     "spend_budget_overrides",
     "session_handles",
+    "session_responsibilities",
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",

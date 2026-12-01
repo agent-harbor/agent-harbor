@@ -39,9 +39,11 @@ reference used by this recipe.
 The recipe creates unique generated resources named `ah-incus-apk-base-*` and
 `ah-incus-apk-clone-*`, plus a short per-run generated Incus bridge named
 `ahapk*`. It downloads a fixed Alpine edge prerequisite `.apk` set on the
-host using host `apk fetch --recursive --root <staging> --arch x86_64
---allow-untrusted` against the Alpine edge mirror
-`https://dl-cdn.alpinelinux.org/alpine/edge/main`, then builds an unsigned
+host using host `apk fetch --recursive --root <staging> --arch x86_64`
+against the Alpine edge mirror
+`https://dl-cdn.alpinelinux.org/alpine/edge/main`, verifying each package
+against the Alpine signing keys pinned in the recipe (never
+`--allow-untrusted`, as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires), then builds an unsigned
 local repository with host `apk index --allow-untrusted --output
 APKINDEX.tar.gz`, and pushes that repository into the guest. The guest is
 configured with only the local `/opt/agent-harbor-apk-prereq-repo` repo

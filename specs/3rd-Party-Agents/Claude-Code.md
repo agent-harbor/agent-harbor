@@ -151,7 +151,7 @@ widen the list are refused (`ClaudeToolAllowList` in
 
 **MCP servers of a task's Extensions** reach Claude Code through the session's
 own `--mcp-config` file under its home, never through a `.mcp.json` written into
-the workspace (`extras_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
+the workspace (`extensions_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
 "Per-Agent Translation").
 
 ### Checkpointing (point-in-time restore of chat + filesystem)

@@ -56,6 +56,18 @@
     (`crates/ah-rest-server/tests/hosted_boot_pg.rs`): user Y's `GET` of user
     X's object in their shared organization answers 404.
 
+** 2026-11-30: the specification now names the read path
+
+  A spec review (campaign 2026-11, batch d104) found the same contradiction
+  from the specification side: "Read for all" against hosted storage whose
+  objects are owned by one user. `specs/Platform-Login-and-Credential-Sync.md`
+  § "Hosted vault storage" now specifies team objects (`vault_team_objects`,
+  keyed by organization and team, readable and writable only by an active
+  `team_members` member of the team), which settles the membership question
+  of the suggested direction: the server gate is `team_members`, the
+  authorized refresher's signature stays authoritative. The work is
+  `milestones/Platform-Login-and-Credential-Sync.milestones.org` M21.
+
 * Suggested direction
 
   Store a shared object as a team-vault object: keyed by the organization and

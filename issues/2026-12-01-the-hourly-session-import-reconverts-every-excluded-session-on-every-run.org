@@ -1,0 +1,74 @@
+#+TITLE: The hourly session import reconverts every excluded session on every run, so a run takes a day
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the installed =ah= 0.6.17 (=agent-harbor-cli-0.6.17=) on m4, launchd =org.nix-community.home.agent-harbor-session-import= (=ah session import --upload --server macbook-2012=, =StartInterval= 3600, =ProcessType= Background, =LowPriorityIO=, =Nice= 10), pid 73624
+  :area: =crates/ah-cli/src/session_import_upload= (=process_job=, the import state), =crates/ah-cli/src/session_file_audit/discovery.rs= (=plan_opencode=), =crates/ah-agents/src/session_watchers= (the OpenCode SQLite one-shot read)
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Bulk import"; [[file:2026-12-01-session-import-dry-run-writes-the-ah-log-and-opens-agent-sqlite-stores-read-write.org][the dry-run issue of the same day]]
+  :END:
+
+* Observed
+
+  On 2026-12-01 the run started at 00:17Z had been running for 9 h 20 min
+  with no log line after =Agent type: auto-detect=, no TCP connection, in
+  state R at 50-60 % CPU, with only OpenCode's =opencode-stable.db= (72 MB)
+  and its =-wal= and =-shm= open. While it ran, launchd started no other run,
+  so the host imported nothing new.
+
+  It was not stuck on a lock. It was converting one OpenCode session about
+  every 5 s: the =converting/= marker in
+  =~/.agent-harbor/session-import/<server>/= named a different
+  =ses_…= every few seconds, and the store's =-shm= modification time
+  followed the clock. The store itself was idle: its last write was on
+  2026-10-21. It holds 8,781 sessions, 41,134 messages and 76,013 parts.
+
+  The runs in =~/Library/Logs/ah-session-import.log= started at 2026-11-26
+  06:03, 11-27 13:27, 11-28 05:54, 11-29 15:58 and 12-01 00:17 (UTC). Each
+  took 16-35 h, so the hourly unit ran about once a day. The 11-29 run's
+  report:
+
+  - excluded: 9,961, of them =test-pollution:temporary-cwd= 8,415,
+    =test-pollution:mock-agent-originator= 1,434, =empty= 68,
+    =recorded-by-agent-harbor= 30 and =test-pollution:test-dataset-cwd= 14;
+  - 331 sessions failed to upload (=macbook-2012= refused the connection).
+
+  =state.jsonl= held 91 OpenCode sessions (43 finalized) of the 8,781.
+
+* Cause
+
+  Three things combine.
+
+  1. An exclusion decided after conversion is never remembered.
+     =process_job= converts a session, then classifies it as test pollution,
+     as recorded by Agent Harbor, or as empty, and returns. Nothing goes into
+     the import state, so the next run converts the same unchanged session
+     again to reach the same verdict. Only an uploaded session is skipped
+     without conversion (by its fingerprint). On m4, about 10,000 sessions
+     are converted for nothing on every run.
+  2. Converting one OpenCode store session is expensive. It is a one-shot
+     read through the live SQLite watcher. The read ends after a scan that
+     finds nothing new, so it takes at least two scans. Each scan reopens the
+     store through =open_foreign_sqlite=, which runs =PRAGMA quick_check=
+     over the whole 72 MB file. That is about 17,000 whole-store checks per
+     run, under launchd's background CPU and I/O throttling. The one-shot
+     read also has no deadline (=read_complete_session_file=), and the
+     import sets none, so one read that never reaches its end would stop the
+     run for good.
+  3. A run with a failed upload records no completed run, so the next run
+     has no cutoff and plans every session again. A server that is down for
+     one run makes every later run a full one.
+
+  The =temporary-cwd= verdict, 85 % of the excluded sessions, needs only the
+  session's working directory, which discovery already reads from the
+  OpenCode store's =session= row.
+
+* Expected
+
+  A session whose source has not changed since a run decided to leave it
+  out is left out again without being converted. A test-pollution verdict
+  that needs only the working directory is made in discovery, before any
+  conversion. No single session can hold a run without bound. The run logs
+  its progress per source, so a slow source is visible in the log while the
+  run is still going.

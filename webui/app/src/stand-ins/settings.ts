@@ -4,16 +4,16 @@
  *
  * The Settings page's stand-in services (WTA-AREQ10): preferences kept in
  * memory, no configured speech engines and no voice service (a call or a
- * preview says so), the installed Extras, and each scope's Extras defaults,
+ * preview says so), the installed Extensions, and each scope's Extensions defaults,
  * which the editors add to and remove from. The microphone is unavailable,
  * and the assistant's audio plays nothing.
  */
 
 import type {
   CapabilityPolicy,
-  ExtraDefaultsResponse,
-  ExtraOptionsScope,
-  ExtrasListResponse,
+  ExtensionDefaultsResponse,
+  ExtensionOptionsScope,
+  ExtensionsListResponse,
   UserPreferences,
 } from '@agent-harbor/rest-client';
 
@@ -33,9 +33,9 @@ import type { BadgeClipboard } from '../components/telemetry/TelemetryBadgeSetti
 import { VoiceCaptureUnavailableError } from '../lib/voice/audio-capture';
 import type { SettingsApi, SettingsServices } from '../pages/settings/services';
 
-/** A rich `org` scope: a healthy enabled Extra with an option override, and a
- * disabled Extra (EX16) whose admin removal left a pinned remediation card. */
-export const ORG_EXTRA_DEFAULTS: ExtraDefaultsResponse = {
+/** A rich `org` scope: a healthy enabled Extension with an option override, and a
+ * disabled Extension (EX16) whose admin removal left a pinned remediation card. */
+export const ORG_EXTRA_DEFAULTS: ExtensionDefaultsResponse = {
   scope: 'org',
   enabled: [
     {
@@ -50,7 +50,7 @@ export const ORG_EXTRA_DEFAULTS: ExtraDefaultsResponse = {
       title: 'Figma Wireframing',
       state: 'disabled',
       affectsSessions: true,
-      disabledReason: 'The Figma Extra was removed from the offered catalog by an admin.',
+      disabledReason: 'The Figma Extension was removed from the offered catalog by an admin.',
       remediation:
         'Ask an org admin to re-add `figma-wireframing` to the marketplace, then re-enable it here.',
     },
@@ -61,16 +61,18 @@ export const ORG_EXTRA_DEFAULTS: ExtraDefaultsResponse = {
   ],
 };
 
-/** A leaf `repo` scope with a single healthy enabled Extra. */
-export const REPO_EXTRA_DEFAULTS: ExtraDefaultsResponse = {
+/** A leaf `repo` scope with a single healthy enabled Extension. */
+export const REPO_EXTRA_DEFAULTS: ExtensionDefaultsResponse = {
   scope: 'repo',
   enabled: [{ name: 'repo-guard', title: 'Repo Guard', state: 'enabled' }],
   effective: [{ name: 'repo-guard', title: 'Repo Guard', state: 'enabled' }],
 };
 
-export type ScopeExtraDefaults = Partial<Record<ExtraOptionsScope, ExtraDefaultsResponse>>;
+export type ScopeExtensionDefaults = Partial<
+  Record<ExtensionOptionsScope, ExtensionDefaultsResponse>
+>;
 
-export const STAND_IN_EXTRA_DEFAULTS: ScopeExtraDefaults = {
+export const STAND_IN_EXTENSION_DEFAULTS: ScopeExtensionDefaults = {
   org: ORG_EXTRA_DEFAULTS,
   repo: REPO_EXTRA_DEFAULTS,
 };
@@ -141,12 +143,12 @@ export interface StandInSettingsOptions {
   badgeSave?: StandInHttpFailure;
   /** The snippet's clipboard: `refuses` rejects every write; default: one that accepts. */
   clipboard?: 'accepts' | 'refuses';
-  /** Each scope's Extras defaults; unlisted scopes are empty. Default: {@link STAND_IN_EXTRA_DEFAULTS}. */
-  extraDefaults?: ScopeExtraDefaults;
-  /** The installed Extras and the layered default set. */
-  extras?: ExtrasListResponse;
-  /** The Extras list read refused (the Extras tab's error). */
-  extrasError?: StandInHttpFailure;
+  /** Each scope's Extensions defaults; unlisted scopes are empty. Default: {@link STAND_IN_EXTENSION_DEFAULTS}. */
+  extensionDefaults?: ScopeExtensionDefaults;
+  /** The installed Extensions and the layered default set. */
+  extensions?: ExtensionsListResponse;
+  /** The Extensions list read refused (the Extensions tab's error). */
+  extensionsError?: StandInHttpFailure;
   preferences?: UserPreferences;
 }
 
@@ -171,14 +173,14 @@ const emptyPolicy = (scope: 'org' | 'workspace'): CapabilityPolicy => ({
 
 export function createStandInSettingsApi(options: StandInSettingsOptions = {}): SettingsApi {
   // Cloned, so a story's edits do not leak into the shared fixtures.
-  const defaults: ScopeExtraDefaults = structuredClone(
-    options.extraDefaults ?? STAND_IN_EXTRA_DEFAULTS,
+  const defaults: ScopeExtensionDefaults = structuredClone(
+    options.extensionDefaults ?? STAND_IN_EXTENSION_DEFAULTS,
   );
-  let extras: ExtrasListResponse = structuredClone(
-    options.extras ?? { default: ['spec-review'], installed: ['spec-review', 'repo-guard'] },
+  let extensions: ExtensionsListResponse = structuredClone(
+    options.extensions ?? { default: ['spec-review'], installed: ['spec-review', 'repo-guard'] },
   );
   let preferences: UserPreferences = { ...options.preferences };
-  const readScope = (scope: ExtraOptionsScope): ExtraDefaultsResponse =>
+  const readScope = (scope: ExtensionOptionsScope): ExtensionDefaultsResponse =>
     defaults[scope] ?? { scope, enabled: [] };
 
   const api: SettingsApi = {
@@ -193,23 +195,23 @@ export function createStandInSettingsApi(options: StandInSettingsOptions = {}): 
     startVoiceCall: noVoiceService,
     pushVoiceCallChunk: noVoiceService,
     finalizeVoiceCall: noVoiceService,
-    listExtras: () =>
-      options.extrasError
-        ? answer<ExtrasListResponse>(options.extrasError)
-        : Promise.resolve(extras),
+    listExtensions: () =>
+      options.extensionsError
+        ? answer<ExtensionsListResponse>(options.extensionsError)
+        : Promise.resolve(extensions),
     addExtra: async ({ name }) => {
-      extras = { ...extras, installed: [...new Set([...extras.installed, name])] };
-      return { scope: 'user', reference: name, default: extras.default };
+      extensions = { ...extensions, installed: [...new Set([...extensions.installed, name])] };
+      return { scope: 'user', reference: name, default: extensions.default };
     },
     removeExtra: async name => {
-      extras = {
-        default: extras.default.filter(n => n !== name),
-        installed: extras.installed.filter(n => n !== name),
+      extensions = {
+        default: extensions.default.filter(n => n !== name),
+        installed: extensions.installed.filter(n => n !== name),
       };
-      return { scope: 'user', reference: name, default: extras.default };
+      return { scope: 'user', reference: name, default: extensions.default };
     },
-    getExtraDefaults: async scope => readScope(scope),
-    setExtraDefaults: async request => {
+    getExtensionDefaults: async scope => readScope(scope),
+    setExtensionDefaults: async request => {
       const scope = request.scope;
       const current = readScope(scope);
       const enabled = current.enabled.filter(e => !(request.remove ?? []).includes(e.name));
