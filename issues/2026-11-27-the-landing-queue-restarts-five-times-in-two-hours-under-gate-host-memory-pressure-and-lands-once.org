@@ -1,0 +1,249 @@
+#+TITLE: The landing queue restarts five times in two hours under gate-host memory pressure, abandons the same batch each time, and lands once
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: landing queue on nixos-ci-bare-004 (unit agent-harbor-land-queue.service, pids 3100151, 91651, 185625, 356789, 387280, 615030), queue checkout at =4f9c70b9c2=; =scripts/land_queue.py= read at origin/agents =ccf0f8d5c3=; candidate =saas-m8= (=nixos-ci-bare-001:saas-m8@fm-mgr=)
+  :area: =scripts/land_queue.py= (restart recovery, lease heartbeat, holds), =scripts/land-queue.service= and its deployment on the gate host, the gate host's other tenants
+  :END:
+
+* Observed
+
+  All times are UTC. The gate host's journal prints local time (EET, UTC+2):
+  =ssh nixos-ci-bare-004 date= printed =Fri 27 Nov 15:58:12 EET 2026= when
+  =date -u= printed =13:58:12 UTC=. Everything below was read-only; the
+  service was not restarted, stopped or signalled.
+
+** The symptom
+
+  - =saas-m8= was pushed and registered at about 12:00Z. At 13:57Z it was
+    neither landed nor bounced: =just land-status --branch saas-m8= says
+    =nothing landed yet=. The queue journal since 11:50Z does not mention
+    =saas-m8= at all (=grep -c saas-m8= → 0); it never reached a batch.
+  - =python3 scripts/land_queue.py status= at 13:56:53Z: gate host
+    nixos-ci-bare-004, pid 387280, running since 13:11:20Z,
+    =heartbeat 39 min ago: STALE, the queue may be down=,
+    =depth 14 ready candidate(s)= measured at 13:11:30Z, last landing
+    =vuc-plan-d2@8d1ee6326d93 as a3e76ee6a60b at 13:07:28Z=. That pid was
+    alive and gating at the time; it was killed at 13:57:34Z (below).
+  - Between 11:46:29Z (=landed 931ccf8c4729=) and 13:58Z the queue landed
+    once (=a3e76ee6a60b=, 13:07:28Z, one candidate). The same four branches
+    (=session-migration=, =hub-perf-f10=, =hub-perf-ingest=,
+    =notif-routing-a10-spec=, with =vuc-plan-d2= and others earlier) were
+    gated, abandoned and gated again.
+
+** The restarts
+
+  =systemctl --user show agent-harbor-land-queue.service= at 13:58Z:
+  =NRestarts=5=, =ExecMainStartTimestamp=Fri 2026-11-27 15:58:04 EET=
+  (13:58:04Z, a sixth pid, 615030), =OOMPolicy=stop=, =Restart=always=,
+  =RestartUSec=30s=, =MemoryHigh=10737418240=, =MemoryMax=15032385536=,
+  =MemorySwapMax=0=. From =journalctl --user -u agent-harbor-land-queue.service=
+  and =journalctl -k=:
+
+  | # | ended (Z) | how it ended                                                                 | ran for  | systemd's memory peak |
+  |---+-----------+------------------------------------------------------------------------------+----------+-----------------------|
+  | 0 | 12:08:49  | =Main process exited, code=dumped, status=6/ABRT=; =Failed with result 'watchdog'= | 2 h 24 min | 17.4G (5G swap peak)  |
+  | 1 | 12:42:46  | global OOM killed =cargo= (pid 115129, 3.0 GB anon) at 12:41:19; =stop-sigterm= timed out; =Failed with result 'oom-kill'= | 34 min   | 10.4G                 |
+  | 2 | 13:08:16  | global OOM killed =cargo= (pid 203450, 3.0 GB anon) at 13:06:48; same     | 25 min   | 11G                   |
+  | 3 | 13:10:19  | =The kernel OOM killer killed some processes in this unit= at 13:08:49, 2 s after start; no matching kernel =Killed process= line | 2 min    | 11G                   |
+  | 4 | 13:57:34  | global OOM killed =clippy-driver= (pid 438801, 4.4 GB anon) at 13:56:07; same | 47 min   | 10.7G                 |
+
+  Each new instance logged
+  =abandoning the batch in flight before the restart; its candidates are collected again=
+  and =taking over the lease from nixos-ci-bare-004:<old pid> (its process on this host is gone)=,
+  then gated a fresh batch of four.
+
+  The kills inside the unit are *host-wide* OOMs, not the unit's own cap:
+  the kernel lines read
+  =oom-kill:constraint=CONSTRAINT_NONE,…,global_oom,task_memcg=/user.slice/…/agent-harbor-land-queue.service,task=cargo=
+  (and =task=clippy-driver= at 13:56:07). The unit's =memory.events= read
+  =max 0 oom 0 oom_kill 0= after the last restart. Between 10:35Z and
+  13:59Z the kernel log has 29 OOM kills (=Killed process=); the others hit GitHub Actions
+  runner containers on the same host
+  (=/lxc.payload.garm-*/system.slice/actions.runner.metacraft-labs.service=:
+  =nix-eval-jobs=, =nix=, =nim=, =tree-sitter=, =node=), and agent session
+  scopes (=ai-session-*.scope=, cgroup-limited kills of =claude=, and at
+  13:58:27Z of =clippy-driver= and =cargo= in =ai-session-3411888-1-5142.scope=).
+
+** The gate host is not dedicated, and its unit file is out of date
+
+  - At 13:59Z the host ran 9 =ai-session-*.scope= cgroups (agent sessions,
+    each =memory.max= 12.4G; one at 5.0 GiB building =ah_agents= with
+    =clippy-driver=), a 6G =run-*.scope=, and GARM runner containers
+    (=lxc.payload.garm-fxq5hhjwusjt=, =memory.max= 10G). The sum of these
+    caps is far above the host's 31 GB. =free -g=: 31 total, 22 used,
+    8 available, swap 95 with 0 used.
+  - Load average at 13:58Z was =39.20, 161.66, 190.91= on 32 cores, and
+    =/proc/pressure/memory= read =some avg300=48.36 full avg300=41.36=: for
+    the five minutes before, every task on the host was stalled on memory
+    about 41% of the time.
+  - The installed unit
+    (=~/.config/systemd/user/agent-harbor-land-queue.service=, mtime
+    2026-11-25 21:33Z) still sets =Environment=CARGO_BUILD_JOBS=32=, and the
+    running queue's environment has =CARGO_BUILD_JOBS=32=. =92aa16cc3f=
+    (=fix(landing): cap the queue service's memory, gate at 8 jobs=, on
+    origin/agents since 10:28Z) changed the repository's unit to 8 jobs.
+    Only its memory caps reached the host, as =systemctl set-property=
+    drop-ins under =~/.config/systemd/user.control/…service.d/= (10:23Z).
+    The queue's checkout contains =92aa16cc3f=; the unit file was not
+    reinstalled from it.
+
+** The git remote timeouts
+
+  Throughout, git operations against =origin= timed out:
+  - =lease renewal failed: git ls-remote -- origin refs/landing/agent-harbor/lease timed out after 120 s in /home/zahary/ah-land-queue/.repro/records=
+    at 11:32:59, 11:38:23, 11:44:46, 12:05:49 and 13:56:04Z;
+  - =hold: cannot list the holds: git ls-remote origin refs/landing/hold/nixos-ci-bare-004/* timed out after 30 s=
+    at 11:51:27, 11:53:41, 12:51:25, and 13:16:56 to 13:23:15Z (four times);
+  - =hold: push of <tip>:refs/landing/hold/nixos-ci-bare-004/… failed: … timed out after 30 seconds=
+    eleven times between 11:50:31 and 13:22:24Z.
+  At 13:56:04Z the queue logged =hold: its streak reached the cap of 30 min; no hold for 10 min=;
+  at 13:56:11Z =agents moved during the gate; merging again onto the new tip=
+  (=0efc45a55a=, a direct push at 13:36:54Z), and at 13:56:34Z
+  =gating 4 candidate(s) on 0efc45a55a8a= with
+  =hold: inside the gap after a capped hold; gating without one=. Systemd
+  killed that gate a minute later.
+
+  At 13:59:27Z, with =some avg10=0.00= memory pressure, one
+  =git ls-remote origin refs/heads/agents= from the queue's checkout
+  returned in 0.9 s.
+
+** How the kills were handled
+
+  - After the OOM kills at 12:41:19Z and 13:06:48Z the queue logged
+    =the failure is not one candidate's: landing the batch one candidate at a time=
+    (12:41:25Z, 13:06:55Z): the gate's child dying of OOM was read as a red
+    gate, and the batch was split. After the 13:06:55Z split a one-candidate
+    gate landed =a3e76ee6a60b= at 13:07:28Z, while systemd was already
+    stopping the unit.
+  - After each OOM systemd sent SIGTERM (=OOMPolicy=stop=), and the queue
+    kept working: at 13:56:11–13:56:34Z it re-merged and started a new
+    gate. Systemd killed it with SIGKILL 90 s later each time
+    (=State 'stop-sigterm' timed out. Killing.=).
+
+* Expected
+
+  - A registered push lands or bounces within about 45 minutes, the pilot's
+    target median (metacraft-dev-guidelines =policies/agents-landing-queue.md=
+    §8 "Success"; agent-harbor =AGENTS.md= § "Landing on =agents="). =saas-m8=
+    waited about two hours without being gated.
+  - §8 "Gate host": nixos-ci-bare-004 is dedicated to the queue, "the
+    operator moves the sessions off it". It runs nine agent sessions and
+    GitHub Actions runner containers, and the queue's gates are being
+    OOM-killed by host-wide memory exhaustion they share with them.
+  - §4 "Never Stuck": the queue does not get stuck. Today one OOM per gate
+    was enough to abandon every batch. §4 bounds a repeated *timeout*
+    ("a snapshot that times out twice is bounced as 'gate does not
+    finish'"). It does not bound a repeated restart of the same batch.
+    Not specified. Proposed: count abandoned restarts per batch like
+    timeouts, so the queue stops spending 30–45 min gates on a batch that
+    cannot finish under the current host load, and says so.
+  - §4 "Metrics and alerts" lists the alert "the service restarted more than
+    3 times in an hour". Three restarts fell between 12:42:46Z and 13:10:19Z.
+    Not checked: whether the alert fired, or reached =fleet-attention=.
+  - =AGENTS.md= § "Landing on =agents=": =land-status= marks =STALE= "when
+    the queue may be down". At 13:56:53Z it showed =STALE= (39 min) for a
+    process that was alive and gating, because the lease renewal had timed
+    out. A failed renewal reads the same as a dead queue.
+  - =92aa16cc3f='s commit message: a kill at the cap restarts the queue,
+    which "gates its candidates again" rather than bouncing them as red. In
+    the run that came before each restart, an OOM-killed gate child was
+    still taken as a red gate and split the batch. No candidate was bounced
+    for it today.
+  - Not specified. Proposed: a gate killed by OOM, or interrupted by a
+    SIGTERM, is recorded as an infrastructure failure, and the queue stops
+    starting new work after SIGTERM. Today it merges and gates again until
+    SIGKILL.
+
+* Likely causes
+
+  Measured: the OOM kills, their =global_oom= constraint and the cgroups
+  they hit, the restart count, =CARGO_BUILD_JOBS=32= in the running queue,
+  the other tenants on the host, the memory pressure at 13:58Z, the git
+  timeouts and their times. Inferred, not proven:
+
+  1. *Host memory over-commitment, not the unit's cap, kills the gates.* The
+     queue stays under its 14G =MemoryMax=, but the host's tenants together
+     can ask for far more than 31 GB. A global OOM then picks the largest
+     process with a high =oom_score_adj=: a 3–4.4 GB =cargo= or
+     =clippy-driver= in the queue's gate (=oom_score_adj:200=) or a CI job
+     (=oom_score_adj:500=). The queue's =MemoryHigh=/=MemoryMax= caps protect
+     the host from the queue, but nothing protects the queue from the host.
+  2. *=CARGO_BUILD_JOBS=32= makes the gate bigger than designed.*
+     =92aa16cc3f= sized the caps for 8 jobs; the host still runs 32 because
+     the unit file was not reinstalled. The 12:08:49Z instance peaked at
+     17.4G and used 5G of swap, probably before the 10:23Z caps applied to
+     it.
+  3. *=OOMPolicy=stop= turns one OOM kill into a restart that throws away a
+     30–45 min gate.* That is the designed behaviour (=scripts/land-queue.service=
+     comment, =92aa16cc3f=), but together with (1) it makes a loop: each
+     restart regates four candidates from scratch under the same load. A new
+     candidate such as =saas-m8= waits behind them.
+  4. *The git timeouts come from memory pressure, not from GitHub.* They
+     cluster in the windows before the OOM kills (11:32–12:07Z,
+     12:51Z, 13:16–13:23Z, 13:56Z), when PSI shows tasks stalled on memory.
+     After the pressure eased, the same =ls-remote= took 0.9 s. Not
+     measured: the network and GitHub's state at those times. The timeouts
+     had three effects: the lease heartbeat went =STALE= while the queue
+     ran, the holds lapsed so direct pushes moved =agents= under a gate (a
+     re-merge at 13:56:11Z), and probably the 12:08:49Z watchdog abort (no
+     ping for 15 min while git calls blocked; not confirmed).
+  5. *The SIGTERM handler only sets a flag that is checked between steps*
+     (=LandQueue.run()=, =_stop=), so a stop during a gate or a merge does
+     not take effect until SIGKILL. This explains the 90 s
+     =stop-sigterm= timeouts. It does not cause the stall.
+
+  Not explained: the OOM event systemd reported for pid 356789 at 13:08:49Z,
+  two seconds after it started, with no kernel =Killed process= line at that
+  time.
+
+* Evidence
+
+  On nixos-ci-bare-004, all read-only:
+  #+begin_example
+  journalctl --user -u agent-harbor-land-queue.service --since "2026-11-27 13:30" -o short-iso \
+    | grep -i -E "oom|killed|timed out|restart|Started|landed|gating|moved|lease|streak|Consumed|failed"
+  journalctl -k --since "2026-11-27 12:00" -o short-iso | grep -E "oom-kill:constraint|Killed process"
+  systemctl --user show agent-harbor-land-queue.service -p MemoryMax,MemoryHigh,MemoryPeak,NRestarts,ExecMainStartTimestamp,OOMPolicy,Restart
+  systemctl --user cat agent-harbor-land-queue.service
+  cat /sys/fs/cgroup/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service/memory.events
+  cat /proc/pressure/memory; uptime; free -g
+  tr '\0' '\n' < /proc/<queue pid>/environ | grep CARGO_BUILD_JOBS
+  #+end_example
+  From any host: =python3 scripts/land_queue.py status= and
+  =just land-status --branch saas-m8=.
+
+* Suggested direction
+
+  Options, not decisions; the host's tenancy is the operator's call (§8):
+  - Make the host what §8 says it is: move the agent sessions and the GARM
+    runner containers off nixos-ci-bare-004, or reserve memory for the queue
+    (a =MemoryMin=/=MemoryLow= on the unit, or lower =OOMScoreAdjust= for
+    it). Trade-off: less capacity for the other tenants, or their jobs are
+    killed instead.
+  - Reinstall =scripts/land-queue.service= from the queue checkout, so gates
+    run at the 8 jobs =92aa16cc3f= sized the caps for. Optionally have the
+    queue warn when the installed unit differs from the checkout's. That is
+    a small fix; it does not help when another tenant fills the host.
+  - Bound repeated abandonment of one batch as §4 bounds timeouts, and stop
+    taking an OOM-killed gate child as a red gate.
+  - Distinguish "lease renewal failed" from "queue down" in =land-status=,
+    for example by publishing the last *attempt* time alongside the last
+    successful renewal.
+
+* Related
+
+  - =2026-11-22-the-landing-queue-holds-a-ready-candidate-for-hours-with-no-landing-and-no-bounce.org=:
+    the same symptom, not investigated on the gate host. Its cause is
+    unknown, so it may or may not be this one.
+  - =2026-11-25-a-registered-push-was-neither-landed-nor-bounced-within-an-hour.org=:
+    a long gate in progress; the status did not say so.
+  - =2026-11-23-the-landing-queue-stops-for-ten-hours-while-its-gate-host-is-unreachable.org=:
+    a different cause (the host was down); same gap in what the pusher is told.
+  - =2026-11-19-the-ah-claude-wrapper-of-a-driver-session-grew-to-86-gb-during-a-cold-workspace-build-and-was-oom-killed.org=,
+    =2026-11-15-an-ah-lite-claude-wrapper-grew-to-35-gb-resident-over-a-30-hour-session-and-was-oom-killed-taking-the-session-with-it.org=:
+    memory growth in agent sessions, which are among this host's tenants.
+  - =92aa16cc3f= (memory caps, 8 jobs); metacraft-dev-guidelines
+    =policies/agents-landing-queue.md= §4 and §8.

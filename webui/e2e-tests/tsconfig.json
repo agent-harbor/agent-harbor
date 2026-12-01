@@ -20,6 +20,7 @@
     "tests/**/*",
     "cred-harness/**/*",
     "tpwi-m22/**/*",
+    "tpwi-m30/**/*",
     "shf-m14/**/*",
     "shf-m15/**/*",
     "webui-term/**/*",

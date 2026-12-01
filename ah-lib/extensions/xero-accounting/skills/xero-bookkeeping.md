@@ -9,8 +9,12 @@ This skill is the Xero step of the `accounting-operations` loop
 (acquire → reconcile → report → approve → file → learn). The connector's MCP
 server is `xero`; every call goes through the Connector Tool Gateway.
 
-Start with `xero.connections.list`: it lists the organisations the token was
-granted, and every other tool takes one of their ids as `tenant_id`.
+Every tool but `xero.connections.list` takes `tenant_id`, the Xero
+organisation id. Use the organisation the entity's books configuration names
+(accounting-operations, "Authority and boundaries"). `xero.connections.list`
+lists the organisations the token was granted: check that the configured one is
+among them, and ask the operator when it is not or the configuration names
+none. Never use another granted organisation, even to read.
 
 ## Acquire
 

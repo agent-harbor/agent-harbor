@@ -360,7 +360,7 @@ These methods are A → H. The host is the keymaster and the source of truth for
 | `binding/lookup_room`          | A → H | Req  | "Is `platform_chat_id=X` bound to an AH workspace?"                                                                                                                                                                                                                                         |
 | `binding/lookup_project`       | A → H | Req  | "Is `platform_project_id=X` bound?"                                                                                                                                                                                                                                                         |
 | `binding/list_user_workspaces` | A → H | Req  | "What workspaces can `platform_user_id=X` reach?" Backs the Flow-B picker rendering.                                                                                                                                                                                                        |
-| `credential/fetch_install`     | A → H | Req  | Adapter requests its install's decrypted credentials (network bot tokens, OAuth tokens, IMAP/SMTP passwords, etc.). The host's response is scoped: only credentials for installs matching this session's channel type. Adapters SHOULD cache results in memory only and NEVER persist them. |
+| `credential/fetch_install`     | A → H | Req  | Adapter requests its install's decrypted credentials (network bot tokens, OAuth tokens, IMAP/SMTP passwords, etc.). The host releases only the credentials of any install in this session's install scope (see §10.2). Adapters SHOULD cache results in memory only and NEVER persist them. |
 | `credential/rotate_oauth`      | A → H | Req  | Adapter completed an OAuth token refresh; new tokens persisted in `install_metadata`.                                                                                                                                                                                                       |
 | `idempotency/check_delivery`   | A → H | Req  | Adapter asks "have you already processed `delivery_id=X`?" Host returns `seen \| unseen`. Adapter SHOULD pre-flight every inbound event before dispatching to the agent.                                                                                                                    |
 
@@ -375,6 +375,8 @@ Hosts MUST authorize every adapter request against the session's install scope. 
 | `state/clear` | A → H | Req  | Adapter requests the host discard persisted state (post-reset, after re-auth).                                                                                                                         |
 
 Per §3.5 O4, `state/save` for the same install MUST be ordered: a later `state/save` overwrites the earlier. The adapter SHOULD include a monotonic `epoch` to detect out-of-order persistence.
+
+A checkpoint covers the inbound events the adapter emitted before it. The adapter MUST emit every event a cursor passes before the `state/save` that stores that cursor, and the host MUST answer a `state/save` only after it has durably accepted every inbound event of that install it received before the save (by O1, all of those events). A crash on either side then never loses an event the saved cursor has passed; it can only replay events after the last saved cursor, which `delivery_id` deduplicates (§10.5).
 
 ### 5.7 tool/\* — agentic-tool invocation
 
@@ -799,7 +801,7 @@ Adapters MUST NOT have:
 
 Plaintext credentials (bot tokens, OAuth refresh tokens, IMAP passwords, etc.) live in `chat_org_installs.install_metadata` envelope-encrypted under the tenant's DEK. The adapter NEVER sees them at rest. To use them, the adapter issues `credential/fetch_install`; the host:
 
-1. Verifies the request originated from a session matching `channel_type=<this install's channel_type>`.
+1. Verifies that the requested `install_id` is in the session's install scope: the install or installs the host bound to this session (the `install_descriptor` of §4.1). A request naming any other install is refused and recorded in the audit log, whatever its channel type.
 2. Decrypts the credential under the tenant DEK.
 3. Returns the plaintext in the Response.
 4. Records the access in an audit log.

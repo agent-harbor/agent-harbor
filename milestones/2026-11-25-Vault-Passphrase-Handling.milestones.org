@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP1's CRED-AREQ11 amendment (VP1 Spec Changes: a secret that is a document, the credential JSON of mint --from-stdin, is read to end-of-input without echo); VP2 (ah credentials passphrase change), then VP3, VP4
-  :last_updated: 2026-11-25
-  :current_milestone: VP2
+  :next_steps: Infra PR #2533 is reviewed and merged by a human, deployed, the fleet pin moved to a revision with VP2, and the manager re-wraps the proxy's store (the PR's command); the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :last_updated: 2026-11-30
+  :current_milestone: VP4
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
 
@@ -190,12 +190,12 @@
       sections: Implementation Status; Authoritative Requirements (CRED-AREQ11); The Vault Passphrase on a Device → Secret prompts
       summary: The vault passphrase row records CRED-AREQ11 as implemented by the shared prompt (row now ⚠: CRED-AREQ12 and CRED-AREQ13 are still planned). Review amendment: a secret that is a document rather than a line (the provider credential JSON of mint --from-stdin) is read to end-of-input, without echo on a terminal and whole from a pipe; before, CRED-AREQ11 required one line from every non-terminal stdin, which the codex and gemini mint never did, and their pasted JSON was echoed on a terminal.
       commits: 808d6bf9c0
-      approval: pending
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
     - spec: specs/CLI/credentials.md
       sections: Secret prompts; ah credentials mint; Planned Changes
       summary: The planned-changes entry no longer says every prompt echoes; it keeps only the passphrase-change command (VP2) and points at the implemented no-echo prompt. Review amendment, the detail of the one above: the document read ends with Ctrl-D at the start of a line (Ctrl-Z then Enter on Windows), named in the prompt; mint's --from-stdin help says claude reads one line and codex and gemini the JSON to end-of-input, without echo on a terminal.
       commits: 808d6bf9c0
-      approval: pending
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
 
 *** Verification
     - test_name: vault_passphrase_typed_on_a_terminal_is_not_echoed_and_unlocks
@@ -298,7 +298,7 @@
 
 ** VP2: A command changes the vault passphrase
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP1
    :complexity: medium
    :END:
@@ -307,23 +307,190 @@
     The passphrase-change AREQ and CLI section of VP0.
 
 *** Deliverables
-    - [ ] The command as specified, with =--json= output if the CLI
+    - [x] The command as specified, with =--json= output if the CLI
           section asks for it.
-    - [ ] The old passphrase no longer unlocks this store; the new one does;
+    - [x] The old passphrase no longer unlocks this store; the new one does;
           the vault's identity (=ed25519_public=) and every sealed object are
           unchanged and still open.
 
+*** Spec Changes
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials passphrase change (DESCRIPTION; ERRORS); Planned Changes
+      summary: New error code vault_passphrase_source_refused for a systemd credential agent-harbor.vault-passphrase that is refused (symlink, readable by others, another user's) or empty, which the ERRORS table had no code for (the VAULT UNLOCK ORDER makes it an error); passphrase_change_failed also covers a failure to read the store before anything is written (it said "Writing failed"); the .enc files re-encrypted are regular files (a symbolic link is neither followed nor rewritten), each keeping its Argon2id cost with a fresh salt (the spec was silent on both). The Planned Changes entry marks the command implemented.
+      commits: this commit (VP2, branch vault-pass-vp2)
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
+    - spec: specs/Credential-Automation.md
+      sections: Implementation Status
+      summary: The vault passphrase row records CRED-AREQ12 as implemented (VP2); CRED-AREQ13 is still planned.
+      commits: this commit (VP2, branch vault-pass-vp2)
+      approval: editorial
+
 *** Verification
-    - Tests on a temporary =AH_HOME=: change, then unlock with the new
-      passphrase and open a sealed object; the old passphrase is refused;
-      a wrong current passphrase changes nothing; an interrupted write
-      (simulated failure before the rename) leaves the old passphrase
-      working; the new passphrase from a file and from stdin.
-    - The 2FA factor store (if VP0 includes it) opens with the new passphrase.
+    - test_name: a_changed_passphrase_opens_everything_and_the_old_one_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a temporary AH_HOME store made by =ah credentials init=, with a Claude setup token minted and sealed, a TOTP factor (=2fa add-totp=) and two accounts encrypted with =encrypt= (one under the vault passphrase, one under another), =passphrase change --passphrase OLD --new-passphrase-file F --json= exits 0 and reports changed, current_source flag, new_source file, rewrapped (vault_key, device_keys, 1 factor, 1 encrypted credential), the other account's .enc in left_unchanged (other_passphrase), stale_source null; afterwards =ah credentials unlock= opens with the new passphrase and refuses the old; the sealed object, the factor and the encrypted credential open with the new passphrase and not the old; the other .enc is byte for byte as before and opens with its own; ed25519_public and every file under vault/objects/ are byte for byte unchanged; no .passphrase-* file or journal is left; =ah credentials decrypt --passphrase NEW= opens the credential.
+      status: passing 2026-11-26
+      falsifying_mutation: With the .enc items dropped from the commit (the vault's items still re-wrapped), this test fails at the factor opening with the new passphrase (run 2026-11-26).
+      vacuity_guard: Controls before the change (the old passphrase opens the objects, the factor and the credential); the snapshot of vault/objects/ is checked non-empty; umk.json, this-device.json, the factor and the .enc are checked rewritten.
+    - test_name: the_same_passphrase_is_unchanged
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: A new passphrase equal to the current one (from stdin) reports unchanged with zero counts and exits 0; every wrapped item is byte for byte as before (a re-wrap would have a fresh salt).
+      status: passing 2026-11-26
+    - test_name: a_refused_change_changes_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Exit 1 and the error code for a wrong current passphrase (flag; AH_VAULT_PASSPHRASE with the right one on stdin, which is not read; stdin), no current passphrase, an empty new passphrase (empty file, empty line, end-of-input), an unreadable --new-passphrase-file, no terminal and no new-passphrase flag (new_passphrase_required), stdin needed for both passphrases (stdin_needed_twice), a pending enrollment (a real sealed pending-enrollment.json, left untouched), and a store without a vault; exit 2 for both new-passphrase flags and for a --new-passphrase argument. After each, every wrapped item and sealed object is byte for byte as before, nothing of a change is left, the old passphrase unlocks and the new one does not; no passphrase is printed.
+      status: passing 2026-11-26
+      allowed_mocks: vault/pending-enrollment.json is written by the test with the real ah_vault types (generate_device, new_enrollment_request, PendingDeviceEnrollment::seal), because posting a real one needs a server's enrollment relay; the refusal depends only on the file's presence.
+    - test_name: a_mismatched_confirmation_changes_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a pseudo-terminal, two different answers at "New vault passphrase: " and "Repeat the new vault passphrase: " give new_passphrase_mismatch (exit 1); neither answer is shown, echo is on afterwards, and the store is byte for byte as before with the old passphrase working.
+      status: passing 2026-11-26
+    - test_name: a_failed_change_is_rolled_back_before_the_commit_and_finished_after_it
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: AH_TEST_PASSPHRASE_CHANGE_FAULT=fail:<stage> at locked, prepared (journal written), staging (one item staged), renaming (umk.json renamed aside): passphrase_change_failed, exit 1, the command rolled back (byte for byte, no leftovers, old passphrase only). At committed: exit 0, status changed, a warning, the committed journal and .passphrase-old files left; the next =ah credentials unlock= opens with the new passphrase and removes them; the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails at "the next command ... has removed what the change left" (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+      allowed_mocks: The failure is injected by a debug-build-only hook (AH_TEST_PASSPHRASE_CHANGE_FAULT, compiled out of a release build) and goes through the same rollback path as a write error.
+    - test_name: a_change_killed_after_the_prepared_journal_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: The change paused (pause:prepared) and killed with SIGKILL; the journal is left; the next =ah credentials unlock --passphrase OLD= rolls back and unlocks; byte for byte as before, no leftovers, the new passphrase refused, the factor opens with the old passphrase only.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+      allowed_mocks: The pause is the debug-build-only hook; the kill is a real SIGKILL of the ah process the test spawned.
+    - test_name: a_change_killed_mid_staging_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed with one item staged; the first reader is the 2FA factor store (VaultTwoFactorStore::open_secret), which rolls back before it reads; then as above.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_change_killed_mid_rename_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed with umk.json renamed to umk.json.passphrase-old (absent from its name, checked); the first reader is the registry's credential reader (read_account_credentials of the encrypted account), which rolls back before it reads; then as above.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_change_killed_after_the_commit_is_finished
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed after the committed journal; the next =ah credentials unlock --passphrase NEW= finishes the change; no leftovers; the objects, the factor and the encrypted credential open with the new passphrase; the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_running_change_refuses_a_second_and_makes_a_reader_wait
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: While a change holds the lock (paused at locked), a second change is refused with passphrase_change_in_progress (exit 1); with a change paused after its prepared journal, =ah credentials unlock= is still running 2.5 s later (it waits for the lock); when the change is killed the reader rolls it back and unlocks with the old passphrase; byte for byte as before.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails at "a reader that finds the journal waits" (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: the_new_passphrase_from_stdin
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: --new-passphrase-stdin takes the first line of stdin (a second line is ignored); new_source stdin; the new passphrase unlocks and opens the factor, the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With the .enc items dropped from the commit (the vault's items still re-wrapped), this test fails at the factor opening with the new passphrase (run 2026-11-26).
+    - test_name: a_kept_source_of_the_current_passphrase_is_reported_stale
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: The current passphrase from AH_VAULT_PASSPHRASE_FILE: current_source and stale_source AH_VAULT_PASSPHRASE_FILE, a warning on stderr, the file never written, the store is the one AH_HOME names, and afterwards the stale file fails the unlock (an error, stdin with the new passphrase not read). From AH_VAULT_PASSPHRASE: both AH_VAULT_PASSPHRASE. A missing AH_VAULT_PASSPHRASE_FILE falls through to stdin (current_source stdin, no stale source). Under AH_HOME the default file under HOME, holding the right passphrase, is not read (no_vault_passphrase_provided, nothing changed).
+      status: passing 2026-11-26
+    - test_name: passphrases_typed_on_a_terminal_are_not_echoed_and_change_it
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a pseudo-terminal the current passphrase at "Vault passphrase: " and the new one at both prompts: none is shown on the terminal or stdout, ECHO is off at each of the three prompts and on afterwards, current_source and new_source are prompt, and the new passphrase unlocks while the old one is refused.
+      status: passing 2026-11-26
+    - test_name: stdin_on_a_terminal_is_refused_and_a_file_with_a_typed_current_works
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: --new-passphrase-stdin with a terminal on stdin is new_passphrase_stdin_is_terminal (exit 1, nothing changed); the proxy store's re-wrap (Remote-LLM-Proxy-Held-Login-Custody.md § The store's passphrase), --new-passphrase-file with the current passphrase typed and AH_VAULT_PASSPHRASE_FILE unset, succeeds without showing it.
+      status: passing 2026-11-26
+    - test_name: a_failure_before_the_commit_is_rolled_back
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: ChangeLock::commit with a failure injected at prepared, staging and renaming rolls back: every item byte for byte as before, no .passphrase-* file or journal.
+      status: passing 2026-11-26
+      falsifying_mutation: Without the in-process rollback on failure (rollback replaced by Ok), this test fails; the other ten passphrase_change tests pass (run 2026-11-26).
+    - test_name: a_change_stopped_at_any_stage_is_recovered_by_the_next_reader
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A change that stops dead at each stage (its thread unwinds out of the hook, so neither the rollback nor the clean-up runs, and the lock is released) leaves its journal; recover_interrupted_change rolls back before the commit and finishes after it, and a second recovery finds nothing.
+      status: passing 2026-11-26
+      falsifying_mutation: With a prepared journal finished instead of rolled back, this test and opening_the_vault_rolls_back_a_change_stopped_mid_rename fail (run 2026-11-26).
+    - test_name: a_failure_after_the_commit_is_finished_by_the_next_reader
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A failure after the commit is a cleanup warning; the items hold the new contents and the next reader removes the leftovers.
+      status: passing 2026-11-26
+    - test_name: a_recovery_is_safe_to_repeat
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A recovery interrupted itself (a .passphrase-old already removed) completes when repeated.
+      status: passing 2026-11-26
+    - test_name: the_lock_refuses_a_second_change_and_the_changing_process_does_not_recover_itself
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: While a change holds the lock, try_acquire on another handle is refused, and recover_interrupted_change in the changing process skips its own work in progress.
+      status: passing 2026-11-26
+    - test_name: a_journal_naming_a_path_outside_the_store_is_refused
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A journal naming ../victim, an absolute path or an empty path is an error, and the file outside the store is not touched.
+      status: passing 2026-11-26
+    - test_name: a_stray_passphrase_old_file_refuses_the_change_before_anything_is_written
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: An item with a .passphrase-old beside it that no journal names refuses ChangeLock::commit before the journal or any staged file is written; with a failure injected at prepared, the item and the stray file are byte for byte as before (the rollback would otherwise have renamed the stray file over the item, losing its only copy).
+      status: passing 2026-11-26
+      falsifying_mutation: With the refusal removed, this test fails: the item holds the stray file's contents (review, run 2026-11-26).
+    - test_name: a_failure_after_the_committed_journal_is_written_finishes_the_change
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A failure of steps 2-5 found with the journal already committed on disk (its rename succeeded, the directory flush failed) finishes the change with a warning instead of rolling it back: the items keep their new contents and nothing is left. Rolling back under a committed journal, interrupted part way, would let the next reader finish it with some items under each passphrase.
+      status: passing 2026-11-26
+      falsifying_mutation: With the failure path rolling back unconditionally (as it did before the review), this test fails: the items hold the old contents (review, run 2026-11-26).
+    - test_name: the_vault_items_rewrap_to_the_new_passphrase_only
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: Vault::passphrase_change_items through a real commit: the new passphrase unlocks, opens this device's keypair (opens_as_this_device) and the sealed object; the old one opens neither; the identity keys, the Secret Key, the Argon2id cost and the sealed object are unchanged and the salt is fresh; a wrong current passphrase is a Crypto error.
+      status: passing 2026-11-26
+      falsifying_mutation: With the old Argon2id salt kept instead of a fresh one, this test fails at "a fresh salt" (run 2026-11-26).
+    - test_name: opening_the_vault_rolls_back_a_change_stopped_mid_rename
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: Vault::open recovers a change stopped while umk.json is renamed aside, and the old passphrase unlocks.
+      status: passing 2026-11-26
+      falsifying_mutation: With Vault::open not recovering (the readers still do), this test fails (run 2026-11-26).
+    - test_name: the_plan_reencrypts_what_the_current_passphrase_opens_and_lists_the_rest
+      file: crates/ah-credentials/src/passphrase_change.rs
+      description: plan_reencryption re-encrypts the factor, the account credential and an executor-scoped credential the current passphrase opens (counted by kind, cost kept, the new passphrase opens them and the old does not), lists one under another passphrase and one that is not an envelope, ignores .json files, sidecars and a symlink, and writes nothing.
+      status: passing 2026-11-26
+    - test_name: the_source_names_the_variable_that_supplied_the_passphrase
+      file: crates/ah-vault/src/environment.rs
+      description: passphrase_from_environment_with_source names AH_VAULT_PASSPHRASE when it supplies the passphrase, the file otherwise, and none when neither does.
+      status: passing 2026-11-26
+    - test_name: just test-rust-package-focused ah-vault
+      file: Justfile
+      description: The ah-vault crate's tests.
+      status: passing 2026-11-26
+    - test_name: just test-rust-package-focused cargo-test-catalog --test nextest_resource_config_tests -E test(detected_pty_test_sources_are_accounted_for_by_resource_group)
+      file: Justfile
+      description: The PTY resource guard with the new PTY test binary credentials_passphrase_change in the host-interactive-e2e group of both nextest profiles and in COVERED_PTY_SOURCES. The new source is not reported; the guard still fails on two other sources, crates/ah-cli/tests/drive_join_from_link.rs and crates/ah-recorder/src/pty_wait.rs, exactly as on the clean base f670aac3e9 (the second is issues/2026-11-25-the-pty-resource-guard-fails-on-agents-because-the-recorders-pty-wait-tests-are-unaccounted.org).
+      status: failing 2026-11-26; pre-existing, the same two unrelated sources on the clean base
+
+*** Implementation Details
+    - Three layers. =ah-vault= owns the all-or-nothing replacement (=passphrase_change.rs=: =ChangeLock=, the journal, =commit=, =recover_interrupted_change=) and the vault's own re-wrap (=Vault::passphrase_change_items=: =umk.json= through =WrappedVault::with_new_passphrase=, fresh 16-byte salt, Secret Key, cost, UMK and the UMK-wrapped identity keys kept; =this-device.json= through =ThisDevice::with_new_root_unlock_key=). =ah-credentials= finds and re-encrypts the =.enc= files (=passphrase_change::plan_reencryption=, =crypto::reencrypt_credential_data=, keeping each envelope's Argon2id cost with a fresh salt) and guards its readers. =ah-cli= is the command (=credentials/passphrase_change.rs=): sources, refusals, report. Nothing is written until =ChangeLock::commit= gets every item's new content, so every refusal precedes any write, as the spec requires.
+    - =ah-credentials= now depends on =ah-vault= (it was a dev-dependency), for the recovery guard; the change lock is =std::fs::File::lock= (=flock= on Unix, =LockFileEx= on Windows), not =fs2=, because a new =ah-vault= dependency would also change =platform/Cargo.lock= (the platform workspace builds =ah-vault=) (review fix). No new external crate.
+    - The procedure is the spec's six steps. Step 1 in the command: =ChangeLock::try_acquire= first (an OS lock on =vault/passphrase-change.lock=, =std::fs::File::try_lock=), so a second change is refused (=passphrase_change_in_progress=) rather than left waiting in =Vault::open='s recovery; then =ChangeLock::recover= finishes or rolls back what an earlier process left; then =vault_not_initialized=, =enrollment_pending=, the new-passphrase source checks that need nothing read (=new_passphrase_stdin_is_terminal=, =new_passphrase_required=), the current passphrase (checked to open =umk.json= and =this-device.json=), and only then the new passphrase. Steps 2-6 in =ChangeLock::commit=: journal =prepared= (temp file, fsync, rename, directory fsync), =<file>.passphrase-new= created =O_EXCL= with mode 0600 and fsynced, each original renamed to =.passphrase-old= then the staged file renamed in, the parent directories fsynced, journal =committed= (the commit), then the =.passphrase-old= files and the journal removed. A failure (or the test hook's error) before the commit runs the =prepared= rollback in the same process; one after it becomes =Committed::cleanup_warning=, printed as a warning with status =changed=. The failure path follows the journal on disk (=settle_failed_change=): when the commit's journal write renamed the journal into place and then failed to flush the directory, the journal already says =committed= and the change is finished, not rolled back (review fix). Before the journal is written, an item with a =.passphrase-old= no journal names refuses the change, since the rollback would rename that file over the item (review fix).
+    - Recovery is called from =Vault::open= (best effort there, since =open= cannot fail; =read_wrapped= and =read_this_device= call it again and return its error), from =VaultTwoFactorStore::decrypt_payload=, and from =storage::read_account_credentials= / =read_scoped_credential= for encrypted files. Without a journal it is one =lstat=. With one it takes the lock blocking (so a reader waits for a change in its write phase; the prompts happen before the journal exists, so a reader never waits on a person) and re-reads the journal. Journal paths are relative to the credentials directory and must be plain relative paths, so a damaged journal cannot make the recovery rename or remove files outside the store.
+    - A process does not recover its own change: the stores whose lock it holds are kept in a process-wide set, and the recovery skips them (otherwise the changer's =Vault::open= would wait for its own lock on a second descriptor, or undo its own change). Documented in the module.
+    - Current passphrase: =--passphrase=; =AH_VAULT_PASSPHRASE= or the =AH_VAULT_PASSPHRASE_FILE= file (=ah_vault::passphrase_from_environment_with_source=, new, which says which one, for =current_source= and =stale_source=; a missing or empty file supplies nothing); the systemd credential (=vault_unlock::systemd_credential_passphrase=, factored out of =unlock_with_systemd_credential= so both apply the same refusal rules); the default file only without =AH_HOME= (=vault_unlock::default_passphrase_file=, now =pub(crate)=), skipped when it does not open the store; then the prompt =Vault passphrase: = (=stdin_needed_twice= first when the new one is read from stdin). A wrong one from steps 1-2 or the prompt is =wrong_current_passphrase=. The OS keystore is not used.
+    - New passphrase: =--new-passphrase-file= (trailing line terminators removed; unreadable or non-UTF-8 is =new_passphrase_unreadable=, naming the path and the error kind), =--new-passphrase-stdin= (=ah_secret_prompt::read_secret= with =PipedPrompt::Hide=: one line, terminator removed), or the two no-echo prompts through =ah-secret-prompt=. The two flags conflict in clap (exit 2). There is no option or variable that takes the new passphrase.
+    - =unchanged= is decided before anything is computed: nothing is staged and no salt changes. =other_devices= is the roster less this device. =stale_source= is set only for a changed passphrase whose source keeps it (AH_VAULT_PASSPHRASE, its file, the systemd credential, the default file).
+    - =.enc= discovery walks =keys/= without following symlinks; =two-factor/= files are factors, the rest encrypted credentials. A file the current passphrase does not open (another passphrase, or not an envelope) is =left_unchanged= with reason =other_passphrase=, as the spec words it ("the =.enc= files the current passphrase does not open").
+    - Test seam: =AH_TEST_PASSPHRASE_CHANGE_FAULT= (=fail:<stage>= or =pause:<stage>=, with =AH_TEST_PASSPHRASE_CHANGE_PAUSED= naming a marker file), read only under =cfg(debug_assertions)=, as the repository's other =AH_TEST_*= seams (=sandbox.rs=). Stages: =locked=, =prepared=, =staging= (first item staged), =renaming= (first original renamed aside, the staged file not yet in), =committed=. The hook is a parameter of =ChangeLock::commit=, so =ah-vault= reads no environment; its own tests pass closures.
+    - Spec amendments (Spec Changes): =vault_passphrase_source_refused= (a refused or empty systemd credential had no code), =passphrase_change_failed= also for a read failure before anything is written, and the =.enc= rules (regular files, symlinks not followed; cost kept, fresh salt).
+    - Not done here: the command does not check that a running daemon is stopped (the spec asks the operator to restart it, and the text output says so).
+    - The CLI tests carry their own copy of VP1's pseudo-terminal harness (=Store::on_pty=, trimmed): moving it to =tests/common/= would change VP1's file and the PTY guard's per-source accounting, which was out of this milestone's scope.
+    - Regressions (2026-11-26, =MemoryMax=24G=, =-j 8=, the dev shell's fresh per-worktree target directory): =ah-vault= 122 of 122 passed. =ah-credentials= 870 of 877 passed; the 7 failures (=types::tests::test_usage_record_schema_round_trip=: no =node_modules/tsx= in a fresh worktree; the six =enrollment_m17= tests: Chromium's zygote aborts at launch) fail the same way on the clean base f670aac3e9. =ah-cli= lib plus the 17 credentials, accounts and vault test binaries (4824 tests, =--test-threads 4=): 4812 passed, 9 failed, 3 timed out. Eight are on the known pre-existing list (=daemon::runtime …resolve_daemon_remote_server…=, =credential_shim::m1_prime…=, =attach_chrome …palette…=, =native_session_replay…grok…=, =task::tests::integration_test_agent_start_fs_snapshots=, =vm::recipe …layer4…=, =credentials_status= =e2e_credentials_status_table…=, =credentials_email_forwarding= =test_email_forwarding_cli_setup_receive_revoke=). =vault_account_credentials_e2e= =the_deployment_migrates_without_a_sign_in_and_ends_in_the_verified_state= and the three =task::tests::integration_test_codex_*= timeouts needed the =llm-api-proxy= binary, which a focused run does not build (=just build-rust-test-binaries=): with it built, the e2e and =integration_test_codex_sandbox= pass, and =integration_test_codex_in_place= and =integration_test_codex_git_isolation= first failed (the mock Codex's shell command did not create its file, host load average about 100); run again alone, with the =ah= binary built, both pass on this tree (2 of 2) as on the clean base f670aac3e9 (2 of 2), so the failure was the host's, not the change's. Clippy (=-p ah-vault -p ah-credentials -p ah-cli -p cargo-test-catalog --all-targets -- -D warnings=) and =cargo fmt --check= pass.
+
+*** Key Source Files
+    - crates/ah-vault/src/passphrase_change.rs - The change lock, the two-state journal, ChangeLock::commit (stage, swap, commit, clean up, roll back on failure) and recover_interrupted_change.
+    - crates/ah-vault/src/vault.rs - Vault::open and the readers of umk.json and this-device.json recover first; passphrase_opens_store; passphrase_change_items.
+    - crates/ah-vault/src/umk.rs - WrappedVault::with_new_passphrase: the UMK re-wrapped under a fresh salt, Secret Key and cost kept.
+    - crates/ah-vault/src/device.rs - ThisDevice::with_new_root_unlock_key.
+    - crates/ah-vault/src/environment.rs - passphrase_from_environment_with_source.
+    - crates/ah-credentials/src/passphrase_change.rs - The .enc files under keys/, their re-encryption plan, and the recovery guard of the registry's readers.
+    - crates/ah-credentials/src/crypto.rs - reencrypt_credential_data.
+    - crates/ah-credentials/src/storage.rs, crates/ah-credentials/src/two_factor.rs - The recovery before an encrypted credential or a factor is read.
+    - crates/ah-cli/src/credentials/passphrase_change.rs - The command: refusals, the current passphrase by steps 1-3 and 5, the new passphrase, the report, the debug-only fault hook.
+    - crates/ah-cli/src/credentials/commands.rs - The =passphrase change= subcommand.
+    - crates/ah-cli/src/credentials/vault_unlock.rs - systemd_credential_passphrase and default_passphrase_file shared with the command.
+    - crates/ah-cli/tests/credentials_passphrase_change.rs - The tests against the real =ah= binary.
+    - .config/nextest.toml, crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The new PTY binary in the PTY pool.
 
 ** VP3: Adding back a removed account seals it
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP0
    :complexity: medium
    :END:
@@ -333,30 +500,250 @@
     first reproduced in a test on a temporary store.
 
 *** Deliverables
-    - [ ] =ah credentials mint= into a name that has a pending removal
+    - [x] =ah credentials mint= into a name that has a pending removal
           (=pending-removals.json=, written by a removal while the vault
           was locked) drops that pending entry, as the spec already says a
           re-added name does. Seen: =simeon-paunov= was removed 2026-11-08
           with the vault locked; the mint of 2026-11-24 left the entry.
-    - [ ] A Claude setup token minted by =mint --provider claude= (kind
+    - [x] A Claude setup token minted by =mint --provider claude= (kind
           long-lived issued token) is sealed by =push=, not skipped as a
           rotating login. Seen: =push --dry-run --account simeon-paunov=
           reported "not uploaded (rotating logins are never uploaded for
           every device): acct_simeon-paunov_claude"; the account's older
           vault objects from before the removal were still in
-          =vault/objects/=. Find which of the two is the cause.
-    - [ ] =push --account <NAME>= limits the push (and its =--dry-run=
+          =vault/objects/=. Find which of the two is the cause. (Found:
+          the locked dry-run; and, with a passphrase, a rotating
+          pre-removal object left by a locked mint. Spec conflict found on
+          the way: =issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org=.)
+    - [x] =push --account <NAME>= limits the push (and its =--dry-run=
           report) to that account. Seen: the same dry-run reported 126
           conflicts across every account, to be resolved last-writer-wins.
           If the spec says otherwise, follow the spec and say so in the
-          issue.
+          issue. (The spec said the same; the preview alone ignored the
+          limit for conflicts and unchanged objects. Gap found on the way:
+          =issues/2026-11-28-push-dry-run-does-not-preview-the-tombstone-of-a-removal-recorded-while-the-vault-was-locked.org=.)
+
+*** Spec Changes
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials sync / push / pull (the locked-vault parenthesis of the Q59 paragraph)
+      summary: With a locked vault the report says the withheld objects' kinds are unknown -- withheld_locked true in the JSON report (false when the vault was open), and a text report that names the locked vault and does not call them rotating logins -- in --dry-run and --status as in a real push (defect 2). The spec named only the withheld list, so the wording and the new JSON field were undecided.
+      commits: this commit (VP3 defect 2, branch vault-pass-vp3)
+      approval: approved 2026-11-29 by operator (relayed by fleet-proxy)
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials sync / push / pull (the =--account= paragraph)
+      summary: =--dry-run= and =--status= apply the =--account= limit to what they show in the push direction "as pushed, withheld, in conflict or unchanged" (VP0's text named pushed, withheld and in conflict), and "what the pull direction would pull is shown as without =--account=" (was "the pull direction is unchanged", which next to the =unchanged= list read ambiguously). The preview's =unchanged= list is filled by the push direction only, so the spec was silent on whether it is limited (defect 3).
+      commits: this commit (VP3 defect 3, branch vault-pass-vp3)
+      approval: approved 2026-11-29 by operator (relayed by fleet-proxy)
 
 *** Verification
     - One test per defect, failing before the fix.
+    - test_name: test_mint_into_a_pending_removal_drops_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: On a temporary AH_HOME store made by =ah credentials init=, Claude setup tokens are minted and sealed as acct-a and acct-b, then each is removed by =ah credentials --json remove= with no passphrase source and a non-terminal stdin, which reports vault_removal pending and lists both in pending-removals.json. =mint --provider claude --account acct-a --from-stdin=, run with the vault still locked, leaves only acct-b/claude in the ledger. No token reaches the output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27: the ledger still listed acct-a/claude and acct-b/claude)
+      falsifying_mutation: With the drop_pending_removal call removed from store_minted_account, this test fails at "the re-minted name's pending removal is dropped" (the pre-fix run is that mutation).
+      vacuity_guard: The first mint is checked to have sealed a vault object, and both removals are checked pending in the ledger before the re-mint.
+    - test_name: test_mint_into_a_pending_removal_drops_it_with_the_vault_unlocked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: As above with one account, the re-mint run with AH_VAULT_PASSPHRASE set: the ledger is empty and pending-removals.json is gone, so the drop does not wait for the created > deleted_at check of a later unlocked pass.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27)
+    - test_name: test_add_and_import_into_a_pending_removal_drop_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: For =add= and then =import= (each on a fresh store): a Claude account "shared" is minted and removed while locked; an xAI API key (XAI_API_KEY) is stored as grok account acct-g with the vault unlocked (sealed, vault_object checked) and removed while locked. Then =add grok acct-g= / =import grok acct-g= and =add grok shared= / =import grok shared= run with the vault locked: the ledger keeps only shared/claude, so the re-added name is dropped and the same name under another agent is kept.
+      status: passing 2026-11-27 (failed before the fix at the =add= pass, 2026-11-27: the ledger still listed acct-g/grok)
+    - test_name: test_accounts_add_into_a_pending_removal_drops_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: Claude account acct-a is minted (sealed) and removed while locked; =ah accounts add claude --method setup-token --label acct-a --key-stdin= then stores a pasted setup token with the vault still locked, and the ledger is empty. No token reaches the output.
+      status: passing 2026-11-27 (failed with the =accounts.rs= drop removed, 2026-11-27: the ledger still listed acct-a/claude)
+    - test_name: a_mint_into_an_account_the_vault_lists_drops_its_pending_removal
+      file: crates/ah-cli/tests/vault_account_credentials_e2e.rs
+      description: Workstation A of a simulated fleet (mock relay, simulated Codex sign-in) stores Codex account work and syncs, so the vault lists it as an account (Q85). =ah credentials --json remove codex:work= with the vault locked reports pending. A device-code =mint --provider codex --account work= with the vault unlocked is attached to the vault's account (the registry entry carries a credential entry of A's), the ledger is gone, and the next unlocked sync leaves acct_work_codex untombstoned with A's key file kept.
+      status: passing 2026-11-27 (failed with the =store_attached= drop removed, 2026-11-27: the ledger still listed work/Codex; before the =attached_account= fix the mint itself failed, "Account 'work' last_used time is before created time")
+    - test_name: test_locked_dry_run_says_the_vault_is_locked_not_rotating
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: The issue's reproduction on a temporary AH_HOME store (=ah credentials init=, a real in-process =ah-rest-server= relay registered with =ah servers add=): Claude setup token minted and sealed as acct-minted, removed with the vault locked (vault_removal pending; the pre-removal object stays in the vault), and a second setup token minted into the name, once with AH_VAULT_PASSPHRASE and once with the vault locked as on the proxy's store. On each store, =push --dry-run --account acct-minted= with no passphrase source withholds acct_acct-minted_claude and reports =withheld_locked: true= in JSON; the text report names the object and says the vault is locked, and does not say "rotating logins are never uploaded". The same dry-run with AH_VAULT_PASSPHRASE_FILE reports =withheld_locked: false=. No token or passphrase reaches any output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27: the locked dry-run's JSON had no withheld_locked, and its text called acct_acct-minted_claude a rotating login)
+      falsifying_mutation: With =preview_withheld= returning the ids alone (the pre-fix code) or =print_report= ignoring =Withheld.locked=, the test fails at "the JSON report says the withheld kinds are unknown" or at "does not call the withheld objects rotating logins" (the pre-fix run is the first mutation).
+      vacuity_guard: The locked dry-run is asserted to withhold the account's object (so the locked branch of the report is the one printed), and the unlocked dry-run on the same store to report the flag false.
+    - test_name: test_setup_token_minted_unlocked_into_a_removed_name_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidates 1 and 2, mint with the vault unlocked. After the same reproduction, accounts.toml records acct-minted as long-lived-issued-token, and the sealed acct_acct-minted_claude (opened under the UMK in the test, nothing printed) carries the new token with that kind, over the pre-removal object. =push --dry-run --account= with AH_VAULT_PASSPHRASE_FILE lists the object as pushed and withholds nothing; the real =push --account= withholds nothing and the relay lists the object.
+      status: passing 2026-11-27 (passed before the fix too, 2026-11-27: with a shareable pre-removal object neither candidate is a cause; kept as a guard)
+      falsifying_mutation: Recording the attached or minted Claude token as =rotating-token= (as =attached_account= does for any login it cannot classify) makes the dry-run withhold the object and the test fail at "lists ... as pushed".
+      vacuity_guard: The pre-removal object is asserted present and opened (carrying the first token) before the second mint, so the mint is checked to replace it.
+    - test_name: test_setup_token_minted_locked_into_a_removed_name_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidates 1 and 2 with the second mint run with the vault locked, as on the proxy's store: the registry records long-lived-issued-token, the vault still holds only the pre-removal object (the first token, a long-lived issued token too). The dry-run with AH_VAULT_PASSPHRASE_FILE lists it as pushed and withholds nothing; the real push withholds nothing, the relay lists the object, and afterwards the local object carries the new token, so the push sealed it over the pre-removal object before uploading.
+      status: passing 2026-11-27 (passed before the fix too, 2026-11-27: with a shareable pre-removal object neither candidate is a cause; kept as a guard)
+      falsifying_mutation: A reconcile that skips an account whose vault object predates it (as it does for a deletion tombstone with =created <= deleted_at=) leaves the first token sealed and fails at "the push sealed the new token over the pre-removal object".
+      vacuity_guard: The object is asserted to still carry the first token after the locked mint, so the later assertion observes the push's reseal.
+    - test_name: test_setup_token_minted_over_a_rotating_login_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidate 2 where the pre-removal object's kind decides. Before the removal acct-minted held a rotating Claude OAuth login (rotating-token), written into the registry and sealed for every device with the real ah_credentials / ah_vault APIs, as add did before Q59. The account is removed with the vault locked (the rotating object stays) and a setup token is minted into the name, once with AH_VAULT_PASSPHRASE and once locked. On each store the registry records long-lived-issued-token; =push --dry-run --account acct-minted= with AH_VAULT_PASSPHRASE_FILE lists acct_acct-minted_claude as pushed and withholds nothing, and =pull --dry-run= shows nothing pushed; the real push withholds nothing, the relay lists the object, and the local object then carries the setup token as long-lived-issued-token. No token, refresh token or passphrase reaches any output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27, on the locked-mint store: the dry-run with the passphrase reported =withheld: [acct_acct-minted_claude]=, =withheld_locked: false=, so the text called it a rotating login, while the real push sealed the setup token over it and uploaded it)
+      falsifying_mutation: With =previewed_withheld= returning =withheld_from_upload='s ids unfiltered (no =push_seals_as_shareable= check), the test fails at "the dry-run with the passphrase lists acct_acct-minted_claude as pushed" on the locked-mint store (the pre-fix run is that mutation).
+      vacuity_guard: The rotating object is asserted present after the removal (opened, carrying the refresh token, kind rotating-token), and the real push's reseal is asserted afterwards, so the dry-run is checked against what the push does.
+    - test_name: test_push_dry_run_with_account_shows_only_that_accounts_objects
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: The issue's reproduction on temporary AH_HOME stores against a real in-process =ah-rest-server= relay. Device A (=ah credentials init=) mints a Claude setup token and a Gemini login as acct-a and as acct-b and pushes them; device B, a copy of A's store, re-mints both Claude tokens twice and pushes after each; A re-mints both Claude tokens (each now in conflict: changed here, relay ahead) and both Gemini logins (pushed). =push --dry-run --json= without =--account= shows acct-b's conflict, pushed and unchanged objects; with =--account acct-a= every id under pushed, conflicts, unchanged and withheld is acct-a's, and acct-a's conflict, pushed and unchanged objects are still there. The text dry-run's "conflicts resolved (last-writer-wins)" line names acct_acct-a_claude and nothing of acct-b, and its counts match the limited JSON. No token or passphrase reaches any output.
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: the limited dry-run's conflicts listed acct_acct-b_claude and its unchanged list acct-b's credential entries)
+      falsifying_mutation: With =preview_withheld= filtering =report.conflicts= by the withheld list only (the pre-fix code), the test fails at "`conflicts` names acct_acct-b_claude"; without the =unchanged= filter it fails at "`unchanged` names cred_acct-b_...".
+      vacuity_guard: The same dry-run without =--account= is asserted to show both accounts' conflicts, both Gemini logins as pushed and an unchanged object of each account, and the limited one to keep acct-a's.
+    - test_name: test_push_dry_run_account_selector_forms
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, =push --dry-run --account claude:acct-a= shows only acct_acct-a_claude and its credential entries (its conflict included, acct-a's Gemini login not as pushed), and a bare =--account acct-a= shows acct-a's Claude conflict and its Gemini login as pushed.
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: claude:acct-a listed acct_acct-b_claude under conflicts)
+      falsifying_mutation: The pre-fix =preview_withheld= (conflicts unfiltered by the selection) fails it at "`conflicts` names acct_acct-b_claude".
+      vacuity_guard: Each form is asserted to keep a non-empty part of the report (the selected conflict; the Gemini login as pushed for the bare name).
+    - test_name: test_sync_status_with_account_limits_the_push_direction
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, =sync --status --json --account acct-a= names only acct-a's objects under pushed, conflicts, unchanged and withheld, still shows acct-a's conflict, and still lists acct_acct-b_claude under pulled (the pull direction is not limited).
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: conflicts listed acct_acct-b_claude)
+      falsifying_mutation: As above; a fix that also filtered =pulled= fails at "the pull direction is not limited".
+      vacuity_guard: The status without =--account= is asserted to show acct-b's conflict and an unchanged object of acct-b.
+    - test_name: test_push_with_account_leaves_other_accounts_alone
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, a real =push --json --account claude:acct-a= lists nothing of acct-b or acct-a's Gemini login under pushed, conflicts or pulled, resolves acct-a's Claude conflict, and leaves the relay's and A's local versions of every acct-b object and of acct-a's Gemini login unchanged; then =push --account acct-a= uploads acct-a's Gemini login (its relay version advances) and still leaves every acct-b object as it was on the relay and on A.
+      status: passing 2026-11-29 (passed before the fix too, 2026-11-28, and again 2026-11-29 with the fix reverted: =sync_pass= already limited the real upload; kept as a guard)
+      falsifying_mutation: =sync_pass= without its =only= filter on =to_push= uploads and resolves acct-b's Claude conflict and fails at "the relay's acct_acct-b_claude is not replaced".
+      vacuity_guard: The relay and A are asserted to hold acct-b's objects before the push, with acct_acct-b_claude in conflict (the relay's version above A's, so a push ignoring the limit would resolve it), and acct-a's conflict is asserted resolved, so the limit (not a push that did nothing) leaves acct-b alone.
+
+*** Implementation Details
+    - Defect 1 (=mint= into a pending removal), recorded as
+      =issues/2026-11-25-a-mint-into-a-name-removed-while-the-vault-was-locked-leaves-the-pending-removal.org=,
+      closed by deleting that file. Cause, confirmed by the tests above
+      failing before the fix: no store path touched =pending-removals.json=.
+      The only code that removed an entry was =apply_pending_removals=, at
+      the start of an unlocked push reconcile or background pass, and it
+      dropped an entry without a tombstone only when the registry's account
+      had =created= later than =deleted_at=. So =mint=, =add= and =import=
+      alike left the entry (the spec's "a name re-added in the meantime
+      drops the pending entry" was implemented for none of them), and on a
+      store never unlocked without a prompt it stayed for good; a name
+      re-minted into an entry that kept its old =created= would have had a
+      tombstone sealed over it at the next unlocked pass.
+    - Fix: =vault_bridge::drop_pending_removal= removes the entry of that
+      name and agent (and the ledger file once it is empty). Every path that
+      stores a re-added account calls it right after the account is in the
+      registry, with or without an unlocked vault: =store_minted_account=
+      (=mint=, =import --from-browser --mint-tokens=, the token mint of
+      =enroll=); =AcquisitionService::store_acquired= (=add=, including a
+      supplied API key); the =import= command, =import opencode= (static
+      logins) and =import --from-browser=; =custody::take_custody= (a login
+      taken into custody on the proxy store by =add=, =import=, =mint= or
+      =import opencode=); =vault_accounts::store_attached= (=add=,
+      =import= or =mint= into an account the vault still lists, decision
+      Q85 -- the case the issue named: a locked removal seals no
+      tombstone, so the vault keeps listing the account); and =ah accounts
+      add= after an onboarded key or a pasted setup token
+      (=ah_credentials::onboarding= does not know the vault). It runs
+      after the store, so a failed store never loses a removal; a failure
+      to rewrite the ledger fails the command with a message saying the
+      account is stored but its removal is still pending (an unreadable ledger is reported the same way, not
+      skipped). The =created > deleted_at= check in =apply_pending_removals=
+      is kept as a second guard. No spec change: the spec already stated
+      the behaviour (Credential-Minting-and-Sync.md § Deleting an account
+      across devices, "A locked vault").
+    - Found while testing the attach path: =attached_account= stamped
+      =last_used= before building the entry, so a mint into an account the
+      vault lists, with no registry entry of it here (removed while the
+      vault was locked), saved an entry whose =last_used= preceded its
+      =created=; the registry then failed validation on every later load
+      ("last_used time is before created time"). The entry is now built
+      first.
+    - Not covered: the REST onboarding endpoint (=ah-rest-server=, through
+      =ah_credentials::onboarding=) cannot reach =vault_bridge= in =ah-cli=.
+      A name re-added through it is still dropped by the =created >
+      deleted_at= check of the next unlocked pass, since onboarding creates
+      a fresh entry for a removed name.
+    - Defect 2 (a minted setup token reported as a rotating login),
+      recorded as
+      =issues/2026-11-25-push-withholds-a-minted-claude-setup-token-as-a-rotating-login.org=,
+      closed by deleting that file. Cause: candidate 3, a locked vault in
+      the dry-run. =preview_withheld= unlocks only without a prompt, and the
+      proxy's store has no such passphrase source, so the dry-run ran with
+      the vault locked; =withheld_from_upload= then withholds every
+      =acct_*_<agent>= object without opening it (as the spec says), and
+      =print_report= printed them all under "rotating logins are never
+      uploaded for every device", a kind it never read. Candidate 1 is not
+      a cause: the mint records the setup token as =long-lived-issued-token=
+      with the vault locked or unlocked. Candidate 2 is not a cause of the
+      proxy's report, whose dry-run had no passphrase, but in review it was
+      found to produce the same report when the dry-run has one: when the
+      name held a rotating login sealed for every device (before Q59) and
+      the setup token is minted with the vault locked, the vault keeps the
+      rotating object until the next unlocked push. That push reconciles the
+      registry into the vault first, sealing the setup token over it, and
+      uploads it; the dry-run seals nothing, classified the stale object as
+      a rotating login and withheld it (=withheld_locked: false=). The
+      implementer's candidate-2 tests had a setup token as the pre-removal
+      object, so the object's kind could not decide there; an unlocked mint
+      seals over the pre-removal object at once, so only the locked mint
+      shows it. Defect 1's drop of the pending removal changes none of
+      this: the unlocked mint of the reproduction stores the token as a
+      new account through =store_minted_account= (it succeeds, and
+      =authorize_attach= would have refused to attach a shareable
+      credential to the vault's account), so the =store_attached= path is
+      not taken.
+    - Fix: =preview_withheld= returns the =Withheld= the real push already
+      has, with =locked= set when the vault stayed locked, and
+      =print_report= takes it: the JSON report gains =withheld_locked=
+      (=true= or =false=, in =--dry-run=, =--status= and a real push), and
+      a locked report's text names the locked vault, says the kinds are not
+      known, and names =--passphrase=, =AH_VAULT_PASSPHRASE= and
+      =AH_VAULT_PASSPHRASE_FILE=, instead of calling the objects rotating
+      logins. The objects stay withheld (the spec's locked-vault rule).
+    - Fix (candidate 2, review): with the vault unlocked, =preview_withheld=
+      asks =vault_bridge::push_seals_as_shareable= of each object the
+      vault's current copy would withhold. It answers with the reconcile's
+      own decision (the =sealable_payload= step is extracted from
+      =reconcile_registry_into_vault_selected= and shared): an account that
+      is not listed from the vault, retired or held, with a credential file
+      whose login is neither a single-holder login nor a device-bound
+      session, is sealed over the object by the push. Such an object is
+      shown as pushed (in a preview of the push direction), not withheld. The spec needs no change for it:
+      =--dry-run= previews the push's actions.
+    - Spec amendment (defect 2): =specs/CLI/credentials.md= § "ah
+      credentials sync / push / pull", the locked-vault parenthesis of the
+      Q59 paragraph, now adds that the report says so -- =withheld_locked:
+      true= in JSON and a text report that names the locked vault and does
+      not call the withheld objects rotating logins -- in =--dry-run= and
+      =--status= as in a real push. Why: the spec named only the =withheld=
+      list, so the report's wording and the new JSON field were undecided.
+    - Defect 3 (=push --dry-run --account= reported every account's
+      conflicts), recorded as
+      =issues/2026-11-25-push-dry-run-with-account-reports-the-conflicts-of-every-account.org=,
+      closed by deleting that file. The spec said what the plan expected
+      (VP0 had named conflicts), so nothing in the plan changed. Cause,
+      confirmed by the tests above failing before the fix: the preview
+      (=VaultSyncClient::dry_run=) fills =pushed=, =conflicts= and
+      =unchanged= from the push direction over every local object, and
+      =preview_withheld= limited only =pushed= and the withheld list by the
+      =--account= selection; =conflicts= and =unchanged= were filtered by
+      the withheld list alone. The real push was already limited: =sync_pass=
+      uploads (and so resolves conflicts for) only the selected objects, and
+      the test of the real push passed before the fix.
+    - Fix: =preview_withheld= applies the selection to =conflicts= and
+      =unchanged= as to =pushed=; =pulled= is left unlimited, as the spec
+      says. =unchanged= is filled from the push direction only, so it is
+      limited too in =--status=.
+    - Spec amendment (defect 3): =specs/CLI/credentials.md= § "ah
+      credentials sync / push / pull", the =--account= paragraph, now says
+      =--dry-run= and =--status= limit what they show in the push direction
+      "as pushed, withheld, in conflict or unchanged", and that what the
+      pull direction would pull "is shown as without =--account=". Why: the
+      spec did not say whether the =unchanged= list is limited, and "the
+      pull direction is unchanged" read ambiguously next to that list.
+    - Not fixed, recorded: an unlocked =push --dry-run= does not preview
+      the tombstone a real push seals and uploads for a removal recorded
+      while the vault was locked
+      (=issues/2026-11-28-push-dry-run-does-not-preview-the-tombstone-of-a-removal-recorded-while-the-vault-was-locked.org=;
+      it also notes that a =push --account= seals every pending removal,
+      selected or not, which no spec decides).
 
 ** VP4: The proxy's store seals without a prompt (infra)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP2
    :complexity: small
    :END:
@@ -370,25 +757,60 @@
     has one command to run =ah credentials= against that store.
 
 *** Deliverables
-    - [ ] infra: a new agenix secret (next to =ah-llm-proxy/service-token=
+    - [x] infra: a new agenix secret (next to =ah-llm-proxy/service-token=
           and =ah-llm-proxy/hub-api-key=) holding a random passphrase
           generated for this store only, encrypted straight from the
           generator into =agenix= / =age= (never printed, never written in
           clear outside a =mktemp -d= directory removed afterwards),
           decrypted owned by =ah-llm-proxy=, mode 0400.
-    - [ ] infra: a command on macbook-2012's PATH (name it, e.g.
+    - [x] infra: a command on macbook-2012's PATH (name it, e.g.
           =ah-llm-proxy-credentials=) that runs the pinned =ah credentials
           <args>= as =ah-llm-proxy= with =HOME=, =AH_HOME= and
           =AH_VAULT_PASSPHRASE_FILE= set for the proxy's store and a
           =claude= binary on =PATH= (for =mint --provider claude=); the
           macbook-2012 dossier and the proxy docs name it.
-    - [ ] The store is still wrapped under its current passphrase until the
+    - [x] The store is still wrapped under its current passphrase until the
           manager re-wraps it after the deploy (External steps); the PR says
           so, and the wrapper works either way (an unlock failure is the
           ordinary error).
-    - [ ] The pull request to =live=, CI green. The driver does not merge.
+    - [x] The pull request to =live=, CI green. The driver does not merge.
 
 *** Verification
     - =nix build= / the repository's checks of the macbook-2012 system pass.
     - The PR description shows, from the evaluated configuration, the
       secret's owner and mode and the wrapper's environment.
+      Done 2026-11-30 on infra PR #2533
+      (https://github.com/metacraft-labs/infra/pull/2533, branch
+      =vault-pass-proxy-store=, commit 96b7a3aee): the check
+      =checks/macbook-2012-llm-proxy.nix= and the macbook-2012 system build;
+      CI 62 checks passing (one =ci / Final Results= job re-run after its
+      runner failed to resolve releases.nixos.org while installing Nix). The
+      PR description gives the evaluated secret
+      (=/run/agenix/ah-llm-proxy/vault-passphrase=, owner and group
+      =ah-llm-proxy=, mode 0400) and the wrapper's environment (=HOME= the
+      unit's, =AH_HOME=, =AH_VAULT_PASSPHRASE_FILE= the secret's path, the
+      fleet pin's =ah= and =claude= on =PATH=).
+
+*** Implementation Details
+    - infra: =machines/server/macbook-2012/secrets/ah-llm-proxy/vault-passphrase.age=,
+      encrypted from =head -c 32 /dev/urandom | base64 -w0= straight into
+      =age= for the same recipients as =service-token.age= (the host key and
+      the devops key); never printed, nothing decrypted. Declared as
+      =mcl.secrets.services.ah-llm-proxy.secrets.vault-passphrase=.
+    - infra: =ah-llm-proxy-credentials= in =environment.systemPackages=
+      (=machines/server/macbook-2012/llm-proxy.nix=): =sudo -u ah-llm-proxy=
+      (the host's passwordless wheel rule; it keeps the caller's terminal for
+      the prompts and Claude Code's login), then =env -i= with only =TERM= and
+      the declared variables, =umask 0077=, and =ah credentials "$@"=. The
+      proxy unit itself gets no =AH_VAULT_PASSPHRASE_FILE=: =serve-remote=
+      reads no vault passphrase, and Decision 3 covers only =ah credentials=
+      runs against the store.
+    - The re-wrap cannot go through the wrapper (its file holds the new
+      passphrase, which does not yet open the store); llm-proxy.nix § THE
+      STORE'S PASSPHRASE and the PR give the separate =passphrase change=
+      command. It needs an infra fleet pin that carries VP2 (the pin at the
+      time, d46e9656, predates =ah credentials passphrase change=).
+    - Docs: the macbook-2012 dossier and
+      =docs/Agent-Harbor-LLM-Proxy-System-Service.milestones.org= name the
+      command; the latter's older Q75 item ("never agenix") was reconciled
+      with Decision 3.

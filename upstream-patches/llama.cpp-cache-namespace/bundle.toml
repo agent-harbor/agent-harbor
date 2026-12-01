@@ -1,0 +1,53 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Prepared pull request for ggml-org/llama.cpp: patch 1 of the llama.cpp
+# patch series (specs/Inference-Node.md § The llama.cpp patch series,
+# approved 2026-11-29). The process is metacraft-dev-guidelines
+# policies/preparing-prs-for-internal-review.md: checked with its
+# scripts/submit-prepared-pr (--verify --against-head, then the dry run),
+# approved by a named reviewer (--approve), and submitted by the operator.
+# NOTES.md holds what is for us only.
+
+[upstream]
+repo = "ggml-org/llama.cpp"
+base_branch = "master"
+# ggml-org/llama.cpp master on 2026-11-29 ("gemma4 : fix 12B model size label (#33275)").
+base_sha = "db1165480c214ae0634bb6ad8a6ddc3783f6022b"
+
+[fork]
+# The submitter's fork; chosen at submission (--fork / FORK=).
+repo = "<your-gh-user>/llama.cpp"
+
+[pr]
+branch = "server-cache-namespace"
+title = "server : add cache_namespace so cached prompts are reused per namespace"
+body = "PR.md"
+patches = ["0001-server-add-cache_namespace-so-cached-prompts-are-reu.patch"]
+
+[review]
+# Case-insensitive regexes that must not appear in the published diff, commit
+# messages, title or body. The Signed-off-by address is our contributor
+# identity and is deliberately allowed (the look-ahead).
+forbid = [
+  'agent[-_ ]?harbor(?!\.com>)',
+  'metacraft',
+  'schelling',
+  'inference[- ]node',
+  'home-pc',
+  'high-mem-server',
+  'gpu-server',
+  'nixos-ci-bare',
+  'm1-mini',
+  'tenant-[a-z]+\.',
+  'upstream-patches',
+  'scratchpad',
+  '/home/',
+  '/tmp/claude',
+  'milestones?/',
+  'specs?/',
+  'issues/20',
+  '100\.\d+\.\d+\.',
+  'agent-harbor\.dev',
+  'in-areq',
+]

@@ -18,8 +18,9 @@ use ah_local_db::{
 use tokio::sync::broadcast;
 use tracing::warn;
 
+use crate::credentials::{RemoteCredentials, ServedCredential};
 use crate::egress::{Egress, remote_target};
-use crate::git::{GitRunner, RepositoryUrlPolicy};
+use crate::git::{GitRunner, RepositoryUrlPolicy, check_network_url};
 use ah_local_db::MirrorKind;
 
 use crate::egress::RemoteTarget;
@@ -61,6 +62,13 @@ pub struct FetcherSettings {
     /// Run every Git process of a round at reduced CPU and I/O priority
     /// (§ "Scheduling, limits, failure and offline", "Priority").
     pub low_priority: bool,
+    /// The server's repository credentials, which a multi-tenant
+    /// ([`RepositoryUrlPolicy::NetworkOnly`]) round asks for the credential
+    /// reference its remote names (§ "Credentials", "Per-tenant
+    /// credentials"; [`crate::credentials`]). Never used under
+    /// [`RepositoryUrlPolicy::AnyUrl`], whose rounds fetch with the user's own
+    /// credentials.
+    pub credentials: Option<Arc<dyn RemoteCredentials>>,
 }
 
 impl FetcherSettings {
@@ -81,6 +89,7 @@ impl FetcherSettings {
             probe_timeout: Duration::from_secs(60),
             fetch_timeout: Duration::from_secs(10 * 60),
             low_priority: true,
+            credentials: None,
         }
     }
 
@@ -112,6 +121,11 @@ pub struct RemoteSpec {
     pub written_urls: Vec<String>,
     /// The checkouts naming it, in path order.
     pub checkouts: Vec<PathBuf>,
+    /// The credential references its organization's workspaces name for it
+    /// (never secrets), in name order: a multi-tenant round fetches with the
+    /// first one the server's credential store serves (§ "Credentials",
+    /// "Per-tenant credentials").
+    pub credentials: Vec<String>,
 }
 
 /// A value before and after a round.
@@ -320,7 +334,7 @@ impl RepositoryFetcher {
         match self.spec(org_id, remote_id) {
             Some(spec) => {
                 let local = self
-                    .base_runner()
+                    .base_runner()?
                     .with_timeout(self.settings.probe_timeout)
                     .with_env("GIT_NO_LAZY_FETCH", "1");
                 self.location.select(&local, &spec)
@@ -339,7 +353,7 @@ impl RepositoryFetcher {
         let spec = self.spec_or_stored(org_id, remote_id).await?;
         let location = self.location.clone();
         let local = self
-            .base_runner()
+            .base_runner()?
             .with_timeout(self.settings.probe_timeout)
             .with_env("GIT_NO_LAZY_FETCH", "1");
         let (org, remote) = (org_id.to_string(), remote_id.to_string());
@@ -361,17 +375,43 @@ impl RepositoryFetcher {
         &self.settings
     }
 
-    /// The single-tenant runner every round starts from: the daemon's
-    /// environment, no prompt, at reduced priority unless turned off.
-    pub(crate) fn base_runner(&self) -> GitRunner {
-        let mut runner = GitRunner::inherited(&self.settings.git_program).without_prompts();
+    /// The runner every Git process of the fetcher starts from, no prompt,
+    /// at reduced priority unless turned off. Single-tenant
+    /// ([`RepositoryUrlPolicy::AnyUrl`]): the daemon's environment. A
+    /// multi-tenant fetcher ([`RepositoryUrlPolicy::NetworkOnly`]) runs
+    /// **every** Git process anonymously, its local reads and writes of a
+    /// mirror too, as the workspace feed always did: from an empty
+    /// environment with a fresh isolated home that the runner and its clones
+    /// own and that is removed when the last of them drops
+    /// ([`GitRunner::anonymous_in`]). Fails only when that home cannot be
+    /// made.
+    pub(crate) fn base_runner(&self) -> anyhow::Result<GitRunner> {
+        let mut runner = match self.settings.url_policy {
+            RepositoryUrlPolicy::AnyUrl => GitRunner::inherited(&self.settings.git_program),
+            RepositoryUrlPolicy::NetworkOnly => {
+                GitRunner::anonymous_in(&self.settings.git_program, &self.settings.scratch_root)?
+            }
+        }
+        .without_prompts();
         if let Some(environment) = &self.settings.base_environment {
             runner = runner.with_base_environment(environment.clone());
         }
         if self.settings.low_priority {
             runner = runner.at_low_priority();
         }
-        runner
+        Ok(runner)
+    }
+
+    /// The variable `name` of the environment the fetcher treats as its
+    /// process's own (the daemon's start-up environment, else the process's).
+    pub(crate) fn environment_var(&self, name: &str) -> Option<OsString> {
+        match &self.settings.base_environment {
+            Some(environment) => environment
+                .iter()
+                .find(|(key, _)| key.as_os_str() == std::ffi::OsStr::new(name))
+                .map(|(_, value)| value.clone()),
+            None => std::env::var_os(name),
+        }
     }
 
     /// The registered spec of a remote, when this fetcher knows it.
@@ -394,7 +434,7 @@ impl RepositoryFetcher {
         workspace_root: Option<&Path>,
         workspace_id: Option<&str>,
     ) -> anyhow::Result<RemoteSpec> {
-        let runner = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let runner = self.base_runner()?.with_timeout(self.settings.probe_timeout);
         let (path, name) = (checkout.to_path_buf(), remote_name.to_string());
         let read = tokio::task::spawn_blocking(move || read_checkout_remote(&runner, &path, &name))
             .await
@@ -421,6 +461,7 @@ impl RepositoryFetcher {
                     fetch_urls: Vec::new(),
                     written_urls: Vec::new(),
                     checkouts: Vec::new(),
+                    credentials: Vec::new(),
                 }
             });
             if !spec.fetch_urls.contains(&read.effective_url) {
@@ -460,8 +501,31 @@ impl RepositoryFetcher {
         key: RemoteKey,
         url: &str,
     ) -> anyhow::Result<RemoteSpec> {
+        self.register_url_with_credential(org_id, key, url, None).await
+    }
+
+    /// [`Self::register_url`], adding `credential` (a credential reference
+    /// the remote's organization names for it, never a secret) to the
+    /// references its multi-tenant rounds may be served
+    /// ([`RemoteSpec::credentials`]). A multi-tenant fetcher refuses a URL it
+    /// would never fetch ([`check_network_url`]: a local path, `file://`,
+    /// SSH, a remote helper), so such a remote gets no model row.
+    pub async fn register_url_with_credential(
+        &self,
+        org_id: &str,
+        key: RemoteKey,
+        url: &str,
+        credential: Option<&str>,
+    ) -> anyhow::Result<RemoteSpec> {
         if url.is_empty() || url.starts_with('-') {
             anyhow::bail!("invalid remote URL");
+        }
+        if self.settings.url_policy == RepositoryUrlPolicy::NetworkOnly {
+            check_network_url(url)
+                .map_err(|why| anyhow::anyhow!("not fetched by this server: {why}"))?;
+        }
+        if credential.is_some_and(|reference| reference.is_empty()) {
+            anyhow::bail!("an empty credential reference");
         }
         let remote_id = key.remote_id();
         let spec = {
@@ -474,6 +538,7 @@ impl RepositoryFetcher {
                     fetch_urls: Vec::new(),
                     written_urls: Vec::new(),
                     checkouts: Vec::new(),
+                    credentials: Vec::new(),
                 }
             });
             if !spec.fetch_urls.iter().any(|known| known == url) {
@@ -481,6 +546,12 @@ impl RepositoryFetcher {
             }
             if !spec.written_urls.iter().any(|known| known == url) {
                 spec.written_urls.push(url.to_string());
+            }
+            if let Some(reference) = credential {
+                if !spec.credentials.iter().any(|known| known == reference) {
+                    spec.credentials.push(reference.to_string());
+                    spec.credentials.sort();
+                }
             }
             spec.clone()
         };
@@ -493,7 +564,7 @@ impl RepositoryFetcher {
     async fn store_spec(&self, spec: &RemoteSpec) -> anyhow::Result<RemoteRecord> {
         let location = self.location.clone();
         let local = self
-            .base_runner()
+            .base_runner()?
             .with_timeout(self.settings.probe_timeout)
             .with_env("GIT_NO_LAZY_FETCH", "1");
         let selecting = spec.clone();
@@ -575,7 +646,7 @@ impl RepositoryFetcher {
         let last_url = record.and_then(|record| record.last_fetch_url);
         let location = self.location.clone();
         let settings = self.settings.clone();
-        let base = self.base_runner();
+        let base = self.base_runner()?;
         let blocking_spec = spec.clone();
         let (observed, mirror) = tokio::task::spawn_blocking(move || {
             observe(
@@ -744,7 +815,7 @@ impl RepositoryFetcher {
     ) -> anyhow::Result<Vec<String>> {
         let location = self.location.clone();
         let (org, keep_ids) = (org_id.to_string(), keep.clone());
-        let git = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let git = self.base_runner()?.with_timeout(self.settings.probe_timeout);
         let retired = tokio::task::spawn_blocking(move || {
             location.retire_unused(&git, &org, &keep_ids, retention)
         })
@@ -878,7 +949,7 @@ pub(crate) fn effective_ssh_command(git: &GitRunner, mirror: &Path) -> String {
 /// <https://git-scm.com/docs/git-config#ENVIRONMENT>,
 /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-urlltbasegtinsteadOf>).
 /// A URL without a password is named as is, by the unchanged runner.
-fn naming_without_password(runner: GitRunner, url: &str) -> (GitRunner, String) {
+pub(crate) fn naming_without_password(runner: GitRunner, url: &str) -> (GitRunner, String) {
     match without_password(url) {
         Some(stored) => (
             runner
@@ -900,17 +971,9 @@ fn observe(
     spec: &RemoteSpec,
     last_url: Option<&str>,
 ) -> anyhow::Result<(Observed, Option<Mirror>)> {
-    let (base, _anonymous_home) = match settings.url_policy {
-        RepositoryUrlPolicy::AnyUrl => (base, None),
-        RepositoryUrlPolicy::NetworkOnly => {
-            let (runner, home) = GitRunner::for_policy(
-                settings.git_program.clone(),
-                RepositoryUrlPolicy::NetworkOnly,
-                &settings.scratch_root,
-            )?;
-            (runner.without_prompts(), home)
-        }
-    };
+    // `base` is the fetcher's runner ([`RepositoryFetcher::base_runner`]):
+    // under `NetworkOnly` already anonymous, with an isolated home that
+    // lives as long as this round's runners do.
     // The URL that last succeeded first, then the others in order.
     let mut urls = spec.fetch_urls.clone();
     if let Some(last) = last_url {
@@ -955,6 +1018,18 @@ fn observe(
     let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
     let mut targets = Vec::new();
     for url in &urls {
+        // A multi-tenant server fetches anonymous network URLs only: never
+        // its own files, an SSH host or a remote helper (refused here before
+        // the transport allow-list would refuse it in Git).
+        if settings.url_policy == RepositoryUrlPolicy::NetworkOnly {
+            if let Err(why) = check_network_url(url) {
+                failures.push((
+                    url.clone(),
+                    anyhow::anyhow!("repository {label} is not fetched by this server: {why}"),
+                ));
+                continue;
+            }
+        }
         match remote_target(&base, url, &label, &settings.egress) {
             Ok(target) => targets.push((url.clone(), target)),
             Err(error) => failures.push((url.clone(), error)),
@@ -963,6 +1038,27 @@ fn observe(
     if targets.is_empty() {
         return Ok((failure(&failures, &urls, &base), None));
     }
+    // A tenant's credential reference (multi-tenant only, § "Credentials",
+    // "Per-tenant credentials"): served to this round's network commands, for
+    // its vetted URLs alone, after the anonymous runner reset
+    // `credential.helper` (the target's `-c` options follow the runner's).
+    let credential = match (settings.url_policy, &settings.credentials) {
+        (RepositoryUrlPolicy::NetworkOnly, Some(source)) if !spec.credentials.is_empty() => {
+            let vetted: Vec<String> =
+                targets.iter().map(|(_, target)| target.url.clone()).collect();
+            Some(RoundCredential::serve(source.as_ref(), spec, &vetted))
+        }
+        _ => None,
+    };
+    if let Some(RoundCredential::Served { served, .. }) = &credential {
+        for (_, target) in &mut targets {
+            target.config.extend(served.config().iter().cloned());
+        }
+    }
+    let noted = |observed: Observed| match &credential {
+        Some(credential) => credential.note_on(observed),
+        None => observed,
+    };
     let _lock = match location.lock(&mirror, settings.probe_timeout)? {
         LockOutcome::Acquired(lock) => lock,
         LockOutcome::Deferred(reason) => return Ok((Observed::Deferred(reason), Some(mirror))),
@@ -1006,7 +1102,7 @@ fn observe(
         }
     }
     let Some((url, target, probe)) = chosen else {
-        return Ok((failure(&failures, &urls, &base), Some(mirror)));
+        return Ok((noted(failure(&failures, &urls, &base)), Some(mirror)));
     };
 
     let prefix = mirror.heads_prefix();
@@ -1022,7 +1118,7 @@ fn observe(
         );
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         if let Err(error) = fetch_runner.remote(&mirror.path, &target, &arg_refs) {
-            return Ok((failure(&[(url, error)], &urls, &base), Some(mirror)));
+            return Ok((noted(failure(&[(url, error)], &urls, &base)), Some(mirror)));
         }
         tips = mirror_tips(&local, &mirror.path, &prefix)?;
     }
@@ -1039,6 +1135,58 @@ fn observe(
         },
         Some(mirror),
     ))
+}
+
+/// The credential reference a multi-tenant round fetched with, or why it
+/// fetched anonymously although its remote names one.
+enum RoundCredential {
+    /// `reference` is served to the round's network commands.
+    Served {
+        reference: String,
+        served: ServedCredential,
+    },
+    /// No reference the remote names could be served (each reason names its
+    /// reference); the round fetches anonymously.
+    Unavailable { reasons: Vec<String> },
+}
+
+impl RoundCredential {
+    /// Serve the first of the remote's references (in name order) that
+    /// `source` serves for `vetted` URLs, in the remote's own organization.
+    fn serve(source: &dyn RemoteCredentials, spec: &RemoteSpec, vetted: &[String]) -> Self {
+        let mut reasons = Vec::new();
+        for reference in &spec.credentials {
+            match source.serve(&spec.org_id, reference, vetted) {
+                Ok(served) => {
+                    return Self::Served {
+                        reference: reference.clone(),
+                        served,
+                    };
+                }
+                Err(why) => reasons.push(format!("credential reference {reference}: {why}")),
+            }
+        }
+        Self::Unavailable { reasons }
+    }
+
+    /// `observed` with a failure's reason naming the reference, never a
+    /// secret: Git was offered the reference and the remote still refused,
+    /// or none could be served and the remote was fetched anonymously.
+    fn note_on(&self, observed: Observed) -> Observed {
+        let Observed::Failure { state, reason } = observed else {
+            return observed;
+        };
+        let note = match self {
+            Self::Served { reference, .. } => {
+                format!("fetched with credential reference {reference} of the organization's store")
+            }
+            Self::Unavailable { reasons } => format!("{}; fetched anonymously", reasons.join("; ")),
+        };
+        Observed::Failure {
+            state,
+            reason: format!("{note}: {reason}"),
+        }
+    }
 }
 
 /// A round in a Reprobuild pool (§ "Reprobuild clone-cache mode", rules 2, 5

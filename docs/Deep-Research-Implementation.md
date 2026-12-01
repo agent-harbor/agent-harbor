@@ -297,7 +297,9 @@ Examples:
 
 ### Error Handling
 
-- Graceful degradation: extraction failures don't block chat downloads
+- Graceful degradation: extraction failures don't block chat downloads. Each failure is recorded
+  in the export's `metadata.incompleteArtifacts`, and the next sync re-downloads the chat to retry
+  it ([Incremental-Sync-Guide.md § Change Detection](Incremental-Sync-Guide.md#change-detection))
 - Comprehensive try-catch blocks
 - Logging for debugging
 - Continues processing other messages on error

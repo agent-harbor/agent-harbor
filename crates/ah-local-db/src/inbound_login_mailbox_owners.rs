@@ -320,6 +320,24 @@ impl InboundLoginMailboxOwners {
         Ok(LoginMailboxCreateOutcome::Created(Box::new(owner)))
     }
 
+    /// Make the transaction on `conn` write-first, for a caller that reads
+    /// the owner row before it writes (an open or an activation checks the
+    /// mailbox's state first). A deferred SQLite transaction that read first
+    /// fails at once with `SQLITE_BUSY` when it must become a writer while
+    /// another connection holds the write lock, which the busy timeout does
+    /// not wait out (specs/State-Persistence.md, "A transaction that will
+    /// write must write first"); this no-op write takes the writer first and
+    /// waits for it. Nothing on PostgreSQL, where the owner-row `UPDATE`
+    /// serializes the write.
+    pub async fn take_writer(conn: &mut sqlx::AnyConnection) -> Result<()> {
+        if !conn_is_postgres(conn) {
+            sqlx::query("UPDATE inbound_login_mailbox_owners SET user_id = user_id WHERE 1 = 0")
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The owner's mailbox for `account`, if any.
     pub async fn get(
         conn: &mut sqlx::AnyConnection,

@@ -24,7 +24,7 @@ const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
 /** The protocol version this host build implements. */
 export const PROTOCOL_MAJOR = 1;
 /**
- * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 5. Minor 1
+ * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 6. Minor 1
  * is the `slot/upsert` method and the manifest's slot `location`; minor 2 is the
  * 2026-11-11 additions (specs/Plugin-Framework.md § Plugin Protocol), the
  * optional `span` on `panels[]` and `panel/web/frame`, plugin options and
@@ -34,9 +34,15 @@ export const PROTOCOL_MAJOR = 1;
  * per-viewer status row content (§ Per-viewer slot content): `session` and
  * `view` on `contribution/open` and `viewer` on `contribution/close`; minor 5
  * is the 2026-11-25 intents layer (specs/Intents.md): the `intent/run` /
- * `intent/result` pair behind `ctx.intents.run` and the `intent` slot action.
+ * `intent/result` pair behind `ctx.intents.run` and the `intent` slot action;
+ * minor 6 is the 2026-11-22 core providers (§ Services and Composition, "Core
+ * providers"): a `service/invoke` to a provider the core implements
+ * (`core:github`, the server's own `forge.provider@1.1`) goes to the core
+ * tagged with the consumer's tenant, with the calling `plugin` and the
+ * `provider`, and the core's `service/result` echoes the `plugin` and names a
+ * failure's `code`.
  */
-export const PROTOCOL_MINOR = 5;
+export const PROTOCOL_MINOR = 6;
 
 /** Absolute path to the shared JSON Schema (single source of truth). */
 export const SHARED_SCHEMA_PATH = fileURLToPath(

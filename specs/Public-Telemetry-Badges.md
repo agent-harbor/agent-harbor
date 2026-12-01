@@ -947,6 +947,13 @@ milestone.
   than 256 hidden organizations or an id longer than 128 characters; a handle another user
   holds is `409`. An empty handle means none. `hidden_org_ids` is stored sorted and without
   duplicates.
+- `PUT` carries the `revision` the client last read, and saves only while the stored
+  configuration still has that revision; otherwise it is refused with `412` and nothing is
+  saved, so a whole configuration read before another surface's save cannot undo that save
+  (a hidden organization shown again, a disabled badge enabled again). Every saving client
+  reads again after a `412`: the CLI re-applies its options to the fresh configuration once
+  (they are changes, not a whole configuration), and the WebUI shows that the settings
+  changed elsewhere and reloads them.
 - `GET /api/v1/org/telemetry-badge-settings` answers `{"badges_opt_out": bool}` for the
   request's organization to any authenticated member; `PUT` with the same body sets it and is
   refused with `403` unless the caller is an administrator of that organization (role `owner`,
@@ -1095,8 +1102,8 @@ HTML. The snippet names the saved handle and needs one.
 
 The WebUI user settings screen has a **Public Badge** tab with the badge configuration
 (enabled, handle, default window and theme, forge-verified pull requests only, and one switch
-per category, all off by default), saved with one `PUT` of the whole configuration; a `400` or
-`409` shows the server's reason. Below it:
+per category, all off by default), saved with one `PUT` of the whole configuration and the
+revision it was loaded at (§ 3); a `400` or `409` shows the server's reason. Below it:
 
 - **Live preview**: when the saved badge is enabled, the dark and light renderings side by
   side, fetched from the public SVG route on the WebUI's own origin with the saved default

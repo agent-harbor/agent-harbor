@@ -781,13 +781,46 @@ pub trait MessageDispatcher: Send + Sync {
 /// stops at a documented handoff seam.
 pub struct HttpMessageDispatcher {
     remote_server: String,
+    /// The credential presented to `remote_server`; none by default.
+    auth: ah_rest_client::AuthConfig,
 }
 
 impl HttpMessageDispatcher {
-    /// Construct a dispatcher pointed at the session's upstream server.
+    /// Construct a dispatcher pointed at the session's upstream server, which
+    /// presents no credential.
     pub fn new(remote_server: String) -> Self {
-        Self { remote_server }
+        Self {
+            remote_server,
+            auth: ah_rest_client::AuthConfig::default(),
+        }
     }
+
+    /// The same dispatcher presenting `auth` (the `Authorization` header and
+    /// the tenant and team headers [`ah_rest_client::AuthConfig::headers`]
+    /// builds) to its server.
+    pub fn with_auth(mut self, auth: ah_rest_client::AuthConfig) -> Self {
+        self.auth = auth;
+        self
+    }
+}
+
+/// The server `ah agent command message` posts to and the credential it
+/// presents there, read through `env` (a variable's non-empty value, or
+/// `None`), or `None` when no server is named.
+///
+/// Server: the Direct API base URL (`AH_API_BASE_URL`, what a Manager
+/// session's environment carries), then the session's upstream
+/// `AH_REMOTE_SERVER`; the same order as the other REST commands, where the
+/// API base URL wins. Credential: [`crate::rest_cli::resolve_auth_with`]
+/// (`AH_API_KEY`, `AH_JWT`, `AH_BEARER`, ...), as every REST command presents.
+/// There is no unnamed default server here, so the credential only ever goes
+/// to a server the environment named.
+pub(crate) fn message_target(
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<(String, ah_rest_client::AuthConfig)> {
+    let server = env("AH_API_BASE_URL").or_else(|| env(ENV_REMOTE_SERVER))?;
+    let auth = crate::rest_cli::resolve_auth_with(&crate::rest_cli::RestTargetArgs::default(), env);
+    Some((server, auth))
 }
 
 #[async_trait]
@@ -798,7 +831,17 @@ impl MessageDispatcher for HttpMessageDispatcher {
         request: &CrossAgentRequest,
     ) -> Result<MessageOutcome> {
         let url = session_verb_url(&self.remote_server, &ctx.session_id, "messages");
-        let resp = post_session_json(&url, request)
+        let headers = self
+            .auth
+            .headers()
+            .map_err(|e| anyhow::anyhow!("invalid credential for {url}: {e}"))?;
+        // `url` is on the session's upstream server: trust its catalog CA.
+        let resp = ah_rest_client::trust::client_builder(&url)
+            .build()?
+            .post(&url)
+            .headers(headers)
+            .json(request)
+            .send()
             .await
             .with_context(|| format!("failed to POST cross-agent message to {url}"))?;
         let status = resp.status();
@@ -838,14 +881,18 @@ impl MessageArgs {
         let outcome = if let Some(socket) = parent_socket {
             crate::supervisor_message::send(&socket, self, &ctx).await?
         } else {
-            let remote_server = ctx.remote_server.clone().with_context(|| {
+            let (server, auth) = message_target(|name| {
+                std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+            })
+            .with_context(|| {
                 format!(
-                    "session {} has no upstream server ({ENV_REMOTE_SERVER} unset); \
-                 `message` requires a server to resolve the recipient directory and dispatch",
+                    "session {} has no upstream server (neither AH_API_BASE_URL nor \
+                     {ENV_REMOTE_SERVER} is set); `message` requires a server to resolve the \
+                     recipient directory and dispatch",
                     ctx.session_id
                 )
             })?;
-            let dispatcher = HttpMessageDispatcher::new(remote_server);
+            let dispatcher = HttpMessageDispatcher::new(server).with_auth(auth);
             self.run_with_dispatcher(&ctx, &dispatcher).await?
         };
         #[allow(clippy::disallowed_methods)]
@@ -1139,6 +1186,37 @@ mod tests {
                 note: "dispatched (double)".to_string(),
             })
         }
+    }
+
+    /// `message` posts to `AH_API_BASE_URL` (a Manager session's hub), else to
+    /// `AH_REMOTE_SERVER`, with the credential the environment holds; with
+    /// neither server named it has no target.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn message_target_reads_the_api_base_url_and_the_credential() {
+        use ah_rest_client::AuthMethod;
+        let manager = |name: &str| match name {
+            "AH_API_BASE_URL" => Some("https://hub.example".to_string()),
+            "AH_REMOTE_SERVER" => Some("https://upstream.example".to_string()),
+            "AH_JWT" => Some("secret".to_string()),
+            _ => None,
+        };
+        let (server, auth) = message_target(manager).expect("a target");
+        assert_eq!(server, "https://hub.example", "AH_API_BASE_URL wins");
+        assert!(matches!(auth.method, AuthMethod::Bearer(ref t) if t == "secret"));
+
+        let upstream_only = |name: &str| {
+            (name == "AH_REMOTE_SERVER").then(|| "https://upstream.example".to_string())
+        };
+        let (server, auth) = message_target(upstream_only).expect("a target");
+        assert_eq!(server, "https://upstream.example");
+        assert!(matches!(auth.method, AuthMethod::None));
+
+        let jwt_only = |name: &str| (name == "AH_JWT").then(|| "secret".to_string());
+        assert!(
+            message_target(jwt_only).is_none(),
+            "a credential alone names no server"
+        );
     }
 
     #[test]

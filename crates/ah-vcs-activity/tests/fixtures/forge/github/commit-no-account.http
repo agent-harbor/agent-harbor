@@ -1,0 +1,26 @@
+# GitHub REST API: Get a commit, for a commit whose email no account has: `author` is null.
+# https://docs.github.com/en/rest/commits/commits#get-a-commit
+# https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 4989
+x-ratelimit-reset: {reset}
+
+{
+  "sha": "(the requested commit)",
+  "commit": {
+    "author": {
+      "name": "Someone",
+      "email": "someone@example.com",
+      "date": "2026-11-20T10:00:00Z"
+    }
+  },
+  "author": null,
+  "committer": null
+}

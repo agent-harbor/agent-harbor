@@ -2,6 +2,7 @@
 
 * Document
   :PROPERTIES:
+  :manager: @voice-mgr
   :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input run locally and the desktop hold-to-talk on m1-mini; no TUI voice and nothing over ssh for now (T7-6); T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second wave measured 2026-11-25/26: R1, I1 and I2 PASS, I4 reported (no pass/fail), R4 FAIL on latency, then PASS with its approved 4th prompt revision (compact JSON; p90 1.10 s; R4-1); the second wave's 22 spec gaps approved and applied 2026-11-26 (VUC-S17); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
   :last_updated: 2026-11-23
   :current_milestone: C1
@@ -732,7 +733,7 @@
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-S1
    :complexity: large
    :END:
@@ -748,7 +749,7 @@
 ** VUC-C6: Urgent-call policy (VMC8, part 1)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C5
    :complexity: large
    :END:
@@ -764,7 +765,7 @@
 ** VUC-C7: Urgent-call delivery and escalation (VMC8, part 2)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C6
    :complexity: large
    :END:
@@ -780,7 +781,7 @@
 ** VUC-C8: Urgent-call review in real use (by approval)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C7
    :complexity: medium
    :END:
@@ -862,6 +863,10 @@
     - [x] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
     - [x] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
     - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
+    - [x] D1.8 Two Bulgarian cascades as talker choices, "Cascade (bg, Piper)" and "Cascade (bg, BgTTS)": voice-stt's Whisper large-v3 with =language=bg= and the Bulgarian test's identifier prompt, then Qwen3.6, then the Bulgarian TTS service (=PoC/voice-mode/bg-tts/=, on gpu-server-002:8773, CPU only; Piper bg_BG-dimitar in its own process for its GPL-3.0 engine, BgTTS-38M-V2 pinned to its author's repository and loaded without unpickling code), as =--talkers= entries (=call-demo/talkers-bg.json=) on call-demo's talker choices. Decided 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § Bulgarian cascades); landed 37d587c00bd3; the page side is call-demo's. BgTTS is for the demo only (its training data are undocumented). Identifier-heavy Bulgarian dictation stays not ready
+    - [ ] D1.9 The cascade (Qwen) is the talker of the product's calls: the labs page and the conductor default to it, and MiniCPM-o stays selectable, marked experimental, for experiments only. Decided 2026-11-28 by Zahary Karadjov after window 4b ("The Qwen pipeline still works best"; "The MiniCPM model still had noticeable gaps"; relayed by voice-mgr, call-demo-answers-2026-11-28-4b-feedback.md, items 2 and 5). The engine endpoint (VCP-1b) defaults to it too
+    - [ ] D1.10 A prepared opening: the opening's text and speech are made while the call rings (an inbox item's while the item before it is discussed) and play the moment the user answers; during playback the talker's conversation and the thinking assistant take up the brief and the opening, so the call goes on from it. Its answer-to-first-audio time is measured before and after (window 4b's before: cascade 2.2-10.0 s). Designed with call-surfaces against the engine contract (prepare, warming, ready); the spec text (Voice-Channel.md, Persistent Voice Call Contract, "The prepared opening"; call-surfaces' REST-Service/API.md lines) approved 2026-11-28 by Zahary Karadjov (call-demo question 17, A and A2; relayed by voice-mgr). Built test-first: the call's first opening is made while it rings on the conductor (CascadedTalker.prepare_response; warming reports `opening`; the opening's timing carries `prepared`; the labs page and the report show it); measured 2026-11-29 in a GPU window (nixos-ci-bare-002 against gpu-server-002's cascade, demo brief, fixtures, answered 8 s after the ring, 4 calls each, alternating): answer to the first audible sample 0.08-0.10 s prepared (the opening made in 2.2-3.0 s while ringing) against 0.80-0.92 s live on a warm system and 14.8 s cold; the replies after it unchanged (median 1.53 s before, 1.63 s after); still to do: a reset-arm item's opening ahead of its switch and the engine endpoint's frames (VCP-1b)
+    - [x] D1.11 The project's own terms: the brief writer (its plain words and its talker summary) and the thinking assistant use the glossary's terms and the specs' names of components, requirements and milestones freely; requirement and milestone ids, like every identifier, stay out of speech. The talker's prompt carries no vocabulary rule and does not grow (its context is limited). Tests: a glossary term reaches the talker summary from the writer; the talker prompt stays at 3255 characters. Approved 2026-11-28 by Zahary Karadjov (call-demo question 17, B, names only, with his refinement that the brief writer carries the rule; relayed by voice-mgr)
 
 *** Spec Changes
     - spec: specs/Voice-Channel.md
@@ -908,6 +913,81 @@
     - [x] The conductor's environment on m1-mini without building there: VMP's venvs reused (lock hashes equal), sources copied to ~/call-demo.noindex (call-demo-question-1.md Q1, question-2 Q1)
     - [ ] The operator's session (window 2), when he chooses; then his verdict here
 
+** VUC-D2: The MiniCPM-o talker's speed (gpu-server-002)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VUC-D1
+   :complexity: medium
+   :END:
+
+   The speech-to-speech talker answers below real time when gpu-server-002 is loaded: it is
+   CPU-bound (about 980 kernel launches per speech token), and the host's CI runners compete for
+   the CPU. The operator asked for its speed to be looked into (2026-11-26); every decision below
+   is his, relayed by voice-mgr (=vuc-minicpm-speed-2026-11-26.md=, =vuc-minicpm-serving-2026-11-26.md=,
+   =vuc-first-wave-answers-2026-11-25-addendum.md=). Talker restarts are the driver's, under the
+   gpu2 lock. Before each run, the image's sources are checked against the pre-registration's
+   validity rule (operator, 2026-11-27).
+
+*** Decisions
+    - 2026-11-26: the talker container gets =--cpu-shares 8192=; turbo stays off; the cpufreq governor typo is fixed only on gpu-server-001 and gpu-server-002 (infra#2517), the colleagues' desktops stay with the filed issue; no core reservation; research a non-Python, CUDA-graph serving path; PersonaPlex not now
+    - 2026-11-26: the stall bar stays at zero stalls, and the first chunk is fixed first (option (a)); then the A/B is re-run
+    - 2026-11-26: the TTS-decoder serving spike is approved as pre-registered; its rerun in a spike-only image (the talker image plus build-essential) is approved after the first run had no compiler
+    - 2026-11-27: gpu-server-002's GitHub runners stay; live calls rely on the spike's outcome and on the cascade
+    - 2026-11-27: the spike rerun is recorded as an invalid finding (option (a)), and the TTS-decoder work is tracked as VUC-D3; an integration study replaces exact token equality with a perceptual bar, a memory budget that fits GPU 0 and a re-measure of real-time factor and stalls; integration into =minicpm.py= is a separate approval after the study
+
+*** Deliverables
+    - [x] CPU weight: the talker container runs with =--cpu-shares 8192= since 2026-11-26; =PoC/voice-mode/talker/gpu/deploy.sh= passes it on =vuc-chunk= (8bf9d2c346c), landing with the first-delta fix
+    - [x] The CPU-weight A/B, pre-registered (d3abcc867fa) and run: FAIL on stalls (results 8f48ca56623)
+    - [x] The first-delta fix: the first audio delta carries at least =first_chunk_secs= of sound after the onset trim (=vuc-chunk=, 9481b863025, deployed on gpu-server-002 since 2026-11-26 16:17Z, landing now); the A/B re-run (pre-registered 58daf30cf7d): FAIL, p10 real-time factor 1.00 with 10 stalls, and 0.51 with 45 stalls in the high-load block (472f4b792ff)
+    - [ ] The cpufreq governor fix on gpu-server-001/002 (infra#2517)
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json
+      description: vuc_d2_cpushares_ab. The CPU-weight A/B (pre-registered d3abcc867fa); the checker verifies the pre-registration and recomputes the verdict
+      status: failing 2026-11-26 (valid): stalls over the zero-stall bar
+    - test_name: python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json
+      description: vuc_d2_first_delta_ab. The A/B re-run with the first-delta fix (pre-registered 58daf30cf7d), including a high-load block
+      status: failing 2026-11-26 (checker exit 0, valid): p10 real-time factor 1.00 with 10 stalls; the high-load block 0.51 with 45 stalls. The deploy ran without TALKER_PROFILE=1, so the stage split is missing (filed)
+      (the TTS-decoder spike and the integration study moved to VUC-D3, 2026-11-27)
+
+** VUC-D3: Talker TTS-decode speed-up
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-D2
+   :complexity: medium
+   :END:
+
+   MiniCPM-o's speech-token decode step costs about 47 ms per token in eager mode, nearly all of it
+   kernel-launch overhead. The serving spike showed that StaticCache with CUDA graphs runs it at
+   about 2.9 ms per token. This milestone tested that result in the talker, under the plan's
+   measurement rules: the spike is a recorded finding, the integration study was pre-registered
+   with the bars the operator approved, and integration into =minicpm.py= needed the study to pass
+   and its own approval. Created 2026-11-27 by Zahary Karadjov (relayed by voice-mgr;
+   =vuc-integ-study-answers-2026-11-27.md=). Before each run, the image's sources were checked
+   against the pre-registration's validity rule.
+
+   Closed 2026-11-27 by Zahary Karadjov (relayed by voice-mgr): the study's failing verdict is
+   recorded as the finding, with no integration into =minicpm.py= and no follow-up study. The
+   graph decode step is about 5× faster per audio token and stalls less, but as built it delays
+   first audio by 0.14 s and leaves too little GPU memory for a 4000-token context.
+
+*** Deliverables
+    - [x] The TTS-decoder serving spike (pre-registered 86c6d15f6cc), recorded as findings (operator, 2026-11-27, option (a)): run 1 invalid, no C compiler in the image (698f374f4e5); the rerun invalid, the image carried the first-chunk =minicpm.py= (d7f5e809388). StaticCache with CUDA graphs reached 2.87 ms per token (p90 4.98 at load1 about 100) against eager's 46.97, and failed greedy equality (2 of 20) and memory (+0.85 GB). Compilation alone moves greedy tokens (plain =torch.compile= 1 of 20), so exact equality is replaced by a perceptual bar
+      addressed: finding (decided 2026-11-27 by Zahary Karadjov) both runs invalid by the registered validity rule; recorded as findings that shaped the integration study (option (a))
+    - [x] The integration study (=PoC/voice-mode/talker/integ/=, branch =vuc-integ=, pre-registration ab3d3ffbadf): the decode step in the study's own module, a study-only image, the pre-run check, the memory stage, 40 replies per arm in ABBA blocks, and the context checks, run on gpu-server-002 GPU 0 under the gpu2 lock on 2026-11-27, 14:45-14:51Z (attempt 1 stopped at the study's own graph self-check before any measured block; fixed and recorded in the pre-registration). Results =PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.{json,md}=: validity clean, verdict fail. Memory: install growth 128 MB reserved (budget 150 MB) holds, but a 4000-token context answered 2 of 3 (one out of memory; 6000 tokens 3 of 3). Speed: median first audio graph − eager +0.14 s against +0.05 s fails; median RTF 2.01 against 1.79, p10 1.18 against 0.97, stalls 15 against 56, and 3.5 ms per audio token against 18.7 ms hold. Perceptual: corpus CER difference +0.0016 (limit 0.03), no garbled replies. The operator's blind listening of the 10 pairs was prepared (=listening.py sheet=) and not taken: the automated bars had already failed, and the operator closed the milestone
+      addressed: finding (decided 2026-11-27 by Zahary Karadjov) the study fails its approved bars on first audio and the 4000-token context; recorded as the finding, with no follow-up study
+    - [x] The integrated decode step in =PoC/voice-mode/talker/minicpm.py=: only after the study passes, and by the operator's separate approval
+      addressed: not-applicable (decided 2026-11-27 by Zahary Karadjov) the study did not pass, so its condition did not arise; no integration
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json
+      description: vuc_d3_spike_rerun. The checker verifies the pre-registration commit and recomputes the summary and verdict from the raw records
+      status: passing 2026-11-27 (checker exit 0; verdict invalid, by the registered validity rule)
+    - test_name: python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json
+      description: vuc_d3_integration_study. The recorded finding: the integrated decode step (StaticCache + CUDA graphs, max_cache_len 1024, allocated after empty_cache) against eager in a study-only image, 40 replies per arm in ABBA blocks, on gpu-server-002 at recorded load; the pre-run check refused an image whose sources differed from the registered ones. The checker verifies that the export carries prereg.json as committed at its pre-registration commit, that its validity is clean, and that its summary and verdict recompute from the raw record
+      threshold: checker exit 0. The verdict it recomputes is judged against the approved bars: memory growth ≤ 150 MB and a 4000-token context answering 3 of 3; corpus CER(graph) − CER(eager) ≤ 0.03 and garbled replies (CER > 0.25) ≤ eager's + 1; the operator's blind listening of 10 pairs finds no defect heard only in the graph clip; graph median and p10 RTF ≥ eager's, stalls ≤ eager's, median first audio ≤ eager's + 0.05 s, 40 of 40 replies complete, at graph median load1 ≥ 30 (otherwise pass_load_not_reached); approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)
+      status: passing 2026-11-27 (checker exit 0, validity clean; the recomputed verdict is fail, on first audio +0.14 s and the 4000-token context 2 of 3, recorded as the finding)
+
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
    :status: planned
@@ -916,11 +996,11 @@
    :END:
 
 *** Deliverables
-    - [ ] A wake on a focused waiting session is feedback; otherwise a Manager request
+    - [ ] A wake heard while the user is present at that device (Notification Routing's presence tracker, 60 s input window) is feedback to a focused waiting session, otherwise a Manager request; with no presence at that device it becomes a proposal card (Voice-Apps.md § The desktop's always-on Manager wake, D4)
 
 *** Verification
     - test_name: vuc_w1_wake_routing_fixture
-      description: Routing on a fixture of focused and unfocused states is 100 % correct (deterministic); the false-wake rate is unchanged from the prototypes' wake bench
+      description: Routing on a fixture of focused and unfocused states, crossed with present, idle over 60 s, locked and present-on-another-device, is 100 % correct (deterministic); no absent state routes past the proposal card; the false-wake rate is unchanged from the prototypes' wake bench
       status: pending
 
 ** VUC-W2: One set of activation modes (Voice-Activation.md)

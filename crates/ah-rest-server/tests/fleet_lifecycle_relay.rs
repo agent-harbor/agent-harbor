@@ -37,7 +37,9 @@ use ah_rest_server::fleet_lifecycle_relay::spawn_fleet_lifecycle_relay;
 use ah_rest_server::{
     Server, ServerConfig,
     dependencies::DefaultServerDependencies,
-    fleet_upstream::{FleetSession, FleetSessionChange, FleetUpstream, FleetUpstreamError},
+    fleet_upstream::{
+        FleetEventFrame, FleetSession, FleetSessionChange, FleetUpstream, FleetUpstreamError,
+    },
     handlers::fleet_sessions::session_from_fleet,
 };
 use async_trait::async_trait;
@@ -86,6 +88,10 @@ struct OneHub {
     changes: Mutex<Option<mpsc::UnboundedReceiver<FleetSessionChange>>>,
     /// Every `(server, session)` the daemon asked the hub for.
     asked: Mutex<Vec<(String, String)>>,
+    /// Every `(session, query)` the daemon asked the hub's history for.
+    history_asked: Mutex<Vec<(String, Option<String>)>>,
+    /// Every `(session, last event id)` the daemon followed on the hub.
+    events_asked: Mutex<Vec<(String, Option<String>)>>,
 }
 
 fn row(session_id: &str, status: SessionStatus, origin: OriginFrontEnd) -> FleetSession {
@@ -101,6 +107,11 @@ fn row(session_id: &str, status: SessionStatus, origin: OriginFrontEnd) -> Fleet
         ended_at: None,
         origin_front_end: origin,
         host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     }
 }
 
@@ -142,6 +153,59 @@ impl FleetUpstream for OneHub {
         let mut session = session_from_fleet(&entry);
         session.task.labels.clear();
         Ok(session)
+    }
+
+    /// The hub's own history page of a session, marked so the test can see
+    /// it was relayed unchanged.
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.history_asked
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), query.map(str::to_string)));
+        if server != "hub" {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        Ok(serde_json::json!({
+            "events": [{"type": "log", "level": "info", "message": "from the hub", "timestamp": 1}],
+            "has_more": false,
+            "oldest_timestamp": 1,
+            "total_count": 1,
+        }))
+    }
+
+    /// The hub's own event stream of a session: two frames after the cursor,
+    /// with the hub's ids.
+    async fn session_events(
+        &self,
+        server: &str,
+        session_id: &str,
+        _query: Option<&str>,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, FleetEventFrame>, FleetUpstreamError> {
+        self.events_asked
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), last_event_id.map(str::to_string)));
+        if server != "hub" {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        let frame = |id: &str, message: &str| {
+            FleetEventFrame {
+            event: Some("session".to_string()),
+            id: Some(id.to_string()),
+            data: serde_json::json!({"type": "log", "level": "info", "message": message, "timestamp": 1})
+                .to_string(),
+        }
+        };
+        Ok(Box::pin(futures::stream::iter(vec![
+            frame("7", "seventh"),
+            frame("8", "eighth"),
+        ])))
     }
 
     fn session_changes(&self) -> BoxStream<'static, FleetSessionChange> {
@@ -226,6 +290,8 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
         )]),
         changes: Mutex::new(Some(receive)),
         asked: Mutex::new(Vec::new()),
+        history_asked: Mutex::new(Vec::new()),
+        events_asked: Mutex::new(Vec::new()),
     });
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -257,6 +323,71 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
     let relay = spawn_fleet_lifecycle_relay(store, hub.clone()).expect("relay");
     let mut feed = feed_from_the_start(&base).await;
     let mut seen = vec![next_change(&mut feed, &mut log).await];
+
+    // Item 7 of the daemon federation issue: a fleet session's history is its
+    // server's, relayed unchanged with the caller's query; before, the daemon
+    // answered 404.
+    let history = reqwest::get(format!(
+        "{base}/api/v1/sessions/s-tui/events/history?limit=5"
+    ))
+    .await
+    .expect("history");
+    let history_status = history.status().as_u16();
+    let history_body: serde_json::Value = history.json().await.unwrap_or_default();
+    log.record(format!("history: {history_status} {history_body}"));
+    assert_eq!(
+        history_status, 200,
+        "a fleet session's history is not relayed: {history_body}"
+    );
+    assert_eq!(history_body["events"][0]["message"], "from the hub");
+    assert_eq!(history_body["total_count"], 1);
+    assert_eq!(
+        hub.history_asked.lock().unwrap().clone(),
+        vec![("s-tui".to_string(), Some("limit=5".to_string()))],
+        "the hub was not asked for the session's page with the caller's query"
+    );
+
+    // Item 7, part 2: a fleet session's event stream is its server's,
+    // resumed after the follower's last id, each frame with the server's id;
+    // before, the daemon sent one status frame from its index.
+    let api = RestClient::from_url(&base, AuthConfig::default()).expect("client");
+    let mut resume = reqwest::header::HeaderMap::new();
+    resume.insert(
+        "last-event-id",
+        reqwest::header::HeaderValue::from_static("6"),
+    );
+    let mut relayed = api
+        .open_event_stream_with_headers("/api/v1/sessions/s-tui/events", resume)
+        .await
+        .expect("the fleet session's events");
+    let mut relayed_frames = Vec::new();
+    while relayed_frames.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(10), relayed.next()).await {
+            Ok(Some(Ok(SseItem::Event(event)))) => {
+                log.record(format!(
+                    "relayed {:?} id={:?}: {}",
+                    event.event, event.id, event.data
+                ));
+                relayed_frames.push((event.id.clone(), event.data.contains("seventh")));
+            }
+            Ok(Some(Ok(SseItem::Comment(_)))) => {}
+            other => panic!("the relayed stream ended: {other:?}"),
+        }
+    }
+    drop(relayed);
+    assert_eq!(
+        relayed_frames,
+        vec![
+            (Some("7".to_string()), true),
+            (Some("8".to_string()), false)
+        ],
+        "the hub's frames were not relayed with their ids"
+    );
+    assert_eq!(
+        hub.events_asked.lock().unwrap().clone(),
+        vec![("s-tui".to_string(), Some("6".to_string()))],
+        "the hub was not asked to resume after the follower's last id"
+    );
     let indexed = reqwest::get(format!("{base}/api/v1/sessions/s-tui")).await.expect("get");
     let indexed_status = indexed.status().as_u16();
     log.record(format!(
@@ -270,16 +401,43 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
 
     let lite = |status| FleetSession {
         host: Some("home-pc".to_string()),
+        title: Some("fix the parser".to_string()),
+        branch: Some("fes/parser".to_string()),
+        withheld: vec!["workspace".to_string()],
         ..row("s-lite", status, OriginFrontEnd::AhLite)
     };
     hub.rows.lock().unwrap().push(lite(SessionStatus::Running));
-    send.unbounded_send(FleetSessionChange::Upserted(lite(SessionStatus::Running)))
-        .unwrap();
+    send.unbounded_send(FleetSessionChange::Upserted(Box::new(lite(
+        SessionStatus::Running,
+    ))))
+    .unwrap();
     seen.push(next_change(&mut feed, &mut log).await);
 
+    // Note 437: a fleet session is listed with what its server shows it as
+    // (title, branch) and says what is withheld, not as a host and an id.
+    let list: serde_json::Value = reqwest::get(format!("{base}/api/v1/sessions"))
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("json");
+    let listed = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == "s-lite")
+        .cloned()
+        .expect("s-lite is listed");
+    log.record(format!("listed s-lite: {listed}"));
+    assert_eq!(listed["task"]["prompt"], "fix the parser");
+    assert_eq!(listed["vcs"]["branch"], "fes/parser");
+    assert_eq!(listed["withheld"], serde_json::json!(["workspace"]));
+
     hub.rows.lock().unwrap()[1] = lite(SessionStatus::Completed);
-    send.unbounded_send(FleetSessionChange::Upserted(lite(SessionStatus::Completed)))
-        .unwrap();
+    send.unbounded_send(FleetSessionChange::Upserted(Box::new(lite(
+        SessionStatus::Completed,
+    ))))
+    .unwrap();
     seen.push(next_change(&mut feed, &mut log).await);
 
     hub.rows.lock().unwrap().retain(|row| row.session_id != "s-lite");

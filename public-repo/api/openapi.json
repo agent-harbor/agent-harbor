@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.17"
+    "version": "0.6.18"
   },
   "servers": [
     {
@@ -3505,7 +3505,7 @@
       },
       "AddExtraRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.",
+        "description": "Request for `POST /api/v1/extras` (add).",
         "required": [
           "name"
         ],
@@ -15360,7 +15360,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "One session status, or several separated by commas\n([`parse_session_status_filter`])."
           },
           "task_id": {
             "type": [
@@ -26711,6 +26712,29 @@
               }
             ],
             "description": "Badge attribution: the base (target) branch the forge CLI command that\nproduced the preceding `SessionPullRequestAttributed` named\n(`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and decides the request's merge by the\ndefault branch."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPreventedHaltsEvent",
+                "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "prevented_halts"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
           }
         ]
       },
@@ -28805,6 +28829,28 @@
           }
         }
       },
+      "SessionPreventedHaltsEvent": {
+        "type": "object",
+        "description": "**Publication** of the session's prevented-halts count\n(`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number\n`ah_analytics::SessionPreventedHalts` has folded out of the session's\nqualifying objective events so far, as the daemon (or the process hosting\nthe session) computed it.\n\nThis is **not** a source event and not a counted one. The counted events\nare the five objective records of the Counted-Events table\n(`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,\n`AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this\ncarries the *derived level* over them, so a display layer can show the\nnumber without owning a second copy of the selection and dedup rule.\n\nIt is a `SessionEvent` variant rather than a separate SSE event type (the\n[`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces\nlive, and the TUI's session channel is typed as this enum\n(`ah_core::RestApiClient::stream_session_events`): a separate frame type\nwould be invisible to it. Like the warmth estimate it is derived server\nstate: it is published into a session's stream, never appended to the\ndurable timeline and never recorded, so it carries no SSE id and a reader\nthat does not know the variant drops it.\n\nBeing a level and not an increment, it is idempotent: a stream that\nrepublishes it (a reconnect, a second subscriber) is consistent, and the\ndisplay layer simply holds the last one it was given.",
+        "required": [
+          "count",
+          "timestamp"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deduplicated prevented-halt episodes attributed to the session so far.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp of the event whose fold produced this count.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionPriority": {
         "type": "string",
         "description": "How soon the user wants a session handled.\n\nThe variants are declared **most urgent first**, and the ordering is derived\nfrom that declaration: `Urgent > High > Normal > Low`. Sorting a list in\ndescending order therefore puts `Urgent` first, which is the order the inbox\nshows. The declaration order is load-bearing (the ordering and the SSZ tag\nboth read it), so a new level must be inserted at its rank.",
@@ -30577,7 +30623,7 @@
           "requestsWithoutReal": {
             "type": "integer",
             "format": "int64",
-            "description": "Requests that have no real cost (a subscription plan's, whose cost is\nnot estimated, or an account the record does not name).",
+            "description": "Requests that have no real cost (a subscription plan's without a\nplan-cost estimate, or an account the record does not name).",
             "minimum": 0
           }
         }
@@ -30597,10 +30643,16 @@
             "description": "Served on an API key: the real cost is the API-equivalent cost.",
             "minimum": 0
           },
+          "planEstimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on a subscription plan whose real cost is the plan cost of its\naccount's estimate (`specs/Credentials-Management.md` § Plan cost):\nan estimate, the `≈` of the real figure. Absent from a server that\npredates it, read as 0.",
+            "minimum": 0
+          },
           "planWithoutEstimate": {
             "type": "integer",
             "format": "int64",
-            "description": "Served on a subscription plan whose cost is not estimated: no real\ncost.",
+            "description": "Served on a subscription plan whose account has no plan-cost estimate\nfor the request's model class and mode: no real cost.",
             "minimum": 0
           },
           "unknown": {

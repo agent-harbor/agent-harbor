@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. Before FES-M5 the operator schedules UI-Broker M1, or approves this campaign's hosts to execute it in its own file. FES-M9 waits for Self-Hosted-Fleet M11.
+  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. FES-M5 needs UI-Broker M1a only (client attention reports, built by notif-routing for Notification-Routing A.10a; operator, 2026-11-27), not all of M1. FES-M9 waits for Self-Hosted-Fleet M11.
   :last_updated: 2026-11-03
   :current_milestone: FES-M0
   :executive_summary: Planned. AH surfaces for GUI front-ends: live direct sessions, initiatives, review record, inbox cursors, front-end presence, trace URLs, remote test runs.
@@ -37,8 +37,14 @@
   - *Used as is.* =GET /api/v1/inbox= is Inbox-Prioritization M4 (depends
     only on completed M0 and M2). Inbox M5's client-side "Prev walks visited
     items" is superseded by FES-M13's server-side stack.
-  - *Prerequisite.* Presence ingestion (=UserPresenceState=,
-    =/api/v1/ui/stream=) is UI-Broker M1; none of it exists in code. FES-M5
+  - *Prerequisite.* Presence ingestion is UI-Broker M1, split on
+    2026-11-27 (operator): M1a, the client attention reports
+    (=PUT/DELETE /api/v1/ui/clients/{client_id}=, carrying =front_end_id=),
+    is the only part FES-M5 needs; M1b (=UserPresenceState=,
+    =/api/v1/ui/stream=) is not a prerequisite. =front_end_id= is an FES-M0
+    descriptor id (=ah-webui=, =ah-tui=, =ah-gui=, =telegram= or an
+    extension's id), separate from =client_id=, and does not reuse FES-AREQ10
+    =originFrontEnd=. FES-M5
     adds the small part of UI-Broker M4 it needs (=ah agent ui presence
     --json=) and records that in the UI-Broker file.
   - *Prerequisite.* A Windows executor that accepts remote tasks is
@@ -111,8 +117,8 @@
   - The operator approves every =*** Spec Changes= entry (asked in the
     host's window under the old-school process). Dependent milestones do not
     start on =approval: pending=.
-  - The operator schedules UI-Broker M1, or approves this campaign's hosts to
-    execute it in its own file, before FES-M5; likewise Self-Hosted-Fleet
+  - UI-Broker M1a lands before FES-M5 (scheduled 2026-11-27: notif-routing
+    builds it in the UI-Broker file); likewise Self-Hosted-Fleet
     M11 before FES-M9, and the RTR plan before FES-M10.
   - FES-M0's edits to the FCM and UI-Broker files (the moves above) are
     approved by the operator with FES-M0's specs.
@@ -233,11 +239,36 @@
     - spec: specs/Session-Lifecycle.md
       sections: Every Session on the Lifecycle Feed (FES-M0)
       summary: Records the operator direction of 2026-11-27 (Note 373) verbatim. Adds "Through the local daemon": the daemon journals its fleet index's changes on its own feed, announces a session it holds itself once, and treats relayed sessions as org-level.
-      commits: this commit
+      commits: 230c9f3cf8
       approval: pending (the operator direction itself is the operator's words; the design paragraph is proposed)
     - spec: specs/REST-Service/API.md
       sections: Session Lifecycle Feed
       summary: Adds the optional host field to lifecycle frames, the daemon's use of it for fleet sessions (the catalog name only as a fallback), and the daemon's lookup of an unindexed session id across its connected servers before answering 404.
+      commits: 230c9f3cf8
+      approval: pending
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Origins and front-end descriptors (Note 418). originFrontEnd values are origin kinds and descriptor ids name front-ends with presence. One mapping joins them: webui is ah-webui, tui is ah-tui, an extension's origin is its descriptor id, and cli, ah-lite, manager and unknown name none. ah-webui and ah-tui read as webui and tui.
+      commits: 16bdb6b6cd
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: status takes one session status or several separated by commas, and an unknown value is refused with 400 rather than answered with an empty list. nextPage is a path with its query, the request's filters repeated (issue 2026-11-27-the-session-list-cannot-serve-a-large-fleet, defect 2).
+      commits: 9f4a65e490
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Lifecycle frames carry title (the prompt's first line, at most 160 characters, absent when withheld), description, handle, branch and withheld. The daemon keeps them in its fleet index and lists fleet sessions with them, not as a host and an id (Note 437).
+      commits: c52caf2ac5
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Event hub, "Late joiners"
+      summary: On a session's event stream every timeline frame carries its sequence number as its id, the same live and in replay. The replay is in event order (store order), not sorted by timestamp. Derived publications stay unnumbered, and a resume after n starts at n+1 (manager Notes 538 and 539).
+      commits: ed335158fe
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: total counts the whole list, the same on every page: the stored sessions plus the newest 1,000 recording-only sessions, not what one page read.
       commits: this commit
       approval: pending
 
@@ -263,10 +294,36 @@
       vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
     - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
       file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
-      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label.
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query. Its GET /events is the hub's own stream, resumed after the follower's Last-Event-ID, each frame with the hub's id.
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.
+    - test_name: display_fields_survive_changes_and_resyncs_that_omit_them
+      file: crates/ah-server/src/session_index.rs
+      description: A fleet session's title, description, branch and withheld list come from its frames, and survive a later frame and a resync entry that leave them out. The daemon lists a fleet session with them (checked in test_daemon_lifecycle_feed_carries_its_federated_fleet).
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-server --lib session_index)
+      negative_control: A frame naming a new title replaces the old one.
+    - test_name: the_legacy_stream_numbers_live_frames_as_its_replay_does
+      file: crates/ah-rest-server/tests/session_event_ids.rs
+      description: On the mock server's legacy stream, every live timeline frame carries an id, counting up by one; the replay gives the same events the same ids in event order, though one has a whole-second timestamp earlier than the two before it; a resume after an id is exact. The same checks on the real store's topic stream are live_and_replayed_frames_carry_the_same_ids_in_event_order.
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-rest-server --test session_event_ids)
+      falsifying_mutation: Without this commit's sessions.rs change it fails with "live frame "first" carries no id".
+      negative_control: A resume after the last id sends none of the four events again.
+    - test_name: every_page_of_a_session_list_reports_the_same_total
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
+    - test_name: a_terminal_status_reported_three_times_is_written_once
+      file: crates/ah-rest-server/src/models.rs
+      description: A failed status reported by a REST transition, by the recorder and by a second transition is written once; after a resume, a later failed is written again.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      negative_control: running then failed after the first failed are both written.
+    - test_name: test_origin_front_end_descriptor_mapping
+      file: crates/ah-domain-types/src/session_origin.rs
+      description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-domain-types --lib session_origin)
+      negative_control: telegram, ah-gui and ah-background stay their own origins, unchanged.
 
 *** Implementation Details
     - 2026-11-26, plan (driver =fes-m2@ctf-proto=). The operator started FES-M2 ahead of FES-M1 ("yes, do all three", 2026-11-26), so FES-M2 does not wait for its =depends_on=. Its last deliverable, the fleet scenario with a direct session, lands with FES-M1.
@@ -416,7 +473,7 @@
    :PROPERTIES:
    :status: planned
    :depends_on: FES-M0
-   :external_prereqs: UI-Broker-M1
+   :external_prereqs: UI-Broker-M1a
    :complexity: large
    :END:
 
@@ -439,7 +496,7 @@
       status: pending
 
 *** Modules to Study & Entry Points
-    - UI-Broker M1 as landed (presence ingestion); it does not exist on 2026-11-03.
+    - UI-Broker M1a as landed (client attention reports): =crates/ah-notification-routing/src/attention_handlers.rs=, =crates/ah-rest-api-contract= =client_attention.rs=, and the reporters in =crates/ah-tui/src/attention.rs=, =electron-app/src/main/attention.ts= and =webui/app/src/lib/attention-reporter.ts=.
     - =crates/ah-core/src/communication.rs= =ChannelCapabilities=; =ah-lib/skills/=; =crates/ah-cli/src/lib.rs= =AgentCommands= (no =Ui= variant yet).
     - =specs/Extensions.md= (=extension.toml=).
 

@@ -1086,7 +1086,7 @@
     - [ ] Projection of stored accounts into =<managed-home>/.config/muse/auth.json= (0600) before launch; =META_API_KEY= for static keys
     - [ ] Vault payload, provider headers and sync policy in =crates/ah-credentials/src/{vault_payload,provider_headers}.rs=; =ah credentials mint= decision recorded
     - [ ] Fault-Injection table row and =scripts/probe_agent_credential_reload.py= Muse spec
-    - [ ] Settle Q12 (does a static key leak into Muse's tool environments?) with the M2 mock; supply static keys through =--api-key-stdin= for =exec= if it does
+    - [ ] Supply static keys to =exec= through =--api-key-stdin= ([[file:../specs/3rd-Party-Agents/Muse.md][Muse.md]] § Credentials, item 1), and settle Q12 (does a key in the environment reach Muse's tool environments?) with the M2 mock for the TUI and =serve=, which take it from the environment
     - [ ] =ah credentials reauth muse= re-runs the device login inside the same AH-owned home
     - [ ] Spec §Credentials updated from Q3–Q5 and Q12 results; the =# ah:credentials= block filled in
 

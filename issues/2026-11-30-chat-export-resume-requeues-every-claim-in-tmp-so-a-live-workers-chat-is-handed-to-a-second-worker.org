@@ -1,0 +1,100 @@
+#+TITLE: Chat export resume requeues every claim in tmp/, so a live worker's chat is handed to a second worker, and the export is staged over the claim itself
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: scripts/chat-maildir.ts, scripts/download-worker.ts, docs/Maildir-Chat-Export.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =scripts/chat-maildir.ts=:
+
+  - =resumeInterrupted()= renames every entry of =tmp/= to =new/= with no
+    owner or liveness check ("Resume interrupted downloads (move all tmp/ →
+    new/)").
+  - =completeChatDownload()= writes the full export to
+    =tmp/<filename>=, the claim file itself, and then renames it to =cur/=.
+  - =addDiscoveredChat()= skips a chat only when it is in =cur/= or =new/=
+    ("Check if already exists in cur/ or new/"); a chat in =tmp/= is queued
+    again under a fresh =Date.now()= filename.
+  - =generateFilename()= maps both =/= and =:= to =_=, so the filename does
+    not decode back to the provider's chat ID.
+
+  Several workers run at once (=scripts/download-worker.ts=,
+  =downloadChatsParallel= in =scripts/chat-sync.ts=, =--workers N=). So a
+  =resume= run while worker A downloads moves A's claim to =new/=; worker B
+  claims it; whichever renames into =cur/= last wins, possibly with older
+  content. A =resume= during A's write requeues a partial or full export as
+  a "stub", which the next claim parses as =ChatMetadata= or skips.
+
+* Expected
+
+  =docs/Maildir-Chat-Export.md= (§ File Naming Convention, § 2. Download
+  Phase, § resume, § Parallel Downloads): a claim is named
+  ={name},{host}-{pid}=; the export is staged in ={name},{host}-{pid}.part=,
+  never in the claim; a worker publishes only while it still holds its
+  claim; =resume= moves back only claims whose owner has exited on this
+  host; discovery skips chats in =cur/=, =new/= or =tmp/=; the chat ID field
+  is percent-encoded and lookups match on =(service, chat id)=.
+
+* Evidence
+
+  Measured by search: the commands below ran on 2026-11-30 against
+  =origin/agents= =3019830c7=. No build and no test ran. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed and found the same code paths. The guide was corrected
+  to the intended design in =212961ef2= (branch =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:scripts/chat-maildir.ts | sed -n 304,321p
+    /**
+     * Resume interrupted downloads (move all tmp/ → new/)
+     */
+    resumeInterrupted(): number {
+      const tmpDir = path.join(this.baseDir, this.service, 'tmp');
+      const newDir = path.join(this.baseDir, this.service, 'new');
+
+      if (!fs.existsSync(tmpDir)) return 0;
+
+      const files = fs.readdirSync(tmpDir);
+      for (const file of files) {
+        const srcPath = path.join(tmpDir, file);
+        const destPath = path.join(newDir, file);
+        fs.renameSync(srcPath, destPath);
+      }
+
+      return files.length;
+    }
+  $ git show origin/agents:scripts/chat-maildir.ts | grep -n "already exists in cur/ or new/\|const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename)\|fs.writeFileSync(tmpPath\|replace(/\[/:\]/g, '_')" | head -6
+  80:    const sanitizedId = chatId.replace(/[/:]/g, '_');
+  104:    // Check if already exists in cur/ or new/
+  123:        return this.parseFilename(f) === chatId.replace(/[/:]/g, '_');
+  140:        return this.parseFilename(f) === chatId.replace(/[/:]/g, '_');
+  194:    const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
+  207:    fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+  #+end_example
+
+* Related
+
+  =issues/2026-11-30-incremental-chat-sync-treats-an-unchanged-or-unknown-message-count-as-unchanged-content.org=
+  (same scripts, change detection).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix is a TypeScript test of =ChatMaildir= on a temporary
+  directory, next to the other =scripts/test-*.ts= tests: worker A claims a
+  chat and starts staging; =resumeInterrupted()= runs; assert that A's
+  claim is still in =tmp/= and that no second claim of the chat can be
+  made; assert that =addDiscoveredChat()= for the same chat ID adds nothing
+  to =new/=; kill A's process (or fake a dead pid) and assert that =resume=
+  then requeues exactly one stub, which parses as =ChatMetadata=. Control:
+  a single worker's claim, download and completion with no =resume= ends
+  with one file in =cur/=. A chat ID containing =_= and =/= round-trips
+  through the filename.

@@ -554,15 +554,19 @@ impl<'a> LlmProxyStore<'a> {
     }
 
     /// The fingerprint report of `org_id`, if a proxy pushed one.
+    ///
+    /// One pooled connection: the dialect is read from it
+    /// ([`portable_conn`]) rather than from a probe that would wait for a
+    /// connection of its own first.
     pub async fn registration(&self, org_id: &str) -> Result<Option<ProxyRegistrationRow>> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
             "SELECT org_id, url, ca_sha256, not_after, rotated_at, name_constraints, \
                service_token_id, updated_at, custody \
              FROM llm_proxy_registrations WHERE org_id = ?",
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(org_id).fetch_optional(self.pool).await?;
+        );
+        let row = sqlx::query(&sql).bind(org_id).fetch_optional(&mut *conn).await?;
         row.as_ref().map(registration_row).transpose()
     }
 }

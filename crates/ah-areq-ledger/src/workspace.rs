@@ -41,6 +41,9 @@ pub struct WorkspaceReader {
     roles: RolesSource,
     cache: SnapshotCache,
     session_branches: Vec<String>,
+    /// The repositories the last read found checked out, which
+    /// [`WorkspaceReader::fingerprint`] watches.
+    last_paths: Vec<PathBuf>,
 }
 
 impl WorkspaceReader {
@@ -50,6 +53,7 @@ impl WorkspaceReader {
             roles,
             cache: SnapshotCache::default(),
             session_branches: Vec::new(),
+            last_paths: Vec::new(),
         }
     }
 
@@ -76,6 +80,8 @@ impl WorkspaceReader {
             },
         };
 
+        self.last_paths =
+            roles.iter().filter(|r| r.path.exists()).map(|r| r.path.clone()).collect();
         let mut keep = Vec::new();
         let mut repos = Vec::new();
         for roles in roles {
@@ -233,6 +239,38 @@ impl WorkspaceReader {
             }
         }
         edits
+    }
+
+    /// A digest of every ref of the repositories the last read found
+    /// (branches, remote-tracking branches and tags), or `None` before the
+    /// first read. It changes when anything is pushed, fetched, committed or
+    /// tagged, so a caller can recompute as soon as it does instead of
+    /// waiting for its timer (`specs/Manager-Agent.md` `FM-AREQ40`: "Events
+    /// (a push, a journal entry, a spec edit) only tell the server to
+    /// recompute sooner"). One `git for-each-ref` per repository; no tree is
+    /// read.
+    pub fn fingerprint(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.last_paths.is_empty() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        for path in &self.last_paths {
+            hasher.update(path.to_string_lossy().as_bytes());
+            let refs = source_git(
+                path,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/heads",
+                    "refs/remotes",
+                    "refs/tags",
+                ],
+            )
+            .unwrap_or_else(|error| format!("unreadable: {error}"));
+            hasher.update(refs.as_bytes());
+        }
+        Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// The branches live sessions work on (from the server's session

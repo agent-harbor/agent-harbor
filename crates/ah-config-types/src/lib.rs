@@ -43,6 +43,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod multiplexer_navigation;
 pub mod network;
+pub mod notifications;
 pub mod org;
 pub mod plugin_host;
 pub mod policy_floor;
@@ -57,6 +58,7 @@ pub mod sandbox_defaults;
 pub mod sandbox_profiles;
 pub mod screen_activity;
 pub mod secret_shielding;
+pub mod semantic_index;
 pub mod server;
 pub mod session_trust;
 pub mod sharing;
@@ -70,6 +72,7 @@ pub mod telemetry;
 pub mod ui;
 pub mod upgrades;
 pub mod vcs_activity_metrics;
+pub mod workspace_tools;
 
 #[cfg(test)]
 mod manager_config_tests {
