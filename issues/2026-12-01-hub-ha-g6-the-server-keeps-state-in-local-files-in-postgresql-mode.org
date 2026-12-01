@@ -1,0 +1,23 @@
+#+TITLE: The server keeps state in local files and a per-host SQLite even in PostgreSQL mode
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-local-db/src/history/fts_store.rs, crates/ah-rest-server/src/session_queue.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M3, FHA-M4)
+  :END:
+
+* Observed
+
+  With =AH_HUB_POSTGRES_URL= set, the server still keeps =history.sqlite= (SQLCipher + FTS5), recordings, the agent-notification queue, the session-queue watcher's raw =SqlitePool=, the lifecycle journal file, the safety-action store, webui password and passkeys, =api-keys/=, =bootstrap/=, identity and CA, the vault, =connector-proposals=, =manager-conversations=, =areq-stage-clock.json= and the =accounts.toml= that the account-limits view reads in local files.
+
+* Expected
+
+  In PostgreSQL mode each of these is a table, or a read-only input the deployment delivers to every replica. The server runs with its state directory read-only (FHA-AREQ3).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M3, FHA-M4; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Await the operator's approval of specs/Negotiated-Access-Standard.md (decisions NS1 to NS7, now ruled on 2026-12-01 and written in). Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
+  :next_steps: The standard is approved 2026-12-01 by ZK (drop-in package); decisions NS1 to NS7 are written in. Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
   :last_updated: 2026-12-01
   :current_milestone: NM1
   :executive_summary: A vendor-neutral open standard: services offer action-and-resource scopes, each action with a required risk tag, and narrowing by API; a broker holds the full credential and narrows it for a session and on request, negotiated like sudo; a service that does not conform is served by a broker-issued credential; a held, approve and resume exchange covers the per-call decisions. Agent Harbor's broker implements it.
@@ -19,7 +19,7 @@
   2026-12-01 from the operator's directions of that day: a
   lightweight standard of granular scopes and attenuation, with our broker
   implementing it for a service that does not. Every Spec Changes entry is
-  approval: pending. Milestone ids here are NM1 to NM5; N0 to N3 are the standard's levels.
+  approved 2026-12-01 by ZK (drop-in package). Milestone ids here are NM1 to NM5; N0 to N3 are the standard's levels.
 
 * Milestones
 
@@ -45,7 +45,7 @@
       sections: the whole document
       summary: New vendor-neutral specification.
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
 
 ** NM2: Reference library, fixture service and fixture tool
    :PROPERTIES:

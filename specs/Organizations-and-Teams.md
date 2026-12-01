@@ -171,6 +171,12 @@ the currently-selected team and offer a team switcher for users who belong to
 several teams. Organization-level (unassigned) resources remain accessible to
 organization operators.
 
+A request with **no active team** (the user has no team in the resolved
+organization, or none that passes the live membership check) addresses
+organization-level resources only: lists return rows whose `team_id` is NULL and
+never another team's rows, and a create leaves `team_id` NULL. In a deployment
+with no teams every row is organization-level, so nothing is hidden there.
+
 ## Configuration Tiers
 
 The [configuration system](Configuration.md) resolves values from layered sources
@@ -386,8 +392,19 @@ transaction. Every team-management route therefore follows the same shape:
 
 The workspace list and the workspace move (`GET /api/v1/orgs/:org_id/workspaces`,
 `PATCH …/workspaces/:workspace_id/team`) follow the same contract. The request
-role may read the org's workspaces and write only `workspaces.team_id`: it can
-neither rename a workspace nor re-home it to another org.
+role may read the org's workspaces and write only the `team_id` of a workspace
+and of the rows it owns: it can neither rename a workspace nor re-home it to
+another org.
+
+**A move takes the workspace's resources with it.** A team owns sessions and
+tasks through their workspace ([Entity Model](#entity-model)), so the move sets
+the destination `team_id` on the workspace and, in the same transaction, on
+every row the workspace owns: its sessions and tasks with their satellites,
+drafts and starting points, and the scheduled and delegated work that launches
+into it. Team access is checked per request against live membership, so from
+the commit the destination team's members reach the workspace's sessions,
+running ones included, and the source team's members no longer do. A move never
+leaves a workspace's resources under two teams.
 
 **Enrolling an executor for a team** accepts only one of the org's **own**
 executors. The executor id must name either a `managed_executors` row of the

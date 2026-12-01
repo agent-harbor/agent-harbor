@@ -1,0 +1,23 @@
+#+TITLE: Context asks, account-switch asks, inbox claims and manual refreshes are held only in memory
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-rest-server/src/context_asks.rs, account_switch_asks.rs, inbox_claims.rs, account_limits/manual.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M10)
+  :END:
+
+* Observed
+
+  The brokers keep their queues in memory (=context_asks.rs:129=, =account_switch_asks.rs:102=, =inbox_claims.rs:31=, =account_limits/manual.rs:351=). Nothing survives a restart. With two replicas an ask posted on A is invisible to a proxy polling B (=holder_unreachable=).
+
+* Expected
+
+  Asks and claims are rows with deadlines, delivered by notice to whichever replica the holder polls (FHA-AREQ3).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.
