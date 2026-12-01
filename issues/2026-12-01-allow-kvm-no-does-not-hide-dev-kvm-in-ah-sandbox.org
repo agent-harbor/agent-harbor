@@ -1,0 +1,50 @@
+#+TITLE: --allow-kvm no does not hide /dev/kvm in ah sandbox, and the KVM test passes either way
+# cspell:words vhost
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents (read of crates/ah-cli/src/sandbox.rs, crates/sandbox-core, crates/sandbox-devices, tests/vm-enforcement), Linux workstation
+  :area: crates/sandbox-core process/mod.rs hide_prohibited_devices, crates/sandbox-devices, tests/vm-enforcement/src/kvm_device_tester.rs
+  :END:
+
+* Observed
+
+  Found by reading the code while drafting the sandbox-job Docker/KVM
+  amendment. No sandbox was run.
+
+  - =ah sandbox= (and so every REST =local-sandbox= job) builds its sandbox
+    with =create_sandbox=, which does not request the minimal =/dev=
+    (=with_minimal_dev= is used only by =SessionSandbox=). The workload sees
+    the host's =/dev=, minus what =hide_prohibited_devices= covers:
+    =/dev/mem=, =/dev/kmem=, =/dev/port=, and =/dev/fuse= when containers are
+    not allowed. =/dev/kvm= is not in either list.
+  - =--allow-kvm= reaches only =Sandbox::with_vm_devices= /
+    =with_container_and_vm_devices=. =sandbox_devices::DeviceManager= then only
+    logs whether =/dev/kvm= exists (=setup_kvm_devices=). Nothing hides or
+    exposes a node.
+  - On NixOS =/dev/kvm= is =crw-rw-rw- root kvm=. So a job launched with
+    =allowKvm: false= can open =/dev/kvm=.
+  - The same applies to =/dev/vhost-vsock= and =/dev/vsock= where the host
+    has them. vsock is a channel outside the network namespace. The
+    session-sandbox seccomp filter blocks =AF_VSOCK= for that reason, but
+    =ah sandbox= in static mode installs no filter.
+  - M8's =kvm_device_tester= reports success when =/dev/kvm= is accessible
+    *and* when it is not, so it cannot catch this.
+
+* Expected
+
+  Local-Sandboxing-on-Linux.md §9 and §13 make =/dev/kvm= an opt-in
+  (=--allow-kvm=). specs/CLI/sandbox.md describes =--allow-kvm= as the toggle
+  for exposing =/dev/kvm=. With =no=, the device must not be openable inside
+  the sandbox. The proposed amendment (§23.2, 2026-12-01) states this and
+  names the failing-first tests =t_ah_sandbox_job_kvm_hidden_without_allow_kvm=
+  and =t_ah_sandbox_job_kvm_boots_tiny_guest=.
+
+* Notes
+
+  The fix belongs with the §23.2 implementation: hide =/dev/kvm= unless KVM is
+  allowed, and never expose =vhost-*= or =vsock= nodes. Then replace the
+  vacuous tester assertion with one that fails when the observed access does
+  not match the flag.
