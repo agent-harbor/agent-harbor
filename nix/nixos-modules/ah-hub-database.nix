@@ -180,14 +180,23 @@ let
 
   # Whether this node is the primary: PostgreSQL answers and is not in
   # recovery. Prints `primary`, `replica` or `down`.
+  # This node's role as Patroni sees it, from its REST API: `GET /primary`
+  # answers 200 only on the leader, and `GET /replica` only on a running
+  # replica (https://patroni.readthedocs.io/en/latest/rest_api.html#health-check-endpoints).
+  # Not `pg_is_in_recovery()`: during a bootstrap PostgreSQL is up and out of
+  # recovery before post_bootstrap has run, and a unit that took that for
+  # "primary" raced post_bootstrap to create the hub's database, failing the
+  # bootstrap. Patroni takes the leader key only after post_bootstrap.
   roleLib = ''
     node_role() {
-      r="$(${psql} -h ${socketDir} -p ${toString cfg.port} -U postgres -d postgres -XAtc 'SELECT pg_is_in_recovery()' 2>/dev/null || true)"
-      case "$r" in
-        f) echo primary ;;
-        t) echo replica ;;
-        *) echo down ;;
-      esac
+      rest=https://${me.address}:${toString cfg.restApiPort}
+      if ${pkgs.curl}/bin/curl -sf -o /dev/null --max-time 5 --cacert ${lib.escapeShellArg cfg.tls.caFile} "$rest/primary"; then
+        echo primary
+      elif ${pkgs.curl}/bin/curl -sf -o /dev/null --max-time 5 --cacert ${lib.escapeShellArg cfg.tls.caFile} "$rest/replica"; then
+        echo replica
+      else
+        echo down
+      fi
     }
   '';
 
