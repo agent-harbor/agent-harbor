@@ -268,6 +268,112 @@
    | FHA-M13 | Rolling upgrades, client failover, the gates | lead + hub-ha-nixos | after FHA-M8..M12 | — | hub-perf-lead (harness) |
    | FHA-M15 (optional) | Percona pg_tde option | =hub-ha-tde= (to launch) | only when a deployment needs it | anything; it gates nothing | hub-ha-nixos |
 
+** Driver briefs (held until the operator approves FHA-AREQ1..9, 12 and 15)
+
+   Waves, five executors at most at once:
+   - First wave, at approval: FHA-M2, FHA-M3, FHA-M4, FHA-M6 and FHA-M8.
+     The lead does FHA-M1 alongside them.
+   - Second wave, as first-wave slots free: FHA-M5 (after FHA-M2), FHA-M12,
+     FHA-M9 (continuing FHA-M8's executor), and FHA-M10 (once HHP-M4 has
+     landed).
+   - FHA-M11 runs with the MRP campaign's MRP8. FHA-M13 is the lead's, with
+     hub-ha-nixos.
+
+   Every brief carries these rules:
+   - Read this file, =specs/Durable-Execution-State-and-HA.md= § 10 and
+     agent-harbor's =AGENTS.md= first.
+   - Work in your own worktree from =agents=, land through the landing
+     queue, and report to =nixos-ci-bare-003:hub-ha@agent-upgrades=.
+   - Test-first: each deliverable comes with the test its verification
+     names, and a fix ships with a regression test that you have watched
+     fail on revert.
+   - Run the tests the change adds and the package tests of each crate you
+     touch, not the complete suite.
+   - Do not spawn helpers.
+   - No attribution trailers.
+   - This file describes no deployment, and briefs must not either. Fleet
+     work goes to dotfiles' =milestones/2026-12-01-Fleet-Hub-HA.milestones.org=.
+
+   - =hub-defects@agent-upgrades= (FHA-M2): drop the legacy history tables
+     left by the SDS3 cutover (issue 2026-11-22). Guard the drop with a
+     parity check against the history store, so a partial copy refuses.
+     Test =legacy_history_tables_are_dropped_only_after_parity=. The
+     migration must not run =VACUUM= itself: reclaiming the space is a
+     deployment's planned step. Coordinate with fsa-mgr (SDS30), who rewrites
+     the same file.
+   - =hub-ha-history= (FHA-M3): a PostgreSQL implementation of the history
+     store behind the trait =crates/ah-local-db/src/history/fts_store.rs=
+     implements. Use =tsvector= with a GIN index, plus =pg_trgm= where FTS5
+     trigram queries are used. Ranking and results must match FTS5 on the
+     shared corpus within a stated tolerance; state the tolerance in the
+     test. In PostgreSQL mode the server opens no =history.sqlite=. Tests:
+     =history_store_conformance_on_both_backends=,
+     =postgres_mode_opens_no_sqlite_history=. Coordinate with sds3-fix
+     (history schema) and the Hub-Synced-Session-Search owner.
+   - =hub-ha-state= (FHA-M4): give every G6 store a table on both backends
+     (gap table, "What the self-hosted single-owner server lacks"). Start
+     with the agent-notification queue and the session-queue watcher's raw
+     =SqlitePool=, because they block a read-only state directory. Then
+     move recordings in as content-addressed chunks with retention.
+     Identity, the CA and bootstrap secrets are read-only inputs the
+     deployment delivers. Tests:
+     =postgres_mode_runs_with_a_read_only_state_dir=,
+     =recordings_survive_a_replica_host_change=. Coordinate with
+     hub-perf-roster: the lifecycle journal file moves into a table with a
+     shared epoch.
+   - =hub-ha-nixos= (FHA-M6, later FHA-M13 with the lead): a NixOS
+     hub-database module with PostgreSQL 17 under Patroni and etcd
+     (=synchronous_mode= on, not strict). TLS with =verify-full= and
+     =hostssl=-only =pg_hba=. pgBackRest with =repo-cipher= and WAL
+     archiving, and a restore-drill unit. The local HAProxy router as part
+     of the hub module's replica role. Exportable alert rules. The volume
+     layout is an option: the deployment provides encrypted volumes. NixOS
+     VM tests =t_hub_pg_failover= and =t_hub_pg_backup_restore=.
+     Product-generic: no host names, addresses or fleet secrets.
+   - =hub-ha-replica= (FHA-M8, then FHA-M9):
+     - G1 first: startup reconciliation touches only sessions whose lease
+       names this node, and adopts sessions whose owner's lease has
+       expired (=crates/ah-cli/src/daemon/runtime.rs:2219=).
+     - Then G5: put each singleton under M14's explicit mode, with M11's
+       =DbClaimedShardExecutor=. Pull M17's =inventory_leases= forward.
+     - Then G7: require node identity in multi-replica mode.
+     - Tests: =restarting_one_replica_leaves_the_others_sessions_running=
+       and =each_singleton_runs_once_across_two_replicas=. These need a
+       two-process test harness on one PostgreSQL. Build it once, so that
+       FHA-M9, FHA-M10 and FHA-M13 reuse it.
+     - Coordinate with the owners of Durable-HA M14, M17 and M18.
+   - =hub-ha-migrate= (FHA-M5, second wave): =ah server db migrate= with
+     =--delta-since=, =--verify= and =--reverse=. Write a delta rule for
+     every table; the tool refuses a table without one. It opens SQLCipher
+     sources the way the server does. Document the rehearsal procedure in
+     =docs/PostgreSQL-Deployment.md=. Tests:
+     =migrate_round_trip_preserves_every_row=,
+     =migrate_refuses_a_table_without_a_delta_rule=.
+   - =hub-ha-proxy= or =llm-ha@main-manager= (FHA-M12, second wave;
+     agent-upgrades and main-manager choose which):
+     - On the client, =[llm-proxy] urls= as an ordered list with pins,
+       failover and calm failback, and the bound account on every request.
+       Cache the registration on the device.
+     - A stateless proxy mode that refuses a disk state directory.
+     - Live load per account published to the hub.
+     - ABG-M1 (the affinity record written before =session.json=) must
+       land first.
+     - Tests: =fallback_proxy_adopts_the_bound_account=,
+       =launch_succeeds_with_hub_down_from_cached_registration=,
+       =stateless_proxy_refuses_a_disk_state_dir=.
+   - =hub-ha-fanout= (FHA-M10, second wave, after HHP-M4):
+     - The =pg_notify= change channel. The notice carries topic and
+       sequence only, never the payload, and a periodic re-read repairs a
+       lost notice.
+     - Publish only after the append's own commit, never waiting for the
+       session index.
+     - Feed the roster, inbox, lifecycle, account-limits SSE, the
+       =llm_usage= bus, PTY and plugin frames, and the asks and claims,
+       from the channel.
+     - Measure the acceptance numbers in the FHA-M10 table on the HHP
+       harness.
+     - Coordinate with hub-perf-lead and hub-perf-fanout.
+
 ** Acceptance gates
 
    Each runs in the two-replica NixOS VM tests under the production-shaped load of the HHP harness
