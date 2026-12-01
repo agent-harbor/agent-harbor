@@ -237,20 +237,38 @@ path.
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
 seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server does not hand over its history exposure (the first pending block
-below); and a seeded launch with a server target (`--server`, `--api-base-url`)
+another server hands over no history exposure, and the AHR does not record the
+exposure that the proposal in the first pending block below replays; and a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
-17 proposes this reading of "It inherits the parent's repository history"; it is
-built, and an operator ruling replaces it. A parent that is a session of this
-machine's daemon hands over its whole persisted account affinity, history
-exposure included. A parent on another server hands over only what its session
-view carries, `accountAffinity` (its account and its permitted accounts), so the
-seeded session inherits that account when permitted but not the parent's
-history-exposed repositories. Why: the session view has no field for them, and
-adding one changes the REST contract, which this slice does not.
+**Pending operator approval (FM2 slice S3, 2026-11-29; rewritten 2026-12-01).** FM2
+Spec Changes record 17 proposes this reading of "It inherits the parent's repository
+history"; it is not built, and an operator ruling replaces it. A parent's history
+exposure is the set of repositories whose history its context saw
+(`history_exposed_repositories` of its account affinity). It travels with the parent's
+recording, so a parent of this machine's daemon and a parent on another server hand
+over the same set:
+
+- The seeding host replays the parent's AHR, which the seed already downloads, through
+  the account-lineage replay, and takes the history exposure from it. It takes the
+  account and the permitted accounts from the session view's `accountAffinity`.
+- The AHR records every widening of the exposure. `SessionStarted` carries `llmPolicy`
+  whether or not an account is bound, and a later launch that widens the exposure adds
+  it to the AHR's account-lineage events, by an additive field or event. The recorded
+  policy also carries the governing data sources.
+- The session view therefore needs no new field.
+
+Two other carriers were examined and do not suffice. Moving a session's leader as
+[Session Leadership Migration](Session-Leadership-Migration.md) does carries the
+exposure only between executors of one server, read from that server's session record.
+A branch pushed to VCS, with or without unpersisted patches, carries the tree, not the
+repositories the transcript saw: a repository that was parked or removed, or whose
+history came from the parent's own parent, leaves no trace in it, and the code at a
+commit is already covered by the seeded launch's own workspace policy. The current
+build hands over no history exposure for a parent on another server: it inherits that
+parent's account when permitted, from `accountAffinity`, and nothing else of its
+affinity.
 
 **Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
 18 proposes where `--json` reports the import's coverage; it is built, and an
