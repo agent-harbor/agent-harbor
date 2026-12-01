@@ -655,7 +655,7 @@
 
 *** Deliverables
     - [ ] Client: =[llm-proxy] urls= (an ordered list; =url= stays as a one-element alias) with both CA pins. Failover after a connect failure or a deadline, with calm failback (HA-Q4 of 2026-11-18). The client never falls back to direct provider access.
-    - [ ] Every proxied request carries the session's bound account (as designed 2026-12-01: the proxy names the account in each CONNECT answer, the relay keeps it and brings it to the fallback as =bound_account=; adoption rules, the one-proxy-at-a-time load invariant and the hand-back in Remote-LLM-Proxy-Account-Selection.md § A binding the client brings to a fallback proxy, option 1 of selection-and-accounts). The proxy's selection order already puts a named account first (=selection.rs:12-24=), so the fallback adopts the binding. ABG-M1 (affinity record written before =session.json=) lands first.
+    - [ ] Every proxied request carries the session's bound account (as designed 2026-12-01: the proxy names the account in each CONNECT answer, the relay keeps it and brings it to the fallback as =bound_account=; adoption rules, the one-proxy-at-a-time load invariant and the release of an adopted session in Remote-LLM-Proxy-Account-Selection.md § A binding the client brings to a fallback proxy, option 1 of selection-and-accounts). The proxy's selection order already puts a named account first (=selection.rs:12-24=), so the fallback adopts the binding. ABG-M1 (affinity record written before =session.json=) lands first.
     - [ ] The proxy registration (both URLs, both CA fingerprints) cached on each device with its expiry, so launches work while the hub is down.
     - [ ] Each proxy publishes its live load per account to the hub, and reads the other's through the view.
     - [ ] A stateless proxy mode: =StateDirectory= must be tmpfs (startup refuses a disk path); credentials and token answers come from the hub or the vault at start into RAM, so a fallback must be warm /before/ the hub goes down; TLS accepts ChaCha20 for hosts without AES-NI. (FHA-AREQ9)
@@ -689,11 +689,20 @@
     - test_name: a_moved_session_stops_counting_at_the_primary_after_the_stream_grace
       description: With both proxies up (split brain), a session whose relay moved to F stops counting in P's live load once stream-grace has passed.
       status: pending
+    - test_name: an_old_relay_session_counts_for_the_whole_live_window
+      description: A session opened without presence (an older relay) counts in live load for the whole live window, as today, though it renews nothing.
+      status: pending
+    - test_name: connected_sessions_count_as_today_with_presence_capable_relays
+      description: With presence-capable relays that stay connected, a single proxy's live load equals today's count for the same sessions.
+      status: pending
+    - test_name: a_stale_fallback_record_does_not_override_the_bound_account
+      description: F's own affinity record older than the live window does not win over bound_account; a fresh one does (bound_account_differs).
+      status: pending
     - test_name: a_primary_starting_alone_counts_no_moved_session
       description: P restarted with the hub unreachable reopens no capture session for AH sessions whose clients are on F, and counts zero for them.
       status: pending
-    - test_name: the_hand_back_counts_each_session_in_exactly_one_proxy
-      description: When the hub returns, F hands each adopted session back; P is fenced from new bindings of it until then, and the session counts in exactly one proxy before and after.
+    - test_name: an_adopted_session_stays_on_the_fallback_until_it_ends
+      description: F reports an adoption made while the hub was down once the hub answers; P, back and healthy, refuses that AH session (409 remote_proxy_session_adopted_elsewhere) and counts no load for it while new launches return to P; when F reports the session ended, the fence lifts. The session counts in exactly one proxy throughout.
       status: pending
     - FHA-AG6.
 

@@ -47,6 +47,7 @@ takes, besides `ah_session_id` and `agent`:
 | `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
 | `forked_from`              | The parent's AH session id when the session is a fork child (a process fork, an in-place `--btw` fork, an ACP `session/fork`). Optional                                                                                                                                                                        |
 | `bound_account`            | The account the session is bound to on another proxy of the pair, sent by the device relay when it fails over ([§ A binding the client brings to a fallback proxy](#a-binding-the-client-brings-to-a-fallback-proxy)). Optional                                                                                |
+| `presence`                 | `true` when the device relay renews its presence at the proxy ([§ A binding the client brings to a fallback proxy](#a-binding-the-client-brings-to-a-fallback-proxy), "Counted in one proxy at a time"). Optional; absent is `false`                                                                           |
 | `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
@@ -497,7 +498,13 @@ hold; otherwise the opening goes through the steps of
 session, cap included, and the cause is recorded as an `account_switched`
 event naming the failed adoption (`adoption_refused: <cause>`). The session
 keeps running either way; an adoption that does not apply never refuses an
-opening.
+opening. The cause is one of a fixed set: `primary_up` (the hub says P is up,
+or does not fence it), `probes_not_failed` (no hub, and F's probes of P have
+not failed the stated number of times), `other_session` (the binding is not
+the opening AH session's), `bound_account_differs` (F's own record names
+another account), `account_not_usable` (F's registry, policy view or gate
+refuses the account), `adoption_bound` (`max-adopted-per-account` reached),
+and `other`.
 
 1. **The primary is down.** Either the hub's HA state says the primary proxy
    P is down and fenced (a _fenced_ adoption), or, while F cannot reach the
@@ -509,9 +516,11 @@ opening.
    session.
 2. **The same session.** `bound_account` is adopted only for the
    `ah_session_id` of the opening. F's own affinity record, when F has one
-   for that AH session on a **different** account, wins: the opening is
-   answered from it (step 2, `session_affinity`), with the cause
-   `bound_account_differs` — one binding authority on each proxy.
+   for that AH session on a **different** account written within the live
+   window of step 4, wins: the opening is answered from it (step 2,
+   `session_affinity`), with the cause `bound_account_differs` — one binding
+   authority on each proxy. An older record of F's (a failover long past) is
+   ignored here, so it never overrides the account the device is on now.
 3. **An account F may use.** The account is active and servable in F's own
    registry, permitted by the session's policy as F evaluates it, and F's
    own five-hour and weekly gate state does not refuse it (`MAS-INV2`,
@@ -530,14 +539,30 @@ an adoption beyond it goes through the steps as above, with the cause
 fleet-wide, but each proxy counts it in its own memory, so a session must
 count at exactly one proxy:
 
-- A proxy's live load is its capture sessions with an **open client stream**
-  there: used within the live window of step 4 **and** with the relay of the
-  session present at that proxy within `stream-grace` (default 120 s). The
-  relay is present while a tunnel of the session is open there, and while it
-  idles it renews its presence every 30 s (`GET
-/.well-known/agent-harbor/capture-sessions/<id>`). A persisted record never
-  counts by itself: a session reloaded from disk counts only once its client
-  is present again.
+- **A deliberate change to the live load, for presence-capable relays.** A
+  capture session whose opening said `presence: true` counts in its proxy's
+  live load only while it has an **open client stream** there: used within
+  the live window of step 4 **and** with its relay present at that proxy
+  within `stream-grace` (default 180 s). A vanished client then stops
+  counting after `stream-grace` instead of after the live window, which moves
+  `account_live_sessions`, `account_max_concurrent_sessions`' headroom and
+  the cap decisions that `MAS-AREQ7` (a) measures; for clients that are
+  connected, the count is today's. A session opened without `presence` (an
+  older device build, a mixed-version fleet) counts by the live window alone,
+  as today, so a relay that does not renew can never loosen the cap.
+- **Presence costs no new traffic where the relay already talks.** A relay
+  is present while a tunnel of its session is open at the proxy, and at each
+  read of the session's request records
+  (`GET /.well-known/agent-harbor/capture-sessions/<id>/requests`), which a
+  recorded session's relay already makes every 15 s on one kept-alive
+  connection (AD-AREQ9). A presence-capable relay that makes no such read
+  renews its presence with the same `GET`, asking for no records, every
+  `presence-interval` (default 60 s) while it has no tunnel open: at most one
+  small request per idle session a minute (about 6 per second for 338 idle
+  sessions, on connections already kept open). None of this exists before
+  this change; the records read is the only periodic call today.
+- A persisted record never counts by itself: a session reloaded from disk
+  counts only once its client is present again.
 - So on a real failover nothing counts twice: P is dead, or P stops counting
   each moved session `stream-grace` after its relay left, which bounds a
   double count during a split brain to that grace.
@@ -545,25 +570,53 @@ count at exactly one proxy:
   on its own (FHA-AREQ9) and reopens no capture session for an AH session
   whose client is not connected to it; sessions its clients have moved to F
   count zero at P.
-- **When the hub returns,** the adoptions F made are known to it. P is fenced
-  from new bindings of each adopted AH session until F has handed it back or
-  the session has ended; the hand-back moves the session's affinity record and
-  its live load in one step, so the session counts at exactly one proxy before
-  and after it. F keeps what it adopted until then.
+- **An adopted session stays on F until it ends.** Nothing moves it back
+  while it runs: a second move would cost it another cold turn, and the calm
+  return to the primary (HA-Q4) already keeps running sessions where they
+  are.
+  - _The relay_ keeps the session on F until the session ends or F itself
+    fails; only new launches return to P, once P's probe has passed for 60 s.
+  - _The hub learns the adoptions from F._ F reports each adoption to the hub
+    (`account_adopted`, with the AH session, the account and P's name) and,
+    later, the end of each adopted session. A fenced adoption is reported at
+    once; while the hub is unreachable, F keeps the reports in its state
+    directory and delivers them in order when the hub answers again, as it
+    delivers its usage records.
+  - _P is fenced for those sessions only._ P reads the adoptions held against
+    it from the hub when it starts and then every 30 s. Until the hub
+    reports an adopted session ended, P refuses to bind or reopen a capture
+    session for that AH session (`409 remote_proxy_session_adopted_elsewhere`,
+    naming F), and it counts no load for it. Every other session and every new
+    binding at P is unaffected.
+  - _Release._ When F reports the session's end, the hub drops the fence; a
+    later opening of that AH session at P is answered by P's own steps.
+  - So the session counts at exactly one proxy throughout: at P until the
+    relay leaves (bounded by `stream-grace` when P is alive), then at F until
+    it ends, never at both after the grace, and P never takes it back while F
+    holds it.
 
 **Visible, never silent.** Every adoption writes an audit event
 (`account_adopted`, naming the AH session, the account, the proxy it came
 from, and `fenced` or `unfenced`) to the capture session's `events.jsonl`
 and the proxy's log. Adoptions are counted apart from admitted bindings:
 `account_adoptions_total{agent, kind="fenced"|"unfenced",
-outcome="adopted"|"refused"}`, and a refused adoption names its cause in the
-event. An account whose live load passes its bound because of adoptions is
+outcome="adopted"|"refused", cause}`, where `cause` is the refusal's cause
+from the fixed set above for `outcome="refused"` and `none` for an adoption,
+so the counter says why without the event log. An account whose live load passes its bound because of adoptions is
 counted by `account_over_cap_bindings_total` with `reason="adopted"`, and
 the over-cap alarm names unfenced adoptions. New label values: the binding
 reason `adopted` (exported at `0`, like every reason, on
 `account_bindings_total` and `account_over_cap_bindings_total`), and the new
-counter `account_adoptions_total{agent,kind,outcome}` with `kind` in
-`fenced`, `unfenced` and `outcome` in `adopted`, `refused`. They change the
+counter `account_adoptions_total{agent,kind,outcome,cause}` with `kind` in
+`fenced`, `unfenced`, `outcome` in `adopted`, `refused`, and `cause` in the
+seven causes above or `none`: 16 series per agent (each `kind` with one
+`adopted` and seven `refused` series), and no account label. Exactly, per
+agent a proxy serves (the agents it exports at `0`): `account_adoptions_total`
+gains 16 series, `account_over_cap_bindings_total` gains 1 (`adopted`, its
+reasons going from 11 to 12), `admission_decisions_total` gains none, and
+`account_bindings_total` gains no fixed series (it has an account label and
+a series appears only with a binding of that reason). So a proxy serving
+_N_ agents exports 17 × _N_ more fixed series. They change the
 series counts of these metrics ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface));
 the monitoring rules and fixtures that enumerate them are updated with this
 change. `admission_decisions_total` gains no value: an adoption is no
@@ -571,7 +624,8 @@ admission decision.
 
 **Settings** (`[credentials.selection]` of the proxy host):
 `adoption-probe-failures` (3), `adoption-probe-interval` (5 s),
-`stream-grace` (120 s), `max-adopted-per-account` (unset: no bound).
+`stream-grace` (180 s), `presence-interval` (60 s),
+`max-adopted-per-account` (unset: no bound).
 
 **Verification** (FHA-M12): `fallback_proxy_adopts_the_bound_account`;
 `an_adoption_needs_the_failover_and_the_failed_probes` (one failed probe
@@ -580,8 +634,11 @@ does not adopt); `an_adoption_for_another_ah_session_is_not_exempt`;
 `an_account_the_fallback_refuses_gets_a_new_selection_with_its_cause`;
 `adopted_sessions_may_pass_the_bound_but_the_next_new_binding_is_refused`;
 `a_moved_session_stops_counting_at_the_primary_after_the_stream_grace`;
+`an_old_relay_session_counts_for_the_whole_live_window`;
+`connected_sessions_count_as_today_with_presence_capable_relays`;
+`a_stale_fallback_record_does_not_override_the_bound_account`;
 `a_primary_starting_alone_counts_no_moved_session`;
-`the_hand_back_counts_each_session_in_exactly_one_proxy`.
+`an_adopted_session_stays_on_the_fallback_until_it_ends`.
 
 ## The portable policy
 
