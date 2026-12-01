@@ -4,7 +4,7 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-11-29
+  :last_updated: 2026-12-01
   :current_milestone: PHN-M1
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
@@ -87,7 +87,7 @@
 
 *** Deliverables
     - [X] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
-    - [ ] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue. The shell cache is built (keyed by the bundle hash, =/api/= never cached) and so are the push and notificationclick handlers (e169ec2327); the note upload queue runs from the page at launch and on reconnect (9add29fd8b), and the worker's own pass waits for the hub's notes route (PHN-M4)
+    - [X] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue (the shell cache keyed by the bundle hash, =/api/= never cached; push and click, e169ec2327; the queue on a Background Sync, c7a85f5497, with the next launch as Safari's path)
     - [X] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt (a banner on a phone's browser, Phone-PWA.md § Installing)
     - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
     - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
@@ -103,6 +103,10 @@
       file: webui/e2e-tests/phone-pwa/test_phone_pwa_push.spec.ts
       description: Real pushes delivered to the worker of a real hub through CDP ServiceWorker.deliverPushMessage: a notification and a call are shown (the call stays), a retract closes its tag, a malformed push still shows a plain notification, a URL on another origin becomes the root, and a click takes the open window to the push's URL
       status: passing (2026-11-30, phone-android profile at e169ec2327's worker, 3.0 min; Chromium only, the iPhone's push is PHN-M6's)
+    - test_name: phn_m1_worker_note_upload_e2e
+      file: webui/e2e-tests/phone-pwa/test_phone_note_capture.spec.ts
+      description: A note recorded offline registers a Background Sync; with the app closed and the network back, the sync (fired through CDP dispatchSyncEvent) makes the worker upload it, the hub lists it and the phone's copy is gone
+      status: passing (2026-12-01, phone-android profile at c7a85f5497's WebUI against the PHN-M4 hub; Chromium only, Safari has no Background Sync)
     - test_name: phn_m1_install_offer
       file: webui/e2e-tests/phone-pwa/test_phone_pwa_installable.spec.ts
       description: On the signed-in app, the iPhone shows the Share → Add to Home Screen guide and the Pixel the Install button once Chrome fires beforeinstallprompt (dispatched by the test: headless Chromium never fires it); Install shows Chrome's prompt once; "Not now" hides the banner across reloads. Unit tests of the decision in webui/app/src/lib/pwa/__tests__/install-offer.test.ts (12)
@@ -147,21 +151,21 @@
 
 ** PHN-M4: Rough-note capture
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-S1 PHN-M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back
-    - [ ] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it
-    - [ ] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention
-    - [ ] The note's metadata: the time, the surface, and the page in focus, when there is one
+    - [X] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back (9add29fd8b; its page ViewModel, a78de8aafb)
+    - [X] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it (uploaded at launch, on reconnect and by the worker's Background Sync)
+    - [ ] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention. Built (37f93f5dc7): the routes, the files under =voice-notes/<org>/= (0700/0600), redaction and 30-day audio retention; left: the =[voice.notes] retention_days= setting, since the hub's configuration has no voice section yet
+    - [ ] The note's metadata: the time, the surface, and the page in focus, when there is one. The time and the surface are sent and kept; the hub takes the page in focus (=X-AH-Note-Context=), which the capture page does not send yet
 
 *** Verification
     - test_name: phn_m4_note_capture_e2e
       description: Playwright, Pixel 7 emulation, Chromium fake audio from a say -o WAV: a note recorded offline is kept in IndexedDB, uploaded on reconnect, transcribed and listed as a draft; the phone copy is gone after the acknowledgement; the redaction fixture's secret never reaches the stored transcript
-      status: pending
+      status: passing (2026-11-30 and 2026-12-01, phone-android profile against the PHN-M4 hub, three runs)
 
 ** PHN-M5: Notes review and distilling
    :PROPERTIES:
