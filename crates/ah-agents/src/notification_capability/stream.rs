@@ -133,6 +133,9 @@ pub fn monitor_bootstrap_spec(
         database: Some(binding.database().to_path_buf()),
         command: monitor_command(ah_binary, binding),
         ledger,
+        // The launcher replaces these with the `[notifications]` keys it
+        // resolves; the record itself has no say in them.
+        rearm: Default::default(),
     })
 }
 

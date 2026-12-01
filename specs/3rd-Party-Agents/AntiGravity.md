@@ -264,7 +264,7 @@ Open items, not yet aligned with these traces:
   Outside remote mode the account's login is written to `antigravity-cli`,
   `antigravity` and `antigravity-ide` of the managed home and of the
   host-home projection (whose rebuilt directories hold it and a fresh marker
-  each), and the re-import reads all three (HL13: `ai` passes
+  each), and the re-import reads all three (HL13: the fleet's launches pass
   `--app_data_dir=antigravity`). Any other `--app_data_dir` finds no login: a
   one-shot host-home launch is refused before agy starts with a message
   naming `--app_data_dir`; an interactive or isolated launch reaches agy's

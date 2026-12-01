@@ -655,7 +655,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     for _ in 0..3 {
         monitor.record_api_call();
     }
-    monitor.update_workspace_progress(0, 0, None);
+    monitor.update_workspace_progress(0, 0, 0);
     let deliberating = monitor.time_since_meaningful_change();
     assert!(
         deliberating >= STALL,
@@ -664,7 +664,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     assert!(monitor.check_stall_detection().is_some());
 
     // A file written is.
-    monitor.update_workspace_progress(1, 0, None);
+    monitor.update_workspace_progress(1, 0, 0);
     let after_a_write = monitor.time_since_meaningful_change();
     assert!(
         after_a_write < deliberating && after_a_write < STALL,
@@ -672,16 +672,19 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     );
     assert!(monitor.check_stall_detection().is_none());
 
-    // And so is a new command, while running the same one again is not.
+    // And so is a new command, while a count that did not grow is not: the
+    // caller counts only the runs that were not a repeat of the one before
+    // (`ah_agents`' live monitor), so the same command again leaves it as
+    // it was.
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_a_command = monitor.time_since_meaningful_change();
     assert!(
         after_a_command < STALL,
         "a command the agent had not run is progress: {after_a_command:?}"
     );
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_the_same_command = monitor.time_since_meaningful_change();
     assert!(
         after_the_same_command >= STALL,

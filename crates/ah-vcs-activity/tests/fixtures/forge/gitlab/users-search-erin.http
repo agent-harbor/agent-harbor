@@ -1,0 +1,26 @@
+# GitLab REST API: List users, searching by public email (GET /users?search=<email>).
+# https://docs.gitlab.com/api/users/#list-users
+# https://docs.gitlab.com/user/gitlab_com/#rate-limits-on-gitlabcom
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json
+RateLimit-Limit: 2000
+RateLimit-Observed: 10
+RateLimit-Remaining: 1990
+RateLimit-Reset: {reset}
+
+[
+  {
+    "id": 4242,
+    "username": "erin",
+    "name": "Erin Example",
+    "state": "active",
+    "locked": false,
+    "avatar_url": "https://gitlab.com/uploads/-/system/user/avatar/4242/avatar.png",
+    "web_url": "https://gitlab.com/erin"
+  }
+]

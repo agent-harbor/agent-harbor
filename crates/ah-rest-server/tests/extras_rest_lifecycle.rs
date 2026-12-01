@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_extensions as ah_extras;
 use ah_rest_api_contract::{
-    ExtraInfo, ExtrasListResponse, ExtrasMutationResponse, MarketplaceBrowseResponse,
-    PublishExtraResponse,
+    ExtensionInstallPlanResponse, ExtensionInstallResponse, ExtraInfo, ExtrasListResponse,
+    ExtrasMutationResponse, MarketplaceBrowseResponse, PublishExtraResponse,
 };
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -267,11 +267,29 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
         ah_extras::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
     );
 
-    let installed: ExtrasMutationResponse = send_json(
+    // The one install path: plan, then install approving every request.
+    let plan: ExtensionInstallPlanResponse = send_json(
         &mut log,
-        client.post(api("/extras/install")).json(&json!({
+        client.post(api("/extensions/install/plan")).json(&json!({
             "name": "rest-fixture",
             "marketplace": registry,
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let approvals: Vec<serde_json::Value> = plan
+        .parts
+        .iter()
+        .map(|part| {
+            json!({ "partType": part.part_type, "partId": part.part_id, "approved": part.requested })
+        })
+        .collect();
+    let installed: ExtensionInstallResponse = send_json(
+        &mut log,
+        client.post(api("/extensions/install")).json(&json!({
+            "name": "rest-fixture",
+            "marketplace": registry,
+            "approvals": approvals,
         })),
         StatusCode::OK,
     )
@@ -321,7 +339,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     let nested_before = std::fs::read(source.join("active/plugin.toml")).unwrap();
     std::fs::write(source.join("active/plugin.toml"), "unknown=true").unwrap();
     let response = client
-        .post(api("/extras/install"))
+        .post(api("/extras"))
         .json(&json!({"name":"rest-fixture", "from":source}))
         .send()
         .await

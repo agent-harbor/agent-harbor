@@ -4652,18 +4652,43 @@ impl TaskExecutor {
         if session.session.status.is_terminal() {
             return Ok(false);
         }
+        let daemon_owned = self.retire_owned_agent_process(session_id).await?;
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
+    /// Retire the agent process of a session paused by budget
+    /// ([`crate::dependencies::TaskController::retire_agent_process`]): as
+    /// [`Self::park_task`] retires it, keeping the workspace, snapshots and
+    /// history, but writing no status, so the session stays
+    /// `paused_by_budget` and an approval resumes it through the dormant
+    /// continuation. A process this executor did not launch is not signalled,
+    /// and neither is the process of a session no longer paused by budget (an
+    /// approval resumed it into that process).
+    pub async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status != SessionStatus::PausedByBudget {
+            return Ok(false);
+        }
+        self.retire_owned_agent_process(session_id).await
+    }
+
+    /// Retire the agent process this executor runs for `session_id`, if it
+    /// runs one, and report whether it did. As in `stop_task`, a retirement
+    /// is deliberate, so the recorder is told over its task-manager
+    /// connection before its process is retired, and does not read the
+    /// retirement as a lost execution.
+    async fn retire_owned_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
-            // As in `stop_task`: a park is deliberate, so the recorder is told
-            // over its task-manager connection before its process is retired,
-            // and does not read the retirement as a lost execution.
             #[cfg(unix)]
             self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
-        }
-        if !matches!(session.session.status, SessionStatus::Paused) {
-            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
     }

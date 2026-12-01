@@ -97,6 +97,22 @@ mkdir -p dist/client
 echo "📦 Copying client assets to dist/client/..."
 cp -r dist/webui-build/_build/* dist/client/
 
+# The static files of public/ (the web manifest and its icons, the favicon;
+# specs/Phone-PWA.md § The Manifest), served at the origin's root as Vite
+# serves them in development. Symlinks are copied as the files they point to;
+# one that points nowhere (public/favicon.ico links outside this package, which
+# the hermetic Nix build does not copy) is skipped with a warning rather than
+# failing the build.
+echo "📦 Copying public/ to dist/client/..."
+for entry in public/* public/.[!.]*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  if [ -e "$entry" ]; then
+    cp -rL "$entry" dist/client/
+  else
+    echo "⚠️  skipped $entry: a link that points nowhere"
+  fi
+done
+
 # Copy Vite manifest (required for module resolution)
 echo "📦 Copying Vite manifest..."
 mkdir -p dist/client/.vite
@@ -152,6 +168,12 @@ const html = `<!DOCTYPE html>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Agent Harbor</title>
     <meta name="description" content="Create and manage AI agent coding sessions" />
+    <link rel="icon" href="/favicon.ico" />
+    <!-- The installable app (specs/Phone-PWA.md § The Manifest) -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="theme-color" content="#0A121C" />
+    <meta name="apple-mobile-web-app-title" content="Harbor" />
     <link rel="stylesheet" href="/${clientCss}" />
   </head>
   <body>
@@ -176,6 +198,40 @@ const html = `<!DOCTYPE html>
 
 fs.writeFileSync('dist/client/index.html', html, 'utf-8');
 console.log('✅ Generated index.html with correct asset paths');
+NODESCRIPT
+
+# The service worker (specs/Phone-PWA.md § The Service Worker): the source in
+# pwa/sw.js, preceded by the shell it caches. The version is a hash of every
+# shell file's contents, so a new bundle gets a new cache and a new worker,
+# and an unchanged bundle keeps both.
+echo "📝 Generating sw.js..."
+node <<'NODESCRIPT'
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const root = 'dist/client';
+// The shell: the document, the asset map it loads, and every JS and CSS file
+// of the bundle (route chunks included, so an offline launch can open any
+// page). Source maps, fonts and images are left to the network.
+const assets = ['/index.html', '/manifest.js'];
+const assetDir = path.join(root, 'assets');
+for (const name of fs.readdirSync(assetDir).sort()) {
+  if (/\.(js|css)$/.test(name)) assets.push(`/assets/${name}`);
+}
+const hash = crypto.createHash('sha256');
+for (const asset of assets) {
+  hash.update(asset);
+  hash.update(fs.readFileSync(path.join(root, asset)));
+}
+const shell = { version: hash.digest('hex').slice(0, 16), assets };
+const source = fs.readFileSync('pwa/sw.js', 'utf-8');
+fs.writeFileSync(
+  path.join(root, 'sw.js'),
+  `const AH_SHELL = ${JSON.stringify(shell)};\n${source}`,
+  'utf-8',
+);
+console.log(`✅ Generated sw.js (shell ${shell.version}, ${assets.length} files)`);
 NODESCRIPT
 
 echo "✅ CSR build complete in dist/client/"

@@ -5721,8 +5721,9 @@ mod tests {
             .expect("a prompt");
         assert_ne!(implementation.system_text, resolved.system_text);
 
-        // And no `--role` at all resolves to nothing, which is what keeps every
-        // existing launch unchanged.
+        // And no `--role` at all resolves to the base prompt alone
+        // (ANC-AREQ4: every launch receives it), on the same channel: no role
+        // prompt, so none of the six roles' headings.
         let bare = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
             .try_get_matches_from(["probe"])
             .expect("no flags parses");
@@ -5730,8 +5731,40 @@ mod tests {
             .expect("ClaudeArgs")
             .common
             .into_agent_start_args(AgentSoftware::Claude)
-            .expect("mapped");
-        assert!(bare.resolve_prompt_snapshot().expect("no role resolves").is_none());
+            .expect("mapped")
+            .resolve_prompt_snapshot()
+            .expect("no role resolves")
+            .expect("a launch without --role is delivered the base prompt");
+        assert_eq!(bare.role, "");
+        let base = ah_prompt_assembly::includes::load_reference(
+            ah_prompt_assembly::base::DEFAULT_BASE_LITE_PROMPT,
+            &ah_lib_loader::AhLib::default(),
+        )
+        .expect("the built-in lite base prompt");
+        let base_heading = base.lines().next().expect("a first line");
+        assert!(
+            bare.system_text.starts_with(base_heading),
+            "the base prompt, first: {}",
+            &bare.system_text[..bare.system_text.len().min(200)]
+        );
+        for role in ah_prompt_assembly::role::BUILT_IN_ROLES {
+            let heading = ah_lib_loader::AhLib::default()
+                .role_prompt(role, "lite")
+                .expect("a built-in role prompt")
+                .lines()
+                .next()
+                .expect("a first line")
+                .to_string();
+            assert!(
+                !bare.system_text.contains(&heading),
+                "no role prompt without --role ({role}): {}",
+                bare.system_text
+            );
+        }
+        assert_eq!(
+            bare.delivery().expect("a recorded delivery"),
+            ah_prompt_assembly::role::RolePromptDelivery::Append
+        );
 
         // The refusal, which is the deliverable's own sentence.
         let error = parse("nonsense")

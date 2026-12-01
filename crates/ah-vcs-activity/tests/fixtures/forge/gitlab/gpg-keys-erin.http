@@ -1,0 +1,25 @@
+# GitLab REST API: List all GPG keys for a given user (GET /users/:id/gpg_keys): the key as an armored block only.
+# The key block is synthetic (made for this fixture, no private key exists): an Ed25519 primary key and subkey, version 4,
+# whose fingerprints are E47978E222448638D61A582A1D076CF2CBAB6AB1 and 991A520AE3CBECA24B45A5F9DF010A170E3B1475 (RFC 9580 section 5.5.4).
+# https://docs.gitlab.com/api/user_keys/#list-all-gpg-keys-for-a-user
+# https://www.rfc-editor.org/rfc/rfc9580#section-5.5.4
+# https://docs.gitlab.com/user/gitlab_com/#rate-limits-on-gitlabcom
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json
+RateLimit-Limit: 2000
+RateLimit-Observed: 500
+RateLimit-Remaining: 1500
+RateLimit-Reset: {reset}
+
+[
+  {
+    "id": 1,
+    "key": "-----BEGIN PGP PUBLIC KEY BLOCK-----\r\n\r\nxjQEZVPxABYKCSsGAQQB2kcPAQEHQLIoqSUMzt2xayn5iKHoRAkiD/KfY1KIgQKT\r\nf+gVxWCqzR9FcmluIEV4YW1wbGUgPGVyaW5AZXhhbXBsZS5vcmc+zjQEZVPxARYK\r\nCSsGAQQB2kcPAQEHQFvi1MMuQASq4TJc83SwfKbyIwk3gMyqqH3PmaHnGjjo\r\n=hoSI\r\n-----END PGP PUBLIC KEY BLOCK-----",
+    "created_at": "2017-09-05T09:17:46.264Z"
+  }
+]

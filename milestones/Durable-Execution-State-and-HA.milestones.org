@@ -1448,6 +1448,9 @@
     - [ ] Invalidation on teardown closes the reused-executor-id window, and the
       safety controller rejects an action whose expected `resource_generation`
       does not match the descriptor.
+    - [ ] The store is keyed by `ExecutorKey` `(cell_id, executor_id, org_id)`,
+      and the safety controller rejects an action whose capability `org_id` is
+      not the descriptor's (spec §4, `SafetyDescriptorStore`).
     - [ ] Import-on-recovery reconciles descriptors back into Postgres on primary
       recovery, the same way `SafetyActionStore` results are.
     - [ ] Bounded degraded `CostControlCapability` mint under a confirmed primary
@@ -1469,6 +1472,9 @@
       status: pending
     - test_name: degraded_mint_bounded_by_window_and_access_epoch
       description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch so a user removed at epoch e is denied at e+1 on recovery; JWT-only minting is refused for a fail-closed tenant policy.
+      status: pending
+    - test_name: safety_descriptor_is_scoped_to_its_organization
+      description: two organizations' executors with the same executor id each hold their own descriptor; a stop under organization A's capability loads only A's descriptor, and a stop whose capability org_id differs from the descriptor's is refused before any provider call. Control: a single organization's stop proceeds.
       status: pending
 
 ** M17: Hosted event-spool numeric profile + inventory_leases single-worker ownership

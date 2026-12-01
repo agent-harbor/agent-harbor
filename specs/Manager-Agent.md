@@ -2427,7 +2427,8 @@ governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter
 `ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
 before. Spawns of the same scope share a prefix; spawns of different scopes do not.
 
-☐ Proposed (2026-11-27), not approved. **What a focused scope admits.** A scope
+**What a focused scope admits** (approved by the operator 2026-11-27, relayed by fm-mgr;
+implemented in `crates/ah-manager-agent/src/seed.rs` and `spawn.rs`, FM2). A scope
 filters journal entries only; Workspace Index and Behavior File deltas reach every
 seed. A focused scope admits an entry whose `:SCOPE:` is `fleet`, whose `:CAMPAIGN:`
 equals the plan slug, or whose `:REPOS:` names one of the governed repositories.
@@ -4266,6 +4267,35 @@ update existing context-file and Agent Memory records, and write Manager Journal
 entries for later Manager sessions. They may inspect and intervene in active projects,
 tasks, and sessions only through the existing orchestration APIs and only within
 the user's consent and safety boundaries.
+
+### Distilling voice notes
+
+☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
+2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+Manager turns rough notes into task proposals
+([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
+
+It is an ordinary Manager request, not a new entry point. When the user asks to distil their
+unreviewed rough notes ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)),
+or their distil schedule fires, the hub adds a turn to a Manager conversation
+([Manager Conversations](#manager-conversations)) whose origin is the user or the scheduled task.
+The turn carries each note's id, time, surface, the session or page in focus, and its redacted
+corrected transcript. It is served as any conversation turn is.
+
+The Manager answers with **task proposals**. Each proposal is one `VoiceIntent`
+([Voice-Dictation-Intents.md → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing))
+with the ids of the notes it came from and a one-line rationale; a note that asks for nothing
+gets "no action". Across the notes it merges duplicates, joins notes that continue one another,
+and attaches a note that names a session to that session as `feedback`. It reads the notes, the
+sessions they name and the Workspace Index, as for any request. It hands the proposals over with
+`ah agent notes propose` (FM-AREQ49), a thin client of
+`POST /api/v1/voice/notes/proposals`, and journals one line saying what it proposed.
+
+Distilling commits nothing. The request is propose-only: the Manager launches no task, sends
+no feedback and writes no draft for it. Each proposal waits for the user, who accepts, edits or
+drops it; accepting commits it as
+[Voice-Dictation-Intents.md → What OK Commits](Voice-Dictation-Intents.md#what-ok-commits) says,
+so a task is saved as a draft.
 
 ## Configuration
 

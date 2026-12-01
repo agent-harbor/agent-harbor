@@ -1,0 +1,35 @@
+#+TITLE: The macOS launchers do not set the sandbox marker AH_AGENT_SANDBOX
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 95cba1f11b (=sds3-macos=, macOS arm64)
+  :area: crates/ah-sandbox-macos; crates/ah-domain-types/src/agent_harbor_state.rs (=AGENT_SANDBOX_ENV=); crates/ah-local-db/src/daemon_db_key.rs
+  :END:
+
+* Expected
+
+  specs/Encrypted-Chat-History-Database.md, "The sandbox marker": a process
+  knows it runs in an agent's sandbox from =AH_AGENT_SANDBOX=1=, and every
+  sandboxed workload gets it. On Linux =sandbox-core='s setup helper sets it
+  after the caller's environment and after a cleared one.
+
+* Observed
+
+  The spec records that the macOS and Windows launchers do not set it yet
+  (SDS3 Outstanding Tasks, plan step 2). A sandboxed agent on macOS is
+  therefore not marked, so =daemon_db_key::key_for_open= treats it as an
+  unsandboxed process and calls the Keychain loader. The marker only spares
+  a futile keystore call (the protection is that the key's storage is out
+  of reach), but on macOS that call can raise a Keychain dialog
+  (see issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org).
+  The SDS3 suites run on macOS (2026-11-27) without covering this, since
+  =sds3_keying_end_to_end= is Linux-only.
+
+* Decision needed
+
+  Set the marker in the macOS sandbox launch path (=ah-sandbox-macos=),
+  after the caller's environment and after a cleared one, with a test that
+  launches a real macOS sandbox and reads the variable. The Windows
+  launcher is the same gap and belongs to its own driver.

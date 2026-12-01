@@ -343,7 +343,7 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 
-  # A host-home launch (the `ai --ah-lite` composition): the current
+  # A host-home launch (the fleet's composition): the current
   # checkout, the caller's own HOME and login, recorded, no sandbox
   ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
     --home-isolation host
@@ -463,9 +463,9 @@ and `ah code` follow the same rule.
 
 A **host-home launch** runs an agent the way the operator would run it
 without Agent Harbor, in the same checkout and with the same login, while
-Agent Harbor still records and supervises it. The fleet's `ai --ah-lite`
-wrapper (in the operator's dotfiles, not part of Agent Harbor) is this
-composition:
+Agent Harbor still records and supervises it. The fleet's own launcher
+(not part of Agent Harbor) launches agents, normally in a tmux pane, with
+this composition:
 
 ```text
 ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable \

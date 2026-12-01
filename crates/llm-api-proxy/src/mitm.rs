@@ -6957,9 +6957,13 @@ async fn apply_monitor_bootstrap(
     };
     // Parsing every inference body only for a fold would tax every exchange of
     // every session; the reserved id prefix is a cheap test for a synthesized
-    // turn, and an unsettled bootstrap needs the parse to decide anyway.
-    let bootstrap_pending =
-        context.monitor_bootstrap.as_ref().is_some_and(|bootstrap| !bootstrap.settled());
+    // turn, and an unsettled bootstrap needs the parse to decide anyway, as
+    // does a main-loop request a stale presence record could re-arm
+    // (`MonitorBootstrap::inspects_request`).
+    let bootstrap_pending = context
+        .monitor_bootstrap
+        .as_ref()
+        .is_some_and(|bootstrap| bootstrap.inspects_request(headers));
     let carries_synthetic_turn = decoded
         .windows(SYNTHETIC_TOOL_USE_ID_PREFIX.len())
         .any(|window| window == SYNTHETIC_TOOL_USE_ID_PREFIX.as_bytes());
@@ -7506,7 +7510,7 @@ fn apply_note_stage(
         return (body, None);
     };
     // Parsing every inference body only to look for a note would tax every
-    // exchange of every session; the ASCII begin marker is a cheap test.
+    // exchange of every session; the ASCII element tag is a cheap test.
     if context.notification_injector.is_none()
         && (context.recorded_notes.is_none() || !notes::may_carry_note(&decoded))
     {
