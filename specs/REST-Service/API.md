@@ -4310,6 +4310,64 @@ them identically:
 
   For a registered direct session, `recording/append` and `recording/finalize` (above) without `X-AH-Device-Id`, or naming another origin, are `403 Forbidden` and write nothing. An append for an id the server does not hold stays `404`; the daemon then registers the session again.
 
+- `PUT /api/v1/direct-sessions` `[status:proposed]`
+
+  Register, or update, several direct sessions of the calling machine in one request: the bulk form of `PUT /api/v1/sessions/{id}/direct` (above), for a daemon that re-registers every session it holds after it reconnects (operator decision of 2026-12-01, production 0.6.18 fix-forward). The route is top-level, not under `/api/v1/sessions/`, so it can never be taken for a session route and its `{id}` reference resolution (above) never applies to it.
+
+  The same authentication and the same required `X-AH-Device-Id` header as `PUT /api/v1/sessions/{id}/direct`: the header names the origin of every session in the request.
+
+  Request: an object with one array, `sessions`, each entry the per-session registration body (above) with its session id added as `id`:
+
+  ```json
+  {
+    "sessions": [
+      {
+        "id": "2b6f0c1e-…",
+        "agent": "claude-code",
+        "status": "running",
+        "startedAt": "2026-12-01T10:00:00Z",
+        "name": "webui-term-links@agent-upgrades"
+      },
+      {
+        "id": "9d41a7c3-…",
+        "agent": "codex",
+        "status": "completed",
+        "startedAt": "2026-12-01T08:00:00Z",
+        "endedAt": "2026-12-01T09:12:00Z"
+      }
+    ]
+  }
+  ```
+
+  - **Upsert only.** Every entry is registered or updated exactly as the per-session route would register or update it: the same validation (`DirectSessionRegistration::validate`), the same origin and launcher-on-record rules, the same handle claim in the registration's host scope (SH-AREQ5: a session is never refused over its name, and only its first registration claims a handle). A session the request does not name is left as it is: the request never retires, ends or deletes anything.
+  - **Idempotent per session.** Sending the same request again changes nothing and answers the same outcomes; each entry is idempotent as its per-session registration is.
+  - **At most 100 sessions per request.** A request with more answers `413 Content Too Large` with `{"code": "too_many_sessions", "limit": 100}` and writes nothing; the daemon splits its list.
+  - **One write transaction.** Every entry's outcome is decided and every accepted entry written in one transaction: either all of the request's registrations are written or none is.
+  - **Per-session outcomes.** An entry that the per-session route would refuse is refused alone, without failing the others.
+
+  Response `200 OK`, one entry per session of the request, in the request's order:
+
+  ```json
+  {
+    "sessions": [
+      { "id": "2b6f0c1e-…", "outcome": "registered", "name": "webui-term-links@agent-upgrades" },
+      {
+        "id": "9d41a7c3-…",
+        "outcome": "gone",
+        "code": "session_deleted",
+        "message": "the session was deleted on this server"
+      }
+    ]
+  }
+  ```
+
+  - `outcome` is `registered` (written: created or updated), `gone` or `refused`.
+  - `name` is the session's current handle name on this server (the `name` of the per-session route's `handle`) for a `registered` entry, absent from a server that claims no handles and from the other outcomes. The daemon adopts it under the same rules as the per-session route's answer.
+  - `gone` is the per-session route's `410 Gone`: the session was deleted on this server (`code` `session_deleted`). The daemon treats it as the per-session `410`: it never registers or uploads that session to this server again.
+  - `refused` is what the per-session route answers with `400`, `403` or `409`: a malformed entry (`code` naming the rule, as the per-session `400` does), an entry whose session has another origin (`code` `session_conflict`, the per-session `409`), and the per-session route's `403`. `code` and `message` say which, as that route's error body would.
+
+  Only a failure of the whole request is an HTTP error: a missing `X-AH-Device-Id` or a body that is not an object with a `sessions` array (`400`), authentication (`401`/`403`, as the per-session route), more than 100 entries (`413`), and a store that cannot write (`500`, or `503` when it cannot be reached). A request answered with an error writes nothing.
+
 - `GET /api/v1/daemon-channel`
 
   The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`. The first event is named `hello`, with data `{"hubId", "generation"}`: `hubId` names this server process (random, the same on every stream it serves while it runs) and `generation` is the stream's generation for the machine. The server keeps one stream per machine and ends the older when a newer opens, so a daemon whose catalog reaches this server by two addresses holds the stream through one entry, recognised by `hubId`, and opens none through the other ([Fleet-Observability.md](../Fleet-Observability.md) § 3.2). A daemon that does not read `hello` ignores it as an event it does not know. After it, each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
