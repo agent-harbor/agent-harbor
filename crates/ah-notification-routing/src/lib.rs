@@ -60,10 +60,12 @@ pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod screen_handlers;
 pub mod session_handoff;
 pub mod session_reader;
 pub mod sink;
 pub mod sinks;
+pub mod source_publish;
 pub mod state_machine;
 pub mod store;
 
@@ -192,11 +194,13 @@ pub use router::{
     await_response_in_store, publish_with, record_level_triggered_response, record_response,
     retract_open_notification, retract_siblings,
 };
+pub use screen_handlers::{ScreenApiState, screen_router};
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::push::{
     PUSH_SINK_ID, PushError, PushMessage, PushProvider, PushSendOutcome, PushSink, WebPushProvider,
     webpush_crypto,
 };
+pub use sinks::screen::{DEFAULT_RING_SECS, Ring, ScreenEvent, ScreenHub, ScreenSink};
 pub use sinks::{
     AGENT_SESSION_SINK_ID, ActiveSession, AgentSessionDispatch, AgentSessionSink, AttachedMonitor,
     CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError, EMAIL_SINK_ID,
@@ -208,6 +212,9 @@ pub use sinks::{
     WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
     WebhookSinkConfig, compose_sms_body, compute_signature, event_kind_for,
 };
+pub use source_publish::{
+    OperatorCredential, SOURCE_TOKEN_HEADER, SessionRecipientResolver, SessionRefusal,
+};
 pub use state_machine::{
     delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,
     notification_transition_allowed,
@@ -217,3 +224,4 @@ pub use store::{
     MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration, PushSubscription,
     StoreError,
 };
+pub use store::{NewSourceToken, SourceToken, SourceTokenCreation};

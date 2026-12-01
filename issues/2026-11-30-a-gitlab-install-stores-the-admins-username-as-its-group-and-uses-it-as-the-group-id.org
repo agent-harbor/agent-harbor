@@ -1,0 +1,67 @@
+#+TITLE: A GitLab install stores the admin's username as its group and uses it as the group id for the tier check, the group hook and the rescue
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/gitlab_oauth.rs, crates/ah-rest-server/tests/gitlab_m2.rs, docs/operations/gitlab-cutover.md
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The install request has no group field. =install_callback= sets
+  =platform_org_id: user.username.clone()= from =GET /api/v4/user=, and
+  =install_gat=, =try_register_group_webhook= and =webhook_rescue= then
+  call =/api/v4/groups/{platform_org_id}= and
+  =/api/v4/groups/{platform_org_id}/hooks=. A user's username is not a
+  group; an admin in two groups gives the install no way to choose. The
+  tests mock =/api/v4/groups/acme-admin/hooks= (the mocked user's
+  username), so they encode the same conflation. The tier probe tolerates a
+  non-success answer, so the Free-tier gate is skipped silently.
+
+* Expected
+
+  =docs/operations/gitlab-cutover.md= § 5 steps 1–2 and 4: the install
+  request names =group=; the callback resolves it
+  (=GET /api/v4/groups/<path>=), requires the admin to be an Owner, stores
+  the group's numeric id as =platform_org_id=, and every later group call
+  uses that id. A group that does not resolve, or an admin below Owner,
+  fails the install.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =b0ad54025= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'platform_org_id: user.username\|groups/{}' -- crates/ah-rest-server/src/handlers/gitlab_oauth.rs | head -8
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:375:            platform_org_id: user.username.clone(),
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:515:            "{}/api/v4/groups/{}",
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:663:        "{}/api/v4/groups/{}/hooks",
+  #+end_example
+
+* Related
+
+  - The GitLab project-hook bootstrap record filed with this one (=2026-11-30-a-per-project-gitlab-webhook-is-never-registered-...=).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =crates/ah-rest-server/tests/gitlab_m2.rs=: a mock GitLab
+  where =/api/v4/user= returns =acme-admin= and the admin owns group
+  =acme/platform= (id 42); an install naming =acme/platform= must store
+  =platform_org_id = "42"= and register its hook on
+  =/api/v4/groups/42/hooks=; the same install naming a group where the
+  admin is a Developer must be refused. The mock must answer 404 for
+  =/api/v4/groups/acme-admin=, which today's test does not.

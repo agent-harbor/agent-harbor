@@ -197,8 +197,15 @@ The canary verifies the round-trip works on the live network.
    WebUI (Settings -> Chat networks -> IRC -> "Mint bind token").
 3. Within a few seconds the bot should PM back:
    ```
-   <bot-nick> | Bound. (Your binding key is `<your-nick>`.)
+   <bot-nick> | Bound. (Your binding key is account `<your-account>` on this server.)
    ```
+   The key is the services account the server reports in the IRCv3
+   `account` message tag, which the bot negotiates
+   (`CAP REQ :account-tag`) along with `sasl`, and it is scoped to this
+   install. Every later message is resolved by the `account` tag it
+   carries, never by the nickname alone, so a user who takes the nick
+   after you disconnect, or holds it on another installed server, is
+   not you.
 4. If the PM does not arrive in 10s, check:
    - The `IrcGatewaySupervisor` log for `irc supervisor: connect
 failed` errors (typical cause: SASL re-auth failure if the
@@ -234,7 +241,9 @@ failed` errors (typical cause: SASL re-auth failure if the
 
 ## 7. Flood-protection notes
 
-M3 ships a per-target token-bucket flood limiter:
+The flood limiter is a token bucket per connection (per install),
+which every line the bot sends passes, protocol commands such as
+`JOIN` included:
 
 - Default: **2 lines / 2s**, burst 2. Configurable per AH server
   process via `ServerConfig::irc_flood_rate` +
@@ -242,15 +251,17 @@ M3 ships a per-target token-bucket flood limiter:
 - Bursts beyond the limit are **queued**, not dropped. Long replies
   the agent generates are split across multiple PRIVMSGs (IRC has a
   ~510-byte line limit) and the limiter paces them.
-- Per-target means the limiter tracks each `(install_id, target)`
-  pair independently - the bot can be sending a long reply in
-  `#foo` while concurrently PMing a workspace picker to `alice`
-  without the two competing for tokens.
+- Under the connection's bucket, each target (`#foo`, `alice`) has a
+  queue of its own, served in turn, so a long reply in `#foo` does
+  not hold up a workspace picker sent to `alice`. The connection's
+  total stays within the configured rate however many targets are
+  being answered at once.
 
 Operator guidance:
 
 - Libera.Chat tolerates ~4 lines / 4s before its flood-kicker
-  triggers; the AH default of 2/2s leaves headroom.
+  triggers; the AH default of 2/2s, for the whole connection, leaves
+  headroom.
 - Aggressive-flood networks (some legacy Rizon-derived ones)
   enforce 1 line / 3s. For those, set
   `irc_flood_rate=0.33`, `irc_flood_burst=1.0` at the server level.
@@ -265,7 +276,9 @@ Operator guidance:
 M3's `IrcGatewaySupervisor` supports multiple concurrent IRC
 installs - one tenant can install on Libera.Chat + OFTC + a private
 ergo simultaneously, each landing as a distinct `chat_org_installs`
-row, each driven by its own `IrcGatewayWorker` task.
+row, each driven by its own `IrcGatewayWorker` task. User bindings
+belong to one install: the same account name on two servers is two
+different users.
 
 Concurrency is capped globally via
 `ServerConfig::irc_max_concurrent_connections` (default 50) - the

@@ -90,6 +90,9 @@ Each subtest log preserves full stdout and stderr from the corresponding Just
 target. The runner parses the subtest's printed `evidence: ...` line and records
 it in `matrix-summary.json`. If a subtest exits successfully without printing
 an evidence line, the matrix fails because the evidence contract is incomplete.
+It also fails when the printed directory existed before that target started, or
+is a directory another target of the same run printed: a matrix summary lists
+only evidence that its own run produced.
 
 On success, the runner prints only a concise pass line and the matrix evidence
 directory. On failure, it prints the matrix evidence directory plus file path and

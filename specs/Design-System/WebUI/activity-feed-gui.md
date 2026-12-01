@@ -591,8 +591,9 @@ FST-B-29:
 
 - **FST-B-38 Time/avatar variants to choose from.** Historical: the
   variants were reviewed, T1 was kept (FST-B-37, FST-B-41) and the
-  prototypes are retired (FST-B-56); the `timeVariant` arg and the In Page
-  stories no longer exist. The operator
+  prototypes are retired (FST-B-56); the `timeVariant` arg, the In Page
+  stories and the T2–T4 code paths in `ActivityFeedView` and
+  `activity-feed.css` no longer exist (removed 2026-11-27). The operator
   (2026-11-23, verbatim): "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues". The chat prototype offers four
   treatments behind the story arg `timeVariant`, on the same In Page
   stories (multi-author, Codex, Claude Code), all with no reserved column,
@@ -976,6 +977,12 @@ anymore as well"
   only the rows near the viewport are in the DOM, between two spacers,
   measured as they render (the shared `createRowVirtualizer`, TDP-AREQ7's
   "the GUI feed is virtualized"); a seek is an index lookup and a scroll.
+  The bound holds for expanded rows too: the members of an expanded Compact
+  group (FST-B-18) and the entries of an unfolded Executive turn
+  (FST-B-19) are windowed with the top-level rows, so expanding a group of
+  3,000 calls puts only the members near the viewport in the DOM; they stay
+  inside their parent row (no fork point between them), and the expanded
+  row's header keeps focus and its place on screen.
   Group titles (FST-B-48) measure in one batch per frame and code blocks
   on their resize observer's first report, so a scroll that mounts rows
   lays the page out once. Measured on the 2,000-call story

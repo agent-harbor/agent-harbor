@@ -103,7 +103,13 @@ const LLAMA_ARGS: &[&str] = &[
 const TALKER_ARGS: &[&str] = &["prefill", "keep-warm", "voice-ref"];
 const SPEACHES_ARGS: &[&str] = &["compute-type"];
 const KOKORO_ARGS: &[&str] = &["voice"];
-const VLLM_ARGS: &[&str] = &["context", "slots", "gpu-memory-utilization", "kv-type"];
+const VLLM_ARGS: &[&str] = &[
+    "context",
+    "slots",
+    "gpu-memory-utilization",
+    "kv-type",
+    "load-strategy",
+];
 const SGLANG_ARGS: &[&str] = &[
     "context",
     "slots",
@@ -216,6 +222,7 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
             int_arg(cfg, "slots", 1)?;
             str_arg(cfg, "kv-type", "auto")?;
             gpu_memory_fraction(cfg)?;
+            vllm_load_strategy(cfg)?;
             Ok(())
         }
         "sglang" => {
@@ -230,6 +237,32 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
             Ok(())
         }
         other => Err(LaunchError::UnknownEngine(other.into())),
+    }
+}
+
+/// vLLM's `--safetensors-load-strategy`, when configured: how it reads the
+/// checkpoint. vLLM's default memory-maps the files and prefetches them
+/// only on NFS or Lustre; on another filesystem, ZFS included, the workers
+/// then read them in small random pieces, which took 1,203 s for the
+/// catalog's 23 GB AWQ checkpoint in IN11's window of 2026-11-30.
+/// `prefetch` reads the files into the page cache first; `eager` reads
+/// them into memory; `lazy` is plain memory-mapping. Unset keeps vLLM's
+/// default. Values from vLLM 0.34's `LoadConfig.safetensors_load_strategy`
+/// (vllm/config/load.py); its `torchao` value is for torchao checkpoints,
+/// which the catalog has none of, so the node refuses it.
+fn vllm_load_strategy(cfg: &EngineConfig) -> Result<Option<String>, LaunchError> {
+    if !cfg.args.contains_key("load-strategy") {
+        return Ok(None);
+    }
+    let v = str_arg(cfg, "load-strategy", "")?;
+    if matches!(v.as_str(), "lazy" | "eager" | "prefetch") {
+        Ok(Some(v))
+    } else {
+        Err(LaunchError::BadArg {
+            engine: cfg.engine.clone(),
+            key: "load-strategy".into(),
+            expected: "one of \"lazy\", \"eager\" or \"prefetch\"",
+        })
     }
 }
 
@@ -491,29 +524,33 @@ pub fn launch_with_extras(
             }
             let tp = cfg.gpus.len().max(1);
             let served = cfg.alias.clone().unwrap_or_else(|| model.id.clone());
+            let mut args: Vec<String> = vec![
+                "serve".into(),
+                model_dir.display().to_string(),
+                "--served-model-name".into(),
+                served,
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                "--tensor-parallel-size".into(),
+                tp.to_string(),
+                "--max-model-len".into(),
+                int_arg(cfg, "context", 32768)?.to_string(),
+                "--max-num-seqs".into(),
+                int_arg(cfg, "slots", 8)?.to_string(),
+                "--gpu-memory-utilization".into(),
+                gpu_memory_fraction(cfg)?,
+                "--kv-cache-dtype".into(),
+                str_arg(cfg, "kv-type", "auto")?,
+                "--enable-prefix-caching".into(),
+            ];
+            if let Some(strategy) = vllm_load_strategy(cfg)? {
+                args.extend(["--safetensors-load-strategy".into(), strategy]);
+            }
             Ok(Launch {
                 program,
-                args: vec![
-                    "serve".into(),
-                    model_dir.display().to_string(),
-                    "--served-model-name".into(),
-                    served,
-                    "--host".into(),
-                    listen.into(),
-                    "--port".into(),
-                    cfg.port.to_string(),
-                    "--tensor-parallel-size".into(),
-                    tp.to_string(),
-                    "--max-model-len".into(),
-                    int_arg(cfg, "context", 32768)?.to_string(),
-                    "--max-num-seqs".into(),
-                    int_arg(cfg, "slots", 8)?.to_string(),
-                    "--gpu-memory-utilization".into(),
-                    gpu_memory_fraction(cfg)?,
-                    "--kv-cache-dtype".into(),
-                    str_arg(cfg, "kv-type", "auto")?,
-                    "--enable-prefix-caching".into(),
-                ],
+                args,
                 env,
                 health_path: "/health".into(),
                 links: Vec::new(),
@@ -560,6 +597,10 @@ pub fn launch_with_extras(
                 fraction_arg(cfg, "mem-fraction", "0.88")?,
                 "--kv-cache-dtype".into(),
                 str_arg(cfg, "kv-type", "auto")?,
+                // Cached prompt tokens in the OpenAI usage field
+                // (usage.prompt_tokens_details.cached_tokens), which IN-AREQ12
+                // reports to clients; SGLang leaves it out unless asked.
+                "--enable-cache-report".into(),
             ];
             if cfg.args.contains_key("host-cache-ratio") {
                 args.extend([
@@ -851,6 +892,35 @@ args = { context-per-slot = 262144, slots = 8 }"#,
             "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nport = 8080\nargs = { gpu-memory-utilization = \"1.5\" }\n",
         );
         assert!(matches!(validate(&bad), Err(LaunchError::BadArg { .. })));
+        // No load strategy unless one is configured: vLLM's own default.
+        assert!(!a.contains("--safetensors-load-strategy"), "{a}");
+    }
+
+    /// A configured load strategy reaches vLLM; anything but lazy, eager or
+    /// prefetch is refused before the engine starts.
+    #[test]
+    fn vllm_takes_a_configured_safetensors_load_strategy() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("qwen3.6-35b-a3b-awq4").unwrap();
+        let cfg = engine(
+            "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nport = 8080\ngpus = [0, 1]\nargs = { load-strategy = \"prefetch\" }\n",
+        );
+        validate(&cfg).unwrap();
+        let l = launch(&cfg, model, Path::new("/m/awq"), "127.0.0.1", None).unwrap();
+        assert!(
+            l.args.join(" ").contains("--safetensors-load-strategy prefetch"),
+            "{:?}",
+            l.args
+        );
+        for bad in ["torchao", "fast", ""] {
+            let cfg = engine(&format!(
+                "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nport = 8080\nargs = {{ load-strategy = \"{bad}\" }}\n"
+            ));
+            assert!(
+                matches!(validate(&cfg), Err(LaunchError::BadArg { .. })),
+                "{bad} was accepted"
+            );
+        }
     }
 
     /// SGLang serves the vLLM-listed safetensors directory tensor-parallel,
@@ -876,6 +946,7 @@ args = { context-per-slot = 262144, slots = 8 }"#,
             "--max-running-requests 4",
             "--mem-fraction-static 0.85",
             "--enable-hierarchical-cache --hicache-ratio 2.0",
+            "--enable-cache-report",
         ] {
             assert!(a.contains(want), "{want} missing from {a}");
         }

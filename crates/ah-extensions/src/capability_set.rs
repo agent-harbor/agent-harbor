@@ -33,7 +33,7 @@ use ah_rest_api_contract::{Capability, CapabilityClass, LimitField, RegistryEntr
 use crate::connector_capability::{
     CONNECTOR_CAPABILITIES, ConnectorCapability, ConnectorTier, connector_capability,
 };
-use crate::schema::{ExtraManifest, HTTP_WEBHOOK_SOURCE};
+use crate::schema::{ExtensionManifest, HTTP_WEBHOOK_SOURCE};
 
 /// The connector segment of the Extension `extension`: its name with each `-`
 /// replaced by `_` (`cms-social-publisher` → `cms_social_publisher`).
@@ -333,7 +333,7 @@ impl CapabilitySets {
 /// derived name is distinct ([`validate_derived_names`]); over others, two
 /// operations that derive one name share its record.
 pub fn derive_capability_sets<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> CapabilitySets {
     let mut sets = CapabilitySets::default();
     for manifest in connectors {
@@ -395,7 +395,7 @@ pub fn derive_capability_sets<'m>(
 /// segments more than `T1` and at least one more than `T2`, so `T2` has one
 /// segment more than `T1`, `T1.c1`: a name the first connector derives, which
 /// rule 3 refuses as equal to a registered name.
-pub(crate) fn validate_derived_names(manifest: &ExtraManifest) -> Result<(), String> {
+pub(crate) fn validate_derived_names(manifest: &ExtensionManifest) -> Result<(), String> {
     let connector = manifest.name.as_str();
     if connector.is_empty()
         || !connector
@@ -529,7 +529,7 @@ mod tests {
         (catalog, cache)
     }
 
-    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtraManifest> {
+    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
         catalog
             .entries()
             .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
@@ -544,7 +544,7 @@ mod tests {
     /// capability `<capability>.<connector>` and the tool capability
     /// `<capability>.<connector>.<tool>` (`-` and `.` written as `_`).
     fn expected_write_members(
-        connectors: &[&ExtraManifest],
+        connectors: &[&ExtensionManifest],
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut connector_level = BTreeSet::new();
         let mut tool_level = BTreeSet::new();
@@ -572,8 +572,9 @@ mod tests {
         (connector_level, tool_level)
     }
 
-    fn manifest(text: &str) -> ExtraManifest {
-        let manifest: ExtraManifest = toml::from_str(text).expect("the fixture manifest parses");
+    fn manifest(text: &str) -> ExtensionManifest {
+        let manifest: ExtensionManifest =
+            toml::from_str(text).expect("the fixture manifest parses");
         manifest.validate().expect("the fixture manifest validates");
         manifest
     }

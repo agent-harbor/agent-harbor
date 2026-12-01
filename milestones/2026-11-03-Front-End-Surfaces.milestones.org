@@ -294,7 +294,7 @@
       vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
     - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
       file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
-      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query.
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query. Its GET /events is the hub's own stream, resumed after the follower's Last-Event-ID, each frame with the hub's id.
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.
@@ -314,6 +314,11 @@
       description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
       status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
       falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
+    - test_name: a_terminal_status_reported_three_times_is_written_once
+      file: crates/ah-rest-server/src/models.rs
+      description: A failed status reported by a REST transition, by the recorder and by a second transition is written once; after a resume, a later failed is written again.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      negative_control: running then failed after the first failed are both written.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.
@@ -542,8 +547,17 @@
     - [ ] Trace publication to the store FES-M0 chose (RTX D5), before =trace-created= is emitted; the event carries the FES-M6 URL.
     - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
     - [ ] The mock server serves test runs from fleet scenarios.
+    - [ ] Run state per RTX § Backend Contract (Run state) and § Events: per-run event ids, events stored with the run before they are relayed, the platform run states with =lost=, =resume= on every backend, reattach after a server restart, idempotent =cancel=.
 
 *** Verification
+    - test_name: test_test_run_events_resume_after_server_restart
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A run on an enrolled executor outlives a server restart; a client reconnecting with Last-Event-ID receives every later event once, the run ends with its real outcome, and a run its backend no longer knows ends lost with no rerun.
+      status: pending
+    - test_name: test_cancel_of_an_ended_run_changes_nothing
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: DELETE on a finished run, and a cancel racing the run's own end, leave the outcome the run reported first.
+      status: pending
     - test_name: test_test_run_on_linux_executor_streams_test_run_events
       file: crates/ah-rest-server/tests/test_runs.rs
       description: POST /api/v1/test-runs for two tests on os.linux runs them on an enrolled Linux executor other than the server's host and streams test-started and test-finished for each, with testRunId, platform and backend set.

@@ -217,10 +217,15 @@ Spec: [Platform-Commercial → feature slots](../../../platform/specs/Platform-C
 
 `Platform/Auth/LoginPage`, `SignupPage`, `ResetPasswordPage`,
 `VerifyEmailPage`, `InviteAcceptPage` and `Platform/Onboarding/OnboardingWizard`
-live in the platform repository and follow
-[Platform-Design-Brief.md](../Platform-Design-Brief.md). They are captured
-beside the OSS pages so the reviewer can flag divergence, but findings on
-them go to the platform owner.
+are stories in the platform repository and follow
+[Platform-Design-Brief.md](../Platform-Design-Brief.md). They render the OSS
+routes themselves (`routes/auth/*`, `routes/onboarding`: the same
+`AuthFormPageView`, `VerifyEmailPageView`, `InviteAcceptPageView` and
+`OnboardingPageView` as the `Pages/Auth/*` and `Pages/Onboarding` stories,
+with the platform's view models when the submodule is present), so they are
+a second set of stories of the same pages, not a separate implementation;
+the platform owner is to remove them in favour of the `Pages/*` stories
+(2026-11-26 audit). Until then findings on them go to the platform owner.
 
 - **AUTH-70** The hosted login, signup and reset pages match AUTH-1 to AUTH-3
   (WSIGN-AREQ2 says `LoginPage` "can adopt `SignInShell`"); a reviewer notes

@@ -1,0 +1,128 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: WebUI Brief Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: five gaps between the WebUI design briefs (arena, activity feed, portal, feedback) or the cloud-coding notes and the code (WBG-M1 to WBG-M5).
+  :current_milestone: WBG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the code meet what the WebUI design briefs and their behaviour specs state, where a spec review found the two apart.
+  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified. WebUI tests use
+  vitest; a test written ahead of its fix is committed with =test.fails=,
+  which reports an unexpected pass, never with =test.skip=.
+
+* Milestones
+
+** WBG-M1: A battle side that does not complete ends the battle without a vote
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =createArenaPageVM= (=webui/app/src/pages/arena/arena-page-vm.ts=) gives each side its own end (completed, failed, timed out) and a cancel action; a rejected or timed-out =startBattle= leaves no battle in =streaming= ([[file:../specs/ArenaMode.md][ArenaMode.md]] § When an answer does not complete).
+    - [ ] =ArenaPageView= shows the failed side's reason in its pane and offers New battle and Retry in place of the vote row (arena-leaderboard.md ARENA-7).
+    - [ ] The platform's battle API reports a side's failure or time-out to the page, and records no vote and no ELO change for such a battle (platform repository; [[file:../specs/ArenaMode.md][ArenaMode.md]] § API Endpoints).
+
+*** Verification
+    - test_name: a_battle_whose_start_fails_offers_retry_and_no_vote
+      description: Services whose =startBattle= rejects; the VM leaves =streaming=, records the failure, exposes Retry and New battle, and =vote= is not available. Control: services that resolve both answers reach =voting=.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/arena/arena-page-vm.ts - the battle phases; today idle → streaming → voting → revealed with no failure branch.
+    - webui/app/src/pages/arena/services.ts - =ArenaServices.startBattle=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM, whose =startBattle= promise has no rejection handler.
+
+** WBG-M2: An expanded group's members are windowed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
+
+*** Verification
+    - test_name: expanding_a_three_thousand_call_group_keeps_the_dom_bounded
+      description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =RowList= with =nested=, which renders all of a parent's children.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+
+** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] An expired key is dimmed like a revoked one and has no Revoke action ([[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]] PORT-11; today =PortalApiKeyManager= shows an =Expired= chip but keeps the row's Revoke while =is_active=).
+    - [ ] When =createApiKey= fails with no answer from the server (network error or timeout), the create modal closes, the key list reloads, and the banner says the key may have been created (PORT-14).
+
+*** Verification
+    - test_name: a_create_with_no_answer_reloads_the_list_and_warns
+      description: An API stub that creates the key and then fails the request with a network error; the list is fetched again, the new key's row is shown, and the banner carries the may-have-been-created text. Control: a create that answers shows the key-created modal.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/portal/PortalApiKeyManager.tsx - =handleCreateKey=, the status cell.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
+
+** WBG-M4: An answered question's row names the person who answered
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The feed row of an answered question (FB-20) is authored by the request's =respondedBy=: You for the viewer, the other operator's name and colour otherwise; one row per answer ([[file:../specs/Design-System/WebUI/feedback.md][feedback.md]] FB-20, [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] § Human Feedback System).
+
+*** Verification
+    - test_name: a_question_answered_by_another_operator_is_not_shown_as_yours
+      description: A shared session where operator B answers a question; viewer A's feed shows one answered row authored by B in the operator colour. Control: A's own answer shows as You.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the session's feed (the answered row is not built yet; FB-20 "Current").
+
+*** Outstanding Tasks
+    - [ ] Build the row with the attribution above, and its story (feedback.md section 9).
+
+** WBG-M5: The cloud-coding wrapper never fetches tsx at run time
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =execute_cli_wrapper= (=crates/ah-cli/src/cloud_coding.rs=) runs the workspace's installed tsx with package installation disabled (=npx --no-install tsx=, or the =node_modules/.bin/tsx= path), and fails with an install hint when dependencies are missing, instead of letting =npx= fetch a package (IMPLEMENTATION_SUMMARY.md § External Dependencies: tsx is a pinned devDependency).
+
+*** Verification
+    - test_name: the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing
+      description: A workspace root with =scripts/cloud-agents= and no =node_modules=, and an =npx= stand-in first on =PATH= that logs its arguments; the command line carries =--no-install= (or names the local binary) and the CLI prints the install hint. Control: with dependencies installed the wrapper runs.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - =execute_cli_wrapper=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which runs bare =npx tsx=.

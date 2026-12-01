@@ -54,12 +54,20 @@ This document addresses the comprehensive FSKit API review feedback provided by 
   - [ ] Multiple processes opening same file simultaneously succeed
   - [ ] Each process sees independent file handles with correct positioning
   - [ ] Closing one handle doesn't affect other concurrent opens
+  - [ ] After a read-only open of a file is closed, another process's read-write open of it still writes
   - [ ] Handle reference counting prevents premature cleanup
 
 **Implementation Details:**
 
-- Follow reviewer's Patch 2: Add `opensByItem` with NSLock protection
-- Track multiple handles per FSItem instead of single userData slot
+- Track multiple handles per FSItem instead of single userData slot (`opensByItem`, under the handle-state lock)
+- Select a handle by more than the file ID. Reviewer's Patch 2, which the adapter ships,
+  does not: `obtainHandle(for:wantsWrite:)` returns `opensByItem[fileID].last` and its
+  PID for every read and write, and `closeItem(_:modes:)` pops the last handle whatever
+  modes are being closed. So if A opens a file read-only and B then opens it read-write,
+  A's close retires B's handle and B's next write runs through A's read-only handle
+  (`FsCore::write` answers `AccessDenied`), and each caller's I/O runs under the other's
+  PID and branch. The write path selects a handle opened for writing, and
+  `closeItem(_:modes:)` retires a handle opened with the modes being closed.
 - Update reclaim logic to clean up specific handles from arrays
 
 **Key Source Files:**
@@ -119,7 +127,7 @@ This document addresses the comprehensive FSKit API review feedback provided by 
 - **Deliverables:**
   - Implement proper `overItem` handling in rename operations
   - When `overItem == nil`, fail with `EEXIST` if destination exists (no-replace semantics)
-  - When `overItem != nil`, implement atomic replace or best-effort unlink-then-rename
+  - When `overItem != nil`, replace through one core rename (`af_rename` → `FsCore::rename`, which replaces the destination atomically as `rename(2)` does); the destination is never removed separately, so a failed rename leaves it intact
   - Ensure byte-safe path handling in rename operations
 
 - **Verification:** File operation integration tests:
@@ -130,9 +138,8 @@ This document addresses the comprehensive FSKit API review feedback provided by 
 
 **Implementation Details:**
 
-- Follow reviewer's Patch 2: Add overItem checking and EEXIST handling
-- Implement unlink-then-rename fallback for replace operations
-- Note: Future FFI enhancement (`af_rename_replace`) could make this fully atomic
+- Add overItem checking and EEXIST handling
+- No unlink-then-rename fallback: the core rename already replaces atomically
 
 **Key Source Files:**
 

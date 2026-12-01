@@ -3927,6 +3927,35 @@
     - =crates/ah-rest-server/src/handlers/account_limits.rs= (=read_accounts_from=) and =crates/ah-local-db/src/account_limits.rs= (=roster_union=).
     - The vault registry and credential-status entries (Vault-Account-Credentials.md); the notification router's =retract_by_correlation= (Notification-Routing.md).
 
+** AL56: The sync pull follows a commit-ordered cursor and the hub's generation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL16
+   :complexity: medium
+   :END:
+
+*** Goal
+    =specs/Account-Limits-Dashboard.md= § Multi-device synchronization, "The
+    pull": every write of a latest row takes its organization's next
+    =change_seq= from a counter row updated in the same transaction, the pull
+    serves rows above the cursor, and each answer names the =hub_generation=,
+    which a restore replaces. Today =SyncWorker= sets the next cursor to the
+    answer's =now_ms= less =PULL_OVERLAP_MS= (60 s,
+    =crates/ah-rest-server/src/account_limits/sync.rs=) over writer-stamped
+    =updated_at_ms=, so a write committed more than 60 s after its stamp is
+    not pulled until its row is written again, and a restored hub is not
+    noticed.
+
+*** Deliverables
+    - [ ] A per-organization change counter and a =change_seq= column on the synced latest rows, assigned in the writing transaction (migration on SQLite and PostgreSQL).
+    - [ ] =GET /api/v1/account-limits/sync/windows= takes and returns a =change_seq= cursor and names =hub_generation=; the device discards a cursor of another generation.
+    - [ ] The restore procedure replaces =hub_generation=.
+
+*** Verification
+    - test_name: test_sync_pull_serves_a_write_committed_long_after_its_stamp
+      description: Over PostgreSQL, a writer stamps a window row and holds its transaction open for 90 s while a device pulls and advances its cursor; after the commit the next pull serves the row. A hub restored from a backup taken before the device's last pull answers a new =hub_generation=, and the device pulls from zero. Control: a write that commits at once is served by the next pull.
+      status: pending
+
 * References
   - [[file:2026-10-21-Account-Limits-Dashboard.milestones.org][2026-10-21-Account-Limits-Dashboard.milestones.org]]: AL1-AL38, the original file this one was split from on 2026-11-04, with the plan's Introduction and the AL0 review responses.
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.

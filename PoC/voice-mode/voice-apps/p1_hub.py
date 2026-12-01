@@ -54,14 +54,14 @@ TRACK = "va-p1"
 TIMEOUT = 120
 
 
-def lock_problems() -> list[str]:
+def lock_problems(track: str = TRACK) -> list[str]:
     if not LOCK.is_dir():
         return [f"{LOCK} does not exist: the gpu2 lock is not held (the driver says when to take it)"]
     try:
         who = LOCK_OWNER.read_text().strip()
     except OSError:
         return [f"{LOCK_OWNER} is missing: cannot tell who holds the gpu2 lock"]
-    return [] if who.split()[:1] == [TRACK] else [f"the gpu2 lock is held by {who!r}, not {TRACK!r}"]
+    return [] if who.split()[:1] == [track] else [f"the gpu2 lock is held by {who!r}, not {track!r}"]
 
 
 def wav_bytes(samples: np.ndarray) -> bytes:
@@ -72,8 +72,8 @@ def wav_bytes(samples: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
-def transcribe(samples: np.ndarray, words: bool = False) -> dict:
-    fields = [("model", MODEL), ("language", "bg"), ("response_format", "verbose_json")]
+def transcribe(samples: np.ndarray, words: bool = False, model: str = MODEL) -> dict:
+    fields = [("model", model), ("language", "bg"), ("response_format", "verbose_json")]
     if words:
         fields.append(("timestamp_granularities[]", "word"))
     bd = uuid.uuid4().hex

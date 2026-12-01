@@ -23,7 +23,10 @@
 #   LAND_QUEUE_STATE_DIR  the queue's state and gate logs (--state-dir)
 #   LAND_QUEUE_METRICS    the node_exporter textfile (--metrics)
 #   LAND_QUEUE_FLAGS      optional: further `run` options, split at
-#                         whitespace (for example --no-lock-records)
+#                         whitespace (for example --no-lock-records, or
+#                         --gate-lease-memory 6GiB for a gate smaller than
+#                         agent-harbor's 14 GiB: each gate runs under a
+#                         RunQuota lease, policy §3.3 "The gate's lease")
 # The first five are required (ExecStartPre refuses to start without them);
 # give absolute paths, since an EnvironmentFile expands neither ~ nor %h.
 # Every variable in the file is also in the queue's environment, so the
