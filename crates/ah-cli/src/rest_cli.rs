@@ -960,6 +960,7 @@ where
             Ok(()) => return Ok(base_url),
             Err(error) => error,
         };
+        record_last_local_daemon_probe_error(&error);
         let daemon_running = recorded_daemon_running(pid_file_path, recorded_pid);
         // A 503 ends the wait at once only when it would replace the daemon:
         // one of this client's own binary is never replaced, and its 503 (a
@@ -1068,6 +1069,23 @@ async fn next_local_daemon_base_url(
     }
 }
 
+/// The last readiness-probe failure of this process, for a launch whose wait
+/// on the daemon ran out ([`last_local_daemon_probe_error`]).
+static LAST_LOCAL_DAEMON_PROBE_ERROR: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn record_last_local_daemon_probe_error(error: &anyhow::Error) {
+    if let Ok(mut last) = LAST_LOCAL_DAEMON_PROBE_ERROR.lock() {
+        *last = Some(format!("{error:#}"));
+    }
+}
+
+/// The last readiness probe of the local daemon that failed in this process,
+/// if any did.
+pub(crate) fn last_local_daemon_probe_error() -> Option<String> {
+    LAST_LOCAL_DAEMON_PROBE_ERROR.lock().ok().and_then(|last| last.clone())
+}
+
 /// Whether daemon `pid` (recorded in `pid_file_path`) runs the executable
 /// file this client runs: the same device and inode, read from
 /// `/proc/<pid>/exe`, or from the PID file's `executable` when `/proc` refuses
@@ -1088,7 +1106,7 @@ fn local_daemon_runs_this_binary(pid_file_path: &Path, pid: Option<u32>) -> bool
 }
 
 /// The pid the PID file records now, if it can be read.
-fn recorded_local_daemon_pid(pid_file_path: &Path) -> Option<u32> {
+pub(crate) fn recorded_local_daemon_pid(pid_file_path: &Path) -> Option<u32> {
     crate::daemon::read_pid_file_opt(pid_file_path)
         .ok()
         .flatten()

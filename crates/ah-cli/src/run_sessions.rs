@@ -352,20 +352,31 @@ fn named_paths(named: &[std::path::PathBuf], total: usize) -> String {
 }
 
 /// How long a launch waits for the local daemon to start or accept it before it
-/// goes on without it. The underlying waits (spawn lock, readiness, connect
-/// retries) add up to two minutes, which a daemon stuck on its own database lock
-/// or migration spends in full while the user sees a blank terminal.
+/// goes on without it, when `AH_DAEMON_DISCOVERY_TIMEOUT` is unset. The
+/// underlying waits (spawn lock, readiness, connect retries) add up to two
+/// minutes, which a daemon stuck on its own database lock or migration spends
+/// in full while the user sees a blank terminal.
 pub(crate) const LAUNCH_DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The bound of [`within_launch_daemon_wait`]: the discovery timeout when
+/// `AH_DAEMON_DISCOVERY_TIMEOUT` is set (a harness that records the daemon
+/// raises every wait for it, and a launch that gave up after 30 s went on to
+/// open the recorded daemon's database itself), otherwise
+/// [`LAUNCH_DAEMON_WAIT`].
+pub(crate) fn launch_daemon_wait() -> Duration {
+    let raw = std::env::var(ah_server::client::DAEMON_DISCOVERY_TIMEOUT_ENV).ok();
+    launch_daemon_wait_from(raw.as_deref(), ah_server::client::daemon_discovery_timeout)
+}
+
 /// Run `wait`, a launch's wait on the local daemon, for at most
-/// [`LAUNCH_DAEMON_WAIT`]. On expiry the launch is told on the terminal and in
-/// the log which wait it gave up on and the likeliest cause, and `None` comes
-/// back so the launch goes on without the daemon.
+/// [`launch_daemon_wait`]. On expiry the launch is told on the terminal and in
+/// the log which wait it gave up on and what it saw of the daemon, and `None`
+/// comes back so the launch goes on without the daemon.
 pub(crate) async fn within_launch_daemon_wait<T>(
     what: &str,
     wait: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    within_daemon_wait(LAUNCH_DAEMON_WAIT, what, wait).await
+    within_daemon_wait(launch_daemon_wait(), what, wait).await
 }
 
 /// [`within_launch_daemon_wait`] with the bound given, so a test need not wait
@@ -378,11 +389,13 @@ async fn within_daemon_wait<T>(
     match tokio::time::timeout(bound, wait).await {
         Ok(done) => Some(done),
         Err(_elapsed) => {
-            let text = format!(
-                "{what} did not finish within {}s; the daemon is probably busy on its own \
-                 database (daemon.sqlite is write-locked) or migrating it. The launch goes on \
-                 without it.",
-                bound.as_secs()
+            let pid_file = crate::daemon::resolve_active_pid_file_path();
+            let text = launch_daemon_wait_expired_text(
+                what,
+                bound,
+                &pid_file,
+                crate::rest_cli::recorded_local_daemon_pid(&pid_file),
+                crate::rest_cli::last_local_daemon_probe_error().as_deref(),
             );
             warn!(
                 component = "ah-cli",
@@ -393,6 +406,45 @@ async fn within_daemon_wait<T>(
             None
         }
     }
+}
+
+/// The bound of [`within_launch_daemon_wait`] for the given
+/// `AH_DAEMON_DISCOVERY_TIMEOUT` value (`raw`); `discovery` is the discovery
+/// timeout it resolves to.
+fn launch_daemon_wait_from(raw: Option<&str>, discovery: impl FnOnce() -> Duration) -> Duration {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => discovery(),
+        _ => LAUNCH_DAEMON_WAIT,
+    }
+}
+
+/// What a launch says when its wait on the daemon ran out: what it waited
+/// for and how long, the daemon its PID file records, and the readiness
+/// probe's last error. It guesses no cause.
+fn launch_daemon_wait_expired_text(
+    what: &str,
+    bound: Duration,
+    pid_file: &Path,
+    pid: Option<u32>,
+    last_probe_error: Option<&str>,
+) -> String {
+    let daemon = match pid {
+        Some(pid) => format!(
+            "the local daemon recorded in {} is pid {pid}",
+            pid_file.display()
+        ),
+        None => format!("there was no PID file at {}", pid_file.display()),
+    };
+    let probe = match last_probe_error {
+        Some(error) => format!("its last readiness probe failed: {error}"),
+        None => "no readiness probe had failed".to_string(),
+    };
+    format!(
+        "{what} did not finish within {} (the launch's wait on the daemon; \
+         AH_DAEMON_DISCOVERY_TIMEOUT sets it); {daemon}; {probe}. The launch goes on \
+         without it.",
+        seconds(bound)
+    )
 }
 
 pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -4950,6 +5002,66 @@ mod daemon_wait_tests {
             })
             .await;
         assert_eq!(outcome, Some(7));
+    }
+
+    /// `AH_DAEMON_DISCOVERY_TIMEOUT` set: a harness that records the daemon
+    /// raised every wait for it, the launch's included (the launch's fixed
+    /// 30 s sent a recorded daemon's launch on without it, and the launch
+    /// then opened the daemon's database itself). Unset or blank: 30 s.
+    #[test]
+    fn the_launch_daemon_wait_honours_the_discovery_timeout_when_it_is_set() {
+        let discovery = || Duration::from_secs(7200);
+        assert_eq!(
+            super::launch_daemon_wait_from(None, discovery),
+            super::LAUNCH_DAEMON_WAIT
+        );
+        assert_eq!(
+            super::launch_daemon_wait_from(Some(" "), discovery),
+            super::LAUNCH_DAEMON_WAIT
+        );
+        assert_eq!(
+            super::launch_daemon_wait_from(Some("2h"), discovery),
+            Duration::from_secs(7200)
+        );
+    }
+
+    /// The expiry message states what was observed (the bound, the daemon's
+    /// pid and PID file, the readiness probe's last error) and guesses no
+    /// cause: "daemon.sqlite is write-locked" was printed whatever the daemon
+    /// was doing.
+    #[test]
+    fn the_launch_daemon_wait_expiry_states_only_what_was_observed() {
+        let pid_file = std::path::Path::new("/run/ah/server.pid");
+        let text = super::launch_daemon_wait_expired_text(
+            "starting the local daemon",
+            Duration::from_secs(1800),
+            pid_file,
+            Some(4242),
+            Some("probing local daemon health readiness: operation timed out"),
+        );
+        assert!(!text.contains("write-locked"), "{text}");
+        assert!(!text.contains("probably"), "{text}");
+        for observed in [
+            "starting the local daemon",
+            "1800 s",
+            "pid 4242",
+            "/run/ah/server.pid",
+            "operation timed out",
+            "AH_DAEMON_DISCOVERY_TIMEOUT",
+        ] {
+            assert!(text.contains(observed), "missing {observed:?}: {text}");
+        }
+        let text = super::launch_daemon_wait_expired_text(
+            "starting the local daemon",
+            Duration::from_secs(30),
+            pid_file,
+            None,
+            None,
+        );
+        assert!(
+            text.contains("no PID file") && text.contains("30 s"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -870,6 +870,21 @@ daemon's cold start by an order of magnitude (a hub recorded under MCR took abou
 minutes to listen), sets it in the environment of both the daemon and its clients,
 for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
 
+A launch (`ah <agent>`, `ah review`, a detached start) waits for the local daemon to
+start or accept it before it registers its session, and goes on without the daemon
+when that wait runs out. The wait is 30 s while `AH_DAEMON_DISCOVERY_TIMEOUT` is
+unset, so a daemon stuck on its own database does not hold the user at a blank
+terminal for the full discovery timeout. While the variable is set, the wait is the
+discovery timeout, and its parsing and limits apply (an unusable value means the
+120 s default). A harness that raised the variable for a recorded daemon had its
+launches give up after 30 s, and those launches then opened the daemon's database
+themselves. When the wait runs out, the launch says on stderr and in the log only
+what it saw: which wait ran out and after how long, the pid the PID file records (or
+that there was no PID file), and the last readiness-probe error of the process, if
+one failed. It no longer guesses a cause; it used to print "the daemon is probably
+busy on its own database (daemon.sqlite is write-locked)" whatever the daemon was
+doing.
+
 The same slowdown also reaches the daemon's database pools. A pool waits a bounded time
 for a free connection (sqlx's acquire timeout): 30 s for every pool built from the
 default pool configuration (the daemon's own database, which it opens about ten times
