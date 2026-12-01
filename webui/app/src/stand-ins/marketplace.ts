@@ -236,7 +236,11 @@ export function createStandInMarketplaceApi(
         : browse === 'fails'
           ? Promise.reject(new Error('The registry /srv/market could not be read.'))
           : Promise.resolve(browse),
-    listExtras: async () => ({ default: [...effective], installed: [...installed], clamped: [] }),
+    listExtensions: async () => ({
+      default: [...effective],
+      installed: [...installed],
+      clamped: [],
+    }),
     planExtensionInstall: async ({ name }) => planFor(name),
     installExtension: async ({ name, approvals }) => {
       if (options.install === 'pending') return new Promise(() => {});

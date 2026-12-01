@@ -26,7 +26,7 @@ import { StorybookProviders } from '../MockProviders';
 function page(tab: MarketplaceTab, effectiveDefault: string[] = []) {
   const vm = createMarketplacePageVM(
     standInServices({
-      extras: createStandInMarketplaceApi({ effectiveDefault }),
+      extensions: createStandInMarketplaceApi({ effectiveDefault }),
       connectors: createStandInDepartmentConnectorsServices(),
     }),
     { tab },
@@ -50,11 +50,11 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 /** The Extensions tab: two offered Extensions, none installed. */
-export const Extensions: Story = { render: () => page('extras') };
+export const Extensions: Story = { render: () => page('extensions') };
 
 /** The Extensions tab with one Extension installed. */
 export const ExtensionsWithInstalled: Story = {
-  render: () => page('extras', ['figma-wireframing']),
+  render: () => page('extensions', ['figma-wireframing']),
 };
 
 /** The Department Connectors tab: the catalog and the proposal queue. */
