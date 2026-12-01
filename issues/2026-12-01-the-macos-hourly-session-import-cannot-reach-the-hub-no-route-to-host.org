@@ -1,0 +1,44 @@
+#+TITLE: The macOS hourly session import cannot reach the hub: "No route to host" (os error 65)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: m1, m3, m4 (macOS), the hourly import run by the dotfiles' launchd agent =org.nix-community.home.agent-harbor-session-import= (=ah= 0.6.17) against the fleet hub =http://macbook-2012.home.arpa:39030=
+  :area: how a launchd-started =ah= reaches a host on the local network (macOS Local Network privacy); the dotfiles' launchd agent (=modules/home-manager/services/agent-harbor-session-import.nix=), and agent-harbor's macOS packaging of =ah=
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Bulk import"; FSA8
+  :END:
+
+* Observed
+
+  m1's latest hourly run failed 2,096 of its sessions, every one at
+  registration with:
+
+  #+begin_example
+  client error (Connect): tcp connect error: No route to host (os error 65)
+  #+end_example
+
+  for =http://macbook-2012.home.arpa:39030/api/v1/sessions/import=. From an
+  SSH shell on m1, the same URL answers at once (0.49 s). m3 (898 failed)
+  and m4 (331 failed, besides the hub's 500s) show the same connection
+  failures run after run, while the Linux hosts' failures fall as the hub
+  recovers. The failure counts on the Macs barely move between runs.
+
+* Expected
+
+  The hourly import reaches the hub from every host, macOS included, so
+  that a Mac's backfill completes (FSA8).
+
+* Notes
+
+  EHOSTUNREACH (os error 65) for a reachable LAN address, from a process
+  launchd starts but not from a shell, is what macOS Local Network privacy
+  returns when the process has no Local Network permission: launchd agents
+  are not attributed to an app the user granted it to. Not confirmed on the
+  Macs beyond the logs and the shell probe. Two directions, for the owner of
+  the launchd agent and of =ah='s macOS packaging: reach the hub over a
+  route macOS does not treat as local (the hub's NetBird name, at the cost
+  of a separate import state and lock per server URL), or run =ah= in a
+  context that holds the Local Network permission (the attribution
+  question the dotfiles' deployment doc already records for the hand-off
+  agent). Found in FSA8's read-only fleet census.
