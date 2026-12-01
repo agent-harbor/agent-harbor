@@ -1,0 +1,220 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The task page's state for a Manager's reframed question
+ * (specs/WebUI-Task-Details-Page.md TDP-AREQ26), part of the page's ViewModel
+ * (`createTaskDetailsPageVM` creates it and exposes it as `reframed`): which
+ * reframed question is shown, the form the inbox's Next lands on, the asking
+ * session's embedded view (shown or not, and on which view), the top bar's
+ * Manager-and-asker pair, and what the Manager did with each question. The
+ * View only reads these accessors and calls these actions
+ * (WebUI-Testing-Architecture.md, "Views draw, ViewModels decide").
+ */
+
+import { createEffect, createMemo, createSignal, on, type Accessor } from 'solid-js';
+import type { FeedbackResponseItem, InboxItem, SessionStatus } from '@agent-harbor/rest-client';
+import type { SessionRole } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
+import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+
+import type { InboxContextValue } from '../../contexts/InboxContext';
+import {
+  inboxItemForQuestion,
+  originalQuestionOf,
+  shownTranscript,
+  terminalPlace,
+  type ManagerQuestionState,
+  type PairedTranscript,
+  type SessionViewKind,
+} from '../../viewmodel/reframed-question-vm';
+
+export interface ReframedQuestionDeps {
+  inbox: InboxContextValue | undefined;
+  /** Whether this is the page on screen (a warm page lands on nothing). */
+  active: Accessor<boolean>;
+  focusedSessionId: Accessor<string | undefined>;
+  focusedSessionStatus: Accessor<SessionStatus | undefined>;
+  sessionOptions: Accessor<readonly { id: string; status?: string }[]>;
+  focusedFeedbackRequests: Accessor<FeedbackResponseItem[]>;
+  openFeedbackId: Accessor<string | null>;
+  setOpenFeedbackId: (id: string | null) => void;
+  feedbackRequestAsker: (item: FeedbackResponseItem) => string;
+  managerComposing: Accessor<Readonly<Record<string, string>>>;
+  managerProposal: (questionId: string) => unknown;
+  activeAgents: Accessor<readonly { id: string; role: SessionRole }[]>;
+  openTerminal: () => void;
+  openRawLlm: () => void;
+}
+
+export function createReframedQuestionState(deps: ReframedQuestionDeps) {
+  const { inbox } = deps;
+  const inboxItems = (): readonly InboxItem[] => inbox?.items() ?? [];
+
+  // When the inbox's Prev or Next lands on one of this page's questions, its
+  // row opens and the strip pages to it (TDP-AREQ22), and its form takes the
+  // focus on its first control (TDP-AREQ26 "The form first"). Once per item
+  // landed on: the questions may arrive after the page. A Manager's reframed
+  // question stands in its original's place in the inbox, so landing on the
+  // original's item opens the reframed question.
+  let landedOn: string | null = null;
+  const [focusFormOf, setFocusFormOf] = createSignal<string | null>(null);
+  createEffect(() => {
+    const item = inbox?.current();
+    if (!item || !deps.active() || !inbox?.arrivedByNavigation()) return;
+    if (landedOn === item.id) return;
+    const questions = deps.focusedFeedbackRequests();
+    const question =
+      questions.find(candidate => candidate.reframes?.inboxItemId === item.id)?.id ??
+      questionForInboxItem(item, questions);
+    if (!question) return;
+    landedOn = item.id;
+    deps.setOpenFeedbackId(question);
+    setFocusFormOf(question);
+  });
+
+  // The reframed question shown: the open one, else the one the inbox stands on.
+  const reframedShown = createMemo((): FeedbackResponseItem | undefined => {
+    const questions = deps.focusedFeedbackRequests();
+    const open = questions.find(question => question.id === deps.openFeedbackId());
+    if (open) return open.reframes ? open : undefined;
+    const item = inbox?.current();
+    if (!item) return undefined;
+    return questions.find(question => question.reframes?.inboxItemId === item.id);
+  });
+  // The inbox item a reframed question stands for (its original's).
+  const reframedItem = (reframed: FeedbackResponseItem) =>
+    inboxItems().find(
+      item =>
+        item.id === reframed.reframes?.inboxItemId ||
+        item.requestId === reframed.id ||
+        item.id === reframed.id,
+    );
+  const original = (reframed: FeedbackResponseItem) =>
+    originalQuestionOf(reframed, deps.focusedFeedbackRequests());
+  // An async request's agent has likely moved on: the form shows its history.
+  const isAsync = (reframed: FeedbackResponseItem) =>
+    reframedItem(reframed)?.kind === 'async_feedback';
+  // When the agent asked: the original request's creation, else its item's entry.
+  const askedAt = (reframed: FeedbackResponseItem): string =>
+    original(reframed)?.createdAt ?? reframedItem(reframed)?.enteredAt ?? reframed.createdAt;
+  const askerId = (reframed: FeedbackResponseItem): string =>
+    reframed.reframes?.sessionId ?? reframed.sessionId ?? '';
+  const askerLabel = (reframed: FeedbackResponseItem): string => {
+    const asker = askerId(reframed);
+    return deps.feedbackRequestAsker(
+      original(reframed) ?? { ...reframed, ...(asker ? { sessionId: asker } : {}) },
+    );
+  };
+  const sessionStatusOf = (id: string): SessionStatus =>
+    ((deps.sessionOptions().find(session => session.id === id)?.status as
+      | SessionStatus
+      | undefined) ??
+      (id === deps.focusedSessionId() ? deps.focusedSessionStatus() : undefined) ??
+      'running') as SessionStatus;
+
+  // The embedded view reports whether it is shown (not collapsed to its row).
+  const [embeddedShown, setEmbeddedShown] = createSignal(false);
+  const embeddedOpen = () => {
+    const reframed = reframedShown();
+    return !!reframed && deps.openFeedbackId() === reframed.id && embeddedShown();
+  };
+  // The embedded view opens on the view the operator last used, the GUI first.
+  const [embeddedView, setEmbeddedView] = createSignal<SessionViewKind>('activity');
+  // The embedded view's terminal and LLM views use the page's: mount them.
+  createEffect(() => {
+    if (!embeddedOpen()) return;
+    if (embeddedView() === 'terminal') deps.openTerminal();
+    if (embeddedView() === 'raw-llm') deps.openRawLlm();
+  });
+
+  // The asking session's one terminal moves into the form while its embedded
+  // view shows the live TUI of the session the centre column holds.
+  const terminalInForm = () => {
+    const reframed = reframedShown();
+    return (
+      !!reframed &&
+      !isAsync(reframed) &&
+      askerId(reframed) === deps.focusedSessionId() &&
+      terminalPlace({ embeddedViewOpen: embeddedOpen(), embeddedView: embeddedView() }) === 'form'
+    );
+  };
+
+  // The top bar's pair: the operator's pick, until the form opens or closes.
+  const [transcriptChoice, setTranscriptChoice] = createSignal<PairedTranscript | null>(null);
+  createEffect(
+    on(
+      () => [reframedShown()?.id, embeddedOpen()] as const,
+      () => setTranscriptChoice(null),
+      { defer: true },
+    ),
+  );
+  const pairedTranscript = () =>
+    shownTranscript({ embeddedViewOpen: embeddedOpen(), choice: transcriptChoice() });
+  const managerTranscriptShown = () => !!reframedShown() && pairedTranscript() === 'manager';
+  // The top bar's pair while a reframed question is shown.
+  const pair = () => {
+    const reframed = reframedShown();
+    const asker = reframed && askerId(reframed);
+    if (!reframed || !asker) return undefined;
+    const agent = deps.activeAgents().find(candidate => candidate.id === asker);
+    return {
+      askerId: asker,
+      askerLabel: askerLabel(reframed),
+      askerRole: agent?.role ?? ('implementation' as const),
+      selected: pairedTranscript(),
+      onSelect: (side: PairedTranscript) => setTranscriptChoice(side),
+    };
+  };
+
+  // What the Manager did with each question, from the inbox's audit, and what
+  // this page knows of a fork composing for it.
+  const managerState = (item: FeedbackResponseItem): ManagerQuestionState | undefined => {
+    const disposition = inboxItemForQuestion(item.id, inboxItems())?.managerDisposition;
+    const composing = deps.managerComposing()[item.id] !== undefined;
+    const proposal = deps.managerProposal(item.id);
+    const reframedBy = deps
+      .focusedFeedbackRequests()
+      .some(question => question.reframes && original(question)?.id === item.id);
+    if (!disposition && !composing && proposal === undefined && !reframedBy) return undefined;
+    return {
+      ...(disposition ? { disposition } : {}),
+      ...(composing ? { composing } : {}),
+      ...(proposal !== undefined ? { proposal } : {}),
+      ...(reframedBy ? { reframedBy } : {}),
+    };
+  };
+  // "Ask the agent's question instead": the original's form, in its place.
+  // Ending the Manager's ownership on the server is not wired yet (the API
+  // names no call for it).
+  const askOriginal = (reframed: FeedbackResponseItem) => {
+    const question = original(reframed);
+    deps.setOpenFeedbackId(question?.id ?? null);
+    if (question) setFocusFormOf(question.id);
+  };
+
+  return {
+    focusFormOf,
+    /** The landed-on form took the focus (or had no control to take it). */
+    formFocusHandled: () => setFocusFormOf(null),
+    reframedShown,
+    /** The original question's text from the inbox, when it is no open request here. */
+    originalText: (reframed: FeedbackResponseItem) => reframedItem(reframed)?.question,
+    isAsync,
+    askedAt,
+    askerId,
+    askerLabel,
+    sessionStatusOf,
+    embeddedShown,
+    setEmbeddedShown,
+    embeddedOpen,
+    embeddedView,
+    setEmbeddedView,
+    managerTranscriptShown,
+    terminalInForm,
+    pair,
+    managerState,
+    askOriginal,
+  };
+}
+
+export type ReframedQuestionState = ReturnType<typeof createReframedQuestionState>;

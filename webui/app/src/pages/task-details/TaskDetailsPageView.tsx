@@ -17,7 +17,6 @@ import {
   Show,
   For,
   createEffect,
-  createMemo,
   createSignal,
   getOwner,
   on,
@@ -41,16 +40,7 @@ import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-det
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { SessionViewer, hiddenWhen } from '../../components/task-details/SessionViewer';
 import { EmbeddedSessionView } from '../../components/task-details/EmbeddedSessionView';
-import {
-  inboxItemForQuestion,
-  originalQuestionOf,
-  shownTranscript,
-  terminalPlace,
-  type ManagerQuestionState,
-  type PairedTranscript,
-  type SessionViewKind,
-} from '../../viewmodel/reframed-question-vm';
-import type { FeedbackResponseItem, SessionStatus } from '@agent-harbor/rest-client';
+import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import {
@@ -58,8 +48,6 @@ import {
   API_EQUIVALENT_TOOLTIP,
   withoutByModel,
 } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
-import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -442,11 +430,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     openFeedbackId,
     focusedFeedbackRequests,
     feedbackRequestAsker,
-    managerComposing,
-    managerProposal,
     stopManagerComposing,
-    openTerminal,
-    openRawLlm,
+    reframed: reframedState,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -622,168 +607,45 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     );
   };
 
-  // When the inbox's Prev or Next lands on one of this page's questions, its
-  // row opens and the strip pages to it (TDP-AREQ22). Once per item landed on:
-  // the questions may arrive after the page.
-  const inbox = useInbox();
-  //
-  // Its form takes the focus on its first control (TDP-AREQ26 "The form
-  // first"). A Manager's reframed question stands in its original's place in
-  // the inbox, so landing on the original's item opens the reframed question.
-  let landedOn: string | null = null;
-  const [focusFormOf, setFocusFormOf] = createSignal<string | null>(null);
-  createEffect(() => {
-    const item = inbox?.current();
-    if (!item || !active() || !inbox?.arrivedByNavigation()) return;
-    if (landedOn === item.id) return;
-    const questions = focusedFeedbackRequests();
-    const question =
-      questions.find(candidate => candidate.reframes?.inboxItemId === item.id)?.id ??
-      questionForInboxItem(item, questions);
-    if (!question) return;
-    landedOn = item.id;
-    setOpenFeedbackId(question);
-    setFocusFormOf(question);
-  });
-
-  // ── A Manager's reframed question (TDP-AREQ26) ──────────────────────────
-  // The reframed question shown: the open one, else the one the inbox stands on.
-  const reframedShown = createMemo((): FeedbackResponseItem | undefined => {
-    const questions = focusedFeedbackRequests();
-    const open = questions.find(question => question.id === openFeedbackId());
-    if (open) return open.reframes ? open : undefined;
-    const item = inbox?.current();
-    if (!item) return undefined;
-    return questions.find(question => question.reframes?.inboxItemId === item.id);
-  });
-  // The inbox item a reframed question stands for (its original's).
-  const reframedItem = (reframed: FeedbackResponseItem) =>
-    (inbox?.items() ?? []).find(
-      item =>
-        item.id === reframed.reframes?.inboxItemId ||
-        item.requestId === reframed.id ||
-        item.id === reframed.id,
-    );
-  // An async request's agent has likely moved on: the form shows its history.
-  const reframedIsAsync = (reframed: FeedbackResponseItem) =>
-    reframedItem(reframed)?.kind === 'async_feedback';
-  // When the agent asked: the original request's creation, else its item's entry.
-  const askedAt = (reframed: FeedbackResponseItem): string =>
-    originalQuestionOf(reframed, focusedFeedbackRequests())?.createdAt ??
-    reframedItem(reframed)?.enteredAt ??
-    reframed.createdAt;
-  const askerLabel = (reframed: FeedbackResponseItem): string => {
-    const original = originalQuestionOf(reframed, focusedFeedbackRequests());
-    const askerId = reframed.reframes?.sessionId ?? reframed.sessionId;
-    return feedbackRequestAsker(
-      original ?? { ...reframed, ...(askerId !== undefined ? { sessionId: askerId } : {}) },
-    );
-  };
-  // The embedded view reports whether it is shown (not collapsed to its row).
-  const [embeddedShown, setEmbeddedShown] = createSignal(false);
-  const embeddedOpen = () => {
-    const reframed = reframedShown();
-    return !!reframed && openFeedbackId() === reframed.id && embeddedShown();
-  };
-  // The embedded view opens on the view the operator last used, the GUI first.
-  const [embeddedView, setEmbeddedView] = createSignal<SessionViewKind>('activity');
-  // The top bar's pair: the operator's pick, until the form opens or closes.
-  const [transcriptChoice, setTranscriptChoice] = createSignal<PairedTranscript | null>(null);
-  createEffect(
-    on(
-      () => [reframedShown()?.id, embeddedOpen()] as const,
-      () => setTranscriptChoice(null),
-      { defer: true },
-    ),
-  );
-  const pairedTranscript = () =>
-    shownTranscript({ embeddedViewOpen: embeddedOpen(), choice: transcriptChoice() });
-  const managerTranscriptShown = () => !!reframedShown() && pairedTranscript() === 'manager';
-  // The asking session's one terminal moves into the form while its embedded
-  // view shows the live TUI of the session this column holds.
+  // A Manager's reframed question (TDP-AREQ26): the page VM's state; the View
+  // keeps only the DOM element the asking session's terminal moves into.
   const [embeddedTerminalSlot, setEmbeddedTerminalSlot] = createSignal<HTMLElement>();
-  const terminalInForm = () => {
-    const reframed = reframedShown();
-    return (
-      !!reframed &&
-      !reframedIsAsync(reframed) &&
-      reframed.reframes?.sessionId === focusedSessionId() &&
-      terminalPlace({ embeddedViewOpen: embeddedOpen(), embeddedView: embeddedView() }) === 'form'
-    );
-  };
-  // The embedded view's terminal and LLM views use the page's: mount them.
-  createEffect(() => {
-    if (!embeddedOpen()) return;
-    if (embeddedView() === 'terminal') openTerminal();
-    if (embeddedView() === 'raw-llm') openRawLlm();
-  });
-  const sessionStatusOf = (id: string): SessionStatus =>
-    ((sessionOptions().find(session => session.id === id)?.status as SessionStatus | undefined) ??
-      (id === focusedSessionId() ? focusedSessionStatus() : undefined) ??
-      'running') as SessionStatus;
-  // What the Manager did with each question, from the inbox's audit, and what
-  // this page knows of a fork composing for it.
-  const managerState = (item: FeedbackResponseItem): ManagerQuestionState | undefined => {
-    const disposition = inboxItemForQuestion(item.id, inbox?.items() ?? [])?.managerDisposition;
-    const composing = managerComposing()[item.id] !== undefined;
-    const proposal = managerProposal(item.id);
-    const reframedBy = focusedFeedbackRequests().some(
-      question =>
-        question.reframes &&
-        originalQuestionOf(question, focusedFeedbackRequests())?.id === item.id,
-    );
-    if (!disposition && !composing && proposal === undefined && !reframedBy) return undefined;
-    return {
-      ...(disposition ? { disposition } : {}),
-      ...(composing ? { composing } : {}),
-      ...(proposal !== undefined ? { proposal } : {}),
-      ...(reframedBy ? { reframedBy } : {}),
-    };
-  };
-  // "Ask the agent's question instead": the original's form, in its place.
-  // Ending the Manager's ownership on the server is not wired yet (the API
-  // names no call for it).
-  const askOriginal = (reframed: FeedbackResponseItem) => {
-    const original = originalQuestionOf(reframed, focusedFeedbackRequests());
-    setOpenFeedbackId(original?.id ?? null);
-    if (original) setFocusFormOf(original.id);
-  };
   // The asking session's view inside the reframed question's form. Built once
   // per form (the caller does not track it): what it shows follows the
   // question through its own reactive props, so a refresh of the question
   // list never remounts the feed or the terminal's slot.
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
-    const askerId = () => reframed().reframes?.sessionId ?? '';
-    const asked = () => askedAt(reframed());
+    const askerId = () => reframedState.askerId(reframed());
+    const asked = () => reframedState.askedAt(reframed());
     const momentMs = () => {
       const at = Date.parse(asked());
       return Number.isFinite(at) ? at : undefined;
     };
-    const isAsync = () => reframedIsAsync(reframed());
+    const isAsync = () => reframedState.isAsync(reframed());
     const ownSession = () => askerId() === focusedSessionId();
     return (
       <EmbeddedSessionView
-        sessionLabel={askerLabel(reframed())}
-        view={embeddedView()}
+        sessionLabel={reframedState.askerLabel(reframed())}
+        view={reframedState.embeddedView()}
         viewSwitch={
           <SessionViewSwitch
-            view={embeddedView()}
-            onView={setEmbeddedView}
+            view={reframedState.embeddedView()}
+            onView={reframedState.setEmbeddedView}
             sessionId={askerId()}
             loadLlmTrafficAvailability={loadLlmTrafficAvailability}
             guiStyle={guiStyle}
-            label={`${askerLabel(reframed())}: view`}
+            label={`${reframedState.askerLabel(reframed())}: view`}
             testIdPrefix="embedded-session-view"
           />
         }
-        onShownChange={setEmbeddedShown}
+        onShownChange={reframedState.setEmbeddedShown}
         historyFrom={isAsync() ? asked() : undefined}
         activity={
           <ActivityFeed
-            agentName={ownSession() ? agentName() : askerLabel(reframed())}
+            agentName={ownSession() ? agentName() : reframedState.askerLabel(reframed())}
             sessionId={askerId()}
             subscribeToSessionEvents={events}
-            sessionStatus={sessionStatusOf(askerId())}
+            sessionStatus={reframedState.sessionStatusOf(askerId())}
             initialEvents={() => (ownSession() ? initialActivityEvents() : [])}
             initialEventsOwnerSessionId={() =>
               ownSession() ? initialActivityEventsOwnerSessionId() : undefined
@@ -823,28 +685,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         llm={
           <LlmTrafficPanel
             vm={rawLlm}
-            onGui={() => setEmbeddedView('activity')}
-            onTui={() => setEmbeddedView('terminal')}
+            onGui={() => reframedState.setEmbeddedView('activity')}
+            onTui={() => reframedState.setEmbeddedView('terminal')}
           />
         }
       />
     );
   };
-  // The top bar's pair while a reframed question is shown.
-  const managerAskerPair = () => {
-    const reframed = reframedShown();
-    const askerId = reframed?.reframes?.sessionId;
-    if (!reframed || !askerId) return undefined;
-    const agent = managerFollowup.activeAgents().find(candidate => candidate.id === askerId);
-    return {
-      askerId,
-      askerLabel: askerLabel(reframed),
-      askerRole: agent?.role ?? ('implementation' as const),
-      selected: pairedTranscript(),
-      onSelect: (side: PairedTranscript) => setTranscriptChoice(side),
-    };
-  };
-
   // Choosing the Terminal view moves the focus into the terminal, whose own
   // input box takes the operator's typing (the operator, 2026-11-19).
   let terminalHost: HTMLDivElement | undefined;
@@ -1453,10 +1300,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Present>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
-                <Show when={managerFollowup.activeAgents().length > 0 || managerAskerPair()}>
+                <Show when={managerFollowup.activeAgents().length > 0 || reframedState.pair()}>
                   <ActiveAgentsPill
                     agents={managerFollowup.activeAgents()}
-                    pair={managerAskerPair()}
+                    pair={reframedState.pair()}
                     {...(managerFollowup.focusedAgentId()
                       ? { focusedAgentId: managerFollowup.focusedAgentId()! }
                       : {})}
@@ -1619,12 +1466,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <OpenQuestions
                   questions={focusedFeedbackRequests()}
                   openId={openFeedbackId()}
-                  focusFormOf={focusFormOf()}
-                  onFormFocused={() => setFocusFormOf(null)}
-                  manager={managerState}
+                  focusFormOf={reframedState.focusFormOf()}
+                  onFormFocused={reframedState.formFocusHandled}
+                  manager={reframedState.managerState}
                   onStopComposing={item => void stopManagerComposing(item.id)}
-                  onAskOriginal={askOriginal}
-                  originalText={reframed => reframedItem(reframed)?.question}
+                  onAskOriginal={reframedState.askOriginal}
+                  originalText={reframedState.originalText}
                   sessionView={embeddedSessionView}
                   bottomEdge={centerDock}
                   onOpen={setOpenFeedbackId}
@@ -1644,7 +1491,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   {/* The Manager's transcript (TDP-AREQ26): while a reframed
                       question's form shows the asking session, or when the
                       operator picks the Manager in the top bar's pair. */}
-                  <Show when={managerTranscriptShown() && reframedShown()?.sessionId} keyed>
+                  <Show
+                    when={
+                      reframedState.managerTranscriptShown() &&
+                      reframedState.reframedShown()?.sessionId
+                    }
+                    keyed
+                  >
                     {managerSessionId => (
                       <div
                         class="flex min-h-0 flex-1 flex-col"
@@ -1655,7 +1508,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           agentName="Manager"
                           sessionId={managerSessionId}
                           subscribeToSessionEvents={events}
-                          sessionStatus={sessionStatusOf(managerSessionId)}
+                          sessionStatus={reframedState.sessionStatusOf(managerSessionId)}
                           class="min-h-0 flex-1"
                           onOpenFileLink={handleOpenFileLink}
                           verbosity={verbosity()}
@@ -1667,9 +1520,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       stay mounted; the other ones are hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
-                    classList={{ hidden: managerTranscriptShown() }}
-                    ref={hiddenWhen(managerTranscriptShown)}
-                    aria-hidden={managerTranscriptShown() ? 'true' : undefined}
+                    classList={{ hidden: reframedState.managerTranscriptShown() }}
+                    ref={hiddenWhen(reframedState.managerTranscriptShown)}
+                    aria-hidden={reframedState.managerTranscriptShown() ? 'true' : undefined}
                     data-testid="center-session-viewer"
                   >
                     <SessionViewer
@@ -1758,7 +1611,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                               question's form shows this session's TUI, the
                               terminal moves into the form and back, never
                               remounted. */}
-                          <Show when={terminalInForm()}>
+                          <Show when={reframedState.terminalInForm()}>
                             <p
                               class="m-0 px-3 py-2 text-xs text-secondary"
                               data-testid="terminal-shown-in-question"
@@ -1767,7 +1620,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             </p>
                           </Show>
                           <Relocatable
-                            to={terminalInForm() ? embeddedTerminalSlot() : null}
+                            to={reframedState.terminalInForm() ? embeddedTerminalSlot() : null}
                             class="contents"
                             nodeClass="h-full"
                             testId="terminal-home"

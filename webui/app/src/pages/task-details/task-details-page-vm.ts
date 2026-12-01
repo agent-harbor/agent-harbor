@@ -78,6 +78,8 @@ import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../hooks/useManagerFollowup';
+import { useInbox } from '../../contexts/InboxContext';
+import { createReframedQuestionState } from './reframed-question-state';
 import {
   fileInspectionEmptyState,
   sessionFilesErrorText,
@@ -2707,6 +2709,25 @@ export function createTaskDetailsPageVM(
     active: () => active() && clientMounted(),
   });
 
+  // A Manager's reframed question (TDP-AREQ26): its page state, which the
+  // View reads (the landed-on form, the embedded view, the top bar's pair).
+  const reframed = createReframedQuestionState({
+    inbox: useInbox(),
+    active,
+    focusedSessionId,
+    focusedSessionStatus,
+    sessionOptions,
+    focusedFeedbackRequests,
+    openFeedbackId,
+    setOpenFeedbackId,
+    feedbackRequestAsker,
+    managerComposing,
+    managerProposal,
+    activeAgents: managerFollowup.activeAgents,
+    openTerminal: () => setTerminalOpened(true),
+    openRawLlm: () => setRawLlmOpened(true),
+  });
+
   return {
     composerAutocomplete,
     managerAutocomplete,
@@ -2838,13 +2859,8 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
-    managerComposing,
-    managerProposal,
     stopManagerComposing,
-    /** Mounts the focused session's terminal without showing it (a question's embedded TUI). */
-    openTerminal: () => setTerminalOpened(true),
-    /** Loads the focused session's LLM traffic without showing it (a question's embedded LLM view). */
-    openRawLlm: () => setRawLlmOpened(true),
+    reframed,
     feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,
