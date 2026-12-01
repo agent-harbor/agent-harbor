@@ -479,17 +479,20 @@
    :END:
 
 *** Deliverables
-    - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
-    - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
-    - [ ] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call.
+    - [X] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance. (2026-12-01: the store is FSA12's =PgContentStore=, which already served both seams; FHA-M3 added the conformance suite over both seams, =crates/ah-local-db/tests/history_store_conformance.rs=. Stated tolerance: the same hits, snippets and order; score values are not compared, because SQLite ranks over its Porter-stemmed candidates or its corpus-wide segment index and PostgreSQL over its unstemmed candidates, so the scores of 20 conversation searches and most chat searches differ while the order agrees. Making the scores themselves agree, e.g. with a stemmed =tsvector=, is a follow-up.)
+    - [X] In PostgreSQL mode the server opens no =history.sqlite=. (2026-12-01: verified by a real =ah server start= with =AH_HUB_POSTGRES_URL=; no code change was needed.)
+    - [X] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call. (2026-12-01: verified by =postgres_mode_takes_the_hourly_session_import=, commit 3b6806ee12, which fails when =PgSessionIndex::write_entry= writes nothing; no code change was needed.)
 
 *** Verification
     - test_name: history_store_conformance_on_both_backends
       description: The history store's conformance suite runs against SQLite and PostgreSQL and gives the same results for writes, pagination and search.
-      status: pending
+      status: passing
     - test_name: postgres_mode_opens_no_sqlite_history
       description: A server started with AH_HUB_POSTGRES_URL serves history and search with no history.sqlite created in its state directory.
-      status: pending
+      status: passing
+    - test_name: postgres_mode_takes_the_hourly_session_import
+      description: A server started with AH_HUB_POSTGRES_URL receives `ah session import --upload` of a fixture session (created, then unchanged on a re-run, then appended when the transcript grows); the session is found by /api/v1/search/sessions and listed by /api/v1/history, its index entry is a PostgreSQL row, and no history.sqlite exists.
+      status: passing
 
 ** FHA-M4: In PostgreSQL mode the server keeps no state in local files
    :PROPERTIES:
