@@ -261,8 +261,10 @@ let
       fi
       target="$(${pkgs.coreutils}/bin/head -n1 ${lib.escapeShellArg restoreCfg.targetTimeFile})"
     ''}
-    # The WAL directory must be empty: a leftover from an earlier attempt would
-    # mix two timelines.
+    # The WAL directory must exist and be empty: a leftover from an earlier
+    # attempt would mix two timelines, and after a failed attempt Patroni has
+    # renamed it aside (`<walDir>.failed`), so it may not exist at all.
+    ${pkgs.coreutils}/bin/install -d -m 0700 ${lib.escapeShellArg cfg.volumes.walDir}
     ${pkgs.findutils}/bin/find ${lib.escapeShellArg cfg.volumes.walDir} -mindepth 1 -delete
     if [ -n "$target" ]; then
       horizon="$target"

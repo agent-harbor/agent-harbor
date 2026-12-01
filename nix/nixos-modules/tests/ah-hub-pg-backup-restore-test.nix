@@ -348,7 +348,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a failing barrier hook keeps the restored node out of the router"):
         restored.succeed(f"echo '{target}' > /var/lib/restore-target")
-        restored.wait_until_succeeds("test -s ${barrierDir}/runs", timeout=300)
+        # Twice: Patroni discards the failed restore, and the next attempt
+        # must restore again and call the hook again (a regression of
+        # 2026-12-01: the retry died before the hook because Patroni had
+        # renamed the WAL directory aside).
+        restored.wait_until_succeeds("test $(wc -l < ${barrierDir}/runs) -ge 2", timeout=300)
         # Patroni discards the failed bootstrap and tries again; it never
         # becomes the leader, so the router never routes to it.
         deadline = time.monotonic() + 45
