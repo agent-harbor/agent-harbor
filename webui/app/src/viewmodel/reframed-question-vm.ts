@@ -19,7 +19,7 @@ import type {
 const EMBEDDED_VIEW_MIN_HEIGHT_PX = 320;
 /** The share of the form's height the embedded view takes when that is more. */
 const EMBEDDED_VIEW_FORM_SHARE = 0.4;
-/** Below this height the embedded view starts collapsed to its "Show <session>" row. */
+/** Below this window width the embedded view starts collapsed to its "Show <session>" row. */
 const EMBEDDED_VIEW_COLLAPSED_BELOW_PX = 600;
 
 /** The embedded view's fixed height: the larger of 320 px and 40% of the form's height. */
@@ -29,12 +29,12 @@ export function embeddedViewHeight(formHeightPx: number): number {
 }
 
 /**
- * Whether the embedded view starts collapsed: below 600 px, so the question
- * stays in view. The spec says "below 600 px" without naming the axis; the
- * question staying in view is a matter of height, so it is the window's height.
+ * Whether the embedded view starts collapsed: below 600 px of window width, so
+ * the question stays in view on a phone (WebUI-Task-Details-Page.md TDP-AREQ26;
+ * the same 600 px phone breakpoint as Agent-Feedback.md → Related options).
  */
-export function embeddedViewStartsCollapsed(viewportHeightPx: number): boolean {
-  return viewportHeightPx < EMBEDDED_VIEW_COLLAPSED_BELOW_PX;
+export function embeddedViewStartsCollapsed(viewportWidthPx: number): boolean {
+  return viewportWidthPx < EMBEDDED_VIEW_COLLAPSED_BELOW_PX;
 }
 
 /** How large the embedded view is drawn: its fixed height, the form's full height, full screen. */

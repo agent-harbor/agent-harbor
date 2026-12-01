@@ -77,7 +77,7 @@ function focusableAfter(element: HTMLElement): HTMLElement | undefined {
 
 export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Element {
   const startCollapsed =
-    typeof window !== 'undefined' && embeddedViewStartsCollapsed(window.innerHeight);
+    typeof window !== 'undefined' && embeddedViewStartsCollapsed(window.innerWidth);
   const [shown, setShown] = createSignal(!startCollapsed);
   const [size, setSize] = createSignal<EmbeddedViewSize>('fixed');
   const [entered, setEntered] = createSignal(false);

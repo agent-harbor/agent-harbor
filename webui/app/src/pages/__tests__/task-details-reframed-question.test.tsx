@@ -81,8 +81,8 @@ import {
 afterEach(cleanup);
 beforeEach(() => {
   terminals.created = 0;
-  // A window tall enough that the embedded view starts open (600 px and up).
-  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+  // A window wide enough that the embedded view starts open (600 px and up).
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
 });
 
 const REFRAMED = 'fb-reframed-token-store';
@@ -305,7 +305,7 @@ describe('a reframed question on the task page', () => {
   });
 
   it('below 600 px the view starts collapsed to a "Show <session>" row', async () => {
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
     const show = await screen.findByTestId('embedded-session-view-show');
     expect(show.textContent).toMatch(/^Show /);
