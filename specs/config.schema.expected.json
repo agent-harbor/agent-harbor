@@ -997,6 +997,15 @@
             "null"
           ]
         },
+        "conversion-time-limit-secs": {
+          "description": "The longest one session's conversion may take, in seconds (default 600; 0 is no limit).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "exclude": {
           "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
           "items": {
