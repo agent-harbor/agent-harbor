@@ -51,9 +51,9 @@ const api = vi.hoisted(() => ({
   installExtension: vi.fn(),
   setExtensionDefaults: vi.fn(),
   reloadConfig: vi.fn(),
-  listExtraCatalog: vi.fn(),
+  listExtensionCatalog: vi.fn(),
   getEntitlement: vi.fn(),
-  createExtraCheckout: vi.fn(),
+  createExtensionCheckout: vi.fn(),
 }));
 vi.mock('~/lib/api', () => ({ apiClient: api }));
 
@@ -93,7 +93,7 @@ describe('PM2: /portal/marketplace route shell', () => {
     });
     api.setExtensionDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
     api.reloadConfig.mockResolvedValue({});
-    api.listExtraCatalog.mockResolvedValue([PAID_SKU]);
+    api.listExtensionCatalog.mockResolvedValue([PAID_SKU]);
     api.getEntitlement.mockResolvedValue({
       sku: PAID_SKU.id,
       entitled: true,
@@ -129,7 +129,7 @@ describe('PM2: /portal/marketplace route shell', () => {
 
   it('gates the paid part on billing and reads the entitlements of the user’s organization', async () => {
     render(() => <MarketplaceRoute />);
-    expect(await screen.findByTestId('paid-extras-section')).toBeTruthy();
+    expect(await screen.findByTestId('paid-extensions-section')).toBeTruthy();
     expect(gate.features).toContain('billing');
     expect(api.getEntitlement).toHaveBeenCalledWith('org-1', PAID_SKU.id);
     expect(await screen.findByTestId('cta-entitled')).toBeTruthy();
@@ -140,7 +140,7 @@ describe('PM2: /portal/marketplace route shell', () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(screen.getByTestId('upgrade-cta')).toBeTruthy();
-    expect(api.listExtraCatalog).not.toHaveBeenCalled();
+    expect(api.listExtensionCatalog).not.toHaveBeenCalled();
   });
 
   it('shows the "no organization" notice in place of the paid part for a user outside any organization', async () => {
@@ -148,6 +148,6 @@ describe('PM2: /portal/marketplace route shell', () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('portal-no-organization')).toBeTruthy();
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
-    expect(api.listExtraCatalog).not.toHaveBeenCalled();
+    expect(api.listExtensionCatalog).not.toHaveBeenCalled();
   });
 });
