@@ -134,6 +134,25 @@
     - The prompt assembly tests (no unfilled placeholder, a stable cache prefix)
       and the Layer 4 scenarios: an answered, a reframed and a passed-on question.
 
+** MQ4b: The Draft answer's session status and the operator's recent answers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Two =DecisionContext= fields in =crates/ah-manager-agent=: the asking
+          session's =ah session status=, and the operator's recent answers to
+          that session from the feedback store, each read from its real source.
+    - [ ] Their lines in =ah-lib/agents/manager/Draft-Answer.md=
+          (Manager-Agent-Invocations.md § Draft answer lists both), and the
+          unfilled-placeholder guard covering them.
+
+*** Verification
+    - Prompt-assembly tests: every placeholder filled, the cache prefix stable;
+      a test that each field is read from its source, not invented.
+
 ** MQ5: Related options in feedback requests
    :PROPERTIES:
    :status: planned
