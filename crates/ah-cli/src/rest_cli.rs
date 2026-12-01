@@ -22,6 +22,7 @@ use crate::config::Config;
 /// again until the discovery budget runs out
 /// ([`ah_server::client::daemon_discovery_timeout`]).
 const LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The pause between readiness-probe attempts.
 const LOCAL_DAEMON_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
@@ -894,11 +895,20 @@ enum UnhealthyLocalDaemonAction {
 fn unhealthy_local_daemon_action(
     mode: LocalDaemonEnsureMode,
     daemon_running: bool,
+    runs_this_binary: bool,
     probe_error: &anyhow::Error,
 ) -> UnhealthyLocalDaemonAction {
     if !daemon_running {
         return UnhealthyLocalDaemonAction::Replace {
             reason: "the daemon process the PID file records is not running".to_string(),
+        };
+    }
+    if local_daemon_session_probe_failure_is_restartable(probe_error) && runs_this_binary {
+        return UnhealthyLocalDaemonAction::LeaveRunning {
+            reason: "it answered its readiness probe with HTTP 503 until the discovery budget \
+                     ran out (its session database is busy, or its schema is not ready), and \
+                     it runs this client's own binary, which no client stops"
+                .to_string(),
         };
     }
     if local_daemon_session_probe_failure_is_restartable(probe_error) {
@@ -951,10 +961,13 @@ where
             Err(error) => error,
         };
         let daemon_running = recorded_daemon_running(pid_file_path, recorded_pid);
-        if !daemon_running
-            || local_daemon_session_probe_failure_is_restartable(&error)
-            || started.elapsed() >= budget
-        {
+        // A 503 ends the wait at once only when it would replace the daemon:
+        // one of this client's own binary is never replaced, and its 503 (a
+        // busy database answers so too) is waited out like a timeout.
+        let replaceable_503 = local_daemon_session_probe_failure_is_restartable(&error)
+            && mode.replaces_unready_daemon()
+            && !local_daemon_runs_this_binary(pid_file_path, recorded_pid);
+        if !daemon_running || replaceable_503 || started.elapsed() >= budget {
             break (error, recorded_pid, daemon_running);
         }
         if !announced {
@@ -973,7 +986,9 @@ where
         }
     };
     let daemon = describe_local_daemon(recorded_pid);
-    match unhealthy_local_daemon_action(mode, daemon_running, &first_error) {
+    let runs_this_binary =
+        daemon_running && local_daemon_runs_this_binary(pid_file_path, recorded_pid);
+    match unhealthy_local_daemon_action(mode, daemon_running, runs_this_binary, &first_error) {
         UnhealthyLocalDaemonAction::Replace { reason } => {
             warn!(
                 error = %first_error,
@@ -1051,6 +1066,25 @@ async fn next_local_daemon_base_url(
             }
         }
     }
+}
+
+/// Whether daemon `pid` (recorded in `pid_file_path`) runs the executable
+/// file this client runs: the same device and inode, read from
+/// `/proc/<pid>/exe`, or from the PID file's `executable` when `/proc` refuses
+/// it (a non-dumpable daemon). Unknown is "no".
+fn local_daemon_runs_this_binary(pid_file_path: &Path, pid: Option<u32>) -> bool {
+    use ah_server::pidfile::ExecutableIdentity;
+    let (Some(pid), Some(own)) = (pid, ExecutableIdentity::of_current_process()) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(theirs) = ExecutableIdentity::of_path(Path::new(&format!("/proc/{pid}/exe"))) {
+        return theirs == own;
+    }
+    crate::daemon::read_pid_file_opt(pid_file_path)
+        .ok()
+        .flatten()
+        .is_some_and(|pid_file| pid_file.pid == pid && pid_file.executable == Some(own))
 }
 
 /// The pid the PID file records now, if it can be read.
@@ -2360,7 +2394,7 @@ mod tests {
             unhealthy_daemon_test_log("a_running_daemon_that_answers_slowly_is_never_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
             append_test_log(&log, &format!("mode={mode:?}"));
-            let action = unhealthy_local_daemon_action(mode, true, &timed_out_probe_error());
+            let action = unhealthy_local_daemon_action(mode, true, false, &timed_out_probe_error());
             assert!(
                 matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
                 "{mode:?} must leave a slow running daemon alone, got {action:?}"
@@ -2382,7 +2416,8 @@ mod tests {
             LocalDaemonEnsureMode::Strict,
             LocalDaemonEnsureMode::ThisBuild,
         ] {
-            let action = unhealthy_local_daemon_action(mode, true, &unready_schema_probe_error());
+            let action =
+                unhealthy_local_daemon_action(mode, true, false, &unready_schema_probe_error());
             match action {
                 UnhealthyLocalDaemonAction::Replace { reason } => assert!(
                     reason.contains("HTTP 503"),
@@ -2394,12 +2429,21 @@ mod tests {
         let action = unhealthy_local_daemon_action(
             LocalDaemonEnsureMode::Observer,
             true,
+            false,
             &unready_schema_probe_error(),
         );
         assert!(
             matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
             "an observer must not replace a running daemon, got {action:?}"
         );
+        for mode in ALL_LOCAL_DAEMON_MODES {
+            let action =
+                unhealthy_local_daemon_action(mode, true, true, &unready_schema_probe_error());
+            assert!(
+                matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
+                "{mode:?} must never replace a running daemon of its own binary, got {action:?}"
+            );
+        }
     }
 
     /// A daemon whose process is gone is replaced by every command: its PID
@@ -2410,7 +2454,7 @@ mod tests {
         let log = unhealthy_daemon_test_log("a_daemon_that_is_not_running_is_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
             append_test_log(&log, &format!("mode={mode:?}"));
-            match unhealthy_local_daemon_action(mode, false, &timed_out_probe_error()) {
+            match unhealthy_local_daemon_action(mode, false, false, &timed_out_probe_error()) {
                 UnhealthyLocalDaemonAction::Replace { reason } => assert!(
                     reason.contains("not running"),
                     "the reason shown to the user says the daemon is gone: {reason}"
@@ -2702,6 +2746,89 @@ mod tests {
             "(log: {})",
             log.display()
         );
+    }
+
+    /// Regression (recorded-daemon runs, 2026-11-26): `/readyz` answers 503
+    /// whenever its query of the session database fails, which a daemon whose
+    /// database is busy (write-locked by its own startup passes, or a pool
+    /// waiting under a recorder) does as well as one whose schema is missing.
+    /// `ah session start` then sent SIGTERM and SIGKILL to a live daemon of
+    /// its own build. A running daemon that runs this client's own binary is
+    /// never stopped by a client: it is probed until the discovery budget
+    /// runs out and the client fails, naming its pid.
+    ///
+    /// The stand-in daemon is this test process: it is live and runs the
+    /// client's binary.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_launcher_never_replaces_a_running_daemon_of_its_own_binary_that_answers_503() {
+        let log = unhealthy_daemon_test_log(
+            "a_launcher_never_replaces_a_running_daemon_of_its_own_binary_that_answers_503",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let readyz_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = spawn_probe_server({
+            let readyz_hits = readyz_hits.clone();
+            move |path| {
+                Some(if path.ends_with("/readyz") {
+                    readyz_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                })
+            }
+        });
+        let own_pid = std::process::id();
+        let pid_file = dir.path().join("server.pid");
+        write_test_daemon_pid_file(&pid_file, own_pid, port);
+
+        let budget = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let respawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = ready_local_daemon_base_url(
+            &pid_file,
+            &AuthConfig::default(),
+            LocalDaemonEnsureMode::Strict,
+            budget,
+            {
+                let respawned = respawned.clone();
+                || async move {
+                    respawned.store(true, std::sync::atomic::Ordering::SeqCst);
+                    bail!("the test does not start a replacement daemon")
+                }
+            },
+        )
+        .await;
+        let waited = started.elapsed();
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        let hits = readyz_hits.load(std::sync::atomic::Ordering::SeqCst);
+        append_test_log(
+            &log,
+            &format!(
+                "waited={waited:?} readyz_hits={hits} respawned={} error={error:?}",
+                respawned.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+        );
+
+        assert!(
+            !respawned.load(std::sync::atomic::Ordering::SeqCst),
+            "no replacement may be started for a live daemon of this binary (log: {})",
+            log.display()
+        );
+        let error = error.expect("a daemon that never gets ready is still an error");
+        assert!(
+            error.contains(&format!("pid {own_pid}")) && error.contains("left it running"),
+            "the error names the daemon and says it was left running: {error} (log: {})",
+            log.display()
+        );
+        assert!(
+            waited >= budget && hits >= 2,
+            "a 503 from a daemon of this binary is probed again until the budget runs out: \
+             waited {waited:?}, {hits} probe(s) (log: {})",
+            log.display()
+        );
+        assert!(pid_file.exists(), "the live daemon's PID file is kept");
     }
 
     /// S2 regression: the restart re-read the PID file and killed whatever

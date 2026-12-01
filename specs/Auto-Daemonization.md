@@ -802,9 +802,19 @@ ends within the budget plus about 10 s; a wedged daemon therefore holds a comman
 the whole budget before it reports. When the probe still fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
-  file is stale; nothing is killed), or when the daemon is running and answered
-  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
-  to create work. A read-only observer such as `ah session list` or
+  file is stale; nothing is killed), or when the daemon is running, answered
+  `/readyz` with HTTP 503 (its session schema is not ready), does not run this
+  client's own binary, and the command is about to create work. A running daemon
+  that runs the client's own binary (the same executable file, by device and inode:
+  `/proc/<pid>/exe`, else the PID file's `executable`) is never stopped by a
+  client, whatever it answers: `/readyz` answers 503 whenever its query of the
+  session database fails, which a daemon whose database is busy (write-locked by
+  its own startup passes, a pool waiting under a recorder) does as well as one whose
+  schema is missing, and a replacement from the same binary would run the same
+  migrations. Its 503 is probed again like a timeout until the discovery timeout
+  runs out. There is no flag or environment variable that lets a client stop such
+  a daemon: whoever wants it replaced stops it (`kill <pid>`), and the next command
+  starts a new one. A read-only observer such as `ah session list` or
   `ah session traffic` never replaces a running daemon. Before it replaces one, the
   client prints the reason on stderr whatever the log level, because replacing a
   daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
@@ -817,7 +827,9 @@ the whole budget before it reports. When the probe still fails, the client:
   `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
   daemon. A daemon that misses a probe on a loaded host, or under a recorder or
   tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
-  single 5 s probe, which ended every session it served.
+  single 5 s probe, which ended every session it served, and later, while its
+  database was busy, after one 503 from `/readyz` (`ah session start` against a
+  recorded daemon, 2026-11-26).
 
 #### Startup: what the PID file waits for
 
