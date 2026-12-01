@@ -279,3 +279,7 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1084: `--range` defaults to positions in the file; a flag (name proposed) selects GEIDs, merged by synchronization, then GEID.
 - 2026-12-01 — Q-1086: `ct record --backend rr|mcr|ttd` is refused for a language with a dedicated recorder.
 - 2026-12-01 — Q-1087: Build-Output-Pane §3.14 owns the build-task source rule.
+- 2026-12-01 — Q-1081: on indexable pages, warming starts after the first input; the session confirms the debugger core is versioned, content-addressed and cached immutable (once per version per browser).
+- 2026-12-01 — Q-1088: in a multi-language native binary, the entry point's language is `primary`.
+- 2026-12-01 — Q-1089: `paths.dat` records state their kind and lengths explicitly; 0x1f never splits a record.
+- 2026-12-01 — Q-1090: a snapshot's page stays `/s/<id>`; its immutable bytes live at a separate bundle path.
