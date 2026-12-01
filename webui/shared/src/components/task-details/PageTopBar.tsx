@@ -94,6 +94,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
         edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
       } ${props.class ?? ''}`}
       data-testid={testId()}
+      // Its controls are touch targets on a phone (the app's touch-target
+      // utility, WUI-PHONE-AREQ1 / TOP-71).
+      data-touch-targets=""
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
