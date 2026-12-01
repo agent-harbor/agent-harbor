@@ -1,0 +1,15 @@
+# The build context of servers/bgtts/Dockerfile is PoC/voice-mode: send only what the image copies.
+*
+!bulgarian/requirements-tts.txt
+!bulgarian/tts.py
+!bulgarian/fixture.py
+!bulgarian/corpora/bg-fixture-manifest.json
+!latency/corpus_manifest.py
+!latency/vuc_t1_corpus.py
+!latency/stt_prompt_bench.py
+!latency/guard.py
+!conductor/screen.py
+!bg-tts-bakeoff/pins.py
+!bg-tts-bakeoff/pins.json
+!bg-tts-bakeoff/servers/serving.py
+!bg-tts-bakeoff/servers/bgtts/server.py

@@ -1,0 +1,1096 @@
+{
+ "schema": "vuc.bg-tts-bakeoff.pins.v1",
+ "note": "One entry per candidate (preregistration.md § Candidates). `sha256: null` means 'FILLED AT FETCH: pins.py fill': the operator downloads each file by revision (pins.py urls), then `pins.py fill` writes its sha256 after checking it against the hub's own record of that revision (hub_lfs_sha256, or hub_git_blob for a small file). `pins.py verify` refuses any mismatch, and bench.py run refuses while a candidate it runs has a null sha256. pins.json is committed, filled, with the pre-registration commit. `generation` is what each request asks for; `source` cites where it comes from (checked 2026-12-01).",
+ "seed_base": 20261130,
+ "candidates": {
+  "zonos": {
+   "label": "ZONOS3-Mini",
+   "repo": "Zyphra/ZONOS3-Mini",
+   "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+   "card": "https://huggingface.co/Zyphra/ZONOS3-Mini/blob/2921b8821772b0bd10a04456863d21abf9d2f283/README.md",
+   "licence": {
+    "weights": "Apache-2.0 (card metadata)",
+    "code": "MIT (github.com/Zyphra/ZONOS3-Mini LICENSE)"
+   },
+   "product_use": "yes",
+   "licence_group": "product",
+   "runs_on": "gpu",
+   "server": {
+    "kind": "Zyphra's own CUDA server (servers/sgl in github.com/Zyphra/ZONOS3-Mini), wrapped by servers/zonos",
+    "code": "https://github.com/Zyphra/ZONOS3-Mini",
+    "commit": "a50e14117d99181ba7f28047b451ba03ba1a09a9",
+    "api": "POST /v2/generate, streamed float32 PCM at 44.1 kHz",
+    "doc": "https://github.com/Zyphra/ZONOS3-Mini/blob/a50e14117d99181ba7f28047b451ba03ba1a09a9/docs/api.md"
+   },
+   "voice": "clone: the Daria reference (speaker_audio_base64)",
+   "streaming": true,
+   "seeded": true,
+   "generation": {
+    "request": {
+     "language": "bg",
+     "stream": true,
+     "format": "pcm"
+    },
+    "server_defaults_used": {
+     "temperature": 0.75,
+     "topk": 80,
+     "top_p": 0.69,
+     "min_p": 0.0,
+     "repetition_window": 96,
+     "repetition_penalty": 2.4,
+     "repetition_codebooks": 6,
+     "decoder": "keep2_plain",
+     "silence_prefill_frames": 3
+    },
+    "source": [
+     "https://github.com/Zyphra/ZONOS3-Mini/blob/a50e14117d99181ba7f28047b451ba03ba1a09a9/docs/api.md",
+     "https://github.com/Zyphra/ZONOS3-Mini/blob/a50e14117d99181ba7f28047b451ba03ba1a09a9/model/src/zonos3/registries/generation.json"
+    ],
+    "note": "The Hugging Face card gives no sampling settings; the repository's request defaults are its recommendation, so the request sends none of them. `bg` is the card's language code (model/src/zonos3/registries/languages.json)."
+   },
+   "files": [
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "lm/zonos3_mini/model.pth",
+     "local": "zonos/lm/zonos3_mini/model.pth",
+     "size": 1772391535,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "3b4ac0a6e3002bd575ad9a0761ae7524806a908f553042171dead8f3a2146caa",
+     "sha256": "3b4ac0a6e3002bd575ad9a0761ae7524806a908f553042171dead8f3a2146caa"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "lm/zonos3_mini/params.json",
+     "local": "zonos/lm/zonos3_mini/params.json",
+     "size": 2500,
+     "hub_git_blob": "e04fe9ee0e4d52b20c9f26c35d4b4dd02c75196b",
+     "hub_lfs_sha256": null,
+     "sha256": "28dc488d7142831d739f427e048c699b7ed12852d88da0a9123a137f15aa5a5b"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "lm/zonos3_mini/tokenizer/superbpe8192.json",
+     "local": "zonos/lm/zonos3_mini/tokenizer/superbpe8192.json",
+     "size": 559287,
+     "hub_git_blob": "831cbcdc98e45a5109fa25baefb3298efd958ec8",
+     "hub_lfs_sha256": null,
+     "sha256": "90322f910600027dee7fe63d400d1d9dc1035c167d560aadf0871e3661d08bf3"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "lm/zonos3_mini/text_rows/pause_tokens_s5000.pt",
+     "local": "zonos/lm/zonos3_mini/text_rows/pause_tokens_s5000.pt",
+     "size": 589771,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "35868b0ff855081f3340a1c96644cfe9bf21b42935d9ed991ddd59ea0375e621",
+     "sha256": "35868b0ff855081f3340a1c96644cfe9bf21b42935d9ed991ddd59ea0375e621"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "lm/zonos3_mini/text_rows/pause_tokens_s5000.json",
+     "local": "zonos/lm/zonos3_mini/text_rows/pause_tokens_s5000.json",
+     "size": 2419,
+     "hub_git_blob": "fb8060f7f30e4bd1a3d8096d8576289109b959dd",
+     "hub_lfs_sha256": null,
+     "sha256": "f36d39b35c35f7c367e947e0a4568d11bd14882e9b45515bdab2728c6abb44ac"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/generator.pt",
+     "local": "zonos/autoencoder/generator.pt",
+     "size": 7960647220,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "75a587a3eda9ca3d345f0c305756a7ff8619b01685c261b08ae243c69c2caf9a",
+     "sha256": "75a587a3eda9ca3d345f0c305756a7ff8619b01685c261b08ae243c69c2caf9a"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/teacher/config.json",
+     "local": "zonos/autoencoder/teacher/config.json",
+     "size": 1863,
+     "hub_git_blob": "b5ed54e0eb10e51eb3806abf71e78aac16a5cc58",
+     "hub_lfs_sha256": null,
+     "sha256": "d0af3f09a07e0456958b93e03f0ac91825fbe2f5ac0ca76e9ba18729027d4b21"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/teacher/model.safetensors",
+     "local": "zonos/autoencoder/teacher/model.safetensors",
+     "size": 774162368,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "a15182741d6ee3cd780b8b830f49fa6b7fcce383655d451970841b24114767a5",
+     "sha256": "a15182741d6ee3cd780b8b830f49fa6b7fcce383655d451970841b24114767a5"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/heads/keep2_plain/config_full_unfreezeall_mr_drop30_4x10.json",
+     "local": "zonos/autoencoder/heads/keep2_plain/config_full_unfreezeall_mr_drop30_4x10.json",
+     "size": 10304,
+     "hub_git_blob": "bbb84d0ef66e1c37e0a0c0d2905e3bcaec410b08",
+     "hub_lfs_sha256": null,
+     "sha256": "cb3c63873047d54e2630b215124c26763af9b1dbd022e07dbc4e5d1f56017541"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/heads/keep2_plain/step_0050000.pt",
+     "local": "zonos/autoencoder/heads/keep2_plain/step_0050000.pt",
+     "size": 518498361,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "7432e335e717417961267f2242547ce389a796cdc296a8b8d5289658e3c28936",
+     "sha256": "7432e335e717417961267f2242547ce389a796cdc296a8b8d5289658e3c28936"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/heads/full_mr/config_full_unfreezeall_mr.json",
+     "local": "zonos/autoencoder/heads/full_mr/config_full_unfreezeall_mr.json",
+     "size": 11828,
+     "hub_git_blob": "03965decaaab37e96378d918d5e3448203af544a",
+     "hub_lfs_sha256": null,
+     "sha256": "0de8780f3acd2504f24815c03d1c8283e646d9d49b6add89b842232650188e83"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "autoencoder/heads/full_mr/step_0050000.pt",
+     "local": "zonos/autoencoder/heads/full_mr/step_0050000.pt",
+     "size": 4012134189,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "9d2e2340c74f763340535f84e5dda59b5eabea668360400f8fac6b641598a1e9",
+     "sha256": "9d2e2340c74f763340535f84e5dda59b5eabea668360400f8fac6b641598a1e9"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "speaker_encoders/ownmect_s2/ckpt_0037.pth",
+     "local": "zonos/speaker_encoders/ownmect_s2/ckpt_0037.pth",
+     "size": 50277003,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "3cef65631f3161cbd8eacc6ea40e59a237c79656d85c7232dcbe0c8d07cae88f",
+     "sha256": "3cef65631f3161cbd8eacc6ea40e59a237c79656d85c7232dcbe0c8d07cae88f"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "registries/codec_registry.json",
+     "local": "zonos/registries/codec_registry.json",
+     "size": 561,
+     "hub_git_blob": "cf5222ee8c093a4ef34c5e779f25dd94e59fcb2b",
+     "hub_lfs_sha256": null,
+     "sha256": "9cc533e32d7fb6c2b157c09dc4dc40db58939d59572c1716243880eb2ca104c9"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "registries/codec_registry_keep2_plain.json",
+     "local": "zonos/registries/codec_registry_keep2_plain.json",
+     "size": 565,
+     "hub_git_blob": "2ef2586e016b05d6fd143844597d2067666bc05e",
+     "hub_lfs_sha256": null,
+     "sha256": "5437b4159b2bdbc33d3c1a27a316df7ae361b06f5ce3c9822f585402bcb4351a"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "registries/speaker_encoder_registry.json",
+     "local": "zonos/registries/speaker_encoder_registry.json",
+     "size": 655,
+     "hub_git_blob": "c297dae58b4a8786514dbf5a4faeda13e93ff315",
+     "hub_lfs_sha256": null,
+     "sha256": "fbc4d0b3ef6347aa3c44eec787ed08fbbb04e732558a7f52143d005ab049f862"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "registries/silence_frame_opus_dual_3n_600k_sched600k_r4096_step600000.json",
+     "local": "zonos/registries/silence_frame_opus_dual_3n_600k_sched600k_r4096_step600000.json",
+     "size": 179,
+     "hub_git_blob": "c0fba7eb146509089a0bb85e2f83d73e1d3fc5e3",
+     "hub_lfs_sha256": null,
+     "sha256": "5090cebb58a2ae6dbdb576f87398b1a9dd94e98f2a70c6a3069ab4a73fe392a3"
+    },
+    {
+     "repo": "Zyphra/ZONOS3-Mini",
+     "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+     "path": "README.md",
+     "local": "zonos/README.md",
+     "size": 8699,
+     "hub_git_blob": "bfc205f04821a75aecd00a7b4b24ada4fbdc5d31",
+     "hub_lfs_sha256": null,
+     "sha256": "230f7b059105af7a0282fec2b6c21195cd4d29232c9254bae5141c75c07605ca"
+    }
+   ]
+  },
+  "omni-bg": {
+   "label": "OmniVoice-BG (ft9b)",
+   "repo": "preslaff/omnivoice-bg",
+   "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+   "base": {
+    "repo": "k2-fsa/OmniVoice",
+    "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+    "card": "https://huggingface.co/k2-fsa/OmniVoice/blob/3fc979d1cd72492cd679c5ac2611e0d7ac047ba1/README.md",
+    "uses": "audio_tokenizer/ (the Higgs Audio V2 codec), which the fine-tune does not ship"
+   },
+   "card": "https://huggingface.co/preslaff/omnivoice-bg/blob/363776bde7712624c9c3ee9f27ff1c89e517ec21/README.md",
+   "licence": {
+    "weights": "card says Apache-2.0; its base model's weights are CC-BY-NC (k2-fsa/OmniVoice card, License): treated as non-commercial",
+    "code": "omnivoice 0.2.1, Apache-2.0"
+   },
+   "product_use": "no",
+   "licence_group": "research",
+   "runs_on": "gpu",
+   "server": {
+    "kind": "servers/omni-bg (this bake-off's own, stdlib HTTP around omnivoice.OmniVoice)",
+    "api": "POST /synthesize, whole WAV (not streaming)",
+    "package": "omnivoice==0.2.1"
+   },
+   "voice": "clone: the Daria reference (ref_audio + ref_text)",
+   "streaming": false,
+   "seeded": true,
+   "generation": {
+    "request": {
+     "ref_audio": "the Daria WAV",
+     "ref_text": "its transcript"
+    },
+    "library_defaults_used": {
+     "num_step": 32,
+     "guidance_scale": 2.0,
+     "t_shift": 0.1,
+     "layer_penalty_factor": 5.0,
+     "position_temperature": 5.0,
+     "class_temperature": 0.0,
+     "denoise": true
+    },
+    "seed": "omnivoice.utils.common.fix_random_seed(seed) before each synthesis (the card: 'seed decoding for reproducibility')",
+    "source": [
+     "https://huggingface.co/preslaff/omnivoice-bg/blob/363776bde7712624c9c3ee9f27ff1c89e517ec21/README.md",
+     "https://huggingface.co/k2-fsa/OmniVoice/blob/3fc979d1cd72492cd679c5ac2611e0d7ac047ba1/README.md",
+     "omnivoice 0.2.1, omnivoice/models/omnivoice.py OmniVoiceGenerationConfig"
+    ],
+    "note": "The card's own example passes text and ref_audio only; the base card adds ref_text. No language is passed (the card's example passes none). The card's stress front-end is not published, so the primary condition is plain text (preregistration.md § Corpus)."
+   },
+   "files": [
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "config.json",
+     "local": "omni-bg/model/config.json",
+     "size": 2239,
+     "hub_git_blob": "f018afb12e3738528d2f2d67335e8206b7899aa6",
+     "hub_lfs_sha256": null,
+     "sha256": "937f17c3a6e2ff989c908fdb11475191d99c89c39fef23a0a0bca412d090baa3"
+    },
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "model.safetensors",
+     "local": "omni-bg/model/model.safetensors",
+     "size": 2450344144,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "6eca2fd0900688850d28f6e266f63730f7d080483c1a776d84df3a7ebdaf85f3",
+     "sha256": "6eca2fd0900688850d28f6e266f63730f7d080483c1a776d84df3a7ebdaf85f3"
+    },
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "tokenizer.json",
+     "local": "omni-bg/model/tokenizer.json",
+     "size": 11423986,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "408f669b7e2b045fdf54201d815bd364e6667dbd845115da81239c40bc6dcfd1",
+     "sha256": "408f669b7e2b045fdf54201d815bd364e6667dbd845115da81239c40bc6dcfd1"
+    },
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "tokenizer_config.json",
+     "local": "omni-bg/model/tokenizer_config.json",
+     "size": 562,
+     "hub_git_blob": "4310af8dce4dcbf6aefe4d020b11f743557619d3",
+     "hub_lfs_sha256": null,
+     "sha256": "0a36b8b56a6090efc92bb08e00b570ac2d2eaa4a8747a28beac1d98f876c7c49"
+    },
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "chat_template.jinja",
+     "local": "omni-bg/model/chat_template.jinja",
+     "size": 4168,
+     "hub_git_blob": "01be9b307daa2d425f7c168c9fb145a286e0afb4",
+     "hub_lfs_sha256": null,
+     "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+    },
+    {
+     "repo": "preslaff/omnivoice-bg",
+     "revision": "363776bde7712624c9c3ee9f27ff1c89e517ec21",
+     "path": "README.md",
+     "local": "omni-bg/model/README.md",
+     "size": 8958,
+     "hub_git_blob": "9e920c239698309fcedb6f9b706c5a36572dc721",
+     "hub_lfs_sha256": null,
+     "sha256": "6041d7def4934c81a6e1106fe943f18554acd32acf8e89b88989359a6db14381"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "audio_tokenizer/config.json",
+     "local": "omni-bg/model/audio_tokenizer/config.json",
+     "size": 2531,
+     "hub_git_blob": "3f9e5ee43d2134dfdc1e38055fbcb24a18af1635",
+     "hub_lfs_sha256": null,
+     "sha256": "eefb20806f7104e77c9a5277c9df0f9bb8826b08eb1d4e8ab2b9829b6ef9fac1"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "audio_tokenizer/model.safetensors",
+     "local": "omni-bg/model/audio_tokenizer/model.safetensors",
+     "size": 805665628,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "fe7c5e8785e0a05833e1bfc3e002ec7f55af21e306b2e7154a448c1f54ccfb0d",
+     "sha256": "fe7c5e8785e0a05833e1bfc3e002ec7f55af21e306b2e7154a448c1f54ccfb0d"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "audio_tokenizer/preprocessor_config.json",
+     "local": "omni-bg/model/audio_tokenizer/preprocessor_config.json",
+     "size": 206,
+     "hub_git_blob": "aa7431e986f9e13157c60e04be8f52501b718254",
+     "hub_lfs_sha256": null,
+     "sha256": "ae61eea88558608ee2fa86d2aec9fce8d99a5ff75d09cb7651ccce21ae1d9084"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "audio_tokenizer/LICENSE",
+     "local": "omni-bg/model/audio_tokenizer/LICENSE",
+     "size": 9171,
+     "hub_git_blob": "000139f87ffdc03106fc422a3bd3cebebb9808b3",
+     "hub_lfs_sha256": null,
+     "sha256": "ac933dc084d119bd20401956b90d11ae87c248b2da62622cd580d82cdf2fa049"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "audio_tokenizer/README.md",
+     "local": "omni-bg/model/audio_tokenizer/README.md",
+     "size": 734,
+     "hub_git_blob": "6d896cc1f7f948b85f737865ea9594247c00af37",
+     "hub_lfs_sha256": null,
+     "sha256": "e812bef85f582c8e6f54364d699ff74f0e9eb137a9e71bf2ebc1525198f09c4f"
+    },
+    {
+     "repo": "k2-fsa/OmniVoice",
+     "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1",
+     "path": "README.md",
+     "local": "omni-bg/base/README.md",
+     "size": 9424,
+     "hub_git_blob": "d34ff79ef4f3c48658aa47044df30a88607ee304",
+     "hub_lfs_sha256": null,
+     "sha256": "b5d645a1874baa96a460a0e3a7d5a262811d682d04ce235878a16d5fed287fd3"
+    }
+   ]
+  },
+  "higgs": {
+   "label": "Higgs TTS 3 (4B)",
+   "repo": "bosonai/higgs-tts-3-4b",
+   "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+   "card": "https://huggingface.co/bosonai/higgs-tts-3-4b/blob/239f63fb7b02b1aa085f98d9efae5e35cc5523e8/README.md",
+   "licence": {
+    "weights": "Boson Higgs TTS 3 Research and Non-Commercial License (card LICENSE)",
+    "code": "sglang-omni, Apache-2.0"
+   },
+   "product_use": "no",
+   "licence_group": "research",
+   "runs_on": "gpu",
+   "server": {
+    "kind": "SGLang-Omni `sgl-omni serve`, wrapped by servers/higgs",
+    "code": "https://github.com/sgl-project/sglang-omni",
+    "commit": "aec761200b89ab3335aaf89e126fbfb105909f5c",
+    "api": "POST /v1/audio/speech, stream with response_format pcm",
+    "doc": "https://github.com/sgl-project/sglang-omni/blob/aec761200b89ab3335aaf89e126fbfb105909f5c/docs/cookbook/higgs_tts.md"
+   },
+   "voice": "clone: the Daria reference (references: audio_path as a data URL, text)",
+   "streaming": true,
+   "seeded": true,
+   "generation": {
+    "request": {
+     "temperature": 0.8,
+     "top_k": 50,
+     "max_new_tokens": 1024,
+     "stream": true,
+     "response_format": "pcm"
+    },
+    "source": [
+     "https://huggingface.co/bosonai/higgs-tts-3-4b/blob/239f63fb7b02b1aa085f98d9efae5e35cc5523e8/AGENTS.md",
+     "https://huggingface.co/bosonai/higgs-tts-3-4b/blob/239f63fb7b02b1aa085f98d9efae5e35cc5523e8/README.md"
+    ],
+    "note": "AGENTS.md: 'Recommended sampling (voice cloning): temperature 0.8, top_k 50, max_new_tokens 1024'. seed is a request field in the SGLang-Omni cookbook."
+   },
+   "files": [
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "config.json",
+     "local": "higgs/config.json",
+     "size": 2755,
+     "hub_git_blob": "fb8848872136814c75ee10055d83ecc38f5f0169",
+     "hub_lfs_sha256": null,
+     "sha256": "2ead4442c079ee35c2123a5b197e126e18eccfc0bdb65d31c94767e75d7864d4"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "model.safetensors",
+     "local": "higgs/model.safetensors",
+     "size": 9309834930,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "2f7965264c360b38180885006944aa16bd1de20f4e6cff79f6473bfcf8ae3d5a",
+     "sha256": "2f7965264c360b38180885006944aa16bd1de20f4e6cff79f6473bfcf8ae3d5a"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "model.safetensors.index.json",
+     "local": "higgs/model.safetensors.index.json",
+     "size": 90103,
+     "hub_git_blob": "6f55f418d83cc485a7f7f116b919df88c3148138",
+     "hub_lfs_sha256": null,
+     "sha256": "cf2689739828b9b77b7c09f66bc400d147541377f0b58fd6871f826cf4c16010"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "tokenizer.json",
+     "local": "higgs/tokenizer.json",
+     "size": 11433924,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "eb883de2de5adc5113f1f02b54830a0ea7cd6ef191cde65c41aceb3737d4d1c1",
+     "sha256": "eb883de2de5adc5113f1f02b54830a0ea7cd6ef191cde65c41aceb3737d4d1c1"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "tokenizer_config.json",
+     "local": "higgs/tokenizer_config.json",
+     "size": 1937,
+     "hub_git_blob": "cfbe88c0bb630370fce5c497550b00a5b3608edc",
+     "hub_lfs_sha256": null,
+     "sha256": "b4d632e1239569fb1829bf0bfa3c674fa54f22c42e9cb2669d77c438d4b4e02c"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "chat_template.jinja",
+     "local": "higgs/chat_template.jinja",
+     "size": 2427,
+     "hub_git_blob": "28028c056af412405debd878cdda0171e35fa5d1",
+     "hub_lfs_sha256": null,
+     "sha256": "44d5f08f3f72b837eaad09f13a54c1f9f4eb58d75240334548b7fd52a5437fa5"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "LICENSE",
+     "local": "higgs/LICENSE",
+     "size": 32184,
+     "hub_git_blob": "10f6a5528e170dc22540147d80493a93417d2a6d",
+     "hub_lfs_sha256": null,
+     "sha256": "0382189330b87c38517530e4e5bf0c9dfeb6c7bfbe62812577ddcb73e09a60c5"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "README.md",
+     "local": "higgs/README.md",
+     "size": 46257,
+     "hub_git_blob": "75539e524a9ec0c25e642bdf2b45f2a007b9de6d",
+     "hub_lfs_sha256": null,
+     "sha256": "021ff7995151f791efb7cd9f19f2b2dd599d20211db1689fc2c763e096b5c6fd"
+    },
+    {
+     "repo": "bosonai/higgs-tts-3-4b",
+     "revision": "239f63fb7b02b1aa085f98d9efae5e35cc5523e8",
+     "path": "AGENTS.md",
+     "local": "higgs/AGENTS.md",
+     "size": 9505,
+     "hub_git_blob": "69c0640272af78ce8d169ea2ca763d49e3adde56",
+     "hub_lfs_sha256": null,
+     "sha256": "dad259b0c375bcacf10de6a277354cc2e8b96c85d8e713f6a2dc61b1dfbca568"
+    }
+   ]
+  },
+  "supertonic": {
+   "label": "Supertonic 3",
+   "repo": "Supertone/supertonic-3",
+   "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+   "card": "https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/README.md",
+   "licence": {
+    "weights": "OpenRAIL-M (card LICENSE; commercial use allowed, with use restrictions)",
+    "code": "supertonic 1.3.1 SDK, MIT"
+   },
+   "product_use": "yes",
+   "licence_group": "product",
+   "runs_on": "cpu",
+   "server": {
+    "kind": "servers/supertonic (this bake-off's own, stdlib HTTP around supertonic.TTS)",
+    "api": "POST /synthesize, whole WAV (not streaming)",
+    "package": "supertonic==1.3.1"
+   },
+   "voice": "preset F1, the first of the SDK's sorted voice list",
+   "streaming": false,
+   "seeded": true,
+   "generation": {
+    "request": {
+     "lang": "bg",
+     "voice": "F1"
+    },
+    "library_defaults_used": {
+     "total_steps": 8,
+     "speed": 1.05
+    },
+    "seed": "numpy.random.seed(seed) before each synthesis (the SDK draws its initial noise with numpy.random.randn)",
+    "source": [
+     "https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/README.md",
+     "supertonic 1.3.1, supertonic/config.py DEFAULT_TOTAL_STEPS, DEFAULT_SPEED"
+    ],
+    "note": "The card gives no settings (its example uses M1 and the defaults). The SDK pins a different revision (724fb5abbf55); the server loads this pin from a local directory with auto_download=False."
+   },
+   "files": [
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/duration_predictor.onnx",
+     "local": "supertonic/onnx/duration_predictor.onnx",
+     "size": 3700147,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db",
+     "sha256": "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/text_encoder.onnx",
+     "local": "supertonic/onnx/text_encoder.onnx",
+     "size": 36416150,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff",
+     "sha256": "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/vector_estimator.onnx",
+     "local": "supertonic/onnx/vector_estimator.onnx",
+     "size": 256534781,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c",
+     "sha256": "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/vocoder.onnx",
+     "local": "supertonic/onnx/vocoder.onnx",
+     "size": 101424195,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba",
+     "sha256": "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/tts.json",
+     "local": "supertonic/onnx/tts.json",
+     "size": 8253,
+     "hub_git_blob": "28575b0793c92607a0f0a292550df9bd17709a79",
+     "hub_lfs_sha256": null,
+     "sha256": "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "onnx/unicode_indexer.json",
+     "local": "supertonic/onnx/unicode_indexer.json",
+     "size": 277676,
+     "hub_git_blob": "3aaf4d33024aff0be455633c24b3636b3a810150",
+     "hub_lfs_sha256": null,
+     "sha256": "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "voice_styles/F1.json",
+     "local": "supertonic/voice_styles/F1.json",
+     "size": 292046,
+     "hub_git_blob": "421365f307ed1535d8da16845031d0e9fa3e60c5",
+     "hub_lfs_sha256": null,
+     "sha256": "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "config.json",
+     "local": "supertonic/config.json",
+     "size": 174,
+     "hub_git_blob": "19c2e8b0aa701c1017ca22a22cd519354854e4b1",
+     "hub_lfs_sha256": null,
+     "sha256": "4099082b107a9d4029849ac76b89eca65e03732660969c2babe5bf308c7357f2"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "LICENSE",
+     "local": "supertonic/LICENSE",
+     "size": 15007,
+     "hub_git_blob": "1e2cbe6cef94c8cdf3ed1fcebc0f5317ca7ad5a1",
+     "hub_lfs_sha256": null,
+     "sha256": "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f"
+    },
+    {
+     "repo": "Supertone/supertonic-3",
+     "revision": "3cadd1ee6394adea1bd021217a0e650ede09a323",
+     "path": "README.md",
+     "local": "supertonic/README.md",
+     "size": 9189,
+     "hub_git_blob": "6f4f5c5d7afbe9d45bc107ebc9c6629c3ea5c135",
+     "hub_lfs_sha256": null,
+     "sha256": "d414e4b085fb9989ebfd2b64f868ff861694022b4bdb805b09e702386dbdc7d5"
+    }
+   ]
+  },
+  "bgtts": {
+   "label": "BgTTS-38M-V2",
+   "repo": "beleata74/BgTTS-38M-V2",
+   "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+   "prereg_names": {
+    "repo": "didodo11/BgTTS-38M-V2",
+    "revision": "37027a82a03156b90888c5d7ce500d02f1797455",
+    "relation": "the 2026-11-26 test's copy: a Hugging Face duplicate of beleata74@3f6ca06b3ca7, byte-identical in every file (same git and LFS object ids; PoC/voice-mode/bg-tts/README.md § Licences and provenance)"
+   },
+   "card": "https://huggingface.co/beleata74/BgTTS-38M-V2/blob/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/README.md",
+   "licence": {
+    "weights": "Apache-2.0 (card); training data undocumented",
+    "codec": "MioCodec, MIT"
+   },
+   "product_use": "demo only",
+   "licence_group": "research",
+   "runs_on": "cpu",
+   "server": {
+    "kind": "servers/bgtts (this bake-off's own, stdlib HTTP around the 2026-11-26 test's ../bulgarian/tts.py BgTts class, imported), CPU only",
+    "api": "POST /synthesize, whole 24 kHz WAV (not streaming)",
+    "code": "PoC/voice-mode/bulgarian/tts.py BgTts (weights_only checkpoint load, MioCodec decode)",
+    "packages": "PoC/voice-mode/bulgarian/requirements-tts.txt (the 2026-11-26 test's venv)"
+   },
+   "voice": "clone: the Daria reference (MioCodec global embedding of the reference WAV, tts.BgTts.speaker_embedding)",
+   "streaming": false,
+   "seeded": true,
+   "generation": {
+    "library": {
+     "temperature": 0.3,
+     "top_k": 250,
+     "top_p": 0.95,
+     "rep_penalty": 1.1,
+     "max_new_tokens": 512,
+     "threads": 4
+    },
+    "seed": "torch.manual_seed(seed) before each synthesis (tts.BgTts.synth)",
+    "source": [
+     "https://huggingface.co/beleata74/BgTTS-38M-V2/blob/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/README.md",
+     "PoC/voice-mode/bulgarian/tts.py BGTTS_SAMPLING, THREADS"
+    ],
+    "note": "The card's recommended sampling, as the 2026-11-26 test used it."
+   },
+   "files": [
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "checkpoint_inference.pt",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/checkpoint_inference.pt",
+     "local": "models/bgtts-38m-v2/checkpoint_inference.pt",
+     "sha256": "b072815b1b915f2df60dc38d83bd9d524e9f67b76b64b91c36521dd59045a8ef",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "model.py",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/model.py",
+     "local": "models/bgtts-38m-v2/model.py",
+     "sha256": "4debd0c28918eacbd1b1314e89bc73c347750d5b828afc9d9a9bd02d44737eee",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "tokenizer.py",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/tokenizer.py",
+     "local": "models/bgtts-38m-v2/tokenizer.py",
+     "sha256": "e105c9a2a3b841c97e2d5db73252fe3cd0b8d9f1cdb0a3654cc928f7b6620014",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "config.py",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/config.py",
+     "local": "models/bgtts-38m-v2/config.py",
+     "sha256": "8ea640b884189857c75a571024f82629c36d3df69beb798e0dbaa74a199be279",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "inference.py",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/inference.py",
+     "local": "models/bgtts-38m-v2/inference.py",
+     "sha256": "bba993f5e2f1fe1b8c5c002653f727a4c14eb7038b198c41d4ff84afc0c1b7d9",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "codec.py",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/codec.py",
+     "local": "models/bgtts-38m-v2/codec.py",
+     "sha256": "30adc62593532410ea239e210d032c33b55613607c52f9446cc0fb3fa278e92d",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "beleata74/BgTTS-38M-V2",
+     "revision": "3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1",
+     "path": "README.md",
+     "url": "https://huggingface.co/beleata74/BgTTS-38M-V2/resolve/3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1/README.md",
+     "local": "models/bgtts-38m-v2/README.md",
+     "sha256": "f63b06dc1dd3842b14c3bb61d24c6e9abb2f27885b3ab43a2acbd0ae142efc59",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 pin, byte-identical to didodo11@37027a82)"
+    },
+    {
+     "repo": "Aratako/MioCodec-25Hz-24kHz",
+     "revision": "3a737f0de2c6324cb2fe40c1fbd1056c7add423d",
+     "path": "config.yaml",
+     "url": "https://huggingface.co/Aratako/MioCodec-25Hz-24kHz/resolve/3a737f0de2c6324cb2fe40c1fbd1056c7add423d/config.yaml",
+     "local": "models/bgtts-38m-v2/codec/config.yaml",
+     "sha256": "24a8567efe57b0b6f7a10930a1850738c54d98455d307496a368ca853ffb38c8",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py"
+    },
+    {
+     "repo": "Aratako/MioCodec-25Hz-24kHz",
+     "revision": "3a737f0de2c6324cb2fe40c1fbd1056c7add423d",
+     "path": "model.safetensors",
+     "url": "https://huggingface.co/Aratako/MioCodec-25Hz-24kHz/resolve/3a737f0de2c6324cb2fe40c1fbd1056c7add423d/model.safetensors",
+     "local": "models/bgtts-38m-v2/codec/model.safetensors",
+     "sha256": "60483759cde136451d53ff5a2f7e283c015758ab540de9037b5d4519366a7705",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py"
+    },
+    {
+     "path": "wavlm_base_plus.pth",
+     "url": "https://download.pytorch.org/torchaudio/models/wavlm_base_plus.pth",
+     "local": "torch-home/hub/checkpoints/wavlm_base_plus.pth",
+     "sha256": "136a3e720c04f2c77bf7a4dc6a3868b14d5a2c145a988114b733cb1a8428be98",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (torchaudio 2.9.1's WAVLM_BASE_PLUS)"
+    }
+   ]
+  },
+  "piper": {
+   "label": "Piper bg_BG-dimitar (medium)",
+   "repo": "rhasspy/piper-voices",
+   "revision": "5ec43b186ef915a195d3ddbcfd9916e76c503c3f",
+   "card": "https://huggingface.co/rhasspy/piper-voices/blob/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/bg/bg_BG/dimitar/medium/MODEL_CARD",
+   "licence": {
+    "weights": "voice CC0 data, repository MIT",
+    "engine": "piper-tts, GPL-3.0 (own process)"
+   },
+   "product_use": "yes (own process)",
+   "licence_group": "product",
+   "runs_on": "cpu",
+   "server": {
+    "kind": "the call demo's Bulgarian TTS service (PoC/voice-mode/bg-tts), unchanged",
+    "api": "POST /v1/audio/speech {model: piper-bg}, 24 kHz WAV (not streaming)"
+   },
+   "voice": "preset dimitar",
+   "streaming": false,
+   "seeded": false,
+   "generation": {
+    "service": "piper's own defaults; Piper samples inside its ONNX graph and takes no seed",
+    "source": [
+     "PoC/voice-mode/bg-tts/server.py"
+    ]
+   },
+   "files": [
+    {
+     "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx",
+     "path": "bg_BG-dimitar-medium.onnx",
+     "local": "piper-bg/bg_BG-dimitar-medium.onnx",
+     "sha256": "2305bc55def71c799fbfc866d15415f57a3465097b7bf9be41a14a26574ad6f3",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 service pin)"
+    },
+    {
+     "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx.json",
+     "path": "bg_BG-dimitar-medium.onnx.json",
+     "local": "piper-bg/bg_BG-dimitar-medium.onnx.json",
+     "sha256": "5e604812cfc68864643ae2b76bdfaea24142afb21f1830f099f2362a3280d514",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 service pin)"
+    },
+    {
+     "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5ec43b186ef915a195d3ddbcfd9916e76c503c3f/bg/bg_BG/dimitar/medium/MODEL_CARD",
+     "path": "MODEL_CARD",
+     "local": "piper-bg/MODEL_CARD",
+     "sha256": "88fd2a9181a24bb4dbd21b76e2f8aad9eafb43fd1d78cd1ef4a5bbd0ac2eb6f8",
+     "sha256_source": "PoC/voice-mode/bg-tts/pins.py (the D1.8 service pin)"
+    }
+   ]
+  },
+  "drama": {
+   "label": "Fish Audio Drama 3 (int4)",
+   "repo": "fishaudio/drama-3-int4",
+   "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+   "card": "https://huggingface.co/fishaudio/drama-3-int4/blob/a6f588691a13b6607cb09f9800556487ab7aa0fe/README.md",
+   "original": {
+    "repo": "fishaudio/drama-3",
+    "card": "https://huggingface.co/fishaudio/drama-3"
+   },
+   "licence": {
+    "weights": "Fish Audio Community License (card LICENSE): commercial use only under US$500k annual revenue, with attribution; outputs can't train other TTS models"
+   },
+   "product_use": "restricted",
+   "licence_group": "restricted",
+   "runs_on": "gpu (two cards, operator's server)",
+   "server": {
+    "kind": "the operator's own SGLang-Omni server, read-only for the bake-off",
+    "code": "https://github.com/sgl-project/sglang-omni",
+    "commit": "24b313c5f96a",
+    "pin": "sglang-omni @ 24b313c5f96a (operator's)",
+    "api": "POST /v1/audio/speech on 127.0.0.1:8091 of that executor, whole WAV (not streaming)"
+   },
+   "voice": "clone: the Daria reference (references: audio_path on that executor, text)",
+   "streaming": false,
+   "seeded": false,
+   "generation": {
+    "request": {
+     "response_format": "wav",
+     "temperature": 1.0,
+     "top_p": 0.9
+    },
+    "source": [
+     "preregistration.md § Drama 3 (the operator's client's defaults)"
+    ],
+    "note": "The endpoint takes no seed."
+   },
+   "weights_check": "read-only, against the Hugging Face cache the server serves from (pins.py verify --candidate drama --hf-cache DIR); unreadable files are recorded as such and never refuse the run; a readable file that differs from the hub's sha256 refuses it",
+   "files": [
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00001-of-00012.safetensors",
+     "local": "model-00001-of-00012.safetensors",
+     "size": 2000535888,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "1d17414dc1abf63ff063a590b2447d24f6ea7f18d5dd14d00576232231bd1eee",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00002-of-00012.safetensors",
+     "local": "model-00002-of-00012.safetensors",
+     "size": 2001314592,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "77d83c82a83bc02b4893ab22257415806aa8400d2ba31416d26e27d9052b88bc",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00003-of-00012.safetensors",
+     "local": "model-00003-of-00012.safetensors",
+     "size": 2001489696,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "607da15109e98ab1b1de60fc3bb9db3246ce71cd974310f66e5b259c7190d53e",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00004-of-00012.safetensors",
+     "local": "model-00004-of-00012.safetensors",
+     "size": 2001332856,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "476ebbc278d262ba9c9f43dbed0a7194fdd783c3046f418eebafa475fe910a9f",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00005-of-00012.safetensors",
+     "local": "model-00005-of-00012.safetensors",
+     "size": 2001385568,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "204b11abc1e223c05b9b025941b4d9b9e9b71c1d410656d3292d9e1cb909ac53",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00006-of-00012.safetensors",
+     "local": "model-00006-of-00012.safetensors",
+     "size": 2001201200,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "2aa11e163646420fd3cbbe4d28fe258ce64868299c3f4cc08109eda78f69ca40",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00007-of-00012.safetensors",
+     "local": "model-00007-of-00012.safetensors",
+     "size": 2001466576,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "135e10983dee048cb5fd9b1aa54731bb26e7de71a5fb3788a3aa770dfd2b8ab0",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00008-of-00012.safetensors",
+     "local": "model-00008-of-00012.safetensors",
+     "size": 2006184792,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "72ae08e3f7e6bd2f352c882b17e386b74ec898eb0d5f61bb2707b6b6d6c656b1",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00009-of-00012.safetensors",
+     "local": "model-00009-of-00012.safetensors",
+     "size": 2001368888,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "fe327f32b05c4783e63ba63e09e63d4e25c092983533763082e3cdfb5bbfd03c",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00010-of-00012.safetensors",
+     "local": "model-00010-of-00012.safetensors",
+     "size": 2003610704,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "82fc8904de8bdb7d1e30e30a8293075f8a123e9db1cffe5e3a866be286d66121",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00011-of-00012.safetensors",
+     "local": "model-00011-of-00012.safetensors",
+     "size": 2000926592,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "8c627d0980146857c8742ed6841041a9350774d7974796231a8f063bd7d11206",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model-00012-of-00012.safetensors",
+     "local": "model-00012-of-00012.safetensors",
+     "size": 80001416,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "2b72dc82f247f36881859ce05d36c8f6b02dfe9fd5fa3237c579b958c07b28a7",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "model.safetensors.index.json",
+     "local": "model.safetensors.index.json",
+     "size": 6643280,
+     "hub_git_blob": "54ca5a43d5a590c456126557482fe2e267356c29",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "codec.pth",
+     "local": "codec.pth",
+     "size": 1871099728,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "config.json",
+     "local": "config.json",
+     "size": 6019,
+     "hub_git_blob": "c8b8535248abb8a48d178211acd0a868b7cd6602",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "tokenizer.json",
+     "local": "tokenizer.json",
+     "size": 20791070,
+     "hub_git_blob": null,
+     "hub_lfs_sha256": "0e9b9db76b2f0389b04b6ef057a2ac3b89100b7e96f2dd7034d19580a09654d6",
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "tokenizer_config.json",
+     "local": "tokenizer_config.json",
+     "size": 103580,
+     "hub_git_blob": "f6d3655491f93602f82a61a6ad6fa0658d737f63",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "special_tokens_map.json",
+     "local": "special_tokens_map.json",
+     "size": 102779,
+     "hub_git_blob": "aaac48f459bc88b562c2079a64d5b13aa23d2685",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "chat_template.jinja",
+     "local": "chat_template.jinja",
+     "size": 7756,
+     "hub_git_blob": "a585dec894e63da457d9440ec6aa7caa16d20860",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    },
+    {
+     "repo": "fishaudio/drama-3-int4",
+     "revision": "a6f588691a13b6607cb09f9800556487ab7aa0fe",
+     "path": "LICENSE",
+     "local": "LICENSE",
+     "size": 19685,
+     "hub_git_blob": "3109ed8be76ee63f8b79e8752deef2bce2886675",
+     "hub_lfs_sha256": null,
+     "sha256": null
+    }
+   ]
+  }
+ }
+}
