@@ -1862,14 +1862,39 @@ backing off, and says once that the daemon is not answering; it neither reads
 nor writes queue rows in the file, and it resumes from its position when the
 daemon returns.
 
+**The queue-location marker.** A reader that finds no daemon tells such a hub
+from a SQLite host, where falling back to the file is correct, by a marker file
+the daemon keeps beside its database: `queue-location`, in the directory of the
+daemon database path, resolved exactly as the daemon resolves that path (the
+same overrides of the database path and of the per-user directories, never a
+hard-coded default), so a test daemon or a daemon of another root is read
+correctly.
+
+- At every start, a daemon whose queue is in PostgreSQL writes the marker
+  atomically (a temporary file renamed over it): `postgresql` and the hub's
+  deployment id. A daemon whose queue is in its SQLite file removes any marker
+  at start, so a host moved back to SQLite is not misread.
+- Readers (`ah agent monitor`, the hooks, the drain endpoints) read it only
+  when no daemon answers. A marker that says `postgresql` means: retry with
+  backoff and say so once, never the file. Only a clean "no such file" means
+  the file fallback above. Any other outcome (a permission error, a marker
+  that does not parse, a sandboxed reader that cannot see the directory) fails
+  closed: no fallback, retry, and say why once.
+- The marker outlives the daemon, which is when readers need it, and it
+  reaches readers the daemon did not launch (a hook, a hand-run monitor). It is
+  a hint derived from the daemon's configuration and rewritten at each start,
+  not hub state: it holds nothing another replica would need, so FHA-AREQ3 is
+  unaffected. For the same reason it is, with the logs and the PID file, one of
+  the writes FHA-M4's read-only state directory check allows.
+
 One case this cannot close: with no daemon answering at all (none running, or a
 transport failure), a _writer_ still writes the file directly. That is the
 fallback RA-M1b keeps by design for an absent daemon, and nothing told the
 viewer the queue is elsewhere. On a hub it is a window while the daemon is
 down: FHA-AREQ3 holds only while the daemon serves. A recorded follow-up of
-FHA-M4 narrows it: a viewer launched on such a hub is told at launch that the
-queue is in PostgreSQL, and refuses the direct write even with no daemon,
-leaving only viewers older than forwarding.
+FHA-M4 narrows it: a writer reads the same queue-location marker the readers
+do, and refuses the direct write even with no daemon, leaving only viewers
+older than forwarding.
 
 **The daemon gives up before its viewer does.** The daemon works on one write
 for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and
