@@ -244,15 +244,14 @@ modified`). Changing a statement, keyword, literal or identifier of a
    [range check](#the-range-check) refuses it otherwise.
 8. **Backward compatible within a lineage (DBISO-AREQ8).** Older releases
    keep writing a database that a newer release migrated, so a migration that
-   enters the freeze set may only add tables, add nullable or defaulted
-   columns, add indexes on new tables or non-unique indexes, add views and
-   triggers that reject nothing the previous schema accepted, insert seed
-   rows, and backfill a column the same migration adds (an `UPDATE` that sets
-   only such columns). Anything else (drop, rename, type or constraint change,
-   any other data rewrite) needs a [flatten](#flattening). The `dev` gate's
+   enters the freeze set stays inside the statement allow-list of
+   [Database-Promotion-Gates.md rule 3](../specs/Database-Promotion-Gates.md#rules);
+   anything else needs a [flatten](#flattening). On SQLite the `dev` gate's
    [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests) prove
    it: earlier releases must open and use what your migration produced, and
-   every earlier release's data must still be readable.
+   every earlier release's data must still be readable. On PostgreSQL the
+   allow-list is the whole check
+   ([open question 3](../specs/Database-Promotion-Gates.md#open-questions)).
    The same holds on `agents` between fleet pins, which no gate proves: a
    failed daemon hand-over gives the database back to the previous pin's
    build, which opens it as class `ahead`
