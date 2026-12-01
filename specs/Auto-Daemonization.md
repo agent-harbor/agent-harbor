@@ -1686,6 +1686,17 @@ reconnect, so it decides in this order:
    orchestration event of kind `daemon_restart_stopped`, which marks
    the stop as the start's own. A session whose agent's exit is
    recorded is stopped without the mark.
+
+   _Proposed amendment 2026-11-30 (issue
+   `2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed`):
+   the sessions "awaiting their recorder" are those whose recordings
+   the start found before it served anything: before its REST API
+   answers and before it accepts a recorder. The REST API answers
+   seconds before the recording aggregator is built on a slow host, and
+   a session launched in between (a task posted as soon as `/healthz`
+   answers) is not left over from a previous run: the grace does not
+   judge it._
+
 3. A recorder that registers later (either connection) for a session
    whose latest status is such a marked stop adopts it. The daemon
    records a `running` status event and sets the row `running` with no

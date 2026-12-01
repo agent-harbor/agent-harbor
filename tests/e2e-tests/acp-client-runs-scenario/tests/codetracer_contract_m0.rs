@@ -533,7 +533,7 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: vec![],

@@ -1,0 +1,98 @@
+#+TITLE: The macOS release build embeds no provisioning profile and signs the FSKit extension with its development entitlements
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: .github/workflows/release.yml (build-macos), electron-app/build-resources/afterPack.cjs, adapters/macos/xcode/AgentHarborFSKitExtension, scripts/verify-macos-signing.sh
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The release job's "Build Electron App" step sets both profile paths and
+  also =SKIP_CODESIGN: 1=. =afterPack.cjs= returns on =SKIP_CODESIGN=1=
+  before its two =embedProfile= calls, and no workflow under =.github/=
+  embeds a profile later. The extension is signed with
+  =AgentHarborFSKitExtension.entitlements=, which still grants
+  =com.apple.security.temporary-exception.files.absolute-path.read-write=
+  for =/=. =scripts/verify-macos-signing.sh= says of its profile check:
+  "This check passes even without profiles (for development builds) but
+  warns." The profile env values are also YAML literals starting with
+  =~/=, which =fs.existsSync= would not expand.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-production-code-signing.md= § "Step 6 —
+  GitHub Actions Release Workflow": a release is refused unless both
+  profiles are embedded ("A release build with either secret missing fails;
+  it never skips embedding"), the extension is signed with production
+  entitlements carrying no =temporary-exception= entitlement, the packaged
+  app and extension are verified against their embedded profiles and the
+  production allowlist, and the signed DMG installs and mounts on a
+  SIP-enabled Mac. § "Entitlements to Review Before Production" already
+  required the =/= exception to be "removed or narrowed".
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =f2155365c= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n -e 'SKIP_CODESIGN' -- .github/workflows/release.yml electron-app/build-resources/afterPack.cjs; git grep -n -A2 'absolute-path.read-write' -- adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements; git grep -n -i 'passes even without profiles' -- scripts/verify-macos-signing.sh
+  .github/workflows/release.yml:1164:          SKIP_CODESIGN: 1
+  electron-app/build-resources/afterPack.cjs:125:  if (process.env.SKIP_CODESIGN === '1') {
+  electron-app/build-resources/afterPack.cjs:126:    console.log('  SKIP_CODESIGN=1, skipping FSKit extension signing');
+  electron-app/build-resources/afterPack.cjs:149:        'Use SKIP_CODESIGN=1 only when a later release step signs the complete app bundle.',
+  electron-app/build-resources/afterPack.cjs:338:  if (process.env.SKIP_CODESIGN === '1') {
+  electron-app/build-resources/afterPack.cjs:339:    console.log('  SKIP_CODESIGN=1, skipping ONNX Runtime dylib signing');
+  electron-app/build-resources/afterPack.cjs:411:  if (process.env.SKIP_CODESIGN === '1') {
+  electron-app/build-resources/afterPack.cjs:412:    console.log('  SKIP_CODESIGN=1, skipping Agent Harbor Background Process.app signing');
+  adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements:27:	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+  adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements-28-	<array>
+  adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements-29-		<string>/</string>
+  scripts/verify-macos-signing.sh:616:# This check passes even without profiles (for development builds) but warns.
+  #+end_example
+
+  #+begin_example
+  $ sed -n '123,128p;156,160p' electron-app/build-resources/afterPack.cjs; git grep -c 'embedded.provisionprofile' -- .github/ || echo 'no match under .github/'
+    }
+  
+    if (process.env.SKIP_CODESIGN === '1') {
+      console.log('  SKIP_CODESIGN=1, skipping FSKit extension signing');
+      return;
+    }
+  
+    // Extension profile
+    embedProfile({
+      label: 'extension',
+      destPath: path.join(extensionPath, 'Contents', 'embedded.provisionprofile'),
+  no match under .github/
+  #+end_example
+
+* Related
+
+  - =2026-11-17-on-macos-15.4-ah-branch-create-agentharborfs-silently-selects-interpose-because-the-fskit-extension-is-never-registered.org= (the extension is never registered on install; a related half of the same release path).
+  - =specs/Packaging.md= records that =build-macos= skips a missing profile when the secret is absent; that remains a development case.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix: a release-workflow check (in the =build-macos= job, after
+  signing) that extracts =Contents/embedded.provisionprofile= from the app
+  and from the =.appex= and fails when either is missing, and that dumps
+  the signed extension's entitlements (=codesign -d --entitlements :-=) and
+  fails on any =temporary-exception= key. It fails on today's workflow
+  (no profile, the =/= exception present). Control: the same check on a
+  bundle built with =SKIP_CODESIGN= unset and the profiles present. Runs
+  only on the macOS release runner.

@@ -171,6 +171,15 @@ pub fn requested_capabilities(caps: &Value) -> Vec<String> {
     {
         out.push("sessions.read".to_string());
     }
+    // Protocol 1.7: read-only repository state of the tenant, prompted for on
+    // its own.
+    if obj
+        .get("repositories")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v == "read"))
+    {
+        out.push("repositories.read".to_string());
+    }
     out
 }
 

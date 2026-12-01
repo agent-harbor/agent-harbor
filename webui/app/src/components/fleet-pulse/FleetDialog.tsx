@@ -60,7 +60,7 @@ import {
   surfaceHours,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/operator-numbers';
 import type { FleetCpuView } from '@agent-harbor/webui-shared/lib/ui-settings';
-import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+import { afterSizeSettles, scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 import {
   CPU_TARGET,
   MAX_LENGTH,
@@ -2635,7 +2635,9 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
  * already show; else the opener row scrolls to just below the trail, so
  * the scroll edge is always a row's boundary, never a line cut in half. The
  * trail's height is measured, after layout, whichever element holds the
- * focus and in every browser.
+ * focus and in every browser, and once the dialog's height has settled
+ * (its size animation, `animateSize`): the scroll reads the final geometry
+ * and follows the growth instead of racing it.
  */
 function revealBelowTrail(area: HTMLElement | undefined, row: HTMLElement | null): void {
   if (!area) return;
@@ -2652,8 +2654,7 @@ function revealBelowTrail(area: HTMLElement | undefined, row: HTMLElement | null
     target.style.scrollMarginTop = `${trail}px`;
     scrollIntoView(target, { block: 'start' });
   };
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
-  else queueMicrotask(run);
+  afterSizeSettles(area, run);
 }
 
 /** Moves the focus to node `id`'s button (after its area closed). */
@@ -3786,6 +3787,7 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
       onClose={() => vm.close()}
       closeOnEscape={false}
       size="md"
+      animateSize
       testId="fleet-dialog"
       bodyClass="px-5 py-4"
       panelAttrs={{ 'data-view': vm.view(), 'data-path': vm.path().join('/') }}

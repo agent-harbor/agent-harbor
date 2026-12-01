@@ -43,8 +43,9 @@ use crate::model::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{ConnectOptions as _, Row, Sqlite, SqlitePool, Transaction};
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -86,6 +87,9 @@ pub enum StoreError {
     /// urgency, source_kind, recipient_kind).
     #[error("unknown enum discriminator in column {column}: {value}")]
     UnknownEnum { column: &'static str, value: String },
+    /// A source token of that name is already issued in the organization.
+    #[error("a source token named {0:?} is already issued")]
+    SourceTokenNameTaken(String),
     /// Bubbled up from sqlx.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
@@ -128,6 +132,38 @@ pub struct ListNotificationsFilters {
     /// returns up to [`DEFAULT_LIST_LIMIT`] rows (so unbounded listings
     /// don't blow up the inbox UI).
     pub limit: Option<u32>,
+    /// For a [`NotificationRecipient::Session`] recipient: match every
+    /// session its reference was resolved to, not only the recipient's own
+    /// `session_id`, so the digests of a responsibility published before its
+    /// holder was relaunched are listed with the later ones
+    /// (Agent-Notification-Channel.md ANC-AREQ3). Ignored for other
+    /// recipients.
+    pub any_session_of_reference: bool,
+}
+
+/// The `recipient_id` comparison operator `list_notifications` uses, and the
+/// value bound to it: equality with the recipient's `id_str`, or, for a
+/// session recipient under
+/// [`ListNotificationsFilters::any_session_of_reference`], a `LIKE` on
+/// `%/<reference>` (`id_str` is `<session id>/<reference>` and a session id
+/// holds no `/`). The same text in SQLite and PostgreSQL.
+pub(crate) fn recipient_id_match(
+    recipient: &NotificationRecipient,
+    filters: &ListNotificationsFilters,
+) -> (&'static str, String) {
+    match recipient {
+        NotificationRecipient::Session { reference, .. } if filters.any_session_of_reference => {
+            let escaped: String = reference
+                .chars()
+                .flat_map(|c| match c {
+                    '\\' | '%' | '_' => vec!['\\', c],
+                    other => vec![other],
+                })
+                .collect();
+            ("LIKE {} ESCAPE '\\'", format!("%/{escaped}"))
+        }
+        _ => ("= {}", recipient.id_str()),
+    }
 }
 
 /// Default upper bound on `list_notifications` row count when the
@@ -192,13 +228,18 @@ pub const MIGRATION_0004_SQL: &str =
 /// schema.
 pub const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_reach_order_and_push.sql");
 
+/// The source tokens a process outside every session publishes with
+/// (`specs/Notification-Routing.md` § Publish from outside the substrate).
+pub const MIGRATION_0006_SQL: &str =
+    include_str!("../migrations/0006_notification_source_tokens.sql");
+
 /// Every migration file this crate embeds, as `(path relative to the crate,
 /// SQL)`, in the order the runner applies them. A file added to
 /// `migrations/` belongs here and in the runner; `tests/embedded_set.rs`
 /// fails until it is, because the set digest of this list must equal
 /// [`NOTIFICATION_EMBEDDED_SET`], the digest `build.rs` computes from the tree
 /// (specs/Database-Promotion-Gates.md § Rules, rule 4).
-pub const MIGRATION_FILES: [(&str, &str); 5] = [
+pub const MIGRATION_FILES: [(&str, &str); 6] = [
     ("migrations/0001_notifications.sql", MIGRATION_SQL),
     (
         "migrations/0002_agent_notification_channel.sql",
@@ -216,12 +257,18 @@ pub const MIGRATION_FILES: [(&str, &str); 5] = [
         "migrations/0005_reach_order_and_push.sql",
         MIGRATION_0005_SQL,
     ),
+    (
+        "migrations/0006_notification_source_tokens.sql",
+        MIGRATION_0006_SQL,
+    ),
 ];
 
 mod escalation;
 mod push;
+mod source_tokens;
 pub use escalation::EscalationRow;
 pub use push::{NewPushSubscription, PushRegistration, PushSubscription};
+pub use source_tokens::{NewSourceToken, SOURCE_TOKEN_PREFIX, SourceToken, SourceTokenCreation};
 
 // `NOTIFICATION_EMBEDDED_SET`: the root, head version, file count and set
 // digest of `migrations/`, computed by `build.rs` from the files on disk.
@@ -260,12 +307,19 @@ const MIGRATION_STATE_SQL: &str = r#"
         EXISTS(
             SELECT 1 FROM sqlite_master
             WHERE type = 'table' AND name = 'push_subscriptions'
+        ),
+        EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'notification_source_tokens'
         )
 "#;
 
 /// The values [`MIGRATION_STATE_SQL`] reads for a database at the current
 /// schema, in its column order.
-const CURRENT_SCHEMA_STATE: (i64, i64, i64, i64, i64, i64, i64, i64) = (0, 1, 0, 1, 1, 1, 1, 1);
+/// One flag per probe of [`MIGRATION_STATE_SQL`], in its order.
+type SchemaState = (i64, i64, i64, i64, i64, i64, i64, i64, i64);
+
+const CURRENT_SCHEMA_STATE: SchemaState = (0, 1, 0, 1, 1, 1, 1, 1, 1);
 
 /// Whether the migration lock table exists — probed before the migration
 /// transaction opens. See [`NotificationStore::run_migrations`].
@@ -358,6 +412,16 @@ const ESCALATION_COLUMNS: &[&str] = &[
 ];
 /// Added by 0005 (A.10): a user's reach order.
 const PREFERENCE_COLUMNS: &[&str] = &["org_id", "user_id", "reach_order", "updated_at"];
+/// Added by 0006: the source tokens of publishers outside the substrate.
+const SOURCE_TOKEN_COLUMNS: &[&str] = &[
+    "id",
+    "org_id",
+    "name",
+    "token_hash",
+    "kinds",
+    "recipients",
+    "created_at",
+];
 const DELIVERY_COLUMNS: &[&str] = &[
     "id",
     "notification_id",
@@ -470,6 +534,20 @@ const REQUIRED_INDEXES: &[(&str, &str, &[&str], bool, bool)] = &[
         "notification_escalations",
         &["deadline"],
         false,
+        false,
+    ),
+    (
+        "notification_source_tokens_name",
+        "notification_source_tokens",
+        &["org_id", "name"],
+        true,
+        false,
+    ),
+    (
+        "notification_source_tokens_hash",
+        "notification_source_tokens",
+        &["org_id", "token_hash"],
+        true,
         false,
     ),
 ];
@@ -599,6 +677,13 @@ async fn validate_notification_schema(
         &["org_id", "user_id"],
     )
     .await?;
+    validate_table_columns(
+        transaction,
+        "notification_source_tokens",
+        SOURCE_TOKEN_COLUMNS,
+        &["id"],
+    )
+    .await?;
 
     for &(index, table, expected_columns, expected_unique, expected_partial) in REQUIRED_INDEXES {
         let metadata: Option<(String, String)> = sqlx::query_as(
@@ -714,6 +799,33 @@ pub struct NotificationStore {
     /// (see [`InboxBackend`]). The agent-notification queue always lives in
     /// `pool`: it is per-machine state.
     inbox: InboxBackend,
+    /// The quiet connection the background polls read through, opened on
+    /// first use (see [`PollPool`]). Shared by clones, so one store's polls
+    /// hold one connection.
+    polls: Arc<OnceLock<PollPool>>,
+}
+
+/// The connection pool of the store's background polls: one connection to
+/// the database holding the inbox tables, with statement logging disabled.
+///
+/// The escalation sweep (`Escalator::spawn`) asks for due escalations
+/// twice a second for the daemon's lifetime. On the store's own pools,
+/// which keep sqlx's default statement logging, every poll was a logged
+/// statement: an idle hub logged several a second at DEBUG, and a test
+/// waiting for a quiet statement log never saw one. The poll's statements
+/// carry no information an operator acts on; what the sweep then does with a
+/// due row runs on the store's pools and is logged as before.
+/// <https://docs.rs/sqlx/0.8/sqlx/trait.ConnectOptions.html#method.disable_statement_logging>
+#[derive(Clone)]
+enum PollPool {
+    Sqlite(SqlitePool),
+    Postgres(sqlx::PgPool),
+}
+
+/// The connect options of `pool` with statement logging disabled: the same
+/// file, key and pragmas, for a connection whose statements are not logged.
+pub(crate) fn quiet_sqlite_options(pool: &SqlitePool) -> SqliteConnectOptions {
+    (*pool.connect_options()).clone().disable_statement_logging()
 }
 
 /// Where a [`NotificationStore`] keeps its routes.
@@ -746,6 +858,7 @@ impl NotificationStore {
             pool,
             routes: RouteBackend::Sqlite,
             inbox: InboxBackend::Sqlite,
+            polls: Arc::new(OnceLock::new()),
         }
     }
 
@@ -764,6 +877,8 @@ impl NotificationStore {
     ) -> Result<Self, StoreError> {
         // Three connections, the bound the hub puts on each of its stores' pools
         // so they together stay inside a server's default `max_connections`.
+        // The background polls add one more, on a pool of their own
+        // ([`PollPool`]), opened when the first poll runs.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(3)
             .acquire_timeout(Duration::from_secs(10))
@@ -772,6 +887,9 @@ impl NotificationStore {
         crate::postgres_routes::migrate(&pool).await?;
         self.routes = RouteBackend::Postgres(pool.clone());
         self.inbox = InboxBackend::Postgres(pool);
+        // The polls follow the inbox; a poll pool made before the move would
+        // read the SQLite tables that are no longer used.
+        self.polls = Arc::new(OnceLock::new());
         Ok(self)
     }
 
@@ -933,6 +1051,38 @@ impl NotificationStore {
         self.run_migrations().await
     }
 
+    /// The pool of the background polls ([`PollPool`]), made on first use.
+    /// Lazy: it connects when the first poll runs, so a store that is never
+    /// polled opens nothing more.
+    fn poll_pool(&self) -> &PollPool {
+        self.polls.get_or_init(|| {
+            // One connection: the poll is one indexed range scan, run by one
+            // task. An idle connection is closed after a minute, which a
+            // sweep twice a second never reaches.
+            let idle = Some(Duration::from_secs(60));
+            match &self.inbox {
+                InboxBackend::Sqlite => PollPool::Sqlite(
+                    SqlitePoolOptions::new()
+                        .min_connections(0)
+                        .max_connections(1)
+                        .idle_timeout(idle)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .connect_lazy_with(quiet_sqlite_options(&self.pool)),
+                ),
+                InboxBackend::Postgres(pg) => PollPool::Postgres(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .min_connections(0)
+                        .max_connections(1)
+                        .idle_timeout(idle)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .connect_lazy_with(
+                            (*pg.connect_options()).clone().disable_statement_logging(),
+                        ),
+                ),
+            }
+        })
+    }
+
     /// Borrow the underlying pool — useful for tests + the rest-server
     /// dependency wiring.
     pub fn pool(&self) -> &SqlitePool {
@@ -950,8 +1100,7 @@ impl NotificationStore {
     /// is an error, as it was before this probe existed.
     async fn schema_is_current(&self) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let state: (i64, i64, i64, i64, i64, i64, i64, i64) =
-            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
+        let state: SchemaState = sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
         if state != CURRENT_SCHEMA_STATE {
             tx.rollback().await?;
             return Ok(false);
@@ -1014,52 +1163,61 @@ impl NotificationStore {
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: (i64, i64, i64, i64, i64, i64, i64, i64) =
-            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
+        let state: SchemaState = sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
             // Fresh database: create the genesis schema, then every
             // migration appended after it.
-            (0, 0, 0, 0, 0, 0, 0, 0) => {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
                 tx.execute(MIGRATION_0005_SQL).await?;
+                tx.execute(MIGRATION_0006_SQL).await?;
             }
             // Genesis-only database, written by a binary that predates
             // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
             // COLUMN` is not idempotent, which is why the pending set is
             // decided by the schema probe above rather than by re-running
             // the files and ignoring errors.
-            (0, 1, 0, 1, 0, 0, 0, 0) => {
+            (0, 1, 0, 1, 0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
                 tx.execute(MIGRATION_0005_SQL).await?;
+                tx.execute(MIGRATION_0006_SQL).await?;
             }
             // Written by a binary that had 0002 but not 0003.
-            (0, 1, 0, 1, 1, 0, 0, 0) => {
+            (0, 1, 0, 1, 1, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_0003_SQL).await?;
                 tx.execute(MIGRATION_0004_SQL).await?;
                 tx.execute(MIGRATION_0005_SQL).await?;
+                tx.execute(MIGRATION_0006_SQL).await?;
             }
             // Written by a binary that had 0003 but not 0004 (the hook
             // reader's cursor table).
-            (0, 1, 0, 1, 1, 1, 0, 0) => {
+            (0, 1, 0, 1, 1, 1, 0, 0, 0) => {
                 tx.execute(MIGRATION_0004_SQL).await?;
                 tx.execute(MIGRATION_0005_SQL).await?;
+                tx.execute(MIGRATION_0006_SQL).await?;
             }
             // Written by a binary that had 0004 but not 0005 (the A.10
             // push, escalation and preference tables).
-            (0, 1, 0, 1, 1, 1, 1, 0) => {
+            (0, 1, 0, 1, 1, 1, 1, 0, 0) => {
                 tx.execute(MIGRATION_0005_SQL).await?;
+                tx.execute(MIGRATION_0006_SQL).await?;
+            }
+            // Written by a binary that had 0005 but not 0006 (the source
+            // tokens).
+            (0, 1, 0, 1, 1, 1, 1, 1, 0) => {
+                tx.execute(MIGRATION_0006_SQL).await?;
             }
             // Current database: nothing to apply; the exact validation below
             // still refuses a catalog that drifted (a dropped index, say)
             // rather than quietly recreating parts of it.
-            (0, 1, 0, 1, 1, 1, 1, 1) => {}
-            (1, 0, 1, 0, _, _, _, _) => {
+            (0, 1, 0, 1, 1, 1, 1, 1, 1) => {}
+            (1, 0, 1, 0, _, _, _, _, _) => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(
                     "legacy notification schema: the notification tables still use the \
                      pre-genesis `tenant_id` column. This database predates the genesis \
@@ -1075,13 +1233,14 @@ impl NotificationStore {
                      notification_routes(tenant_id={}, org_id={}), \
                      agent_session_events(supersedes={}), \
                      agent_session_reader_cursors(present={}), \
-                     push_subscriptions(present={})",
-                    other.0, other.1, other.4, other.2, other.3, other.5, other.6, other.7
+                     push_subscriptions(present={}), \
+                     notification_source_tokens(present={})",
+                    other.0, other.1, other.4, other.2, other.3, other.5, other.6, other.7, other.8
                 ))));
             }
         }
 
-        let migrated_state: (i64, i64, i64, i64, i64, i64, i64, i64) =
+        let migrated_state: SchemaState =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
         if migrated_state != CURRENT_SCHEMA_STATE {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
@@ -1090,7 +1249,8 @@ impl NotificationStore {
                  notification_routes(tenant_id={}, org_id={}), \
                  agent_session_events(supersedes={}), \
                  agent_session_reader_cursors(present={}), \
-                 push_subscriptions(present={})",
+                 push_subscriptions(present={}), \
+                 notification_source_tokens(present={})",
                 migrated_state.0,
                 migrated_state.1,
                 migrated_state.4,
@@ -1098,7 +1258,8 @@ impl NotificationStore {
                 migrated_state.3,
                 migrated_state.5,
                 migrated_state.6,
-                migrated_state.7
+                migrated_state.7,
+                migrated_state.8
             ))));
         }
         validate_notification_schema(&mut tx).await?;
@@ -1468,9 +1629,11 @@ impl NotificationStore {
         if let InboxBackend::Postgres(pg) = &self.inbox {
             return crate::postgres_inbox::list_notifications(pg, org_id, recipient, filters).await;
         }
-        let mut sql = String::from(
+        let (recipient_op, recipient_id) = recipient_id_match(recipient, filters);
+        let mut sql = format!(
             "SELECT * FROM notifications \
-             WHERE org_id = ? AND recipient_kind = ? AND recipient_id = ?",
+             WHERE org_id = ? AND recipient_kind = ? AND recipient_id {}",
+            recipient_op.replace("{}", "?")
         );
         if filters.since.is_some() {
             sql.push_str(" AND created_at >= ?");
@@ -1523,7 +1686,6 @@ impl NotificationStore {
         sql.push_str(" ORDER BY created_at DESC LIMIT ?");
 
         let recipient_kind = recipient.kind_str().to_string();
-        let recipient_id = recipient.id_str();
         let mut q = sqlx::query(&sql).bind(org_id).bind(&recipient_kind).bind(&recipient_id);
         if let Some(s) = filters.since {
             q = q.bind(s.to_rfc3339());
@@ -2208,6 +2370,8 @@ pub(crate) fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
         NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
+        NotificationKind::UrgentCall => "UrgentCall",
+        NotificationKind::AlertsDigest => "AlertsDigest",
     }
 }
 
@@ -2241,6 +2405,8 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
+        "UrgentCall" => NotificationKind::UrgentCall,
+        "AlertsDigest" => NotificationKind::AlertsDigest,
         _ => return None,
     })
 }
@@ -2306,6 +2472,19 @@ fn recipient_from_db(kind: &str, id: &str) -> Result<NotificationRecipient, Stor
         "service" => Ok(NotificationRecipient::Service {
             service_id: id.to_string(),
         }),
+        "session" => {
+            // `id_str` for Session is `{session_id}/{reference}`; a session id
+            // never holds a `/`, so the first one splits them.
+            let (session_id, reference) =
+                id.split_once('/').ok_or_else(|| StoreError::UnknownEnum {
+                    column: "notifications.recipient_id (session format)",
+                    value: id.to_string(),
+                })?;
+            Ok(NotificationRecipient::Session {
+                reference: reference.to_string(),
+                session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
+            })
+        }
         other => Err(StoreError::UnknownEnum {
             column: "notifications.recipient_kind",
             value: other.to_string(),
@@ -2338,6 +2517,7 @@ fn source_from_db(kind: &str, ref_value: Option<&str>) -> Result<NotificationSou
             adapter: String::new(),
         },
         "infrastructure" => NotificationSource::Infrastructure { component: r },
+        "external_service" => NotificationSource::ExternalService { token_name: r },
         other => {
             return Err(StoreError::UnknownEnum {
                 column: "notifications.source_kind",

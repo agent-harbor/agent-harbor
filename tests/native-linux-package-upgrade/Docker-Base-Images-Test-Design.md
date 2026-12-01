@@ -66,7 +66,9 @@ target/test-logs/native-linux-package-base-images/<run-id>/
 
 The evidence contains Dockerfiles, build logs, inspect output, an `images.json`
 file, and an `env.sh` file that maps all eight matrix image variables to the
-prepared run-specific image tags.
+image IDs (`sha256:` digests) of the prepared run-specific images. A tag names
+an image only until something retags it; the ID names the bytes that step 2
+validated, so the matrix runs exactly those images.
 
 ## Prepared Matrix Execution
 

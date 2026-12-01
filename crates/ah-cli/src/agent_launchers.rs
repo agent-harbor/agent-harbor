@@ -1160,7 +1160,7 @@ pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<Sh
 ///
 /// [`SHIELD_DEPARTMENT_PATTERNS_ENV`] carries the union of the session's
 /// connectors' `shield_patterns`, set by the launch that resolved them
-/// ([`crate::agent::extras_launch::export_department_shield_patterns`]). Each
+/// ([`crate::agent::extensions_launch::export_department_shield_patterns`]). Each
 /// becomes one `--shield-department-pattern <name>`, whatever the
 /// `[secret-shielding]` mode: the proxy runs those patterns (and is `strict`)
 /// even when the mode is `off`, so connector data is never forwarded
@@ -3574,6 +3574,14 @@ pub struct AgentLaunch {
     pub detach: crate::common_agent_flags::DetachFlags,
     /// Arguments after `--`, passed to the agent CLI.
     pub extra_args: Vec<String>,
+    /// `ah session new --seed-from <SESSION_ID>`: the session whose history
+    /// the new one starts with (`crate::session_seed`). `None` for every
+    /// per-agent launcher, which has no such flag.
+    pub seed_from: Option<String>,
+    /// The seed's preflight, made by [`Self::run`] before anything is
+    /// provisioned or detached and written by the process that starts the
+    /// recorder (or the agent, unrecorded).
+    pub seed_plan: Option<Box<crate::session_seed::SeedPlan>>,
     /// How many leading argv words name this command — `1` for `ah claude`,
     /// `2` for `ah session new`.
     ///
@@ -3596,6 +3604,12 @@ impl AgentLaunch {
         // third-party agent.
         if self.common.disables_native_sandbox(agent, &self.extra_args) {
             self.common.no_sandbox = true;
+        }
+        // `ah session new --seed-from`: refused, and preflighted, before the
+        // empty-start and server decisions below and before anything is
+        // provisioned or detached, so a refusal writes and starts nothing.
+        if self.seed_from.is_some() {
+            self.plan_seed(json).await?;
         }
         // The empty start is validated BEFORE anything else, and refused
         // with its own reason rather than with the generic "a prompt is
@@ -3809,6 +3823,72 @@ impl AgentLaunch {
         .await
     }
 
+    /// The seed of `--seed-from` (`crate::session_seed`): its refusals, then
+    /// its preflight, pinned in [`Self::seed_plan`]. A lossy seed prints the
+    /// loss notice to stderr, and `--json` prints the import's record and
+    /// coverage as one JSON line on stdout.
+    ///
+    /// The `--no-record` child the recorder runs is handed the written seed
+    /// (`--resume-session-file`, the resume arguments after `--`), and plans
+    /// nothing again.
+    async fn plan_seed(&mut self, json: bool) -> anyhow::Result<()> {
+        let Some(parent) = self.seed_from.clone() else {
+            return Ok(());
+        };
+        crate::session_seed::refuse_seed_launch(
+            self.common.server_target().as_deref(),
+            self.common.acp,
+            self.prompt.is_some() || self.prompt_file.is_some(),
+        )?;
+        if self.common.resume_session_file.is_some() {
+            // The recorder's child: the seed is written and named.
+            return Ok(());
+        }
+        let config = crate::config::load_config(
+            self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+            None,
+            None,
+        )?
+        .config;
+        let server = crate::rest_cli::RestTargetArgs::default()
+            .client_or_observe_local_daemon(&config)
+            .await?;
+        let plan = crate::session_seed::plan_seed(&server, &parent, self.agent).await?;
+        if let Some(note) = plan.loss_note() {
+            crate::rest_cli::write_stderr_line(note)?;
+        }
+        if json {
+            crate::rest_cli::write_stdout_line(serde_json::to_string(&serde_json::json!({
+                "seededFrom": plan.record(),
+                "coverage": plan.preflight.coverage,
+            }))?)?;
+        }
+        self.seed_plan = Some(Box::new(plan));
+        Ok(())
+    }
+
+    /// Write the planned seed in `cwd` (`crate::session_seed::write_seed`).
+    /// `None` without a plan.
+    async fn write_planned_seed(
+        &self,
+        cwd: &std::path::Path,
+    ) -> anyhow::Result<Option<crate::session_seed::WrittenSeed>> {
+        match self.seed_plan.as_deref() {
+            Some(plan) => Ok(Some(crate::session_seed::write_seed(plan, cwd).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The working directory the agent of this launch runs in: `--cwd`, else
+    /// this process's.
+    fn launch_cwd(&self) -> anyhow::Result<PathBuf> {
+        match &self.common.cwd {
+            Some(cwd) => Ok(cwd.clone()),
+            None => std::env::current_dir()
+                .map_err(|error| anyhow::anyhow!("cannot read the working directory: {error}")),
+        }
+    }
+
     /// What the detach decision runs, and what every session row this launch
     /// registers is written from ([`crate::detach::DetachableWork::launch_session`]).
     fn detachable_work(
@@ -3933,6 +4013,23 @@ impl AgentLaunch {
         )
         .await?;
 
+        // An unrecorded seeded launch writes its seed here; the recorder's
+        // `--no-record` child was handed the one its recorder wrote.
+        let written_seed = match self.launch_cwd() {
+            Ok(cwd) => self.write_planned_seed(&cwd).await?,
+            Err(error) if self.seed_plan.is_some() => return Err(error),
+            Err(_) => None,
+        };
+        let seed_dir = match &written_seed {
+            Some(seed) => Some(seed.dir.clone()),
+            None if self.seed_from.is_some() => self
+                .common
+                .resume_session_file
+                .as_deref()
+                .and_then(crate::session_seed::seed_dir_of),
+            None => None,
+        };
+
         // No recording — run the agent directly
         let mut common = self.common;
         // Resolve a `--llm-api <alias>` (a [[llm-provider]] preset name
@@ -3954,6 +4051,14 @@ impl AgentLaunch {
         // was re-split on whitespace and only its `KEY=VALUE` tokens survived
         // (as environment variables), so nothing after `--` reached the agent.
         args.passthrough_args = self.extra_args;
+        if let Some(seed) = written_seed {
+            args.resume_session_file = Some(seed.file);
+            args.passthrough_args =
+                seed.resume_args.into_iter().chain(args.passthrough_args).collect();
+        }
+        // A seeded launch composes its role and task as a first turn, and
+        // removes its seed once the agent's session is carried.
+        args.seed_dir = seed_dir;
         // The agent run below may end this process (`process::exit`) rather
         // than return, so it is told which row to settle first, and is given
         // the stop-signal handling to take over before it re-runs itself.
@@ -3962,7 +4067,15 @@ impl AgentLaunch {
         // launch future sets the debug-build frame of this launcher within
         // reach of the entrypoint stack
         // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+        let seed_dir = args.seed_dir.clone();
         let result = Box::pin(args.run()).await;
+        // The launcher removes the seed once it has carried it; a launch that
+        // failed before the carry must not leave it in the working directory.
+        if let Some(dir) = seed_dir.filter(|dir| dir.exists()) {
+            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!(dir = %dir.display(), "could not remove the seed: {error}");
+            }
+        }
         adopted.settle(&result).await;
         result
     }
@@ -4077,6 +4190,14 @@ impl AgentLaunch {
             command = wrapped_command;
             args = wrapped_args;
         }
+        // `--seed-from`: the seed is written now, inside the launch's working
+        // directory, and the recorded child is told to resume it
+        // (`crate::session_seed`).
+        let written_seed = self.write_planned_seed(&self.launch_cwd()?).await?;
+        if let Some(seed) = &written_seed {
+            insert_seed_into_no_record_argv(&mut args, seed);
+        }
+        let seed_cleanup = SeedCleanup(written_seed.as_ref().map(|seed| seed.dir.clone()));
         let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
             .map(PathBuf::from)
             .or_else(|| compute_ahr_path(Some(&session_id)));
@@ -4314,7 +4435,14 @@ impl AgentLaunch {
             // Invariant"): without it the session's model and its new turns
             // are never read from it.
             resume_native_session: matches!(agent, AgentSoftware::Claude)
-                .then(|| ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args))
+                .then(|| {
+                    ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args)
+                        // A seeded Claude Code session resumes its seed in
+                        // place, under the seed's fresh id.
+                        .or_else(|| {
+                            written_seed.as_ref().map(|seed| seed.native_session_id.clone())
+                        })
+                })
                 .flatten(),
             // A Claude Code launch that forks a session under an id it names
             // (`-- --resume S --fork-session --session-id F`, as the
@@ -4585,6 +4713,27 @@ impl AgentLaunch {
         } else {
             None
         };
+        // The seeded session's row names its parent and its import record,
+        // and starts with the parent's account affinity — the foreground row
+        // registered above, or the row a detached launcher registered.
+        if let (Some(seed), Some(plan)) = (&written_seed, self.seed_plan.as_deref()) {
+            match crate::run_sessions::RunSessions::open(&session_id).await {
+                Some(sessions) => {
+                    let affinity = plan.source.affinity.as_ref().map(|parent| {
+                        crate::session_seed::seed_affinity(
+                            parent,
+                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                        )
+                    });
+                    sessions.record_seed(&seed.record, affinity).await;
+                }
+                None => tracing::warn!(
+                    session_id = %session_id,
+                    "the session database could not be opened, so the seeded session's row does \
+                     not name the session it was seeded from"
+                ),
+            }
+        }
         // The recorder leaves the terminal status it emits where the
         // settlement reads it — this launch's own, or the detached child's
         // that `run_detachable` is settling — so a `stopped` / `interrupted`
@@ -4647,7 +4796,53 @@ impl AgentLaunch {
         if let Some(settlement) = settlement {
             settlement.settle(&result).await;
         }
+        drop(seed_cleanup);
         result
+    }
+}
+
+/// Removes a written seed when the recorded launch ends, in case the
+/// launcher did not reach the carry that removes it.
+struct SeedCleanup(Option<PathBuf>);
+
+impl Drop for SeedCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take().filter(|dir| dir.exists()) {
+            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!(dir = %dir.display(), "could not remove the seed: {error}");
+            }
+        }
+    }
+}
+
+/// Hand the recorder's `--no-record` child the written `seed`: its session
+/// file (`--resume-session-file`, right after `--no-record`, an option of the
+/// launch command) and the agent-native resume arguments at the start of the
+/// arguments after `--`, before the caller's own.
+fn insert_seed_into_no_record_argv(
+    args: &mut Vec<String>,
+    seed: &crate::session_seed::WrittenSeed,
+) {
+    let at = args
+        .iter()
+        .position(|arg| arg == "--no-record")
+        .map_or(args.len(), |index| index + 1);
+    args.splice(
+        at..at,
+        [
+            "--resume-session-file".to_string(),
+            seed.file.to_string_lossy().into_owned(),
+        ],
+    );
+    match args.iter().position(|arg| arg == "--") {
+        Some(separator) => {
+            let at = separator + 1;
+            args.splice(at..at, seed.resume_args.iter().cloned());
+        }
+        None => {
+            args.push("--".to_string());
+            args.extend(seed.resume_args.iter().cloned());
+        }
     }
 }
 
@@ -4700,6 +4895,8 @@ macro_rules! define_agent_launcher {
                     common: self.common,
                     detach: self.detach,
                     extra_args: self.extra_args,
+                    seed_from: None,
+                    seed_plan: None,
                     subcommand_words: 1,
                 }
                 .run(json)
@@ -5597,6 +5794,8 @@ mod tests {
                         common: parsed.common,
                         detach: parsed.detach,
                         extra_args: Vec::new(),
+                        seed_from: None,
+                        seed_plan: None,
                         subcommand_words: 1,
                     };
                     let work = launch.detachable_work(

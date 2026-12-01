@@ -1,6 +1,6 @@
 # Deep Research Document Extraction - Implementation Summary
 
-**Status**: ✅ Implementation Complete
+**Status**: Implemented; not yet validated against live ChatGPT or Gemini research chats
 **Date**: 2026-02-03
 **Author**: Claude Code
 
@@ -138,14 +138,11 @@ class ResearchExtractor {
 }
 ```
 
-**Version Tracking**:
-
-- Detects duplicate titles in same chat
-- Increments version number
-- Adds version metadata to markdown:
-  ```markdown
-  <!-- Version: 2 | Generated: 2026-02-03T... -->
-  ```
+**Numbering**: the sync numbers a chat's research documents by their order
+among its messages and writes them again on every sync, so a resync replaces
+`research-001.md` rather than adding a version. `checkExistingVersion` and
+`saveResearchDocumentVersioned` (title-based versions) are not used by the
+sync.
 
 **Cross-Referencing**:
 
@@ -164,27 +161,22 @@ class ResearchExtractor {
   According to recent studies [1](https://example.com 'Study Title'), the technology...
   ```
 
-### 4. Main Integration (`scripts/chat-sync.ts`)
+### 4. Main Integration (`scripts/thread-extractor.ts`)
 
-**Location**: After attachment extraction in `extractMessages()` function (line ~704)
-
-**Process**:
+`extractThread()` pairs the exported messages with the service's message
+elements by position (the `i`-th message with the `i`-th element, up to the
+shorter list) and, for each assistant message, calls
+`adapter.extractResearchDocument(page, messageElement, chatId)`. Each
+research document found is saved under the next number in that chat's run
+and referenced from its message:
 
 ```typescript
-if (adapter.extractResearchDocument) {
-  const messageElements = await page.locator('[data-message-author-role="assistant"]').all();
-
-  for (const message of messages) {
-    const research = await adapter.extractResearchDocument(page, messageElement, chatId);
-
-    if (research) {
-      const index = await ResearchExtractor.getNextIndex(chatId, service, EXPORTS_BASE);
-
-      await ResearchExtractor.saveResearchDocument(research, chatId, service, EXPORTS_BASE, index);
-
-      message.research = ResearchExtractor.toReference(research, chatId, service, index);
-    }
-  }
+const research = await adapter.extractResearchDocument(page, messageElement, chatId);
+if (research) {
+  allResearch.push(research);
+  const researchIndex = allResearch.length;
+  await ResearchExtractor.saveResearchDocument(research, chatId, service, outputDir, researchIndex);
+  message.research = ResearchExtractor.toReference(research, chatId, service, researchIndex);
 }
 ```
 
@@ -208,7 +200,6 @@ if (adapter.extractResearchDocument) {
 - [x] Search query extraction
 - [x] Word count calculation
 - [x] Research plan extraction
-- [x] Version tracking for updates
 - [x] Cross-reference processing
 - [x] Export button detection (Gemini)
 - [x] Export button download infrastructure
@@ -291,13 +282,15 @@ Examples:
 
 - `research-001.md` - First research doc (markdown)
 - `research-001.pdf` - First research doc (PDF export)
-- `research-002.md` - Second research doc or updated version
+- `research-002.md` - Second research doc in the chat
 
 ## Code Quality
 
 ### Error Handling
 
-- Graceful degradation: extraction failures don't block chat downloads
+- Graceful degradation: extraction failures don't block chat downloads. Each failure is recorded
+  in the export's `metadata.incompleteArtifacts`, and the next sync re-downloads the chat to retry
+  it ([Incremental-Sync-Guide.md § Change Detection](Incremental-Sync-Guide.md#change-detection))
 - Comprehensive try-catch blocks
 - Logging for debugging
 - Continues processing other messages on error
@@ -354,7 +347,6 @@ The test script now launches successfully with the Nix-provided chromium browser
    - Test with real ChatGPT deep research chats
    - Test with Gemini deep research (verify export buttons)
    - Validate markdown quality
-   - Check version tracking accuracy
 
 2. **Document Conversion** (Optional)
 
@@ -367,7 +359,6 @@ The test script now launches successfully with the Nix-provided chromium browser
 3. **User Configuration** (Optional)
    - Add preferences for auto-downloading PDF/DOCX
    - Format selection (markdown only vs all formats)
-   - Version tracking options
 
 4. **Enhancements** (Future)
    - Incremental updates (detect changed sections only)
@@ -377,4 +368,4 @@ The test script now launches successfully with the Nix-provided chromium browser
 
 ## Summary
 
-The deep research extraction implementation is **complete and production-ready** for ChatGPT and Gemini services. All core features are implemented, integrated into the main workflow, and ready for testing. The only pending item (PDF/DOCX conversion) requires adding external dependencies but the infrastructure is in place.
+The deep research extraction is implemented for ChatGPT and Gemini and integrated into the sync, and it has been type-checked only: it is not production-ready until the production testing under Next Steps has passed. PDF/DOCX conversion requires adding external dependencies but the infrastructure is in place.

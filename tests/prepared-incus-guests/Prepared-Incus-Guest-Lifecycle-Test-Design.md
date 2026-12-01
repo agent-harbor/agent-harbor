@@ -69,9 +69,12 @@ The record uses:
 - `resource_id=incus-instance:<base-instance>`
 
 The lease is held while the worker mutates, restores, clones, validates, and
-deletes the Incus resources. Cleanup evidence is written before the wrapped
+deletes the disposable clone. Cleanup evidence is written before the wrapped
 worker exits, so the lease helper can only archive the lease after cleanup is
-complete.
+complete. The base instance is deleted after the lease is archived (see
+"Lifecycle Worker"). That is safe because the pool, the base and the lease
+state directory all belong to this run: the state directory sits under the
+run's evidence directory, so no other consumer can acquire the released lease.
 
 ## Lifecycle Worker
 

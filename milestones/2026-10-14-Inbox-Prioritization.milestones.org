@@ -1619,7 +1619,7 @@
 
 *** Deliverables
     - [ ] The CLI, in crates/ah-cli/src/inbox_cmd.rs (ah inbox list exists), over FES-M13's stream and cursors (FM-AREQ16):
-      - ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>];
+      - ah inbox watch [--until-event] [--launched-by <id>] (no --since: the stream keeps no history, specs/CLI/inbox.md);
       - ah inbox next [--cursor <name>] [--focus] and ah inbox prev [--cursor <name>] [--focus].
     - [ ] The multiplexer focus cascade and ah session attach <ID> --running (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs, crates/ah-cli/src/session_cmd.rs and crates/ah-mux/src/lib.rs:
       - Add inbox.navigation = "follow" | "open" (default "follow") to the [inbox] config.
@@ -1656,6 +1656,45 @@
     - crates/ah-cli/src/inbox_cmd.rs and crates/ah-cli/src/session_cmd.rs: the inbox CLI and ah session attach.
     - crates/ah-mux/src/lib.rs and crates/ah-mux/src/tmux.rs: pane markers and window focus.
     - crates/ah-tui/src/ui.rs: the session TUI's status line and overlays.
+
+** M18: The long-lived ACP host on the tenant's executor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :complexity: high
+   :END:
+
+   Operator decision 2026-11-30 (question Q-952, option (a)): on a hosted or
+   multi-tenant server a tenant's long-lived Manager ACP host is placed like
+   any session of the tenant, on one of its executors, and the server relays
+   its ACP stdio; the host never runs on a multi-tenant server, and this is
+   built now rather than refusing host mode there
+   (specs/Manager-Agent.md § The long-lived ACP agent host, "Where";
+   specs/Hosted-Tenant-Isolation.md § Hosted session placement). Today the
+   host's starter (=AhAgentStartStarter=, =manager_acp_launch.rs=) runs
+   =ah agent start --acp-stdio= as a child of the server in every deployment
+   mode, so a multi-tenant server would run each tenant's unsandboxed Manager
+   agent on itself.
+
+*** Deliverables
+    - [ ] An executor-side long-lived ACP mode: the executor runs
+      =ah agent start --acp-stdio= for a placed Manager host session under
+      its usual per-session isolation, and carries the launch's ACP stdio
+      over its connection to the server as a byte stream of that session.
+    - [ ] A server-side relay: on a multi-tenant server =LongLivedAcpHost=
+      takes its process from a starter that places the host session with
+      the standard placement (pinned to the executor that started its
+      baseline, FM-AREQ51) and speaks ACP over the relayed stream; health,
+      restart, retirement and shutdown work across the relay as they do over
+      a local child (an executor that disconnects ends the process).
+    - [ ] A multi-tenant server never spawns the host locally: the local
+      starter refuses there, and a placement with no executor fails the
+      spawn as any unplaceable session does.
+
+*** Verification
+    - test_name: a_multi_tenant_managers_acp_host_runs_on_the_tenants_executor
+      description: A multi-tenant server with two tenants, each with an enrolled executor; each tenant's first ACP-mode Manager spawn starts its host on that tenant's executor, the server's process table holds no ACP agent, and a fork's reply reaches the Manager through the relay. Control: a single-tenant server starts the host as its own child, as today.
+      status: pending
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index

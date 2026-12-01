@@ -1786,11 +1786,12 @@ async fn install_remote_extras_bundle(
     home: &Path,
     drop_target: Option<&AgentPrivilegeWrapper>,
 ) -> Result<usize, PullRpcError> {
-    let files = crate::agent::extras_remote::decode_bundle_files(bundle_env).map_err(|err| {
-        PullRpcError::bad_request(format!(
-            "decoding delivered Extras bundle (fail-closed): {err}"
-        ))
-    })?;
+    let files =
+        crate::agent::extensions_remote::decode_bundle_files(bundle_env).map_err(|err| {
+            PullRpcError::bad_request(format!(
+                "decoding delivered Extras bundle (fail-closed): {err}"
+            ))
+        })?;
     let mut written = 0usize;
     for file in files {
         let relative_path = validate_credential_relative_path(&file.relative_path)?;
@@ -5891,7 +5892,7 @@ impl LocalServices for InVmLocalServices {
         // agent reads it, writing each file through the SAME privilege-aware
         // writer as scoped credential files. Credentials are NOT in the bundle
         // (they ride the vault sync); fail-closed on a malformed bundle.
-        if let Ok(bundle_env) = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV) {
+        if let Ok(bundle_env) = std::env::var(crate::agent::extensions_remote::EXTRAS_BUNDLE_ENV) {
             if !bundle_env.trim().is_empty() {
                 let count =
                     install_remote_extras_bundle(&bundle_env, &agent_home, drop_target.as_ref())
@@ -12246,10 +12247,10 @@ touch '{}'
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
-        use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
-        use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
+        use crate::agent::extensions_launch::{ExtensionStore, resolve_launch_extras};
+        use crate::agent::extensions_remote::{build_remote_extras_bundle, encode_bundle};
         use ah_domain_types::AgentSoftware;
-        use ah_extras::RevocationList;
+        use ah_extensions::RevocationList;
         use config_core::Scope;
 
         let _log = create_test_log("install-remote-extras-bundle");
@@ -12272,7 +12273,7 @@ touch '{}'
         .unwrap();
 
         struct OneStore(std::path::PathBuf);
-        impl ExtraStore for OneStore {
+        impl ExtensionStore for OneStore {
             fn extra_dir(&self, name: &str) -> Option<std::path::PathBuf> {
                 (name == "acme").then(|| self.0.join("acme"))
             }

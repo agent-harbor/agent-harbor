@@ -360,6 +360,26 @@ speed I guess".
   matches a CSS animation, and `motionEnabled()` / `motionScale()` to skip or
   scale a tween. Each is a Solid signal read, so it is reactive in JSX and
   effects. An inline `transition` style uses the tokens, never a number.
+- **Size changes.** A box whose height follows its content (a dialog whose
+  details open and close) resizes smoothly instead of jumping:
+  `animateHeightChanges(box, content)` in `lib/motion.ts` hears the content's
+  new size (a ResizeObserver, after layout and before paint) and animates
+  the box's height from the height on screen to its new natural height over
+  `--motion-duration-base` (`MOTION_MS.base` × the speed) at
+  `--motion-ease-out` (`MOTION_EASE_OUT`; the token test keeps both equal to
+  the CSS). The content is laid out at its final size from the first frame,
+  and the scroll container's overflow is hidden while the box grows, so
+  nothing inside reflows; only the box's edge moves. A change mid-way starts
+  from the height on screen, so a second click reverses without a jump.
+  Motion off, it is instant. One edge stays put and the other moves: the
+  layout decides which (the shared `Modal`'s `animateSize` keeps the top edge
+  where the dialog opened and grows downward, moving the top up only when
+  the bottom margin stops it). What reads the final geometry (scrolling an
+  opened area into view) waits for it with `afterSizeSettles`. Not a
+  `max-height` transition. Used by the fleet dialog
+  ([Fleet-Summary.md → The dialog](../Fleet-Balance/Fleet-Summary.md#the-dialog));
+  the tray popup does the same in its window
+  ([Fleet-Popup.md → Window](../Fleet-Balance/Fleet-Popup.md#window)).
 - Idle pages still stop their loops after three cycles (PLB-AREQ9), and the
   Terminal view stops them at once.
 - **Other surfaces.** The Desktop App's onboarding wizard and Health page are

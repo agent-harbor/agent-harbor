@@ -174,6 +174,34 @@
   No milestone plans re-approval (grep of =milestones/= for =per-entry
   approval=, =spec-approval= and =approval gate=).
 
+  2026-11-30 (batch d004): a deep-think review of the Fleet plan
+  (=cov-agent-harbor-crates-ah-cli=, which read the plan's frozen copy
+  =crates/ah-cli/tests/fixtures/milestone-lint-parity/fleet-plan-snapshot.parity.org=)
+  found the same defect, and an independent checker upheld it against
+  the live plan at =7a089ee96=. It adds two facts. First, the entries in
+  use pair =approved= with =commits: pending=: FM22 and later records of
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= carry
+  =commits: pending= beside =approval: approved 2026-11-24 by operator
+  (relayed by fm-mgr)=, and the gate's own approved-control tests in
+  =crates/ah-cli/src/milestone.rs= use =commits: pending=, so =commits=
+  does not record what was approved either. Second, nothing says who may
+  mark an entry =editorial= or set =[milestones] spec-approval =
+  "advisory"= (=specs/Configuration.md= =[milestones]=, settable in any
+  configuration layer, the repository's included), so a change under
+  review can lower its own gate; that question is put to the operator in
+  the batch's report.
+
+  The spec now carries the binding (commit =f0d525a0b=,
+  =ah-lib/specs/Milestones-Files.md= § "=*** Spec Changes=", Approval):
+  "An approval covers the change the operator was shown: the commits the
+  entry lists when the approval is given. A later commit that changes the
+  entry's spec is added to =commits=, and the entry returns to
+  =approval: pending= until the operator approves it again", and rule 2
+  of "What the gates enforce" now also requires "every commit in
+  =<REV>..HEAD= that touches an entry's =spec=" to be listed. The gate
+  (=crates/ah-cli/src/milestone.rs=) does not implement either yet, and
+  =--diff-base= is still not built; this record remains the gap.
+
 * Suggested direction
 
   Smallest change: the rule in =Milestones-Files.md= § "=*** Spec

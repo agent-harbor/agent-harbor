@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.17"
+    "version": "0.6.18"
   },
   "servers": [
     {
@@ -3503,9 +3503,9 @@
         },
         "additionalProperties": false
       },
-      "AddExtraRequest": {
+      "AddExtensionRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras` (add).",
+        "description": "Request for `POST /api/v1/extensions` (add).",
         "required": [
           "name"
         ],
@@ -3522,7 +3522,7 @@
               "string",
               "null"
             ],
-            "description": "A signed registry root to fetch+verify from (an outward Marketplace\nmirror or a `.ah/org/extras` directory). Used by `install`: the artifact\nis signature-verified before it reduces to the add-from-file primitive."
+            "description": "A signed registry root to fetch+verify from (an outward Marketplace\nmirror or a `.ah/org/extensions` directory). Used by `install`: the artifact\nis signature-verified before it reduces to the add-from-file primitive."
           },
           "name": {
             "type": "string",
@@ -10953,14 +10953,14 @@
               }
             ]
           },
-          "extras": {
+          "extensions": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/ExtrasRequest",
-                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extensions] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
+                "$ref": "#/components/schemas/ExtensionsRequest",
+                "description": "Per-task Extension overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extension overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extensions] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extensions.md`. The key was `extras` before the Extensions\nrebrand; a request that still sends it is refused, naming this one, and\nstored requests were rewritten by the\n`20261128000300_task_request_extensions_key` migration.\n\nExample:\n```json\n{\n  \"extensions\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
               }
             ]
           },
@@ -13785,9 +13785,45 @@
           {
             "$ref": "#/components/schemas/ConnectorCatalogResponse",
             "description": "`category=saas-connector` or `category=department-preset`."
+          },
+          {
+            "$ref": "#/components/schemas/ExtensionsListResponse",
+            "description": "No `category`: every offered Extension and its enablement."
           }
         ],
-        "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+        "description": "The answer of `GET /api/v1/extensions`: with `?category=…` its shape is the\nrequested category's, and without one it is the listing of every offered\nExtension. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+      },
+      "ExtensionCredentialInfo": {
+        "type": "object",
+        "description": "A single credential an Extra requires, summarized for `ExtensionInfo`.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "injectAs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,\n`keychain:…`)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The credential name (the vault key it is looked up under)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared capability scopes the credential is limited to — part of the\ncapability-audit surface presented before install."
+          }
+        }
       },
       "ExtensionCredentialStatusResponse": {
         "type": "object",
@@ -13822,41 +13858,9 @@
           }
         }
       },
-      "ExtraCredentialInfo": {
+      "ExtensionDefaultsResponse": {
         "type": "object",
-        "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
-        "required": [
-          "name",
-          "kind"
-        ],
-        "properties": {
-          "injectAs": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,\n`keychain:…`)."
-          },
-          "kind": {
-            "type": "string",
-            "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
-          },
-          "name": {
-            "type": "string",
-            "description": "The credential name (the vault key it is looked up under)."
-          },
-          "scopes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "The declared capability scopes the credential is limited to — part of the\ncapability-audit surface presented before install."
-          }
-        }
-      },
-      "ExtraDefaultsResponse": {
-        "type": "object",
-        "description": "Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set\n(each entry carrying its `state` + option overrides) plus the computed\neffective UNION(org, team, workspace, repo). Mirrors the TS\n`ExtraDefaultsResponse`.",
+        "description": "Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set\n(each entry carrying its `state` + option overrides) plus the computed\neffective UNION(org, team, workspace, repo). Mirrors the TS\n`ExtensionDefaultsResponse`.",
         "required": [
           "scope",
           "enabled"
@@ -13868,14 +13872,14 @@
               "null"
             ],
             "items": {
-              "$ref": "#/components/schemas/ExtraEnablementEntry"
+              "$ref": "#/components/schemas/ExtensionEnablementEntry"
             },
             "description": "The computed effective UNION set across org/team/workspace/repo."
           },
           "enabled": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraEnablementEntry"
+              "$ref": "#/components/schemas/ExtensionEnablementEntry"
             },
             "description": "The Extras enabled AT this scope (with per-scope option overrides + state)."
           },
@@ -13888,7 +13892,7 @@
             "description": "The repo id, when the scope is `repo`."
           },
           "scope": {
-            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "$ref": "#/components/schemas/ExtensionOptionsScope",
             "description": "The scope that was read."
           },
           "workspaceId": {
@@ -13900,9 +13904,9 @@
           }
         }
       },
-      "ExtraEnablementEntry": {
+      "ExtensionEnablementEntry": {
         "type": "object",
-        "description": "One entry of a per-scope enabled set (or the effective UNION): the effective\nstate of an offered Extra, carrying its per-scope option overrides and — when\ndisabled (EX16) — the remediation the WebUI/TUI render as a disabled card.\nMirrors the TS `ExtraEnablementEntry` (camelCase serde).",
+        "description": "One entry of a per-scope enabled set (or the effective UNION): the effective\nstate of an offered Extra, carrying its per-scope option overrides and — when\ndisabled (EX16) — the remediation the WebUI/TUI render as a disabled card.\nMirrors the TS `ExtensionEnablementEntry` (camelCase serde).",
         "required": [
           "name",
           "state"
@@ -13961,7 +13965,7 @@
             "description": "The pre-rendered remediation markdown (`extensions.<name>.disabled-md`), when\nthe server resolved it."
           },
           "state": {
-            "$ref": "#/components/schemas/ExtraEnablementState",
+            "$ref": "#/components/schemas/ExtensionEnablementState",
             "description": "`enabled` or `disabled`."
           },
           "title": {
@@ -13973,7 +13977,7 @@
           }
         }
       },
-      "ExtraEnablementState": {
+      "ExtensionEnablementState": {
         "type": "string",
         "description": "An Extra's enablement state on a per-scope defaults surface. A `disabled`\nentry is the EX16 admin removal → disabled fail-safe, carrying remediation.",
         "enum": [
@@ -13981,9 +13985,9 @@
           "disabled"
         ]
       },
-      "ExtraInfo": {
+      "ExtensionInfo": {
         "type": "object",
-        "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.",
+        "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.",
         "required": [
           "name",
           "version",
@@ -14010,7 +14014,7 @@
           "credentials": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraCredentialInfo"
+              "$ref": "#/components/schemas/ExtensionCredentialInfo"
             },
             "description": "Credentials the Extra requires from the vault."
           },
@@ -14021,7 +14025,7 @@
           "mcpServers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+              "$ref": "#/components/schemas/ExtensionMcpServerInfo"
             },
             "description": "MCP servers contributed by the Extra."
           },
@@ -14060,9 +14064,84 @@
           }
         }
       },
-      "ExtraMcpServerInfo": {
+      "ExtensionListing": {
         "type": "object",
-        "description": "A single MCP server contributed by an Extra, summarized for `ExtraInfo`.",
+        "description": "One offered Extension in `GET /api/v1/extensions` and its enablement for\nthe caller's organization (REST-Service/API.md § Extensions).",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "affectsSessions": {
+            "type": "boolean",
+            "description": "The derived `affects_sessions` classification."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its description, from the manifest."
+          },
+          "disabledReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was disabled."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension's name (the `extensions.<name>` key segment)."
+          },
+          "options": {
+            "type": "object",
+            "description": "Its effective options."
+          },
+          "remediation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The inline remediation message."
+          },
+          "remediationFile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The remediation file reference."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes whose `extensions` fragment enables it (`tenant`, `team`),\nand `host` when the server's own configuration does."
+          },
+          "state": {
+            "type": "string",
+            "description": "`enabled`, `disabled` (an administrator removed it; the reason and the\nremediation say why and what to do), or `available` (offered, enabled\nnowhere)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its title, from the manifest."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its version, from the manifest."
+          }
+        }
+      },
+      "ExtensionMcpServerInfo": {
+        "type": "object",
+        "description": "A single MCP server contributed by an Extra, summarized for `ExtensionInfo`.",
         "required": [
           "name",
           "transport"
@@ -14092,9 +14171,9 @@
           }
         }
       },
-      "ExtraOptionsScope": {
+      "ExtensionOptionsScope": {
         "type": "string",
-        "description": "The scope an Extras-defaults edit lands in — the EX11 database fragment tiers\n(`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtraOptionsScope`.",
+        "description": "The scope an Extras-defaults edit lands in — the EX11 database fragment tiers\n(`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtensionOptionsScope`.",
         "enum": [
           "org",
           "team",
@@ -14102,9 +14181,9 @@
           "repo"
         ]
       },
-      "ExtrasListResponse": {
+      "ExtensionsListResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/extras`: the effective default set + installed store.",
+        "description": "Response for `GET /api/v1/extensions` (no `category`): each offered\nExtension with its enablement, plus the server's effective default set and\ninstalled store.",
         "required": [
           "default",
           "installed"
@@ -14124,6 +14203,13 @@
             },
             "description": "The effective layered default set (after the monotonic policy floor)."
           },
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionListing"
+            },
+            "description": "Each offered Extension (installed or built in), and each one the\norganization's configuration names, with its enablement."
+          },
           "installed": {
             "type": "array",
             "items": {
@@ -14133,7 +14219,7 @@
           }
         }
       },
-      "ExtrasMutationResponse": {
+      "ExtensionsMutationResponse": {
         "type": "object",
         "description": "Response for a management mutation (`add` / `remove` / `install`).",
         "required": [
@@ -14166,7 +14252,7 @@
           }
         }
       },
-      "ExtrasRequest": {
+      "ExtensionsRequest": {
         "type": "object",
         "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extensions] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
         "properties": {
@@ -14174,7 +14260,7 @@
             "type": "object",
             "description": "**EX14** — per-role Extra selections, keyed by role name (a session-loop\nsub-agent `planning` / `implementation` / `reviewer` / … or a review role).\nEach role's effective set is `UNION(task session-affecting set, role set)`\nminus the role's `without`; only `affects_sessions = true` Extras are\neligible per-role. Omitted (serde default → empty) means no per-role\nselection on this surface.",
             "additionalProperties": {
-              "$ref": "#/components/schemas/RoleExtrasRequest"
+              "$ref": "#/components/schemas/RoleExtensionsRequest"
             },
             "propertyNames": {
               "type": "string"
@@ -14183,9 +14269,9 @@
           "with": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
-            "description": "Extras to add to the effective set for this task. Each entry is a bare\n`name[@version]` string or a structured `{name, version?, options?}`\nselector (see [`ExtrasWithEntry`])."
+            "description": "Extras to add to the effective set for this task. Each entry is a bare\n`name[@version]` string or a structured `{name, version?, options?}`\nselector (see [`ExtensionsWithEntry`])."
           },
           "without": {
             "type": "array",
@@ -14196,9 +14282,9 @@
           }
         }
       },
-      "ExtrasWithEntry": {
+      "ExtensionsWithEntry": {
         "type": "object",
-        "description": "One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an\noptional pinned `version`, and an optional per-task `options` override map.\n\n**Wire shorthand.** A selector with neither a `version` nor `options`\nserializes as (and deserializes from) a bare `name[@version]` **string**, so\nexisting bare-name callers keep working unchanged and the golden stays\ncompact. A selector that carries a `version` or `options` serializes as an\nobject `{ \"name\": …, \"version\"?: …, \"options\"?: { … } }`.\n\nThe `options` map is `key → value` where `value` is the option's stringified\nform (a `bool`/`int` is carried as its string, an `enum` as the chosen\ntoken, a `secret-ref` as the vault credential reference — never a plaintext\nsecret). The server resolves and validates it against the Extra's\n`[[options]]` schema, layering it over the resolved scope options for the\ntask.",
+        "description": "One `with` selector on an [`ExtensionsRequest`] (EX13): the Extra `name`, an\noptional pinned `version`, and an optional per-task `options` override map.\n\n**Wire shorthand.** A selector with neither a `version` nor `options`\nserializes as (and deserializes from) a bare `name[@version]` **string**, so\nexisting bare-name callers keep working unchanged and the golden stays\ncompact. A selector that carries a `version` or `options` serializes as an\nobject `{ \"name\": …, \"version\"?: …, \"options\"?: { … } }`.\n\nThe `options` map is `key → value` where `value` is the option's stringified\nform (a `bool`/`int` is carried as its string, an `enum` as the chosen\ntoken, a `secret-ref` as the vault credential reference — never a plaintext\nsecret). The server resolves and validates it against the Extra's\n`[[options]]` schema, layering it over the resolved scope options for the\ntask.",
         "required": [
           "name"
         ],
@@ -18367,17 +18453,24 @@
       },
       "MarketplaceBrowseResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/marketplace/extras`: the registry that was browsed\nplus the published-Extra catalog (already filtered by any `q` search term).",
+        "description": "Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed\nplus the published-Extension catalog (already filtered by any `q` search term).",
         "required": [
           "registry"
         ],
         "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketplaceExtensionSummary"
+            },
+            "description": "The published Extensions, sorted by name (matching `q` when provided)."
+          },
           "extras": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/MarketplaceExtraSummary"
+              "$ref": "#/components/schemas/MarketplaceExtensionSummary"
             },
-            "description": "The published Extras, sorted by name (matching `q` when provided)."
+            "description": "Deprecated: the same catalog under its old name, sent for clients that\nstill read it and removed once they have moved. Read `extensions`."
           },
           "registry": {
             "type": "string",
@@ -18385,7 +18478,7 @@
           }
         }
       },
-      "MarketplaceExtraSummary": {
+      "MarketplaceExtensionSummary": {
         "type": "object",
         "description": "A single published Extra in a Marketplace registry, summarized for the\nbrowse/catalog surface: its name, available versions, the publisher id that\nsigned the latest version, and the capability-audit summary (MCP hosts,\ncredential scopes, plugins) parsed from the latest version's manifest — the\naudit surface a reviewer inspects before install.",
         "required": [
@@ -18415,7 +18508,7 @@
           "credentials": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraCredentialInfo"
+              "$ref": "#/components/schemas/ExtensionCredentialInfo"
             },
             "description": "Credentials the Extra requires, with their declared capability scopes —\nthe secret-access audit surface."
           },
@@ -18430,7 +18523,7 @@
           "mcpServers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+              "$ref": "#/components/schemas/ExtensionMcpServerInfo"
             },
             "description": "MCP servers the Extra contributes — the network-egress audit surface."
           },
@@ -21147,9 +21240,9 @@
         },
         "additionalProperties": false
       },
-      "PublishExtraRequest": {
+      "PublishExtensionRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras/publish` — sign + version + content-address\nan Extra and write it to a registry. Outward publish is gated by the\n`publication.approve` grant; `org_internal` targets the workspace's\n`.ah/org/extras` set without it.",
+        "description": "Request for `POST /api/v1/extensions/publish` — sign + version + content-address\nan Extra and write it to a registry. Outward publish is gated by the\n`publication.approve` grant; `org_internal` targets the workspace's\n`.ah/org/extensions` set without it.",
         "required": [
           "path",
           "requester"
@@ -21164,7 +21257,7 @@
           },
           "orgInternal": {
             "type": "boolean",
-            "description": "Publish to the workspace's org-internal `.ah/org/extras` set (ungated)\ninstead of an outward Marketplace registry."
+            "description": "Publish to the workspace's org-internal `.ah/org/extensions` set (ungated)\ninstead of an outward Marketplace registry."
           },
           "path": {
             "type": "string",
@@ -21176,9 +21269,9 @@
           }
         }
       },
-      "PublishExtraResponse": {
+      "PublishExtensionResponse": {
         "type": "object",
-        "description": "Response for `POST /api/v1/extras/publish`.",
+        "description": "Response for `POST /api/v1/extensions/publish`.",
         "required": [
           "target",
           "versionIdentity",
@@ -22437,16 +22530,16 @@
           "approval_required"
         ]
       },
-      "RoleExtrasRequest": {
+      "RoleExtensionsRequest": {
         "type": "object",
-        "description": "A per-role Extra selection on [`ExtrasRequest::roles`] (EX14): the `with` /\n`without` a single role contributes on top of the task's session-affecting\nset.\n\nThe role's effective set is `UNION(task session-affecting set, role set)` minus\nthe role's `without`. Each `with` entry is a structured [`ExtrasWithEntry`]\n(`{name, version?, options?}`, or the bare `name[@version]` string shorthand);\n`without` entries are bare names and always win over a simultaneous `with`.\nOnly `affects_sessions = true` Extras are eligible per-role — a\n`[[ui_plugins]]`-only Extra named for a role is a reported error server-side.\n\n## Example JSON\n```json\n{ \"with\": [{ \"name\": \"spec-review\" }], \"without\": [] }\n```",
+        "description": "A per-role Extra selection on [`ExtensionsRequest::roles`] (EX14): the `with` /\n`without` a single role contributes on top of the task's session-affecting\nset.\n\nThe role's effective set is `UNION(task session-affecting set, role set)` minus\nthe role's `without`. Each `with` entry is a structured [`ExtensionsWithEntry`]\n(`{name, version?, options?}`, or the bare `name[@version]` string shorthand);\n`without` entries are bare names and always win over a simultaneous `with`.\nOnly `affects_sessions = true` Extras are eligible per-role — a\n`[[ui_plugins]]`-only Extra named for a role is a reported error server-side.\n\n## Example JSON\n```json\n{ \"with\": [{ \"name\": \"spec-review\" }], \"without\": [] }\n```",
         "properties": {
           "with": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
-            "description": "Extras to add to this role's set (unioned onto the task's session-affecting\nset). Each entry is a bare `name[@version]` string or a structured\n`{name, version?, options?}` selector (see [`ExtrasWithEntry`])."
+            "description": "Extras to add to this role's set (unioned onto the task's session-affecting\nset). Each entry is a bare `name[@version]` string or a structured\n`{name, version?, options?}` selector (see [`ExtensionsWithEntry`])."
           },
           "without": {
             "type": "array",
@@ -31208,9 +31301,9 @@
           }
         }
       },
-      "SetExtraDefaultsRequest": {
+      "SetExtensionDefaultsRequest": {
         "type": "object",
-        "description": "Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtraDefaultsRequest`.",
+        "description": "Request body for `PUT /api/v1/extensions/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtensionsWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtensionDefaultsRequest`.",
         "required": [
           "scope"
         ],
@@ -31218,7 +31311,7 @@
           "add": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
             "description": "Extras to add to (or update in) the scope's enabled set."
           },
@@ -31238,7 +31331,7 @@
             "description": "The repo id, when the scope is `repo`."
           },
           "scope": {
-            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "$ref": "#/components/schemas/ExtensionOptionsScope",
             "description": "The scope the edit lands in."
           },
           "workspaceId": {

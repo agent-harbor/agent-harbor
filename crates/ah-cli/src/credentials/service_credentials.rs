@@ -702,7 +702,7 @@ pub mod broker_bridge {
     /// by two connectors (the relay binds a placeholder once, and neither
     /// manifest's host list may widen or narrow the other's) are refused.
     pub fn connector_binding_specs<'a>(
-        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtensionManifest>,
     ) -> Result<Vec<ConnectorBindingSpec>> {
         let mut specs: Vec<ConnectorBindingSpec> = Vec::new();
         for manifest in extensions {
@@ -747,7 +747,7 @@ pub mod broker_bridge {
     /// refresh token is used once and re-sealed into this vault.
     pub fn load_connector_bindings<'a>(
         vault: Vault,
-        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtensionManifest>,
     ) -> Result<(ConnectorRelay, VaultTokenService)> {
         let specs = connector_binding_specs(extensions)?;
         load_connector_relay(vault, &specs)

@@ -177,9 +177,9 @@ interception surface.
 - `crates/agentharborfs-core/src/vfs.rs:362-373` — add
   `PathCategory::OverlayBackedCache` variant.
 - `crates/agentharborfs-core/src/vfs.rs:2069-2156` — extend `classify_path`
-  with an `OverlayBackedCache` arm between blacklist and
-  workspace_roots (priority: below blacklist, below workspace, above
-  writable_carveouts). Update the doc comment (2054-2068).
+  with an `OverlayBackedCache` arm after workspace_roots and before
+  writable_carveouts (first match wins: blacklist, workspace, overlay
+  cache, carve-out, read-only passthrough). Update the doc comment (2054-2068).
 - `crates/agentharborfs-core/src/vfs.rs:8186,8264,8528,8900,8897,9807,10325,10548`
   — every existing `PathCategory` match needs an `OverlayBackedCache`
   arm. Rust's exhaustiveness check will surface each site; do NOT add

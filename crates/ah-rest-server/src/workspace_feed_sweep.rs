@@ -5,10 +5,16 @@
 //! § "What it is fed"; `specs/Workspace-Repositories.md` § "Tracked
 //! branches"; campaign milestone EP17).
 //!
-//! The commit producer ([`crate::workspace_feed::CommitProducer`]) sweeps the
-//! repositories a [`TrackedRepositorySource`] lists. This module is the source
-//! a server uses, [`CatalogTrackedRepositories`], and the wiring that starts
-//! the sweep when the server starts ([`start_commit_sweep`]).
+//! The commit producer ([`crate::workspace_feed::CommitProducer`]) records the
+//! repositories a [`TrackedRepositorySource`] lists, from the repository state
+//! fetcher's model and mirrors (RSF-M2). This module is the source a server
+//! uses, [`CatalogTrackedRepositories`], and the wiring that starts the
+//! producer's consumer task beside the server's fetcher
+//! ([`start_commit_sweep`]). The same source gives the fetcher's repository
+//! set every repository of each enrolled workspace's closure, with the
+//! credential reference its membership names
+//! ([`CatalogTrackedRepositories::closure_repositories`]), so the fetcher
+//! fetches what the feed reads.
 //!
 //! # Where the tracked repositories come from
 //!
@@ -47,33 +53,31 @@
 //!
 //! # Hosted servers
 //!
-//! The sweep is tenant-global: it reads the catalog across organizations and
-//! appends to every organization's log, so it runs on the background login
-//! (`AppState::background_db`). On hosted PostgreSQL that login reads the
-//! catalog through the SELECT-only
+//! The producer is tenant-global: it reads the catalog across organizations
+//! and appends to every organization's log, so it runs on the background
+//! login (`AppState::background_db`), as the fetcher does. On hosted
+//! PostgreSQL that login reads the catalog through the SELECT-only
 //! [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`] and writes the
 //! producer's tables through its own policies (`crates/ah-migrate/src/lib.rs`,
-//! `WORKSPACE_FEED_SWEEP_PRIVILEGES`). A multi-tenant server sweeps with
-//! [`RepositoryUrlPolicy::NetworkOnly`], so a tenant's membership can point the
-//! sweep neither at the server's own filesystem nor at what the server's own
-//! credentials can read: it fetches anonymous https, http and git URLs only,
-//! and every Git process it runs starts from an empty environment with an
-//! isolated empty home, no Git configuration, credential helper, netrc,
-//! askpass program or SSH agent (`crate::workspace_feed`, "Whose
-//! credentials"). It reaches public repositories only; a private one is logged
-//! and reported unreachable with Git's reason, and nothing is recorded for it.
-//! Nor does it fetch from a non-global address (loopback, private,
-//! link-local and the cloud metadata address, …): each repository's host is
-//! resolved and vetted before the fetch, which is pinned to the vetted
-//! addresses and follows no redirect, unless the server's
-//! `workspace-feed.fetch-allow` ([`crate::config::ServerConfig::workspace_feed_fetch_allow`])
-//! admits the host or network (`crate::workspace_feed`, "Whose network").
-//! Scoped repository credentials, released for one tenant's repository
-//! (Workspace-and-Execution-Profiles WA5), will make private repositories
-//! reachable. A single-tenant server sweeps as its operator, with the
-//! operator's credentials.
+//! `WORKSPACE_FEED_SWEEP_PRIVILEGES`). What a multi-tenant server fetches,
+//! with whose credentials and from where, is its fetcher's multi-tenant mode
+//! ([`RepositoryUrlPolicy::NetworkOnly`]; `crate::repository_fetcher`): a
+//! tenant's membership can point it neither at the server's own filesystem
+//! nor at what the server's own credentials can read, nor at a non-global
+//! address unless the server's `workspace-feed.fetch-allow`
+//! ([`crate::config::ServerConfig::workspace_feed_fetch_allow`]) admits it,
+//! and a tenant's private repository is fetched only with the credential
+//! reference its membership names, from that organization's own store. A
+//! single-tenant server fetches as its operator, with the operator's
+//! credentials.
+//!
+//! # The producer's old cache
+//!
+//! Before RSF-M2 the producer fetched into bare caches of its own under
+//! `<project materializer dir>/workspace-feed/`. That directory is retired:
+//! [`start_commit_sweep`] removes it ([`retire_feed_cache`]).
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use ah_local_db::{CatalogWorkspace, Database, WorkspaceCatalog};
@@ -94,10 +98,29 @@ use crate::workspace_feed::{
     TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep_notifying,
 };
 use crate::workspace_materializers::{select_named, server_registry};
+use ah_repository_fetcher::FetcherService;
 
-/// The name of the producer's fetch cache under the server's project
-/// materializer directory.
+/// The name of the producer's retired fetch cache under the server's project
+/// materializer directory (module documentation, "The producer's old
+/// cache").
 pub const FEED_CACHE_DIR: &str = "workspace-feed";
+
+/// One repository of an enrolled workspace's closure, tracked or not: what
+/// the repository state fetcher fetches for enrolled workspaces
+/// ([`CatalogTrackedRepositories::closure_repositories`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureRepository {
+    /// The owning organization.
+    pub org_id: String,
+    /// The workspace (`ws_<ULID>`).
+    pub workspace_uid: String,
+    /// The repository's identifier within the workspace.
+    pub repository: String,
+    /// Where it is fetched from.
+    pub url: String,
+    /// The credential reference its membership names (never a secret).
+    pub credential: Option<String>,
+}
 
 /// The tracked repositories of every enrolled workspace, from the catalog and
 /// each workspace's membership (see the module documentation).
@@ -182,7 +205,7 @@ impl CatalogTrackedRepositories {
         workspace_uid: &str,
         snapshot: &ResolutionSnapshot,
         whole_closure: bool,
-    ) -> anyhow::Result<Vec<TrackedRepository>> {
+    ) -> anyhow::Result<Vec<(TrackedRepository, Option<String>)>> {
         // The catalog lists the projects; the plan of no project carries it.
         let catalog = preparer
             .plan(snapshot, &[], None)
@@ -200,13 +223,16 @@ impl CatalogTrackedRepositories {
         let mut repositories = Vec::new();
         for repository in planned.plan.repositories {
             if whole_closure {
-                repositories.push(TrackedRepository {
-                    org_id: org_id.to_string(),
-                    workspace_uid: workspace_uid.to_string(),
-                    repository: repository.id,
-                    url: repository.url,
-                    branches: repository.track,
-                });
+                repositories.push((
+                    TrackedRepository {
+                        org_id: org_id.to_string(),
+                        workspace_uid: workspace_uid.to_string(),
+                        repository: repository.id,
+                        url: repository.url,
+                        branches: repository.track,
+                    },
+                    repository.credential,
+                ));
                 continue;
             }
             if repository.track.is_empty() {
@@ -222,13 +248,16 @@ impl CatalogTrackedRepositories {
                 );
                 continue;
             }
-            repositories.push(TrackedRepository {
-                org_id: org_id.to_string(),
-                workspace_uid: workspace_uid.to_string(),
-                repository: repository.id,
-                url: repository.url,
-                branches: repository.track,
-            });
+            repositories.push((
+                TrackedRepository {
+                    org_id: org_id.to_string(),
+                    workspace_uid: workspace_uid.to_string(),
+                    repository: repository.id,
+                    url: repository.url,
+                    branches: repository.track,
+                },
+                repository.credential,
+            ));
         }
         Ok(repositories)
     }
@@ -240,7 +269,7 @@ impl CatalogTrackedRepositories {
         commit: &str,
         named: Option<&str>,
         whole_closure: bool,
-    ) -> Result<Vec<TrackedRepository>, String> {
+    ) -> Result<Vec<(TrackedRepository, Option<String>)>, String> {
         let (registry, configuration_problem) = self.registry_for(workspace, named).await;
         let descriptor =
             select_named(&registry, named).map_err(|reason| match configuration_problem {
@@ -280,20 +309,39 @@ impl CatalogTrackedRepositories {
     /// Every repository of every enrolled workspace's closure, tracked or
     /// not: what the repository state fetcher fetches for enrolled
     /// workspaces (`specs/Repository-State-Fetcher.md` § "Which
-    /// repositories", item 1). A workspace that cannot be planned is logged
-    /// and contributes nothing.
-    pub async fn closure_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
-        Ok(self.collect(true).await?.repositories)
+    /// repositories", item 1), each with the credential reference its
+    /// membership names, which a multi-tenant fetcher fetches it with
+    /// (§ "Credentials", "Per-tenant credentials"). A workspace that cannot
+    /// be planned is logged and contributes nothing.
+    pub async fn closure_repositories(&self) -> anyhow::Result<Vec<ClosureRepository>> {
+        let (declarations, credentials) = self.collect(true).await?;
+        Ok(declarations
+            .repositories
+            .into_iter()
+            .zip(credentials)
+            .map(|(repository, credential)| ClosureRepository {
+                org_id: repository.org_id,
+                workspace_uid: repository.workspace_uid,
+                repository: repository.repository,
+                url: repository.url,
+                credential,
+            })
+            .collect())
     }
 
     /// The repositories of every enrolled workspace: the tracked ones, or
-    /// with `whole_closure` all of them.
-    async fn collect(&self, whole_closure: bool) -> anyhow::Result<TrackedDeclarations> {
+    /// with `whole_closure` all of them; and, in the same order, the
+    /// credential reference each one's membership names.
+    async fn collect(
+        &self,
+        whole_closure: bool,
+    ) -> anyhow::Result<(TrackedDeclarations, Vec<Option<String>>)> {
         let workspaces = {
             let mut conn = self.db.pool().acquire().await?;
             WorkspaceCatalog::list_enrolled_with_revision(&mut conn).await?
         };
         let mut declarations = TrackedDeclarations::default();
+        let mut credentials = Vec::new();
         for workspace in workspaces {
             // The listing admits only active enrollments with a revision; the
             // record is re-checked here rather than trusted.
@@ -307,7 +355,12 @@ impl CatalogTrackedRepositories {
             // One workspace that cannot be planned does not stop the others
             // from being swept, and is reported rather than skipped.
             match self.plan_workspace(&workspace, &commit, named.as_deref(), whole_closure).await {
-                Ok(repositories) => declarations.repositories.extend(repositories),
+                Ok(repositories) => {
+                    for (repository, credential) in repositories {
+                        declarations.repositories.push(repository);
+                        credentials.push(credential);
+                    }
+                }
                 Err(reason) => {
                     warn!(
                         workspace = %workspace.uid,
@@ -324,7 +377,7 @@ impl CatalogTrackedRepositories {
                 }
             }
         }
-        Ok(declarations)
+        Ok((declarations, credentials))
     }
 }
 
@@ -335,13 +388,15 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
     }
 
     async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
-        self.collect(false).await
+        Ok(self.collect(false).await?.0)
     }
 }
 
-/// The URL policy of the server's sweep: anonymous network URLs only, fetched
-/// without the server's credentials, on a multi-tenant server; any URL, with
-/// the operator's credentials, otherwise ([`RepositoryUrlPolicy`]).
+/// The URL policy of the server's repository state fetcher, which the feed
+/// consumes: anonymous network URLs only, fetched without the server's
+/// credentials (a tenant's own credential reference aside), on a
+/// multi-tenant server; any URL, with the operator's credentials, otherwise
+/// ([`RepositoryUrlPolicy`]).
 pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
     match mode {
         DeploymentMode::MultiTenant => RepositoryUrlPolicy::NetworkOnly,
@@ -349,44 +404,75 @@ pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
     }
 }
 
-/// Start the workspace feed's commit sweep for `state`, on the background
-/// database, every `ServerConfig::workspace_feed_sweep_interval`; the first
-/// sweep runs at once. `None` (logged) when the server has no project
-/// materializer directory (a multi-tenant server that is not configured with
-/// one): then there are no recorded resolutions it could plan from.
-pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
-    start_commit_sweep_notifying(state, None)
+/// Remove the producer's retired fetch cache, `<base>/workspace-feed`
+/// (module documentation, "The producer's old cache"), and answer whether
+/// there was one. A symbolic link there is removed itself, never followed.
+pub fn retire_feed_cache(base: &Path) -> std::io::Result<bool> {
+    let cache = base.join(FEED_CACHE_DIR);
+    match std::fs::symlink_metadata(&cache) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&cache).map(|()| true),
+        Ok(_) => std::fs::remove_file(&cache).map(|()| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-/// [`start_commit_sweep`], waking `swept` after every sweep
+/// Start the workspace feed's commit producer for `state`, a consumer of
+/// `fetcher` (the server's repository state fetcher), on the background
+/// database ([`crate::workspace_feed::spawn_commit_sweep`]): a pass at once,
+/// then one whenever the fetcher reports a change to a declared repository's
+/// remote, and one every `repository-fetcher.interval`
+/// ([`ah_repository_fetcher::FetcherConfig::interval`]). Removes the
+/// producer's retired cache first. `None` (logged) when the server has no
+/// project materializer directory (a multi-tenant one that is not configured
+/// with one): then there are no recorded resolutions it could plan from.
+pub fn start_commit_sweep(
+    state: &AppState,
+    fetcher: &Arc<FetcherService>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    start_commit_sweep_notifying(state, fetcher, None)
+}
+
+/// [`start_commit_sweep`], waking `swept` after every pass
 /// ([`crate::workspace_feed::spawn_commit_sweep_notifying`]): the server
 /// passes the named starting-point maintenance worker's wake-up
 /// ([`crate::named_starting_point_maintenance`]).
 pub fn start_commit_sweep_notifying(
     state: &AppState,
+    fetcher: &Arc<FetcherService>,
     swept: Option<Arc<tokio::sync::Notify>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let Some(base) = crate::handlers::execution_profiles::preparer_base(state) else {
-        info!("workspace feed: no project materializer directory; the commit sweep is not started");
+        info!(
+            "workspace feed: no project materializer directory; the commit producer is not started"
+        );
         return None;
     };
+    match retire_feed_cache(&base) {
+        Ok(true) => info!(
+            cache = %base.join(FEED_CACHE_DIR).display(),
+            "workspace feed: removed the producer's retired fetch cache"
+        ),
+        Ok(false) => {}
+        Err(error) => warn!(
+            cache = %base.join(FEED_CACHE_DIR).display(),
+            "workspace feed: cannot remove the producer's retired fetch cache: {error}"
+        ),
+    }
     let dirs = PreparerDirs {
         cache_dir: base.join("cache"),
         state_dir: base.join("state"),
     };
     let db = Arc::clone(&state.background_db);
     // Which materializers can be run is decided per workspace, from the one it
-    // names: a server that cannot find its `ah` executable still sweeps the
+    // names: a server that cannot find its `ah` executable still records the
     // workspaces that name another materializer, and reports the others.
     let source = CatalogTrackedRepositories::new(Arc::clone(&db), dirs);
-    let cache: PathBuf = base.join(FEED_CACHE_DIR);
-    let producer = CommitProducer::new(db, cache)
-        .with_url_policy(url_policy(&state.config.deployment_mode))
-        .with_fetch_allow_list(state.config.workspace_feed_fetch_allow.clone());
+    let producer = CommitProducer::new(db, Arc::clone(fetcher.fetcher()));
     Some(spawn_commit_sweep_notifying(
         Arc::new(producer),
         Arc::new(source),
-        state.config.workspace_feed_sweep_interval,
+        fetcher.config().interval,
         swept,
     ))
 }

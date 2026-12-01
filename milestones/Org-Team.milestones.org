@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =f1a507e2ad09d25c88c51aed05eac630b2f2c508=.
+      reviewed platform commit =6a937b278c22e55d3be2e3689639f77bd01044fd=.
       (2026-11-29: the gitlink moves to =f1a507e2=, M30 D6's lane
       population on top of =686fcf0f=. It seeds the TPWI local lane's
       consent transaction, its two grants and its registered confidential
@@ -934,7 +934,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-mp6IvZAlki+1aizOpKIxoOZakMATYbZzHmhGwUrdQo0== with lastModified =1795930095=.
+      reviewed platform lock NAR =sha256-LnSiSKDygwlsVDfmiCeYotvYgXdNT5H3I0VQau5PsFg== with lastModified =1795982131=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
@@ -1579,6 +1579,47 @@
     - test_name: nix build .#ah-migrate --no-link --print-out-paths
       description: The actual flake package realizes the offline release ah-migrate binary from the tracked workspace source and locked dependencies.
       status: passing (=nix build .#ah-migrate --no-link --print-out-paths= produced =/nix/store/ixj6iraqgs2270qza9dxwjcq5rz07vxw-ah-migrate-0.1.0=)
+
+** OT9: A workspace move re-owns the workspace's resources
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT7
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] `PATCH …/workspaces/:workspace_id/team` sets the destination
+      `team_id` on the workspace and, in the same signed org transaction, on
+      every row the workspace owns (sessions and tasks with their satellites,
+      drafts, starting points, scheduled and delegated work), as
+      Organizations-and-Teams.md § "Hosted transaction contract" specifies.
+      Today `team_management_handlers.rs` `move_workspace` updates only
+      `workspaces.team_id`.
+
+*** Verification
+    - test_name: test_workspace_move_re_owns_its_sessions_and_tasks
+      description: A workspace of team A with a running session, a finished task and a schedule is moved to team B; afterwards every one of those rows carries team B, a team-B viewer lists and observes the running session, and a team-A-only member gets 404 for it. Control: a workspace of team A that is not moved keeps every row on team A.
+      status: pending
+
+** OT10: No active team reaches organization-level rows only
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] With no active team (`TeamContext.team` is `None` in an organization
+      that has teams), session, task, workspace and repository lists return
+      only rows with `team_id IS NULL`, as Organizations-and-Teams.md § "Identity
+      and Active Team" specifies. OT4 left `None` as "no behavior change"; the
+      `allow_unscoped` seam of `SessionStore::list_sessions_for_team` is checked
+      against this rule.
+
+*** Verification
+    - test_name: test_no_active_team_lists_only_organization_level_rows
+      description: In an organization with teams A and B, a member of no team lists sessions, tasks and workspaces and gets only the rows with team_id NULL; none of team A's or B's rows. Control: in a deployment with no teams, the same lists return every row of the organization.
+      status: pending
 
 * References
   - [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes

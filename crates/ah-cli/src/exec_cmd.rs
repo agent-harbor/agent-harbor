@@ -844,7 +844,7 @@ fn workflow_task_request(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::from([
             ("ah.workflow".to_string(), workflow.to_string()),

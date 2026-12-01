@@ -127,7 +127,7 @@ clients, under the privacy rules of this spec.
 PUT    /api/v1/ui/clients/{client_id}       (authenticated as the user)
 {
   "device_id":    "<uuid>",          // one per install, random
-  "device_label": "Pixel 8 (PWA)",   // shown in the user's device list
+  "device_label": "<label>",         // shown in the user's device list, e.g. "Pixel 8 (PWA)"
   "surface":      "webui | gui | tui | pwa | native | background",
   "os_session_id": null,             // ah-background's OS login session, when linked
   "front_end_id": "ah-webui",        // a front-end descriptor id
@@ -135,6 +135,7 @@ PUT    /api/v1/ui/clients/{client_id}       (authenticated as the user)
   "focused":      true,
   "last_input_at": "<RFC 3339>",
   "locked":       false,             // null where the client cannot tell
+  "camera_presence": null,           // { "mode": "face" | "operator", "seen_at": "<RFC 3339>" } when turned on
   "push_subscription_id": null       // the PWA's push subscription, if any
 }
 -> 200 { "lease_secs": 60, "report_every_secs": 20 }
@@ -177,23 +178,103 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
   its last keystroke; `visible` is true while it runs.
 
 - **ah-background** (`surface: "background"`) reports the OS login
-  session's lock state and idle time for its device and is never a screen.
+  session's lock state and idle time for its device, and its camera
+  presence when that is turned on (below), and is never a screen.
   It hands its session id to the clients it can reach locally (the desktop
   app; a TUI not running over SSH; the WebUI when the local daemon serves
   it), which echo it as `os_session_id`; its lock and idle apply only to
   those clients ([Notification-Routing.md](Notification-Routing.md)
   § Whereabouts). Under Wayland, OS idle time counts as unknown.
+- **Camera presence** (off by default). A device may tell whether the
+  person at it is in front of the screen, from its camera. The operator
+  turns it on per device, in that device's own settings, and chooses one of
+  two modes. No server, route or other device can turn it on or change its
+  mode.
+  - **`face`: face presence, on the device.** A detector on the device
+    answers only "is a face in front of this screen?" It does not
+    recognise or compare faces. It keeps no frame beyond the one it is
+    examining, writes nothing to disk, sends no image anywhere, and samples
+    at most 4 frames a second.
+  - **`operator`: operator recognition.** A recogniser answers "is the
+    operator in front of this screen?" It runs only on the operator's own
+    Agent Harbor inference node ([Inference-Node.md](Inference-Node.md)) or
+    on an AgentHarborOS-controlled machine in Agent Harbor's
+    privacy-preserving cloud (platform
+    `specs/AgentHarborOS-Privacy-Preserving-Inference.md`, proposed), never
+    on a third-party service.
+    - The device's camera owner (§ Camera Owner) sends it frames, at most 2
+      a second, only over an authenticated, encrypted connection to that
+      node or machine.
+    - The recogniser examines each frame in memory and keeps, logs or
+      forwards none.
+    - It compares against the operator's enrolment, which the operator makes
+      on that node or machine. The enrolment is stored only there, and
+      deleting it there removes it.
+    - The recogniser answers yes or no, and nothing else returns to the
+      device.
+    - When the recogniser cannot be reached, the device reports no camera
+      presence. It does not fall back to `face`.
+
+  What leaves the device in either mode is one field of its attention
+  report, `camera_presence`:
+  - the mode;
+  - `seen_at`, the last time a face (`face`) or the operator (`operator`)
+    was in front of the screen. While one stays there it advances at most
+    once per 5 s, like `last_input_at`.
+
+  It is `null` whenever camera presence is off. Turning it off stops the
+  device's use of the camera for presence at once (§ Camera Owner).
+
+  On a desktop where ah-background runs, ah-background carries camera
+  presence for the device, so it works with no Agent Harbor window open;
+  the desktop app sends `null`. Elsewhere, the client that owns the camera
+  carries it.
+
 - **Whose report.** The authenticated user's. A single-user daemon
   authenticates nobody: there a report may name its user (`?user_id=`), and
   without one it counts for `local-user`, the id the daemon's other
   unauthenticated paths use. Notifications that should follow the user's
   whereabouts on such a daemon address that same id.
-- **Privacy.** A report carries no document, path, window title or
-  application name. The broker refuses a report with unknown fields.
+- **Privacy.** A report carries no document, path, window title,
+  application name or image. Camera presence is a mode and one timestamp,
+  and the broker keeps no history of it. The broker refuses a report with
+  unknown fields.
 
-_Approved 2026-11-27 by Zahary Karadjov (notif-routing question 1, D1: UI-Broker
+_Approved 2026-11-27 by ZK (notif-routing question 1, D1: UI-Broker
 M1 split, its attention half built as M1a by Notification Routing), with the
-`front_end_id` rule agreed by the Front-End Surfaces owner._
+`front_end_id` rule agreed by the Front-End Surfaces owner. Camera presence
+approved 2026-11-30 by ZK (notif-routing question 6, revised;
+milestone Notification-Routing A.13)._
+
+### Camera Owner
+
+A device's camera is one resource that several features read: camera
+presence (§ Client Attention Reports) and gaze from a webcam
+([Eye-Tracking.md](Eye-Tracking.md), the `webcam` source). Exactly one
+component per device opens the camera, the **camera owner**. Every feature
+that needs frames consumes them from it, and none opens the camera itself.
+
+- **Who owns it.** On a desktop where ah-background runs, ah-background.
+  Otherwise, the Agent Harbor client with camera access: the desktop app,
+  or a WebUI tab or PWA (one per browser profile; another tab asks it for
+  frames).
+- **When it is open.** While at least one consumer is turned on, at the
+  highest frame rate any of them asks for. When the last one turns off, the
+  camera closes.
+- **One indicator, one stop.** The platform's camera indicator is on
+  whenever the camera is open, and the owner never samples in a way that
+  bypasses it. Where the camera has no indicator wired to the sensor, the
+  owner shows its own while the camera is open. Agent Harbor shows one
+  camera control, naming each active consumer. Stopping the camera there
+  stops every consumer at once; each consumer's own switch stops only it.
+- **Frames stay on the device.** The owner hands frames to consumers in
+  memory, or over local IPC that only the same OS user can read. It never
+  writes a frame to disk. The one exception is camera presence in
+  `operator` mode, under the rules of that mode.
+- **No second opener.** A consumer that finds no owner on its device asks
+  the user to start one and does not open the camera itself.
+
+_Approved 2026-11-30 by ZK (notif-routing question 6, revised)._
 
 ## 3. Operations Allowed vs. Disallowed
 

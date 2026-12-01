@@ -1,0 +1,99 @@
+#+TITLE: --no-record never reaches a VM launch, so the guest records and uploads a session that opted out of recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: crates/ah-rest-server/src/handlers/vm_sessions.rs (VmSessionLaunchRequest), crates/ah-cli/src/server/pull_rpc_dispatcher.rs (ExecuteAgentRequest), crates/ah-cli/src/server/in_vm_local_services.rs, specs/SC8-In-VM-Recording.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-contributors-part-2, batch d004), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =--no-record= is documented as no recording at all.
+  =specs/CLI/direct-launchers.md=: "=--no-record= Run the agent without the
+  AHR recorder, so with no recording, no session viewer and no login-prompt
+  or silence watch". The CLI help (=crates/ah-cli/src/common_agent_flags.rs=)
+  says the same.
+
+  The documented VM recipe passes it.
+  =docs/contributors/how-to-run-codex-in-the-agent-harbor-vm.md=
+  § "Single-command invocation": =--no-record --non-interactive \=.
+
+  Inside the VM, SC8's stack records every launch. The same guide, § SC8:
+  "The recorder writes a local AHR file under
+  =/var/lib/ah/recordings/<session_id>/events.ahr=" and "on every
+  =ExecuteAgent= it builds an =AhrUploader= pointed at the host and replays
+  the just-written AHR records up".
+
+  Nothing can carry the opt-out across: neither the REST launch request
+  nor the pull-RPC envelope has a recording field (measured below). So an
+  opted-out launch is recorded in the guest and appended to the host's
+  recording.
+
+* Expected
+
+  =specs/SC8-In-VM-Recording.md= § "Recording opt-out" (added in this
+  batch, commit =e8d45651a=): "=--no-record= means the same inside a VM as
+  on the host ... The CLI carries the opt-out in the =vm-sessions/launch=
+  request, and the host carries it in the =ExecuteAgentRequest= envelope.
+  For such a launch the in-VM service spawns the agent without the
+  =PassthroughRecorder=, writes no AHR file, builds no =AhrUploader=, and
+  the host appends nothing to the session's recording. ... A guest that
+  cannot honour the opt-out refuses the launch rather than record it."
+
+* Evidence
+
+  Demonstrated by a search of the code at =7a089ee96= (=agents=). Nothing
+  was built or run.
+
+  #+begin_example
+  $ awk 'NR>=100{print NR": "$0} NR>=100 && /^}/{exit}' crates/ah-rest-server/src/handlers/vm_sessions.rs | grep -E "pub [a-z_]+:"
+  (fields of VmSessionLaunchRequest, lines 109-234)
+  vm_orchestrator vm_name allow_kvm base_image starting_point_selection cpus
+  memory_mb disk_gb agent prompt task_label task_id parent_session_id cwd
+  model acp_agent_cmd fs_snapshots server_url owner_rest_base_url fleet_url
+  org_id project_id enrollment_timeout_ms credential_files credential_env
+  runtime_env output_files
+  $ awk 'NR>=793{print NR": "$0} NR>=793 && /^}/{exit}' crates/ah-cli/src/server/pull_rpc_dispatcher.rs | grep -cE "record"
+  0
+  $ grep -rn "no_record" crates/ah-rest-server/src/handlers/vm_sessions.rs crates/ah-cli/src/server/pull_rpc_dispatcher.rs crates/ah-cli/src/agent/vm_session_launcher.rs
+  (no output)
+  #+end_example
+
+  (=in_vm_local_services.rs= matches =no_recording= only in a test name.)
+
+  An independent checker, given only the claim, upheld it (gap, medium)
+  and found one thing that could mislead: on the host launcher path
+  =--no-record= is also the internal flag the recording launcher appends
+  when it re-invokes itself (=agent_launchers.rs=), but nothing in the VM
+  path reads it.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =no-record=, =ExecuteAgentRequest=, =VmSessionLaunchRequest=): the hits
+  are other =--no-record= defects (a detached launch never settling, the
+  recorder losing output), none about the VM path.
+
+* Related
+
+  - =specs/SC8-In-VM-Recording.md= § Recording opt-out.
+  - =issues/2026-10-14-a-detached-no-record-launch-never-settles-its-session.org=
+    (another =--no-record= defect, host path).
+
+* Confirmation
+
+  Not yet written as a test. The search above demonstrates that the
+  opt-out cannot reach the guest. The test that pins the fix drives
+  =InVmLocalServices::execute_agent= (the SC8 direct in-process
+  verification harness the guide names) with an =ExecuteAgentRequest=
+  that carries the opt-out, and asserts: no =events.ahr= under the guest
+  recordings directory, no =recording/append= request reaching the host
+  stand-in, and the agent's stdout, stderr and exit code returned. Its
+  control is the same launch without the opt-out, which writes the AHR and
+  appends it, as the existing SC8 test asserts today. A test of a launch
+  through =POST /api/v1/vm-sessions/launch= should also assert that the
+  host's =recordings_dir/<session>/= stays empty. Needs a macOS host with
+  the VM image for the end-to-end form; the in-process form runs anywhere.

@@ -209,12 +209,13 @@ Serves: HD-AREQ2.
 
 ### Classifying silence
 
-The proxy tracks each session's last LLM exchange. When no new request has
-arrived for `threshold`, it classifies the silence by how that exchange ended:
+The proxy tracks each session's last LLM exchange. When nothing has passed for
+`threshold` (no new request, and no response byte of a request in flight), it
+classifies the silence by how that exchange ended:
 
 | Class               | Last exchange                                         | Usual meaning                                                                    |
 | ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `awaiting_upstream` | a request is still in flight, with no response bytes  | the provider or the network hung                                                 |
+| `awaiting_upstream` | a request is still in flight, its response unfinished | the provider or the network hung                                                 |
 | `awaiting_tool`     | the response ended by asking for a tool call          | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
 | `error_returned`    | the proxy returned an error status or a failed stream | the agent gave up after an error (Codex's "at capacity" is one)                  |
 | `turn_ended`        | the response ended the turn normally                  | the agent is waiting for input                                                   |
@@ -326,8 +327,12 @@ The investigator gets read access to:
   repository's open issues.
 
 It runs sandboxed. It has no write access to the stalled session's workspace,
-and none of that session's credentials. It cannot send input to the stalled
-session, resume it or end it.
+and none of that session's credentials: it gets its own managed home and its
+own credential selection, inherits none of the stalled session's credential
+environment, and the stalled session's managed home and the credential store
+are hidden from its sandbox, not merely read-only. A launcher that cannot hide
+them refuses the investigation. It cannot send input to the stalled session,
+resume it or end it.
 
 That last sentence is **enforced, not asserted**, in three independent places:
 
@@ -510,15 +515,6 @@ refused with that reason rather than as an unknown id.
 
 ### Coverage notes
 
-- **Credential isolation is by provisioning, not by the filesystem.** The
-  investigation gets its own managed home and its own credential selection,
-  and inherits none of the stalled session's credential environment. It does
-  **not** have the stalled session's credential files hidden from it: the
-  direct launchers expose no path-hiding flag, and a static-mode sandbox seals
-  the tree read-only rather than removing it. "None of that session's
-  credentials" therefore holds for what the investigating agent is _given_ and
-  not for what a determined one could read off disk. Closing that needs a
-  launcher flag for the sandbox's existing blacklist, which is its own change.
 - The investigation tests run on **Linux and macOS**. Measured on `m4`
   (macOS 25.5.0, arm64) at 2026-11-02, every count equal to the Linux one:
   `ah-tui` `silence_investigation.rs` 18 passed (its two `#[cfg(unix)]`

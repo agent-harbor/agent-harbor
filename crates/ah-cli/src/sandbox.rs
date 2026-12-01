@@ -1824,7 +1824,7 @@ impl SandboxRunArgs {
         // -- ah agent start`) whose `$AH_HOME` this sandbox makes read-only:
         // write the built-in Extensions' on-disk copies from this side first
         // (`specs/Extensions.md` § "Built-in Extensions").
-        crate::extras_resolve::prewarm_builtin_extensions();
+        crate::extensions_resolve::prewarm_builtin_extensions();
 
         let SandboxRunArgs {
             sandbox_type,

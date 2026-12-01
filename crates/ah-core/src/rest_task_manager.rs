@@ -1053,7 +1053,7 @@ pub fn create_task_request_for_launch(
         delivery: None,
         output,
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: vec![],

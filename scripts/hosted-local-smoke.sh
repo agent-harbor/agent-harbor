@@ -206,8 +206,32 @@ fi
 # the launch path was exercised rather than skipped -- a skipped launch would
 # make checks 2 and 3 fail for a reason that has nothing to do with the stack.
 echo
-echo "hosted-local-smoke: launching scripts/hosted-local-serve.sh"
-bash scripts/hosted-local-serve.sh >"$server_log" 2>&1 &
+# Check 3 asserts a `tracing::info!` event, so this script must CONTROL the
+# launched server's log level instead of inheriting the caller's.
+#
+# `ah-rest-server` already defaults to a global `info`
+# (`--log-level` defaults to `info` in crates/ah-rest-server/src/main.rs, and
+# `ah_logging::default_env_filter_directive` turns that into `info,...`), but
+# `ah_logging::init_with_writer` builds its filter with
+# `EnvFilter::try_from_default_env()`, so a `RUST_LOG` in the caller's
+# environment WINS over that default. A caller carrying a quieter level makes
+# check 3 fail while the stack is entirely healthy.
+#
+# Measured 2026-11-30 against the same binary, three arms, nothing else varied:
+# `RUST_LOG` unset -> 25 INFO lines; `RUST_LOG=error` -> none, leaving a log
+# whose only content is this script's echoes plus the server's own
+# `[ah-rest-server] Server listening on port` line; `RUST_LOG=info` -> 25
+# again. An agent session exporting `RUST_LOG=error` hit exactly that and the
+# absent line was read as a defect in the server's posture reporting.
+#
+# `AH_HOSTED_LOCAL_SMOKE_RUST_LOG` stays overridable for someone who wants
+# `debug` out of a smoke run, but it is NOT defaulted from `RUST_LOG`: the
+# point is to be immune to it.
+AH_HOSTED_LOCAL_SMOKE_RUST_LOG="${AH_HOSTED_LOCAL_SMOKE_RUST_LOG:-info}"
+echo "hosted-local-smoke: launching scripts/hosted-local-serve.sh" \
+  "(RUST_LOG=$AH_HOSTED_LOCAL_SMOKE_RUST_LOG, forced; caller's was ${RUST_LOG-<unset>})"
+env RUST_LOG="$AH_HOSTED_LOCAL_SMOKE_RUST_LOG" \
+  bash scripts/hosted-local-serve.sh >"$server_log" 2>&1 &
 server_pid=$!
 
 # ---------------------------------------------------------------------------
@@ -285,7 +309,14 @@ fi
 
 posture_ok=no
 if [ -z "$posture_line" ]; then
-  report FAIL "third_party_posture logged" "no 'third_party_posture' line in $server_log"
+  # Name the level the server actually ran at. The absence of an `info!` event
+  # has two very different causes -- the server did not report its posture, or
+  # nothing at that level was recorded at all -- and they are indistinguishable
+  # from the line's absence alone. Counting the log's level markers separates
+  # them in the failure itself.
+  level_markers="$(grep -cE 'TRACE|DEBUG| INFO|WARN|ERROR' "$server_log" || true)"
+  report FAIL "third_party_posture logged" \
+    "no 'third_party_posture' line in $server_log (server ran at RUST_LOG=$AH_HOSTED_LOCAL_SMOKE_RUST_LOG; $level_markers tracing lines in the log -- if that is 0 the level, not the posture, is what failed)"
 elif ! printf '%s' "$posture_line" | grep -q 'third_party_clients_enabled=false'; then
   report FAIL "third_party_posture names the refusal" \
     "line present but does not carry third_party_clients_enabled=false: $posture_line"

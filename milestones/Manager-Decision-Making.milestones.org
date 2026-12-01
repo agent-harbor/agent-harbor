@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Initiative complete (M0-M5). M5 wired the channel-message prompts into the inbound dispatcher (parametric Channel-Message for workspace-pinned messages, Personal-Assistant-Message for private DMs), implemented the Personal-Assistant role, and added cross-network chat-matrix + DM-disambiguation tests. No further milestones planned.
+  :next_steps: M6 binds decisions to current state (stale recommendations, revoked DM pins, the DM spec root). M0-M5 complete. M5 wired the channel-message prompts into the inbound dispatcher (parametric Channel-Message for workspace-pinned messages, Personal-Assistant-Message for private DMs), implemented the Personal-Assistant role, and added cross-network chat-matrix + DM-disambiguation tests.
   :last_updated: 2026-07-02
   :current_milestone: M5
   :executive_summary: Planned: prompt-driven Manager decision-making — on each heartbeat the Manager reviews the implementer and decides how to keep the campaign moving, governed by a time-varying autonomy bias and optional research-backed recommendations; relatively stateless, with minimal per-request state.
@@ -175,4 +175,37 @@
     - test_name: e2e_personal_assistant_dm_disambiguates_workspace
       description: A private DM with no pinned workspace drives the Personal-Assistant role to disambiguate/select a workspace, then act in it
       status: passing
+      file: crates/ah-rest-server/tests/manager_channel_prompts.rs
+
+** M6: Decisions Bound to Current State (code + tests)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M5
+   :END:
+
+   Code corrections so that a Manager decision uses the state that holds when it is made:
+   a recommendation only while it still holds
+   ([[file:../specs/Manager-Agent.md][Manager Agent]] §Research-backed recommendations), a DM
+   pin only while its workspace is reachable, and the authoritative requirements of the
+   workspace the Manager acts in
+   ([[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]] §Personal-assistant DM).
+
+*** Deliverables
+    - [ ] A recommendation that no longer holds can be replaced: =RecommendationEngine::recommendation_for_action= returns =AlreadyExists= whenever =has_recommendation= is set, so the act path has no way to research again when the Manager finds the existing recommendation stale
+    - [ ] =PersonalAssistantRole::resolve= checks an existing DM pin against the reachable set and drops a pin whose workspace the user can no longer reach; =dispatch_sub_prompt= acts only in a reachable workspace
+    - [ ] Each entry of ={{USER_TENANTS_WORKSPACES}}= carries its workspace's spec root, and ={{SPEC_ROOT}}= on the DM path is the pinned workspace's (empty when none is pinned): =ChannelSharedContext::with_spec_root= fixes one spec root for every DM turn when =ManagerChannelHandler= is built
+
+*** Verification
+    - test_name: a_pin_to_a_workspace_no_longer_reachable_is_not_used
+      description: A DM pinned to a workspace the user then loses access to does not resolve to it on the next turn; existing_pin_short_circuits_reask is the control
+      status: pending
+      file: crates/ah-manager-agent/src/decision/personal_assistant.rs
+      note: written on branch provisional/dm-pin-honoured-only-while-reachable (one commit on agents) and not yet run; it lands with the fix
+    - test_name: stale_recommendation_is_researched_again
+      description: An outstanding request with a recommendation the Manager marks stale goes through the same heavy web research as one with none, and the fresh recommendation replaces it
+      status: pending
+      file: crates/ah-manager-agent/tests/research_recommendations.rs
+    - test_name: dm_turn_reads_the_selected_workspaces_spec_root
+      description: A DM pinned to workspace A that selects workspace B assembles the prompt with B's spec root, not A's
+      status: pending
       file: crates/ah-rest-server/tests/manager_channel_prompts.rs

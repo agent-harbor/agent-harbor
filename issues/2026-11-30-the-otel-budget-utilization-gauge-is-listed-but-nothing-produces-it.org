@@ -1,0 +1,73 @@
+#+TITLE: The OTel budget utilization gauge is listed but nothing produces it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ f3138169ef
+  :area: specs/OpenTelemetry-Observability-Export.md § "OpenTelemetry Metrics"; crates/ah-otel, crates/ah-analytics/src/otel.rs, crates/ah-rest-server (no producer)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the usage-limits-and-telemetry cluster, batch d063), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/OpenTelemetry-Observability-Export.md= at =f3138169ef=: the status
+  block says "The campaign is complete: milestones M0–M7, all completed",
+  and the instrument table lists
+  "=ah.spend.budget.utilization= | =Gauge= | =1= (ratio) | =ah.spend.scope=,
+  =ah.spend.window=, =ah.spend.unit=". The derivation list after the table
+  defines every other metric and not this one: no producer, numerator or
+  denominator, and it is not among the deferrals the status block names. No
+  code in the repository emits it. An operator who builds a budget alert on
+  the gauge gets no series and no warning.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= (changed with this record):
+  the server observes the gauge at every metric export, one point per row of
+  =GET /api/v1/spend/status=, value =usedPercent= / 100 (committed spend over
+  the row's =limit=, reservations excluded), attributes from the row.
+
+* Evidence
+
+  Demonstrated by a search of the repository at =f3138169ef= (branch
+  =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n "budget.utilization\|budget_utilization" f3138169ef -- crates specs milestones | grep -v slow-budget-utilization
+  specs/OpenTelemetry-Observability-Export.md:462:| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit` |
+  #+end_example
+
+  (The only other hits are the unrelated Anthropic header
+  =anthropic-ratelimit-unified-slow-budget-utilization=.) An independent
+  reader (a fresh sub-agent that saw only the claim and the repository)
+  upheld this part of the claim and rejected the rest: the Active Proxy
+  transaction span, credential rotation in REST traces and snapshot ids on
+  REST command spans are already disclosed deferrals with open records, and
+  the Account-Limits-Dashboard's pending legs are not OTel signals.
+
+  Searched =issues/= at =f3138169ef= (live and deleted names) for =otel=,
+  =opentelemetry=, =budget= and =utilization=: no record of this.
+
+* Suggested direction
+
+  Register the gauge in =ah-otel='s semantic conventions and observe it in
+  the server from the rows =spend_dispatch.rs= already builds for
+  =/spend/status=.
+
+* Related
+
+  - [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]] § "OpenTelemetry Metrics".
+  - [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]] (=GET /api/v1/spend/status=).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. A test is owed with the
+  fix, beside the OTel export tests that use the in-process collector: a
+  server with a $100 daily cap and $40 committed spend exports
+  =ah.spend.budget.utilization= 0.4 with =ah.spend.window= =daily=. The
+  control is an organization with no cap, which exports no point. No
+  expected-failure test was added: Rust has no such marker and this host has
+  no Rust toolchain outside the dev shell.

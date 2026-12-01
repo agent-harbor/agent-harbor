@@ -175,7 +175,7 @@ ah_once_per_vm() {
   ah_project_hooks
   # A subshell, because the helper exits non-zero (fail-closed) on a corrupt
   # bundle, which must not abort the remaining steps of this hook.
-  ah_run sh "$AH_DIR/common-materialize-extras" || ah_fail "materializing the Extras bundle"
+  ah_run sh "$AH_DIR/common-materialize-extensions" || ah_fail "materializing the Extras bundle"
 
   # Only a clean run is recorded, so failed steps are retried next start.
   if [ "${#FAILURES[@]}" -eq 0 ]; then
