@@ -98,7 +98,8 @@ the record has measured the record: write what it lacked into the ledger and the
 - You do not run a whole test suite, and you never weaken, skip or delete a test.
 - You do not put a private tracker, a private specification or an issue into a test, a branch
   name or a commit message in a repository the public can read. A test that demonstrates a
-  security weakness does not go to such a repository at all.
+  security weakness does not go to such a repository at all: it is kept as a patch in a
+  tracker that is private (`guides/Provisional-Issues.md`, "Where the failing test lives").
 
 ## 5. When to stop
 

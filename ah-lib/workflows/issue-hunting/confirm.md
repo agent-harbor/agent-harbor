@@ -80,7 +80,8 @@ it. Where the record is not enough to work from, what it lacks is part of your a
    Before any push, check for yourself whether the public can read the repository. In a public
    repository, the test, the branch name and the commit message say nothing of a private
    tracker, a private specification or the issue. A test that demonstrates a security weakness
-   never goes to a public repository: use the patch.
+   never goes to a public repository: it is kept as the patch, in a tracker that is private
+   (`guides/Provisional-Issues.md`, "Where the failing test lives").
 
 7. **Record it.** If the tracker above says you may write to it, update the issue yourself, as
    the project's filing guide spells it: fill in its confirmation section (the test's
