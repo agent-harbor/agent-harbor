@@ -291,6 +291,21 @@ describe('a reframed question on the task page', () => {
     );
   });
 
+  it('Enter goes into the view shown, never into a hidden one', async () => {
+    renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
+    const region = await screen.findByTestId('embedded-session-view-region');
+    fireEvent.click(screen.getByTestId('embedded-session-view-tab-raw-llm'));
+    region.focus();
+    fireEvent.keyDown(region, { key: 'Enter' });
+    const inside = document.activeElement as HTMLElement;
+    if (inside !== region) {
+      const host = inside.closest('[data-session-view]');
+      expect(host?.getAttribute('data-session-view')).toBe('raw-llm');
+      expect(host?.hasAttribute('inert')).toBe(false);
+    }
+    expect(inside.closest('[inert]')).toBeNull();
+  });
+
   it('full screen and back with Esc, the view never remounted', async () => {
     renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
     const view = await screen.findByTestId('embedded-session-view');

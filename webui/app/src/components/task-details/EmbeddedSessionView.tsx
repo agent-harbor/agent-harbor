@@ -126,9 +126,15 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
     setEntered(false);
     region?.focus({ preventScroll: true });
   };
+  // Enter goes into the view shown: the hidden views stay mounted but are
+  // `inert`, so the first control is looked up in the visible one only.
   const enter = () => {
     setEntered(true);
-    const first = region?.querySelector<HTMLElement>(FOCUSABLE);
+    const first = region?.querySelector<HTMLElement>(
+      FOCUSABLE.split(', ')
+        .map(selector => `[data-session-view]:not([inert]) ${selector}`)
+        .join(', '),
+    );
     first?.focus({ preventScroll: true });
   };
 
