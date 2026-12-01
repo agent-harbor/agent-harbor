@@ -454,7 +454,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       </Show>
       {/* Below 1024 px only the first avatar and a "+N" count stay, so the
           title keeps its room (TOP-37). */}
-      <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
+      <div class="flex items-center gap-0.5 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
             <Show
