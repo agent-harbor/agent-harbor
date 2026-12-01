@@ -149,6 +149,16 @@
     - Multiple chunks per session for effective long-session search
     - Administrators can disable FTS entirely or limit to task prompts only
     - Configuration in TOML file under ~[search]~ section
+    - [ ] Build the strategy matrix of
+      [[file:../specs/Proposed-Database-Schema.md][Proposed-Database-Schema.md]]
+      § Search Configuration: ~strategy~ decides what is stored,
+      ~index_content~ is read only under ~full~, ~embeddings_enabled~ only
+      under ~lightweight~ and ~full~, and every strategy but ~disabled~ keeps
+      ~idx_tasks_prompt_fts~. Nothing reads ~[search]~ yet: no crate creates
+      the search columns, ~session_search_content~ or ~session_embeddings~
+      (~git grep~ over ~crates/~, 2026-12-01). Verified by one PostgreSQL test
+      per strategy that a prompt-only query finds the session under
+      ~minimal~, ~lightweight~ and ~full~ and nothing under ~disabled~.
 
 *** Security Model
 

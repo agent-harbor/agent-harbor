@@ -308,11 +308,11 @@ content extraction. Configuration is set in the server config file.
 # Master switch: disabled | minimal | lightweight | full
 strategy = "lightweight"
 
-# What content to index for FTS (when strategy != disabled)
+# Content types extracted for FTS (read only when strategy = full)
 # Options: prompt, commands, tool_calls, errors, file_changes, summaries
 index_content = ["prompt", "summaries"]
 
-# Semantic search (embeddings)
+# Semantic search (embeddings; read only when strategy = lightweight or full)
 embeddings_enabled = false
 embeddings_model = "openai/text-embedding-ada-002"
 embeddings_dimensions = 1536
@@ -324,26 +324,45 @@ reindex_on_startup = false     # Rebuild indexes on server start
 
 **Strategy options:**
 
-| Strategy      | FTS                | Embeddings | Storage | Use case                     |
-| ------------- | ------------------ | ---------- | ------- | ---------------------------- |
-| `disabled`    | No                 | No         | None    | Minimal deployments, privacy |
-| `minimal`     | Task prompts only  | No         | Tiny    | Basic findability            |
-| `lightweight` | Summary + keywords | Optional   | Small   | Balanced                     |
-| `full`        | All content types  | Optional   | Larger  | Maximum searchability        |
+| Strategy      | FTS                                           | Embeddings | Storage | Use case                     |
+| ------------- | --------------------------------------------- | ---------- | ------- | ---------------------------- |
+| `disabled`    | No                                            | No         | None    | Minimal deployments, privacy |
+| `minimal`     | Task prompts only                             | No         | Tiny    | Basic findability            |
+| `lightweight` | Task prompts, plus session summary + keywords | Optional   | Small   | Balanced                     |
+| `full`        | Task prompts, plus the `index_content` types  | Optional   | Larger  | Maximum searchability        |
 
-When `strategy = disabled`, the search columns and tables are not populated
-(but may still exist in schema for future enablement).
+`strategy` decides what is stored; the other keys refine it and never widen it:
+
+| Strategy      | Populated                                                                                           | `index_content`   | `embeddings_enabled` |
+| ------------- | --------------------------------------------------------------------------------------------------- | ----------------- | -------------------- |
+| `disabled`    | nothing                                                                                             | ignored           | ignored              |
+| `minimal`     | the task prompt index (below)                                                                       | ignored           | ignored              |
+| `lightweight` | the task prompt index; `sessions.search_*` (8a)                                                     | ignored           | fills 8c when `true` |
+| `full`        | the task prompt index; one `session_search_content` row per extracted item of each listed type (8b) | selects the types | fills 8c when `true` |
+
+A query matches a session when its task's prompt matches, or when the
+session's own search data under the active strategy matches. When a strategy
+populates nothing, its columns and tables are left empty (they may still exist
+in the schema for later enablement).
+
+Every strategy except `disabled` keeps one expression index on the task
+prompt:
+
+```sql
+CREATE INDEX idx_tasks_prompt_fts ON tasks
+    USING GIN(to_tsvector('english', prompt));
+```
 
 #### 8a. Lightweight Search (Option D) - Session-level metadata
 
-When `search_strategy = lightweight`, search metadata is stored directly on the
+When `strategy = lightweight`, search metadata is stored directly on the
 sessions table. AHR files remain the source of truth for detailed content.
 
 ```sql
 -- Add these columns to sessions table (shown separately for clarity)
 ALTER TABLE sessions ADD COLUMN search_summary TEXT;       -- AI-generated or extracted summary
 ALTER TABLE sessions ADD COLUMN search_keywords TEXT[];    -- Extracted keywords/tags
-ALTER TABLE sessions ADD COLUMN search_vector TSVECTOR;    -- Generated from summary + keywords + prompt
+ALTER TABLE sessions ADD COLUMN search_vector TSVECTOR;    -- Generated from summary + keywords (the prompt is matched through idx_tasks_prompt_fts)
 
 -- Trigger to auto-update search_vector
 CREATE OR REPLACE FUNCTION update_session_search_vector() RETURNS TRIGGER AS $$
@@ -375,7 +394,7 @@ CREATE INDEX idx_sessions_keywords ON sessions USING GIN(search_keywords);
 
 #### 8b. Full Search (Option A) - Detailed content extraction
 
-When `search_strategy = full`, detailed searchable content is extracted into
+When `strategy = full`, detailed searchable content is extracted into
 a separate table. This enables content-type filtering and precise seek positions.
 
 ```sql
@@ -477,9 +496,10 @@ CREATE INDEX idx_session_embeddings_type ON session_embeddings(tenant_id, chunk_
 
 ```sql
 -- Find sessions similar to a query (requires pgvector)
-SELECT s.id, s.prompt, e.chunk_text,
+SELECT s.id, t.prompt, e.chunk_text,
        e.embedding <=> $query_embedding AS distance
 FROM sessions s
+JOIN tasks t ON t.id = s.task_id
 JOIN session_embeddings e ON s.id = e.session_id
 WHERE s.tenant_id = $tenant_id
 ORDER BY e.embedding <=> $query_embedding
