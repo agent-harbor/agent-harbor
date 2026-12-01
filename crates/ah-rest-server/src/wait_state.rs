@@ -1919,8 +1919,9 @@ async fn history_of(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<History>> {
-    crate::handlers::sessions::count_history_load("wait_state", session_id);
+    crate::handlers::sessions::count_history_load("wait_state", caller, session_id);
     match source {
         HistorySource::Store => {
             let events = store_events(pool, session_id).await?;
@@ -1963,9 +1964,10 @@ pub async fn rebuild_row(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<RebuiltRow>> {
     let current = SessionWaitStateStore::get(pool, session_id).await?;
-    let Some(history) = history_of(pool, source, session_id).await? else {
+    let Some(history) = history_of(pool, source, session_id, caller).await? else {
         return Ok(None);
     };
     let meta = {
@@ -2109,7 +2111,7 @@ pub async fn backfill_pass(
         let started = std::time::Instant::now();
         // The work: the history's replay and the row's write. `None`: the
         // history could not be read; `Some(written)`.
-        let outcome = match rebuild_row(pool, source, &session_id).await? {
+        let outcome = match rebuild_row(pool, source, &session_id, "wait_state_backfill").await? {
             Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
             None => None,
         };

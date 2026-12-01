@@ -2494,7 +2494,7 @@ pub(crate) async fn require_tenant_session(
         )
         .await?
     {
-        let events = load_session_events(state, session_id).await;
+        let events = load_session_events(state, session_id, "tenant_session_check").await;
         let agent_config_authority =
             persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
         return Ok(reconcile_internal_session_with_events(
@@ -2513,7 +2513,7 @@ pub(crate) async fn require_tenant_session(
         // a session as completed-at-this-instant while `ah session list`
         // (which loads the events) still showed it Running. Load the
         // events and reuse the same constructor so both endpoints agree.
-        let events = load_session_events(state, session_id).await;
+        let events = load_session_events(state, session_id, "tenant_session_legacy").await;
 
         // Adaptive-Execution-Loops in-place regression: when the session is
         // reconstructed from events (e.g. a *different* `ah` process auto-
@@ -3865,8 +3865,13 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
         .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
 }
 
-pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
-    load_session_events_with_ahr(state, session_id).await.events
+/// `caller` names the reader on `ah_hub_history_loads_total` ([`count_history_load`]).
+pub(crate) async fn load_session_events(
+    state: &AppState,
+    session_id: &str,
+    caller: &'static str,
+) -> Vec<SessionEvent> {
+    load_session_events_with_ahr(state, session_id, caller).await.events
 }
 
 /// Load merged SQL/cache and AHR histories for a task projection page.
@@ -3950,11 +3955,13 @@ fn session_ids_from_event_maps(
 pub(crate) async fn load_session_events_with_ahr(
     state: &AppState,
     session_id: &str,
+    caller: &'static str,
 ) -> LoadedSessionEvents {
     load_session_events_from(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         session_id,
+        caller,
     )
     .await
 }
@@ -3966,8 +3973,9 @@ async fn load_session_events_from(
     store: &dyn crate::models::SessionStore,
     recordings_dir: Option<&FsPath>,
     session_id: &str,
+    caller: &'static str,
 ) -> LoadedSessionEvents {
-    count_history_load("session_events", session_id);
+    count_history_load("session_events", caller, session_id);
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -4012,11 +4020,13 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
 }
 
 /// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
-/// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
-/// `source` names the reader: `session_events`, `wait_state`.
-pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
+/// export it as `ah_hub_history_loads_total{source, caller}` (HHP audit X1).
+/// `source` names what was read (`session_events`, `wait_state`), `caller`
+/// the call site that read it (production 0.6.18 HF-warmth: a rate no
+/// request route explained could not be told apart by source alone).
+pub(crate) fn count_history_load(source: &'static str, caller: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
+    ah_hub_metrics::hub().history_loads_total.with(&[source, caller]).inc();
     #[cfg(test)]
     {
         *HISTORY_LOADS_BY_SESSION
@@ -4056,8 +4066,9 @@ pub(crate) async fn load_session_history(
     store: &dyn crate::models::SessionStore,
     recordings_dir: Option<&FsPath>,
     session_id: &str,
+    caller: &'static str,
 ) -> Vec<SessionEvent> {
-    load_session_events_from(store, recordings_dir, session_id).await.events
+    load_session_events_from(store, recordings_dir, session_id, caller).await.events
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4368,7 +4379,7 @@ async fn event_anchor_for_session(
     state: &AppState,
     session_id: &str,
 ) -> (Option<usize>, Option<u64>) {
-    let events = load_session_events(state, session_id).await;
+    let events = load_session_events(state, session_id, "event_anchor").await;
     events
         .iter()
         .enumerate()
@@ -6700,7 +6711,7 @@ pub async fn session_view(
         internal_session.session.activity.cache_warmth = state
             .cache_warmth
             .session_warmth(&internal_session.session, || async {
-                load_session_events_with_ahr(&state, &session_id).await.events
+                load_session_events_with_ahr(&state, &session_id, "session_detail").await.events
             })
             .await;
     }
@@ -8027,7 +8038,8 @@ pub async fn list_session_fs_snapshots(
         return relay_direct_session_answer::<ListSessionFsSnapshotsResponse>(answer, "snapshots");
     }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
-    let snapshots_disabled = fs_snapshots_disabled(&load_session_events(&state, &session_id).await);
+    let snapshots_disabled =
+        fs_snapshots_disabled(&load_session_events(&state, &session_id, "fs_snapshots").await);
     let mut snapshots: Vec<_> = data
         .fs_snapshots
         .into_iter()
@@ -12488,7 +12500,7 @@ pub async fn get_session_participants(
 ) -> ServerResult<Json<SessionParticipantsResponse>> {
     // Authorize access to the session (tenant scoping) before reading.
     let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participants").await;
     let roster = SessionRoster::from_events(&events).with_owner();
     let mut attachments: Vec<SessionAttachment> =
         launch_terminal_attachment(&state, &tenant_ctx, &session)
@@ -12594,7 +12606,7 @@ pub async fn remove_session_participant(
     Path((session_id, participant_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participant_remove").await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
         .get(&participant_id)
@@ -12631,7 +12643,7 @@ pub async fn downgrade_session_participant(
 ) -> ServerResult<Json<RosterEntry>> {
     let _req = body.map(|Json(b)| b).unwrap_or_default();
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participant_downgrade").await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
         .get(&participant_id)
@@ -12765,7 +12777,7 @@ pub async fn get_session_logs(
     }
 
     let stored_logs = state.session_store.get_session_logs(&session_id, &query).await?;
-    let event_logs = load_session_events(&state, &session_id)
+    let event_logs = load_session_events(&state, &session_id, "session_logs")
         .await
         .into_iter()
         .filter_map(session_event_log_entry)
@@ -14888,7 +14900,7 @@ pub(crate) async fn build_session_event_sse(
         ahr_event_count,
         ahr_events_path,
         ..
-    } = load_session_events_with_ahr(state, session_id).await;
+    } = load_session_events_with_ahr(state, session_id, "session_event_sse").await;
 
     let session_id = session_id.to_string();
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
@@ -17110,7 +17122,7 @@ pub async fn get_session_events_history(
     }
     let limit = query.limit.min(200);
 
-    let all_events = load_session_events(&state, &session_id).await;
+    let all_events = load_session_events(&state, &session_id, "events_history").await;
 
     let total_count = all_events.len();
 
@@ -24671,7 +24683,7 @@ mod recorder_table_tests {
                 readers.spawn(async move {
                     match round % 3 {
                         // A history load (cache warmth, inbox, budget, SSE).
-                        0 => drop(load_session_events(&state, &id).await),
+                        0 => drop(load_session_events(&state, &id, "test").await),
                         // GET /sessions/{id}: the history and the sync
                         // reconcile with the recorder after it.
                         1 => drop(require_tenant_session(&state, &tenant, &id).await),

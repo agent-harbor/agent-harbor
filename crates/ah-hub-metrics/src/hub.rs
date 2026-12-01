@@ -115,6 +115,10 @@ pub struct HubMetrics {
     // The ended-card cache (HHP-M3, `ended_cards`).
     pub ended_cards_lookups_total: Family<Counter>,
     pub ended_cards_dropped_total: Family<Counter>,
+    // The account limits' in-memory view (R4; 0.6.18 HF-al-view).
+    pub account_limits_view_rebuilds_total: Family<Counter>,
+    pub account_limits_view_wait_seconds: Family<Histogram>,
+    pub account_limits_view_probes_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
@@ -318,8 +322,9 @@ impl HubMetrics {
             ),
             history_loads_total: Family::new(
                 "ah_hub_history_loads_total",
-                "Whole-history reads of a session, by source (the recording, the database).",
-                &["source"],
+                "Whole-history reads of a session, by source (the recording, the database) and \
+                 caller (the call site).",
+                &["source", "caller"],
                 Counter::default,
             ),
             topic_history_only_total: Family::new(
@@ -372,6 +377,28 @@ impl HubMetrics {
                 "ah_hub_ended_cards_lookups_total",
                 "Card-row reads asked of the ended-card cache, by result (hit: answered with no \
                  read; miss: read from the database).",
+                &["result"],
+                Counter::default,
+            ),
+            account_limits_view_rebuilds_total: Family::new(
+                "ah_hub_account_limits_view_rebuilds_total",
+                "Rebuilds of the account limits' in-memory view, by kind (full: every \
+                 account's history read; targeted: the written accounts' only; discarded: a \
+                 background rebuild a newer one overtook).",
+                &["kind"],
+                Counter::default,
+            ),
+            account_limits_view_wait_seconds: Family::new(
+                "ah_hub_account_limits_view_wait_seconds",
+                "Time a read of the account limits waited for their in-memory view.",
+                &[],
+                || Histogram::new(ACQUIRE_BOUNDS),
+            ),
+            account_limits_view_probes_total: Family::new(
+                "ah_hub_account_limits_view_probes_total",
+                "SQLite freshness probes of the account-limit tables' fingerprint, by result \
+                 (unchanged; explained: moved by this process's announced writes; external: \
+                 moved by another connection, a background rebuild follows; failed).",
                 &["result"],
                 Counter::default,
             ),
@@ -519,6 +546,9 @@ impl HubMetrics {
             &self.wait_facts_watch_tick_seconds,
             &self.ended_cards_lookups_total,
             &self.ended_cards_dropped_total,
+            &self.account_limits_view_rebuilds_total,
+            &self.account_limits_view_wait_seconds,
+            &self.account_limits_view_probes_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
@@ -641,6 +671,19 @@ pub enum Job {
     Reconciler,
     /// The sweep of ended active-session topics (HHP-M4 F5).
     TopicEviction,
+    /// The recording-summary maintainer's background usage (and warmth)
+    /// fills from a recording's start (HHP-M6). A context only
+    /// ([`crate::context::in_background`]): its acquires are attributed to
+    /// it, it records no job duration.
+    UsageFill,
+    /// The backfills that compare the recordings with their index rows and
+    /// summaries, at start and on each rescan (HHP-M5 X1). A context only,
+    /// as [`Self::UsageFill`]; the summary pass keeps its `summary_fold`
+    /// job duration.
+    StartupBackfill,
+    /// The account limits view's background rebuild (HF-holders). A context
+    /// only, as [`Self::UsageFill`]: its acquires are attributed to it.
+    AccountLimitsView,
 }
 
 impl Job {
@@ -656,6 +699,9 @@ impl Job {
             Job::ScheduledTasks => "scheduled_tasks",
             Job::Reconciler => "reconciler",
             Job::TopicEviction => "topic_eviction",
+            Job::UsageFill => "usage_fill",
+            Job::StartupBackfill => "startup_backfill",
+            Job::AccountLimitsView => "account_limits_view",
         }
     }
 }
@@ -762,6 +808,10 @@ mod tests {
             Job::Checkpoint,
             Job::ScheduledTasks,
             Job::Reconciler,
+            Job::TopicEviction,
+            Job::UsageFill,
+            Job::StartupBackfill,
+            Job::AccountLimitsView,
         ];
         let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
         assert_eq!(
@@ -776,6 +826,10 @@ mod tests {
                 "checkpoint",
                 "scheduled_tasks",
                 "reconciler",
+                "topic_eviction",
+                "usage_fill",
+                "startup_backfill",
+                "account_limits_view",
             ]
         );
     }

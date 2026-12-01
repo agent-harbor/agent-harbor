@@ -1490,6 +1490,7 @@ impl ManagerItemEvaluator {
                     state.session_store.as_ref(),
                     state.config.recordings_dir.as_deref(),
                     &item.session_id,
+                    "evaluation_still_waiting",
                 )
                 .await
             })

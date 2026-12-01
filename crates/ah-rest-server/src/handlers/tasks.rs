@@ -3179,7 +3179,7 @@ pub async fn stream_task_events(
     let mut history = Vec::new();
     let mut keys = Vec::new();
     for (session_order, session_id) in session_ids.iter().enumerate() {
-        let events = load_session_events(&state, session_id).await;
+        let events = load_session_events(&state, session_id, "task_events_stream").await;
         // Each session's events are ordered by its own history's keys (a
         // seconds-era budget event is ordered by its millisecond time), then
         // the sessions are interleaved by them.
