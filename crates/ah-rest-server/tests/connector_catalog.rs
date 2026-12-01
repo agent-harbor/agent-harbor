@@ -210,18 +210,43 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
         .expect("docusign-pandadoc-legal");
     let legal_policy = legal.connector_policy.as_ref().expect("policy");
     assert_eq!(legal_policy.department, "legal");
-    assert!(legal_policy.write_gated_tools.is_empty());
+    // The PandaDoc writes (M6 S2) route to `legal.approve`; the DocuSign
+    // writes are in no tier until their slice.
+    let legal_writes: Vec<(&str, &str)> = legal_policy
+        .write_gated_tools
+        .iter()
+        .map(|t| (t.tool.as_str(), t.approval_category.as_str()))
+        .collect();
+    assert_eq!(
+        legal_writes,
+        [
+            ("pandadoc.documents.create_from_template", "legal.approve"),
+            ("pandadoc.documents.send", "legal.approve"),
+        ]
+    );
     assert_eq!(
         legal_policy.allowed_egress_hosts,
         ["api.pandadoc.com", "account.docusign.com"]
     );
     let legal_mode = legal.access_mode.as_ref().expect("legal mode");
-    assert_eq!(
-        legal_mode.option, None,
-        "the legal connector's mode is fixed"
-    );
-    assert_eq!(legal_mode.default.as_deref(), Some("read-only"));
-    assert_eq!(legal_mode.values, ["read-only"]);
+    assert_eq!(legal_mode.option.as_deref(), Some("access_mode"));
+    assert_eq!(legal_mode.default.as_deref(), Some("write-gated"));
+    assert_eq!(legal_mode.values, ["read-only", "write-gated"]);
+    let legal_executor: Vec<&str> =
+        legal.executor_credentials.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(legal_executor, ["pandadoc-write-oauth"]);
+
+    // A connector with no write tier yet has a fixed mode.
+    let docs = catalog
+        .extensions
+        .iter()
+        .find(|e| e.name == "google-workspace-docs")
+        .expect("google-workspace-docs");
+    assert!(docs.connector_policy.as_ref().expect("policy").write_gated_tools.is_empty());
+    let docs_mode = docs.access_mode.as_ref().expect("docs mode");
+    assert_eq!(docs_mode.option, None, "its mode is fixed");
+    assert_eq!(docs_mode.default.as_deref(), Some("read-only"));
+    assert_eq!(docs_mode.values, ["read-only"]);
 
     // Templates and presets are other categories.
     for other in ["solo-full-company", "legal-suite"] {
