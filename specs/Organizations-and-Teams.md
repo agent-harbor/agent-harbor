@@ -171,6 +171,12 @@ the currently-selected team and offer a team switcher for users who belong to
 several teams. Organization-level (unassigned) resources remain accessible to
 organization operators.
 
+A request with **no active team** (the user has no team in the resolved
+organization, or none that passes the live membership check) addresses
+organization-level resources only: lists return rows whose `team_id` is NULL and
+never another team's rows, and a create leaves `team_id` NULL. In a deployment
+with no teams every row is organization-level, so nothing is hidden there.
+
 ## Configuration Tiers
 
 The [configuration system](Configuration.md) resolves values from layered sources
