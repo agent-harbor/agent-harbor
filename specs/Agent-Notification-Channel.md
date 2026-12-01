@@ -1802,11 +1802,9 @@ waiting reader by the daemon, because the daemon did not perform the write: a
 reader that waits on the daemon's push covers them with its timed poll
 (RA-M7). Denying them instead would lose the write, so they stay.
 
-**On a hub whose queue is in PostgreSQL** (amended 2026-12-01 for FHA-AREQ3,
-"The hub holds no state outside its database",
-[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql);
-decided by `hub-ha`, the FHA campaign's planning lead, under the operator's
-approval of FHA-AREQ3). In the single-owner PostgreSQL mode the hub's queue and
+**On a hub whose queue is in PostgreSQL** (amended 2026-12-01; follows from
+FHA-AREQ3 (operator, 2026-12-01), "The hub holds no state outside its database",
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)). In the single-owner PostgreSQL mode the hub's queue and
 workspace feed are tables of its PostgreSQL database
 ([One-Click-Cloud-Launchers.md § Single-owner PostgreSQL mode](One-Click-Cloud-Launchers.md#single-owner-postgresql-mode)),
 and the daemon performs viewers' writes there. The per-host `daemon.sqlite` holds
@@ -1816,13 +1814,18 @@ therefore never answers "write it yourself" to a `QueueWrite`:
 
 - Every version-skew refusal above (`wrong_database`, `unsupported_version`,
   `unsupported`, `not_admitted`) is answered `refused` with kind `failed`, the
-  typed refusal of RA-M1b S4a on which no viewer falls back, and its message
-  names the refusal it replaces (`this hub keeps its notification queue in
-  PostgreSQL, so the write cannot be made in the per-host file instead
-  (UnsupportedVersion): ...`). The daemon logs each such write at `warn`: it is
-  dropped, and a `not_admitted` one (a newer viewer's event kind) is delivered
-  only once the hub runs that viewer's version. No other refusal changes;
-  `unavailable` cannot arise, because such a hub's queue is open from its start.
+  typed refusal of RA-M1b S4a on which no viewer falls back. Its message names
+  the refusal it replaces, and says the queue is in PostgreSQL. The daemon logs
+  each such write at `warn`: it is dropped, and a `not_admitted` one (a newer
+  viewer's event kind) is delivered only once the hub runs that viewer's
+  version. No other refusal changes.
+- Such a hub never answers `unavailable`, the refusal that sends a viewer to
+  the file when the daemon could not open its store. Its queue is open before
+  the daemon serves its first write; a hub daemon whose queue is not open (one
+  started without its REST server, say) answers every write `failed`
+  (`this hub's notification queue is not open`), never `unavailable`. Should
+  any path of such a hub's daemon ever come to answer `unavailable`, it answers
+  `failed` instead, as for a version-skew refusal.
 - The viewer treats it as any _Failed_: it does not write the file, and the run
   goes on without the notification and says why, once. Every viewer that
   forwards already reads `failed` this way, so an older viewer on such a hub
@@ -1832,30 +1835,41 @@ therefore never answers "write it yourself" to a `QueueWrite`:
 - A daemon on SQLite, every host that is not such a hub, keeps the rule above
   unchanged.
 
-- **Readers use the PostgreSQL queue too** (decided by `hub-ha`, 2026-12-01).
-  On such a hub the queue's readers on the hub's own machine (a session's
-  `ah agent monitor` and its drain endpoints, the hooks, the cursor writes, the
-  monitor's presence row and the backstop read) read and write the queue in
-  PostgreSQL, with the same cursor semantics as on SQLite (one drain hands an
-  event out once; a claim is a compare-and-set on the reader's position). A
-  reader in the daemon's process uses the notification store's queue pool; a
-  process that holds no connection to the hub's database reaches the same
-  queue through the daemon (its session-queue route). None of them opens
-  `daemon.sqlite` for the queue: a monitor that waited on the daemon's change
-  signals and read the file would never be handed an event. Monitors and
-  viewers on such a hub are supported, not forbidden: the queue is the
-  database's (FHA-AREQ3).
+**Readers use the PostgreSQL queue too** (follows from FHA-AREQ3 (operator,
+2026-12-01)).
+On such a hub the queue's readers on the hub's own machine (a session's
+`ah agent monitor` and its drain endpoints, the hooks, the cursor writes, the
+monitor's presence row and the backstop read) read and write the queue in
+PostgreSQL, with the same cursor semantics as on SQLite (one drain hands an
+event out once; a claim is a compare-and-set on the reader's position). A
+reader in the daemon's process uses the notification store's queue pool; a
+process that holds no connection to the hub's database reaches the same
+queue through the daemon (its session-queue route). None of them opens
+`daemon.sqlite` for the queue: a monitor that waited on the daemon's change
+signals and read the file would never be handed an event. Monitors and
+viewers on such a hub are supported, not forbidden: the queue is the
+database's (FHA-AREQ3).
 
 This rule covers the agent-notification queue's writes (`QueueWrite`). The
 wrappers' session-registry writes (`SessionWrite`) still fall back to the file
 on version skew; on such a hub they are hub state too, and FHA-M4 moves them
 with the rest of the state the server keeps in local files.
 
+A reader that reaches the queue through the daemon and finds no daemon
+answering does **not** fall back to opening `daemon.sqlite`: a monitor that did
+would drain an empty file and report a quiet session. It waits and retries,
+backing off, and says once that the daemon is not answering; it neither reads
+nor writes queue rows in the file, and it resumes from its position when the
+daemon returns.
+
 One case this cannot close: with no daemon answering at all (none running, or a
-transport failure), the viewer still writes the file directly. That is the
+transport failure), a _writer_ still writes the file directly. That is the
 fallback RA-M1b keeps by design for an absent daemon, and nothing told the
 viewer the queue is elsewhere. On a hub it is a window while the daemon is
-down: FHA-AREQ3 holds only while the daemon serves.
+down: FHA-AREQ3 holds only while the daemon serves. A recorded follow-up of
+FHA-M4 narrows it: a viewer launched on such a hub is told at launch that the
+queue is in PostgreSQL, and refuses the direct write even with no daemon,
+leaving only viewers older than forwarding.
 
 **The daemon gives up before its viewer does.** The daemon works on one write
 for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and

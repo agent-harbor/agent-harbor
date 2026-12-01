@@ -1354,7 +1354,10 @@ PostgreSQL mode") the hub state moves to the hub's PostgreSQL: the **routing
 store**, the `notification_routes` table behind `/api/v1/notification-routes` and
 the resolver, and the **inbox tables**, `notifications` and
 `notification_deliveries`, behind `/api/v1/notifications` and every sink's
-delivery bookkeeping. They keep the same columns and the same mandatory `org_id`
+delivery bookkeeping, and the **reach-order tables** (A.10): `push_subscriptions`
+behind `/api/v1/push/subscriptions`, `notification_escalations` (the persisted
+walk of a call or failover), and `notification_preferences` behind
+`/api/v1/notification-preferences`. They keep the same columns and the same mandatory `org_id`
 predicate on every query (PostgreSQL types: `bytea` for the JSON blobs, `boolean`
 and `bigint` for flags and counters, RFC 3339 text for timestamps), and the SQLite
 copies of those tables are never read or written. The crate creates and

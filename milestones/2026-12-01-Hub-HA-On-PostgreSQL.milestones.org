@@ -494,6 +494,9 @@
 
 *** Deliverables
     - [ ] Tables, on both backends, for the G6 stores: the agent-notification queue, the session-queue watcher (through the dialect layer, not a raw =SqlitePool=), the lifecycle journal and its epoch, the safety-action store, webui password and passkeys, API keys, connector proposals, manager conversations, the AREQ stage clock, and the account registry the account-limits view reads.
+    - [ ] The queue's readers on a PostgreSQL-queue hub (the monitor drain and its cursor, presence, the hooks, the backstop read) use the PostgreSQL queue with the same cursor semantics; a reader with no connection goes through the daemon and, with no daemon answering, retries rather than opening =daemon.sqlite= (hub-ha, 2026-12-01; =specs/Agent-Notification-Channel.md= § "The daemon is the single writer"). Before the recordings. Test: a monitor on a PostgreSQL-queue daemon drains a forwarded write exactly once, with its presence row in PostgreSQL.
+    - [ ] The wrappers' session-registry writes (=SessionWrite=, =session_writer.rs=) never fall back to =daemon.sqlite= on a PostgreSQL hub. After the readers.
+    - [ ] Follow-up (recorded, not scheduled): a viewer launched on a PostgreSQL-queue hub is told at launch that the queue is in PostgreSQL, and refuses the direct write even with no daemon answering, so the writer's no-daemon gap shrinks to viewers older than forwarding (ra-cli-start, 2026-12-01).
     - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
     - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
