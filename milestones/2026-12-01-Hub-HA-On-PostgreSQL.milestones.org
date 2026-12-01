@@ -476,6 +476,7 @@
 *** Deliverables
     - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
     - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
+    - [ ] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call.
 
 *** Verification
     - test_name: history_store_conformance_on_both_backends
@@ -548,7 +549,7 @@
       description: Two database nodes plus etcd; killing the primary promotes the standby within 30 s, a write committed before the kill is present after it, and a client through the local router reconnects.
       status: pending
     - test_name: t_hub_pg_backup_restore (NixOS VM test)
-      description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node, and restored replicas start behind the M20 restore barrier.
+      description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node. The restore path's barrier hook (post_bootstrap, calling the module's restore-barrier command, which fails closed until M20 implements it) runs before the router routes to the node, and a failing hook keeps the node out of the router. (Decided 2026-12-01: the barrier row itself is M20's, tested in FHA-M13.)
       status: pending
 
 ** FHA-M8: A replica starts, stops and runs singletons as one of two
@@ -681,6 +682,7 @@
    :END:
 
 *** Deliverables
+    - [ ] Durable-HA M20 pulled forward (=hub-ha-replica=, after FHA-M9): the restore barrier as a database row that restored replicas honour before acting on any lease, and =ah server restore-barrier raise=, the command FHA-M6's restore hook calls. Test =restored_replicas_start_behind_the_restore_barrier= (NixOS VM test, extending =t_hub_pg_backup_restore=).
     - [ ] G9: the drain protocol. A draining replica stops accepting, answers readiness =false=, hands off its daemon streams and topics (clients reconnect to the other replica), releases its leases and exits. Migrations are expand/contract, enforced by a test that runs the previous release against the new schema.
     - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader), tried in order, with the role name first.
     - [ ] The NixOS hub module supports a replica role: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= set, the local router to the primary, readiness for the deploy to wait on, and a one-replica-at-a-time upgrade order.
@@ -746,4 +748,4 @@
     llm-ha executes FHA-M12 or hands it over.
   - *MRP campaign owner*: FHA-M11 is MRP8/MRP9 built against PostgreSQL. The
     MRP15 follow-on ("the hub-redundancy follow-on file") is this file.
-  - *Durable-HA M14/M17/M18/M20 owners*: FHA-M8 pulls M14 and M17 forward.
+  - *Durable-HA M14/M17/M18/M20 owners*: FHA-M8 pulls M14 and M17 forward, and FHA-M13 pulls M20 forward (=hub-ha-replica=, after FHA-M9).
