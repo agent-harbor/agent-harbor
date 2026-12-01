@@ -36,10 +36,17 @@ use tracing::{debug, warn};
 /// How long held bytes may wait without progress before the footer says so.
 pub const RELAY_STALL_NOTICE_AFTER: Duration = Duration::from_secs(1);
 /// How long the loop may go without a heartbeat before the watchdog paints
-/// "relay stalled". The loop beats at least every [`RELAY_TICK`].
+/// "relay stalled". The loop beats at least every [`RELAY_BEAT_IDLE`].
 pub const RELAY_HEARTBEAT_STALL: Duration = Duration::from_secs(2);
-/// How often the loop re-evaluates the footer notice (and beats).
+/// How often the loop re-evaluates the footer notice (and beats) while the
+/// terminal holds output it has not taken: a stall notice appears after
+/// [`RELAY_STALL_NOTICE_AFTER`], so it is looked for at this pace.
 pub const RELAY_TICK: Duration = Duration::from_millis(250);
+/// How often the loop beats while the terminal holds nothing: no notice can
+/// change, so this only has to stay well inside [`RELAY_HEARTBEAT_STALL`]
+/// (RA-M4, AD-AREQ9 R6; it was [`RELAY_TICK`], 4 Hz, with the watchdog
+/// thread at 4 Hz as well).
+pub const RELAY_BEAT_IDLE: Duration = Duration::from_secs(1);
 /// The most terminal output held at once. Frames are skipped while one is
 /// held, so this is only reached by a terminal that drains nothing for a
 /// long time while notices change; a refused frame is redrawn in full later.
@@ -179,6 +186,17 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
+    /// How long the watchdog sleeps before it next needs to look: to the
+    /// moment the loop would count as stalled while it beats, and one
+    /// [`RELAY_TICK`] while a stall lasts, so a stall is repainted each
+    /// second and its end is seen promptly.
+    fn next_look_in(&self) -> Duration {
+        match RELAY_HEARTBEAT_STALL.checked_sub(self.since_last()) {
+            Some(left) if !left.is_zero() => left.max(Duration::from_millis(50)),
+            _ => RELAY_TICK,
+        }
+    }
+
     fn since_last(&self) -> Duration {
         let last = self.last_ms.load(Ordering::Relaxed);
         if last == NOT_STARTED {
@@ -454,7 +472,7 @@ fn spawn_watchdog(
             .then(|| tracing::dispatcher::set_default(&dispatch));
         let mut painted_secs = 0;
         while !heartbeat.stop.load(Ordering::Relaxed) {
-            thread::sleep(RELAY_TICK);
+            thread::sleep(heartbeat.next_look_in());
             if heartbeat.stop.load(Ordering::Relaxed) {
                 // The live view closed while this thread slept: its loop no
                 // longer beats, and the terminal is no longer its to paint.
@@ -693,6 +711,30 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    /// RA-M4: a healthy watchdog sleeps to the stall deadline, not in
+    /// quarter-second steps, and only a stall brings the quick cadence back.
+    #[test]
+    fn the_watchdog_sleeps_to_the_stall_deadline_while_the_loop_beats() {
+        let heartbeat = Heartbeat {
+            start: Instant::now() - Duration::from_secs(60),
+            last_ms: AtomicU64::new(NOT_STARTED),
+            painted: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        };
+        // Before the first beat the watchdog waits the whole threshold.
+        assert_eq!(heartbeat.next_look_in(), RELAY_HEARTBEAT_STALL);
+        let now = heartbeat.start.elapsed().as_millis() as u64;
+        heartbeat.last_ms.store(now, Ordering::Relaxed);
+        let healthy = heartbeat.next_look_in();
+        assert!(
+            healthy > Duration::from_millis(1500) && healthy <= RELAY_HEARTBEAT_STALL,
+            "a beating loop is next checked at its deadline, got {healthy:?}"
+        );
+        // A loop silent past the threshold is checked at the quick cadence.
+        heartbeat.last_ms.store(now - 3_000, Ordering::Relaxed);
+        assert_eq!(heartbeat.next_look_in(), RELAY_TICK);
     }
 
     /// specs/Fleet-Observability.md § 3.4: a stall of the loop's heartbeat is

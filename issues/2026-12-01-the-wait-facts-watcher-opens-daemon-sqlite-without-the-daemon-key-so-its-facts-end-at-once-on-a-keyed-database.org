@@ -1,0 +1,48 @@
+#+TITLE: The wait-facts watcher opens daemon.sqlite without the daemon key, so its facts end at once on a keyed database
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor =sds-blind-drop= on =origin/agents= @ =654e18217b=, Linux, debug =ah=, a private daemon namespace with keying on (=AH_TEST_DAEMON_DB_KEYING=1=, injected keys), =ah server start= on an encrypted =daemon.sqlite=
+  :area: =crates/ah-rest-server/src/wait_facts_watch.rs= (=run=, HHP-M3)
+  :owner: =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= SDS30 (fixed with its gated-conversion change)
+  :severity: high (every Linux release daemon keys =daemon.sqlite= since 2026-11-30, the fleet hub's included; on each of them the startup wait facts end at their first watch and no ended card is cached)
+  :END:
+
+* Observed
+
+  The daemon's log, in =crates/ah-cli/tests/sds3_keying_end_to_end.rs=:
+
+  #+begin_example
+  WARN ah_rest_server::wait_facts_watch: crates/ah-rest-server/src/wait_facts_watch.rs:187: the database watcher could not read data_version; the wait facts end now and no ended card is cached: error returned from database: (code: 26) file is not a database
+  #+end_example
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= § "Who loads the daemon key":
+  every opener of =daemon.sqlite= in the daemon is keyed; openers that
+  bypass =ah-local-db='s helpers (raw =sqlx= or =rusqlite= pools) are moved
+  onto them.
+
+* Cause
+
+  The watcher (added 2026-11-30, HHP-M3) holds one read-only connection of
+  its own, outside both pools, built from the pool's URL with a raw
+  =sqlx::any::AnyPoolOptions=. It never keyed that connection, so on an
+  encrypted file its first =PRAGMA data_version= failed. The e2e above was
+  written before the watcher and is the first run to have both.
+
+* Fix
+
+  The watcher loads the daemon key for the file as every opener does
+  (=ah_local_db::daemon_db_key::key_for_open_async=; none for a plaintext
+  file) and keys its connection first in =after_connect=
+  (=ah_local_db::sqlcipher::key_daemon_connection=). Regression test:
+  =ah-cli= =sds3_keying_end_to_end= (no opener's log may hold "file is not a
+  database"; its failure now names the log and quotes the line).
+
+* Found by
+
+  SDS30's gated-conversion change, which reran the SDS3 keying end-to-end
+  test.

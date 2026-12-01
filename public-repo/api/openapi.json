@@ -18453,17 +18453,24 @@
       },
       "MarketplaceBrowseResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed\nplus the published-Extra catalog (already filtered by any `q` search term).",
+        "description": "Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed\nplus the published-Extension catalog (already filtered by any `q` search term).",
         "required": [
           "registry"
         ],
         "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketplaceExtensionSummary"
+            },
+            "description": "The published Extensions, sorted by name (matching `q` when provided)."
+          },
           "extras": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/MarketplaceExtensionSummary"
             },
-            "description": "The published Extras, sorted by name (matching `q` when provided)."
+            "description": "Deprecated: the same catalog under its old name, sent for clients that\nstill read it and removed once they have moved. Read `extensions`."
           },
           "registry": {
             "type": "string",
