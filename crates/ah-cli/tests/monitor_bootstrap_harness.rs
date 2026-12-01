@@ -23,7 +23,8 @@
 //! and the monitor exits — withdrawing its presence — when the session ends.
 //!
 //! [`test_real_claude_code_runs_the_bootstrapped_monitor`] replaces the fake
-//! harness with the **real** claude-code binary the dev shell pins, launched by
+//! harness with the **real** claude-code binary the dev shell pins (or the one
+//! `AH_TEST_CLAUDE` names, for a release not pinned yet), launched by
 //! the real Claude adapter exactly as `ah agent start` launches it (the pinned
 //! `--session-id`, the one exact `Bash(<command>)` allow rule), against the same
 //! MITM and a fake provider: Claude Code itself runs the synthesized `Monitor`
@@ -723,6 +724,32 @@ fn pinned_claude_binary(version: &str) -> PathBuf {
     );
 }
 
+/// The claude-code binary under test and the version it reports.
+///
+/// `AH_TEST_CLAUDE`, when set, names a Claude Code release other than the dev
+/// shell's (the convention of the Manager feed stage's e2e tests): a release
+/// the capability record is being widened to before the pin moves to it. The
+/// binary must answer `--version`, and the version it reports is the one the
+/// record is asked about. Otherwise the binary is the dev shell's pinned one.
+fn claude_under_test() -> (PathBuf, String) {
+    let Some(path) = std::env::var_os("AH_TEST_CLAUDE") else {
+        let version = pinned_claude_version();
+        return (pinned_claude_binary(&version), version);
+    };
+    let claude = PathBuf::from(path);
+    let output = Command::new(&claude)
+        .arg("--version")
+        .reliable_output()
+        .unwrap_or_else(|error| panic!("AH_TEST_CLAUDE={}: {error}", claude.display()));
+    let reported = String::from_utf8_lossy(&output.stdout).into_owned();
+    let version = reported
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("AH_TEST_CLAUDE={} reports no version", claude.display()))
+        .to_string();
+    (claude, version)
+}
+
 /// A daemon database under `ah_home`, migrated by the real schemas, with
 /// `session` recorded as running in [`ORG`].
 async fn daemon_database(ah_home: &std::path::Path, session: &str) -> (PathBuf, NotificationStore) {
@@ -1115,8 +1142,7 @@ async fn run_real_claude_code(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     let mut log = TestLog::new("real_claude_code_monitor_bootstrap");
-    let version = pinned_claude_version();
-    let claude = pinned_claude_binary(&version);
+    let (claude, version) = claude_under_test();
     log.record(format!("claude-code {version} at {}", claude.display()));
     for tool_search in [true, false] {
         run_real_claude_code(&claude, &version, tool_search, &mut log).await;
@@ -1131,7 +1157,7 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
 const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
 
 /// A claude-code version just below the record's verified range
-/// (2.1.140..=2.1.312), whose `Monitor` tool is not verified.
+/// (2.1.140..=2.1.332), whose `Monitor` tool is not verified.
 const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
 
 /// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes

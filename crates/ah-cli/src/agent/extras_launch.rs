@@ -3307,6 +3307,99 @@ mod tests {
         );
     }
 
+    /// The platform's Third-Party-Web-Integration.md § "Department SaaS
+    /// connector hosts through the out-of-uid broker", rule 9 (last bullet)
+    /// and decision 5, on the CLI launch path: under a third-party grant a
+    /// connector that declares only `[[executor_credentials]]` (as the
+    /// built-in `quickbooks-accounting` does) is credentialed for the F3
+    /// refusal, so it is refused before anything is translated, written or
+    /// injected, naming the connector, executor credentials and M8. Without
+    /// the grant the same connector launches, and its executor credential is
+    /// still not bound into the session (no placeholder reaches the launch
+    /// configuration), since `is_credentialed_connector` deliberately ignores
+    /// executor credentials. Real manifests on disk, the real resolver and
+    /// materializer, set up as in
+    /// `a_third_party_no_store_session_follows_the_decided_broker_rule`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_executor_only_connector_is_refused_in_a_third_party_no_store_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        // An executor credential requires a write-gated tool, which a
+        // `forbidden_tools = ["*"]` policy rules out, so the wildcard becomes
+        // one named tool. `[connector_policy]` is the manifest's last table,
+        // so the write-gated rule appended here lands in it.
+        let executor_only = format!(
+            "{}write_gated_tools = [{{ tool = \"ledger_executor.bills.categorize\", \
+             capability = \"ledger.categorize\", \
+             artifact_dir = \"departments/finance/outbox/ledger\" }}]\n\
+             \n[[executor_credentials]]\nname = \"ledger-write-key\"\nservice = \"ledger\"\n\
+             kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
+            shielded_connector("ledger-executor", &[]).replace(
+                "forbidden_tools = [\"*\"]",
+                "forbidden_tools = [\"ledger_executor.accounts.delete\"]"
+            )
+        );
+        let resolved = resolve_from_store(temp.path(), &[("ledger-executor", executor_only)]);
+        assert!(
+            !is_credentialed_connector(&resolved[0].extra.manifest),
+            "no credential of this connector is bound into the session"
+        );
+        let launch = |root: &Path, injected: &std::cell::Cell<bool>| {
+            std::fs::create_dir_all(root).unwrap();
+            let mut config = AgentLaunchConfig::new(root);
+            materialize_apply_and_inject_with_options(
+                &resolved,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                root,
+                &mut config,
+                &BTreeMap::new(),
+                Some("session-1"),
+                None,
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .map(|_| config)
+        };
+
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+        let root = temp.path().join("refused");
+        let injected = std::cell::Cell::new(false);
+        let err = launch(&root, &injected)
+            .expect_err("an executor-only connector is refused in a third_party_no_store session");
+        let message = format!("{err:#}");
+        assert!(message.contains("[\"ledger-executor\"]"), "{message}");
+        assert!(
+            message.contains("third_party_no_store")
+                && message.contains("executor credentials")
+                && message.contains("M8"),
+            "{message}"
+        );
+        assert!(!injected.get(), "nothing was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let injected = std::cell::Cell::new(false);
+        let config = launch(&temp.path().join("trusted"), &injected)
+            .expect("an executor-only connector launches in a trusted-local session");
+        assert!(
+            !config.env_vars.iter().any(|(key, _)| key == "LEDGER_API_KEY"),
+            "the executor credential is not bound into the session"
+        );
+    }
+
     /// A read-only connector manifest (no MCP server, so nothing needs the
     /// gateway executable) declaring `shield_patterns`.
     fn shielded_connector(name: &str, patterns: &[&str]) -> String {
@@ -3315,9 +3408,10 @@ mod tests {
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
              categories = [\"saas-connector\"]\n\n[connector_policy]\n\
              department = \"finance\"\nallowed_egress_hosts = [\"api.{name}.example\"]\n\
-             read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
+             read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
              shield_patterns = [{}]\n",
-            list.join(", ")
+            list.join(", "),
+            tool = name.replace('-', "_"),
         )
     }
 

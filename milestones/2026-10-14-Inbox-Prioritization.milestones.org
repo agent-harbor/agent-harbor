@@ -1619,7 +1619,7 @@
 
 *** Deliverables
     - [ ] The CLI, in crates/ah-cli/src/inbox_cmd.rs (ah inbox list exists), over FES-M13's stream and cursors (FM-AREQ16):
-      - ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>];
+      - ah inbox watch [--until-event] [--launched-by <id>] (no --since: the stream keeps no history, specs/CLI/inbox.md);
       - ah inbox next [--cursor <name>] [--focus] and ah inbox prev [--cursor <name>] [--focus].
     - [ ] The multiplexer focus cascade and ah session attach <ID> --running (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs, crates/ah-cli/src/session_cmd.rs and crates/ah-mux/src/lib.rs:
       - Add inbox.navigation = "follow" | "open" (default "follow") to the [inbox] config.

@@ -566,6 +566,15 @@ impl CloudClient {
     }
 
     fn status_error(&self, status: StatusCode, body: &str, call: Call<'_>) -> CloudError {
+        // Before the 401 rule: Claude may refuse an untrusted device with a
+        // 401, and that is not an expired login.
+        if !status.is_success() {
+            if let Some(refusal) = crate::error::trusted_device_refusal(body) {
+                return CloudError::TrustedDeviceRequired {
+                    refusal: refusal.to_owned(),
+                };
+            }
+        }
         match (status.as_u16(), call) {
             (401, _) => CloudError::LoginExpired {
                 detail: "the API answered 401".to_owned(),

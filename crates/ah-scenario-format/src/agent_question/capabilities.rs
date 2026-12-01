@@ -799,9 +799,12 @@ pub const REGISTRY: &[AgentCapability] = &[
     // not declare the tool, and the ACP answer path (`elicitation/create`) is
     // not exercised yet (campaign M20), so only the native transport is
     // claimed. Header and description length limits are unmeasured.
+    // A change point: the window's later archives (0.7.7, 0.7.8) and 0.7.9's
+    // live request declare the same `ask_user` parameter schema, only its
+    // description reworded (campaign M12).
     AgentCapability {
         agent: QuestionAgent::MinimaxCode,
-        versions: VersionScope::Exact(&["0.7.6"]),
+        versions: VersionScope::From("0.7.6"),
         question_tool: Some("ask_user"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "ask_user",
@@ -819,8 +822,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // MiniMax Code versions without a capture have no question capability
-    // recorded yet (each pinned version is captured in campaign M21).
+    // MiniMax Code versions before the first capture have no question
+    // capability recorded.
     AgentCapability {
         agent: QuestionAgent::MinimaxCode,
         versions: VersionScope::Any,

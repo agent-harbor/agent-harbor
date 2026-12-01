@@ -377,6 +377,14 @@ pub struct CommonAgentFlags {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// A label on the task a server launch creates, `k=v`; repeatable. The
+    /// Manager marks a worker it starts for a conversation with
+    /// `--label ah.conversation=<id>` (`FM-AREQ52`). It needs a server
+    /// (`--server`, `--api-base-url` / `AH_API_BASE_URL`): a launch on this
+    /// machine records no labels, so it is refused rather than dropped.
+    #[arg(long = "label", value_name = "k=v")]
+    pub labels: Vec<String>,
+
     /// The Manager's proxy-fed baseline feed stage for this launch
     /// (`specs/Manager-Agent.md` FM-AREQ36), as the JSON of a
     /// `ManagerFeedSpec`. Internal surface of the REST server's task
@@ -1121,6 +1129,7 @@ impl CommonAgentFlags {
             attach: false,
             attach_split: None,
             role: self.role,
+            labels: self.labels,
             prompt_snapshot: self.prompt_snapshot,
             resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
@@ -1200,6 +1209,7 @@ impl CommonAgentFlags {
                 ..Default::default()
             },
             proxy_note: None,
+            notification_section_follow_up: None,
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
@@ -2597,6 +2607,7 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            labels: Vec::new(),
             prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
@@ -3630,7 +3641,8 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
+                 read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\n",
+                tool = name.replace('-', "_"),
             )
         } else {
             String::new()

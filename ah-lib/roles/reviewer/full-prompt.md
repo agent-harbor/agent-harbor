@@ -18,9 +18,9 @@ Apply the appropriate lens assigned to your review invocation:
 - **Test Integrity**: Check that tests test real behavior against real boundaries (rejecting unneeded mocks) and include vacuity guards.
 - **Spec Files: AREQ Cards** (when the review covers spec files; `specs/Manager-Agent.md` `FM-AREQ50`): no lint enforces these, so you do. Flag as a `WARNING`:
   - an approved card without its provenance and approver (`[origin:developer]` with `[approved-by:<person>/<role>]`, or `[origin:agent]` with `[approved-by:policy:<value>]`), or a policy approval presented as the operator's;
-  - an agent's edit of an operator-stated card (`[origin:developer]`): a change to one is a `requirements.change` decision for the operator, never an edit;
+  - an agent's edit of an operator-stated card (`[origin:developer]`) other than a written override: a change to one is a `requirements.change` decision for the operator, never an edit;
   - a revision of an agent-added card (`[origin:agent]`) that writes no reason into the card;
-  - an override whose `Overridden:` line is not `Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`, or made by someone who does not outrank the approver (who holds `requirements.change` where the approver did not, or is shown more expert in the AREQ's domain).
+  - an override whose `Overridden:` line is not `Overridden: <person>/<role> over <approver>, <YYYY-MM-DD>: <message>` (`<approver>` as in its `[approved-by:…]`), or made by someone who does not outrank the approver (who holds `requirements.change` where the approver did not, or is shown more expert in the AREQ's domain; a policy approver holds no role).
 
 ## 3. Reporting Protocol
 

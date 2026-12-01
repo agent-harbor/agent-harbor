@@ -1,0 +1,83 @@
+#+TITLE: The Gemini adapter emits an invented research plan and never answers the plan Gemini shows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: electron-app/src/main/browser-automation/adapters/gemini/index.ts (startDeepResearchExtended, submitPrompt)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  After enabling Deep Research, startDeepResearchExtended yields a
+  research_plan_created event with four hard-coded steps ("Initial search",
+  "Analyzing sources", "Deep analysis", "Synthesizing findings") that do not
+  come from the page, then delegates to submitPrompt. Gemini Deep Research
+  shows its own plan and waits for the user to start or edit it (AI-Chat-
+  Services-Feature-Matrix.md, Gemini Deep Research process, "User reviews and
+  can modify plan before execution"). No code under the adapters directory
+  clicks a start-research control or reports that the plan awaits approval, so
+  the stream waits until its timeout while the caller sees a plan Gemini never
+  proposed.
+
+* Expected
+
+  crates/cloud-providers/docs/ChatInterface-Design.md, start_deep_research and
+  respond_to_research_plan: the plan event carries the plan the service shows
+  and says whether it awaits approval; by default the adapter accepts it as
+  shown, and a caller that asks to answer it gets a paused stream and accept
+  or revise; research never starts without an accept.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran
+  (no live Gemini session). An independent reader upheld the finding narrowed
+  to plan acceptance. The design was given the plan-acceptance step in
+  14a11b42b (branch campaign/spec-review-d032). Whether the current Gemini UI
+  still requires the click was not observed here; the matrix says it does.
+
+  #+begin_example
+  $ git show 1a3df2db91e3:electron-app/src/main/browser-automation/adapters/gemini/index.ts | sed -n 2138,2154p
+      // Yield a research plan event
+      const researchPlanEvent: ChatStreamEvent = {
+        event: 'research_plan_created',
+        steps: [
+          { index: 0, description: 'Initial search', query },
+          { index: 1, description: 'Analyzing sources' },
+          { index: 2, description: 'Deep analysis' },
+          { index: 3, description: 'Synthesizing findings' },
+        ],
+        estimatedDurationMs: timeout,
+      };
+      yield researchPlanEvent;
+  
+      // Delegate to standard submitPrompt for streaming
+      for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
+        yield event;
+      }
+  $ git grep -n -i 'start research' 1a3df2db91e3 -- electron-app/src/main/browser-automation/adapters/ | wc -l
+  0
+  #+end_example
+
+* Related
+
+  - issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-
+    submit-as-a-completed-answer.org (the timeout then ends in a completed
+    event).
+
+* Confirmation
+
+  Demonstrated by the search for the invented steps and the absence of any
+  plan acceptance. A live confirmation drives startDeepResearchExtended
+  against an authenticated Gemini profile with a short research query and
+  records the page: the plan panel with its start control appears and stays,
+  no research progress follows, and the stream ends at the timeout. The
+  regression test owed by the fix is a recorded-page test in the adapter's
+  __tests__: a page fixture showing a plan with a start button → the stream
+  yields the page's plan steps with awaiting_approval true and, under
+  PlanApproval::Auto, the adapter clicks start; control: a fixture already
+  showing research progress yields no plan event.

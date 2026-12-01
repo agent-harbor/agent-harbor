@@ -47,14 +47,17 @@ component URL.
 3. Paste the contents of `infra/slack/agent-harbor.manifest.json`.
    Before pasting, substitute the placeholders:
    - `${AH_PUBLIC_BASE_URL}` → the public base URL of the AH server (e.g. `https://app.agent-harbor.example.com`).
-   - `${INSTALL_SECRET}` → leave as-is for the manifest upload. Slack
-     will accept the literal placeholder; the per-install secret is
-     injected by the AH OAuth callback when the install row is
-     written. (Slack does NOT verify the path-suffix of the event
-     URL — it just POSTs to whatever URL is configured. We use the
-     `{secret}` segment as our own per-install routing token.)
-4. Review the OAuth scopes against the manifest (16 bot scopes + 3 user
-   scopes for Sign-in-with-Slack).
+   The Events API and Interactivity request URLs are app-level: Slack
+   sends every workspace's events to the one URL the app configures,
+   and confirms it with a `url_verification` challenge before the
+   settings can be saved, before any workspace has installed the app
+   (Appendix A).
+4. Review the OAuth scopes against the manifest: 16 bot scopes, plus the 3
+   Sign-in-with-Slack user scopes (`openid`, `email`, `profile`). The app
+   declares both sets, but Slack refuses a flow that requests them together
+   (`invalid_scope`), so they are always requested in separate flows: the
+   install asks for the bot scopes only, and the sign-in of §4 step 4 asks
+   for the three user scopes only.
 5. Click **Create**.
 6. From the **Basic Information** page, copy `client_id`,
    `client_secret`, and `signing_secret`.
@@ -99,7 +102,7 @@ that blocks the cutover.
    did not issue.
 
 2. **Authorize on a test workspace.** Slack redirects to the OAuth
-   consent screen showing the 16 bot scopes + 3 user scopes. Click
+   consent screen showing the 16 bot scopes and no user scopes. Click
    **Allow**. Slack redirects to
    `${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/oauth-callback?code=...&state=...`;
    the AH server exchanges the code for an `xoxb-...` token via
@@ -238,40 +241,34 @@ when the time comes. The technical pieces (privacy-policy URL,
 support email, `distribute_to_marketplace` toggle in the install row)
 are already plumbed but unused until Marketplace listing is approved.
 
-## 7. Tenant Socket Mode opt-in (operator-driven)
+## 7. Tenants that cannot accept inbound HTTPS
 
-If a tenant requires Socket Mode (firewall blocks inbound HTTPS), set
-`install_metadata.transport = "socket_mode"` on their install row:
-
-```sql
--- replace <install_id> with the tenant's chat_org_installs.id
-UPDATE chat_org_installs
-SET    install_metadata = json_patch(install_metadata, '{"transport":"socket_mode"}')
-WHERE  id = <install_id>;
-```
-
-The supervisor reads this setting on next spawn. Note: as of M4 the
-production Socket Mode WebSocket pump is a stub (returns
-`SlackError::Invalid("not implemented yet")`). The first tenant
-request will trigger the real implementation (see
-`crates/ah-bot-manager/src/adapters/slack/socket_mode.rs` for the
-TODO marker).
+Socket Mode is not available. Its production transport
+(`RealSocketModeTransport` in
+`crates/ah-bot-manager/src/adapters/slack/socket_mode.rs`) returns
+`SlackError::Invalid("not implemented yet")`, and no worker reads
+`install_metadata.transport`, so setting it changes nothing. A tenant
+whose firewall blocks Slack's inbound requests cannot use the Slack
+integration.
 
 ## Appendix A: Webhook URL conventions
 
-The Events API + Interactivity webhook URL embeds a per-install
-secret:
+A Slack app has one Events API request URL and one Interactivity
+request URL, shared by every workspace that installs it:
 
 ```
-${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook/${INSTALL_SECRET}
+${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook
 ```
 
-The `${INSTALL_SECRET}` portion is minted on OAuth install and
-persisted in `chat_org_installs.install_metadata.webhook_secret`.
-This is OUR routing token — Slack does not validate it. The
-canonical signature gate is `X-Slack-Signature` (HMAC-SHA256 over
-`v0:<ts>:<body>` with the install's `signing_secret`), enforced by
-the AH server BEFORE the dispatcher runs.
+The URL carries no per-install segment. The AH server first checks
+`X-Slack-Signature` (HMAC-SHA256 over `v0:<ts>:<body>` with the app's
+signing secret, timestamp within five minutes), then answers a
+`url_verification` challenge without consulting any install, and
+otherwise resolves the install from the payload's `enterprise_id` and
+`team_id` (for an interaction, the `team` and `enterprise` of the
+payload). A delivery for a workspace with no active install is
+acknowledged and dropped. No install's revocation affects another
+workspace's deliveries.
 
 ## Appendix B: Slash-command form fields
 

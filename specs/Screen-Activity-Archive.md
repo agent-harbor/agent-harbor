@@ -202,6 +202,10 @@ For each change it writes an **entry**:
   keyframe when that is smaller;
 - for agent sessions: the session id, and the agent action that preceded the
   change (from the automation log), so a reviewer can see cause and effect.
+- when the user has opted to archive Agent Harbor's own windows
+  (SAA-AREQ9): the data source the window shows (`llm-chat-history`, a
+  session's history, and so on), taken from the window's identity, not from
+  its text. An entry with no source label is plain screen activity.
 
 Exclusions are applied **before** an entry is formed (SAA-AREQ5): secure text
 fields (the accessibility role, and the OS secure-input state on macOS),
@@ -560,8 +564,16 @@ The archive reuses the write-only path planned for history and recordings in
   page-encrypted SQLite database with FTS5, as `history.sqlite` does
   (SDS3). Until then the chunks sit sealed in a spool, exactly like history
   written while locked.
-- **Retention** deletes whole chunks by age and size, then removes their index
-  rows. Organization archives take their limits from organization policy.
+- **Retention** deletes whole chunks by age and size. A sweep first commits,
+  in one index transaction, the deletion of the expired chunks' index rows
+  and the new front of the retained chain (the first retained sequence
+  number and the previous-chunk hash its header names); only then does it
+  remove the chunk files. Verification starts from that recorded front, so
+  retention never reads as deletion, and a sweep interrupted after its
+  transaction removes the remaining expired files on its next run. The index
+  overwrites deleted pages (`secure_delete`) and the sweep checkpoints its
+  WAL, so expired text leaves no pages on disk (SAA-AREQ8). Organization
+  archives take their limits from organization policy.
 
 Residual leakage, accepted: chunk sizes and times reveal how much activity
 there was and when, not what it was.
@@ -571,6 +583,12 @@ there was and when, not what it was.
 - Full-text search over captured text with FTS5 (words and substrings),
   filtered by time range, application, window title, URL and, for agent
   archives, session.
+- An entry's source label is stored with its index rows and embeddings. A
+  search admits a labelled entry only for a principal that could read its
+  source, in the query itself, before any match is scored or a snippet is
+  cut, so an entry the principal may not read is neither returned nor
+  counted. A returned labelled entry is charged to its source's budget and
+  masked as that source is (SAA-AREQ9).
 - Optional semantic search through [Semantic-Index.md](Semantic-Index.md),
   computed where the key is. Embeddings are as sensitive as the text, so
   they are stored inside the encrypted index, never alongside the sealed

@@ -1079,18 +1079,30 @@ impl TaskCreateArgs {
     /// The REST base URL the caller NAMED, if any.
     ///
     /// Precedence follows `specs/Configuration.md`: the `--remote-server`
-    /// flag, then `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
+    /// flag, then `--api-base-url` / `AH_API_BASE_URL`, then
+    /// `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
     /// `remote-server` configuration key (whose documented meaning is exactly
     /// "determines local vs remote mode").
     fn named_rest_base_url(&self, resolved_config: &serde_json::Value) -> Option<String> {
-        self.loop_driver_rest_base_url_from_args_or_env().or_else(|| {
-            resolved_config
-                .get("remote-server")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
+        // The Direct API base URL every other REST-backed command honours
+        // (`--api-base-url` / `AH_API_BASE_URL`, which is all a Manager
+        // session's environment names): an explicit `--remote-server` on this
+        // command line still wins, then the shared resolver's answer, then the
+        // environment and configuration sources below. Reusing
+        // `direct_api_base_url_for` keeps `ah task create` from deciding on
+        // its own what names a server (FM23).
+        self.cli_remote_server()
+            .map(ToOwned::to_owned)
+            .or_else(|| crate::rest_cli::direct_api_base_url_for(&self.schedule_rest))
+            .or_else(|| self.loop_driver_rest_base_url_from_args_or_env())
+            .or_else(|| {
+                resolved_config
+                    .get("remote-server")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
     }
 
     /// The `--remote-server` value given on THIS command line (not env, not

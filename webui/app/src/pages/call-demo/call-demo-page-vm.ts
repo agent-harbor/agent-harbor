@@ -41,13 +41,15 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [pagesOpen, setPagesOpen] = createSignal(1);
   const [warming, setWarming] = createSignal<CallDemoWarming | null>(null);
   const [errors, setErrors] = createSignal<string[]>([]);
-  const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
+  const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('cascade');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
-  const [talker, setTalker] = createSignal<CallDemoTalker>('minicpm');
+  // The cascade is the default; MiniCPM-o is for experiments only (the operator
+  // after window 4b, 2026-11-28).
+  const [talker, setTalker] = createSignal<CallDemoTalker>('cascade');
   // The talkers the server offers (its hello); the built-in two until it says.
   const [talkers, setTalkers] = createSignal<CallDemoTalkerChoice[]>([
-    { id: 'minicpm', label: 'MiniCPM-o speech-to-speech' },
     { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
+    { id: 'minicpm', label: 'MiniCPM-o speech-to-speech (experimental)' },
   ]);
   const [talkerLabel, setTalkerLabel] = createSignal('');
   const [delay, setDelay] = createSignal(0);

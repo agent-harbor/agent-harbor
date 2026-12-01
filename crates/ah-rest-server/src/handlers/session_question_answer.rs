@@ -17,7 +17,7 @@
 //! A refusal that is not the caller's fault is `200 { accepted: false,
 //! reason, message }`; the WebUI shows `message` (AQA-AREQ3).
 
-use ah_domain_types::session_event::SessionAgentQuestionOption;
+use ah_domain_types::session_event::{PermissionOptionKind, SessionAgentQuestionOption};
 use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
 use ah_rest_api_contract::{RespondToFeedbackRequest, SessionEvent};
 use axum::{
@@ -101,10 +101,18 @@ pub(crate) fn answer_text(
                 return Ok(labels.join("\n"));
             }
             if let Some(Value::Bool(confirm)) = map.get("confirm") {
-                let chosen = options.iter().find(|option| match option.permission {
-                    Some(kind) => kind.allows() == *confirm,
-                    None => false,
-                });
+                // An approval is for this gate only: `allow_once` before any
+                // other option that allows (never `allow_always` first).
+                let pick = |wanted: &dyn Fn(PermissionOptionKind) -> bool| {
+                    options.iter().find(|option| option.permission.is_some_and(wanted))
+                };
+                let chosen = if *confirm {
+                    pick(&|kind| kind == PermissionOptionKind::AllowOnce)
+                        .or_else(|| pick(&|kind| kind.allows()))
+                } else {
+                    pick(&|kind| kind == PermissionOptionKind::RejectOnce)
+                        .or_else(|| pick(&|kind| !kind.allows()))
+                };
                 return Ok(match (chosen, options.first(), confirm) {
                     (Some(option), _, _) => option.label.clone(),
                     (None, Some(first), true) => first.label.clone(),
@@ -118,6 +126,26 @@ pub(crate) fn answer_text(
         }
         _ => Err("the answer is empty".into()),
     }
+}
+
+/// Whether `request` is a permission gate the session is held on (its options
+/// carry ACP permission kinds). The Manager's consent to answer one is
+/// `permissions`, not `questions`.
+pub(crate) async fn request_is_permission_gate(
+    state: &AppState,
+    session_id: &str,
+    request: &str,
+) -> ServerResult<bool> {
+    let events = state.session_store.get_session_events(session_id).await.map_err(|error| {
+        ServerError::Internal(format!(
+            "read the events of session {session_id}: {error:#}"
+        ))
+    })?;
+    Ok(held_question(&events, request).is_some_and(|question| {
+        let options: Vec<SessionAgentQuestionOption> =
+            serde_json::from_slice(&question.options_json).unwrap_or_default();
+        SessionAgentQuestionOption::is_permission_gate(&options)
+    }))
 }
 
 /// Handler: `POST /api/v1/sessions/{id}/feedback/{request}/respond`.
@@ -211,7 +239,6 @@ pub async fn respond_to_session_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_domain_types::session_event::PermissionOptionKind;
 
     fn option(
         id: &str,
@@ -279,6 +306,33 @@ mod tests {
             asked,
         ];
         assert!(held_question(&again, "s:native-question:1").is_some());
+    }
+
+    #[test]
+    fn an_approval_never_picks_allow_always_ahead_of_allow_once() {
+        let gate = vec![
+            option("a", "Always", Some(PermissionOptionKind::AllowAlways)),
+            option("n", "Never", Some(PermissionOptionKind::RejectAlways)),
+            option("y", "Once", Some(PermissionOptionKind::AllowOnce)),
+            option("r", "Reject once", Some(PermissionOptionKind::RejectOnce)),
+        ];
+        assert_eq!(
+            answer_text(&json!({ "confirm": true }), &gate).unwrap(),
+            "Once"
+        );
+        assert_eq!(
+            answer_text(&json!({ "confirm": false }), &gate).unwrap(),
+            "Reject once"
+        );
+        let only_always = vec![option(
+            "a",
+            "Always",
+            Some(PermissionOptionKind::AllowAlways),
+        )];
+        assert_eq!(
+            answer_text(&json!({ "confirm": true }), &only_always).unwrap(),
+            "Always"
+        );
     }
 
     #[test]

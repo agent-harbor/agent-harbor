@@ -49,6 +49,7 @@ pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
+pub mod extension_owner_grants;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -89,6 +90,7 @@ pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
+pub mod session_responsibilities;
 pub mod session_suggestions;
 pub mod session_wait_state;
 pub mod session_workspace_cleanups;
@@ -351,10 +353,11 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
-    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+    AbsoluteTopUpFault, BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, BudgetCeilingGap,
+    BudgetRaisedCeiling, BudgetTopUpAmount, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 /// The recorded state of each workspace's spend circuit breaker, one row per
 /// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
@@ -485,6 +488,9 @@ pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
     ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
 };
+/// Each organization's owner grants record: its approvals of installed
+/// Extensions' capabilities and their install records.
+pub use extension_owner_grants::{ExtensionOwnerGrantsStore, OwnerGrantsRecord};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
@@ -515,7 +521,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
+    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
+    WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -541,7 +548,7 @@ pub use task_wait_events::{
 };
 pub use vcs_activity::{
     VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
-    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -655,8 +662,9 @@ pub use org_cell_directory::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
-    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    BusyBackoff, ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND,
+    SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
+    shard_id_for,
 };
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
@@ -3032,6 +3040,39 @@ mod workspace_breaker_tests {
         assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
         assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
         assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // The tripped epochs from a window start on: the December trip, not
+        // November's (tripped too, but before the bound), and no armed or
+        // unlimited epoch. Filtered to this run's workspace, because the
+        // PostgreSQL database may hold other runs' rows.
+        let tripped_since = |bound: i64| {
+            let ws = ws.clone();
+            async move {
+                store
+                    .list_tripped_since(bound)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.reading.workspace_uid == ws)
+                    .map(|row| row.reading.window_start_ms)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(tripped_since(DECEMBER_MS).await, [DECEMBER_MS], "{backend}");
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS, DECEMBER_MS],
+            "{backend}: both epochs are tripped"
+        );
+        assert!(
+            store.record(&reading(&ws, DECEMBER_MS, armed, 20_000_000, 950)).await.unwrap(),
+            "{backend}: a raised ceiling re-arms December"
+        );
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS],
+            "{backend}: an armed epoch is not listed"
+        );
 
         // An unlimited window records no ceiling.
         let other = format!("ws-{backend}-{run}-unlimited");

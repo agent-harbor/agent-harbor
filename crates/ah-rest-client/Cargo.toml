@@ -26,6 +26,9 @@ base64 = "0.22"
 chrono = { workspace = true }
 eventsource-client = "0.13"
 futures = "0.3"
+# The pacing of per-session clients (`herd`): the HTTP-date form of
+# `Retry-After`, and the jitter draws.
+httpdate = "1.0"
 # The session-event stream's TLS connector, built once per process and handed
 # to eventsource-client (`ClientBuilder::build_with_conn`). These are the
 # versions eventsource-client 0.13 builds its own connector from, so the
@@ -33,6 +36,7 @@ futures = "0.3"
 # `rustls` and `rustls-native-certs` are a different major version.
 hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp"] }
 hyper-rustls = { version = "0.24", features = ["http2"] }
+rand = { version = "0.8", features = ["std", "std_rng"] }
 rcgen = { workspace = true, optional = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",

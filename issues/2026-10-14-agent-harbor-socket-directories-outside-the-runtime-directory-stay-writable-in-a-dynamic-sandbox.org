@@ -43,3 +43,30 @@
   remaining clients to ~connect_trusted~; (2) give the workload a private
   ~AH_SOCKET_DIR~ inside its sandbox; (3) document that nesting sandboxes needs
   the privileged daemon's delegation rather than the user bus.
+
+* Note (2026-11-28): whole-root hiding covers part of gap 1
+
+  Since 2026-11-27 the Linux sandbox hides each Agent Harbor state root
+  whole, behind an empty tmpfs that covers whatever is created in it later
+  (=ProcessManager::hide_state_roots_whole=;
+  [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]]
+  §5.2, §5.4.1). The roots are =$XDG_STATE_HOME/agent-harbor=,
+  =$XDG_DATA_HOME/agent-harbor=, =$AH_HOME=, the launch's daemon directory
+  when it lies in one of them, and the directory the daemon's control and
+  ACP sockets fall back to when =XDG_RUNTIME_DIR= is unset
+  (=~/.local/share/agentharbor=). A control socket in one of these is no
+  longer reachable, so a workload can neither connect to nor replace it:
+  this covers a control socket under =AH_HOME= (=$AH_HOME/daemon.sock=, the
+  default whenever =AH_HOME= is set) or under another state root, and the
+  =~/.local/share/agentharbor= fallback.
+
+  What remains:
+
+  - gap 1 for a socket directory outside every state root: =AH_SOCKET_DIR=
+    and =AH_DAEMON_CONTROL_SOCK= (and the daemon's =--control-sock=) under
+    =$HOME= or =/var/tmp= stay visible, and writable in the dynamic posture;
+  - gap 1 also in a root the sandbox does not hide whole (one the launch
+    grants itself, one that is the user's or the workload's =HOME=, one the
+    launcher could not create), where only the entries that exist at launch
+    are covered;
+  - gaps 2 and 3, unchanged.

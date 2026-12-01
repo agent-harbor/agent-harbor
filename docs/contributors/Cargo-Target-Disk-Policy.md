@@ -662,7 +662,7 @@ foreground and quiet enough for a journal or a launchd log. A systemd user
 timer (`OnCalendar=daily`, `Persistent=true`, `Nice=19`,
 `IOSchedulingClass=idle`) or a launchd agent (`StartCalendarInterval`, a low
 `ProcessType`) is enough. Daily is enough because the age rules work in days;
-the cap-driven sweeps keep running hourly from the dev shell. Run more often
+the cap-driven sweeps also run at each dev-shell entry, at most hourly. Run more often
 only with a lower `--max-idle-days`. `AH_CARGO_TARGET_FREE_FLOOR_GB` in the
 timer's environment overrides the default floor (§ 6) for that host. Each run logs to stdout; § 6's and § 7's
 own logs (`.lru-sweep/sweep.log`, `<dir>/.unit-prune/prune.log`) are written
@@ -743,7 +743,7 @@ du -sh ~/.cache/ah/cargo-target/*
 just sweep-cargo-target --dry-run
 just sweep-cargo-target --free-floor-gb=100
 
-# Whole target dirs, LRU, under the cap (the dev shell runs this hourly).
+# Whole target dirs, LRU, under the cap (the dev shell runs this on entry, at most hourly).
 # Linux and macOS; on a host with neither /proc nor lsof it exits 78 and
 # names the sweeps that work there.
 just sweep-cargo-target-lru --dry-run

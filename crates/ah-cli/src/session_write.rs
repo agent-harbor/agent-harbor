@@ -196,6 +196,9 @@ pub enum SessionOp {
         provider: String,
         mount_path: PathBuf,
         bound_clone: Option<(PathBuf, String)>,
+        /// Absent from a launcher that predates it, which records none.
+        #[serde(default)]
+        working_copy: Option<String>,
     },
     /// `RunSessions::record_sandbox_spec`: the spec the session runs under
     /// and its digest (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process

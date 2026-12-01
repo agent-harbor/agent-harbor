@@ -1,0 +1,139 @@
+#+TITLE: Federated search fans a query out to every connected executor with no requester or scope, while the server tier is tenant-scoped and an executor can serve several teams
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Federated-Session-Search.md §3.3 (Tier 2) and the planned server-to-executor fan-out; specs/Remote-Mode.md (federated search); specs/Executor-Enrollment.md §2.4 (executor ownership)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the session-import-search-archive cluster, batch y4ah8), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Federated-Session-Search.md= § "3.3 Tier 2: Server to Enrolled
+  Executors" has two sources of hits. Item 1, the server's own index, is
+  scoped: "Built (FSA5): `GET /api/v1/search/sessions` searches the
+  server's session index of the caller's tenant". Item 2 is not:
+
+  "Fans out the search to **all actively connected executors** via the
+  existing control-plane RPC multiplexer:"
+
+  #+begin_src protobuf
+  message SearchNativeSessionsRequest {
+    string query = 1;
+    repeated string agent_types = 2; // e.g. ["claude-code", "codex", "opencode"]
+    repeated string workspace_roots = 3; // optional scope restrictions
+    uint32 limit = 4; // default 20 per executor
+    uint32 timeout_ms = 5; // default 3000 ms
+  }
+  #+end_src
+
+  The request names no requesting principal, organization, team or
+  executor scope, and no text says which executors of a multi-tenant
+  server are asked, or which native stores an executor may scan for a
+  given caller. =specs/Remote-Mode.md= states the same fan-out: "the
+  server **fans out the query to all actively enrolled executors** via the
+  control-plane RPC: `SearchNativeSessionsRequest(query)`."
+
+  The rest of the specification set makes this a boundary that matters.
+  =specs/Glossary.md= § Executor: "An executor can serve multiple teams."
+  =specs/Executor-Enrollment.md= § 2.4 makes a self-enrolled executor
+  "**owner-scoped**: placement only considers it for sessions whose
+  requesting principal is its enrolling user, unless the user (or an admin
+  acting on the tenant's policy) explicitly widens it with
+  `ah login share --team <id>`." The search specification does not refer
+  to that rule.
+
+  An implementer following §3.3 as written builds a fan-out that returns
+  snippets of native transcripts from every executor connected to the
+  server: on a multi-tenant server, executors of other organizations; on
+  a shared executor, transcripts of other teams.
+
+  Reach: the fan-out and the executor scanner are planned and not built
+  (§ "Implementation Status": "Server-to-Executor Fan-out RPC | ☐ |
+  Planned", "Executor Native Session Scanner | ☐ | Planned"). Nothing
+  deployed leaks today; the record is against the design the milestones
+  would build (=milestones/2026-09-25-Federated-Session-Search.milestones.org=
+  M1/M2 carry no authorization deliverable).
+
+* Expected
+
+  Not specified. Proposed: §3.3 item 2 fans out only to the executors the
+  caller may address: executors of the caller's tenant, and among them an
+  owner-scoped executor only when the caller is its owner or a member of a
+  team it is shared with (Executor-Enrollment.md § 2.4). The request
+  carries the server-issued scope (tenant, requesting principal and its
+  permitted teams), the executor checks it independently, and an executor
+  scans only native stores it can attribute to that scope; a store it
+  cannot attribute is not searched remotely. Remote-Mode.md points at §3.3
+  instead of restating the fan-out.
+
+* Evidence
+
+  Inferred from reading; demonstrated by the comparison below over the
+  documents at agent-harbor =8b3c12e15= (=agents=, identical to the review
+  snapshot =8b3c12e1541e=). No program was run.
+
+  #+begin_src sh
+  awk '/message SearchNativeSessionsRequest/,/^}/' specs/Federated-Session-Search.md
+  grep -n -E 'all actively connected executors|caller.s tenant|Server-to-Executor Fan-out RPC' specs/Federated-Session-Search.md
+  grep -n -E 'principal|org_id|team' specs/Federated-Session-Search.md
+  grep -n 'An executor can serve multiple teams' specs/Glossary.md
+  grep -n 'fans out the query' specs/Remote-Mode.md
+  #+end_src
+
+  #+begin_example
+  message SearchNativeSessionsRequest {
+    string query = 1;
+    repeated string agent_types = 2; // e.g. ["claude-code", "codex", "opencode"]
+    repeated string workspace_roots = 3; // optional scope restrictions
+    uint32 limit = 4; // default 20 per executor
+    uint32 timeout_ms = 5; // default 3000 ms
+  }
+  25:| Server-to-Executor Fan-out RPC  | ☐ | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC) |
+  180:1. Queries its central database ... searches the server's session index of the caller's tenant ...
+  181:2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
+  345:3. **Per-reader masking**: ... (masking is per-principal and cannot live in the shared on-disk index).
+  603:- **Definition**: A compute resource (local machine or remote) that runs agent sessions on behalf of a server. ... An executor can serve multiple teams.
+  281:   - Concurrently, the server **fans out the query to all actively enrolled executors** via the control-plane RPC: `SearchNativeSessionsRequest(query)`.
+  #+end_example
+
+  Long lines are shortened with "..." and table padding is collapsed.
+  The only principal-related line of Federated-Session-Search.md is the
+  masking rule of the server index (line 345); no line scopes item 2.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim in part. It lowered the severity from the
+  reviewer's critical to medium, because the fan-out is unbuilt, and it
+  added that the fan-out is not even limited to the caller's organization
+  and that Executor-Enrollment.md already has an ownership model to bind
+  to. It did not read the built native resume path
+  (=ah session resume --native --executor=, FSA7b) or the
+  Organizations-and-Teams.md executor availability rules in full.
+
+  Searched every version of every record under =issues/= of agent-harbor
+  (=agents=, full history, including the 527 deleted records) and the live
+  records of agent-harbor-pm (=latest= =2121109=) for
+  =SearchNativeSessions=, =federated search=, =federated= and
+  =native session=: no record of this gap. The federated records found are
+  about listing and tests.
+
+* Related
+
+  - [[file:2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org][2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team]]
+    (the same boundary for imported sessions on the server tier)
+  - specs/Executor-Enrollment.md § 2.4 (owner-scoped executors)
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence: the request message and
+  the fan-out sentence are the whole contract of item 2, and neither names
+  a scope. No program has to run for the gap to show. When the fan-out is
+  built (Federated-Session-Search M1/M2), the fix owes an attack-shaped
+  test in =crates/ah-rest-server= with two tenants and a shared executor:
+  a search by a member of team A returns no hit from team B's native
+  store, and none from an executor of another tenant; a search by the
+  owner of an owner-scoped executor returns its hits (the control).

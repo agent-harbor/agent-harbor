@@ -22,6 +22,12 @@
 //!   `SHA256:` and the unpadded base64 of the SHA-256 of that key blob, what
 //!   `ssh-keygen -l` prints (<https://man.openbsd.org/ssh-keygen>).
 //! * An X.509 (`gpgsm`) signature yields no feature.
+//!
+//! The forge import (VAM-M4) also reads public keys a forge lists: an SSH
+//! public key line ([`ssh_fingerprint_of_public_key`]) and an armored
+//! OpenPGP public key block ([`openpgp_public_key_fingerprints`]), whose
+//! fingerprints are computed from the key packets (RFC 9580 § 5.5.4), again
+//! with no program run.
 
 use std::collections::HashMap;
 
@@ -252,6 +258,109 @@ fn signature_packet(bytes: &[u8]) -> Option<&[u8]> {
         return None;
     }
     bytes.get(start..start.checked_add(length)?.min(bytes.len()))
+}
+
+/// The packets of an OpenPGP packet sequence (RFC 9580 § 4.2): each
+/// packet's tag and body, in either header format. The walk stops at the
+/// first malformed or partial-length header (a key block is never
+/// partial-length).
+fn packets(mut bytes: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut found = Vec::new();
+    while let Some(&first) = bytes.first() {
+        if first & 0x80 == 0 {
+            break;
+        }
+        let header: Option<(u8, usize, usize)> = if first & 0x40 != 0 {
+            let tag = first & 0x3f;
+            match bytes.get(1).copied() {
+                Some(o1 @ 0..=191) => Some((tag, o1 as usize, 2)),
+                Some(o1 @ 192..=223) => bytes
+                    .get(2)
+                    .map(|&o2| (tag, (((o1 as usize) - 192) << 8) + o2 as usize + 192, 3)),
+                Some(255) => bytes.get(2..6).map(|b| {
+                    (
+                        tag,
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize,
+                        6,
+                    )
+                }),
+                _ => None,
+            }
+        } else {
+            let tag = (first >> 2) & 0x0f;
+            match first & 0x03 {
+                0 => bytes.get(1).map(|&l| (tag, l as usize, 2)),
+                1 => bytes.get(1..3).map(|b| (tag, u16::from_be_bytes([b[0], b[1]]) as usize, 3)),
+                2 => bytes.get(1..5).map(|b| {
+                    (
+                        tag,
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize,
+                        5,
+                    )
+                }),
+                _ => None,
+            }
+        };
+        let Some((tag, length, start)) = header else {
+            break;
+        };
+        let Some(body) = start.checked_add(length).and_then(|end| bytes.get(start..end)) else {
+            break;
+        };
+        found.push((tag, body));
+        bytes = &bytes[start + length..];
+    }
+    found
+}
+
+/// The fingerprints of the primary key and every subkey of an armored
+/// OpenPGP public key block (`-----BEGIN PGP PUBLIC KEY BLOCK-----`, what
+/// GitLab's `GET /users/:id/gpg_keys` returns as `key`,
+/// <https://docs.gitlab.com/api/user_keys/>), as uppercase hex: a version 4
+/// key's is the SHA-1 of `0x99`, the two-octet body length and the body (40
+/// hex); a version 6 key's the SHA-256 of `0x9B`, the four-octet length and
+/// the body (64 hex) (RFC 9580 § 5.5.4). Public-Key (tag 6) and
+/// Public-Subkey (tag 14) packets of other versions are skipped. A block that
+/// does not parse yields none. Nothing is verified.
+pub fn openpgp_public_key_fingerprints(armored: &str) -> Vec<String> {
+    use sha1::Sha1;
+    let Some(bytes) = armor_body(armored, "-----BEGIN PGP PUBLIC KEY BLOCK-----") else {
+        return Vec::new();
+    };
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    let mut prints = Vec::new();
+    for (tag, body) in packets(&bytes) {
+        if !matches!(tag, 6 | 14) {
+            continue;
+        }
+        let print = match body.first() {
+            Some(4) => {
+                let Ok(length) = u16::try_from(body.len()) else {
+                    continue;
+                };
+                let mut hasher = Sha1::new();
+                hasher.update([0x99]);
+                hasher.update(length.to_be_bytes());
+                hasher.update(body);
+                hex(&hasher.finalize())
+            }
+            Some(6) => {
+                let Ok(length) = u32::try_from(body.len()) else {
+                    continue;
+                };
+                let mut hasher = Sha256::new();
+                hasher.update([0x9B]);
+                hasher.update(length.to_be_bytes());
+                hasher.update(body);
+                hex(&hasher.finalize())
+            }
+            _ => continue,
+        };
+        if !prints.contains(&print) {
+            prints.push(print);
+        }
+    }
+    prints
 }
 
 /// The issuer of a run of signature subpackets (RFC 9580 § 5.2.3.7): the

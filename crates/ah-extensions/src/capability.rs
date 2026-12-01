@@ -724,6 +724,12 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+// The names of the connector and tool capabilities a manifest's top-level
+// capability derives (`specs/Department-SaaS-Connectors.md` § "Capability
+// sets"), which the spec names under this module.
+pub use crate::capability_set::{
+    connector_segment, connector_set_capability, operation_capability, tool_segment,
+};
 use crate::connector_capability::{ConnectorCapability, ConnectorTier};
 use crate::schema::{
     CapabilityEscalation, ConnectorPolicy, FORBID_ALL_TOOLS, ReadOnlyToolEntry, WriteGatedToolRule,

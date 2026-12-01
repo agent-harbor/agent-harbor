@@ -1,0 +1,19 @@
+{
+  "method": "service/invoke",
+  "params": {
+    "requestId": "promotion-monitor:t1:3",
+    "interface": "forge.provider@1.1",
+    "method": "compareRefs",
+    "args": {
+      "repo": {
+        "provider": "github",
+        "owner": "metacraft-labs",
+        "name": "nim-shm-queue"
+      },
+      "base": "dev",
+      "head": "agents"
+    },
+    "plugin": "promotion-monitor",
+    "provider": "core:github"
+  }
+}

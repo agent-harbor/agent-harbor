@@ -112,10 +112,15 @@ x11rb = { workspace = true, features = ["xtest"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The self-relaunch onto a replaced bundle (src/self_relaunch.rs, PKG-AREQ8
+# item 13): getuid(2) for the launchd domain, and the `launchctl print`
+# reader the post-deploy check uses.
+ah-macos-install-check = { workspace = true }
 # Feedback-request notifications through UNUserNotificationCenter, under the
 # Agent Harbor Background Process.app bundle Tier 1 ships in
 # (src/notifications.rs).
 block2 = "0.6"
+libc = { workspace = true }
 objc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"

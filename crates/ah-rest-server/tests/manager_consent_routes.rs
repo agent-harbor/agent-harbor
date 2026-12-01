@@ -27,6 +27,7 @@ use std::time::Duration;
 use ah_local_db::{TenantContext, TenantId};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::manager_consent::{ActKind, consent_permits, mint_manager_jwt_with};
+use ah_rest_server::models::SessionStore as _;
 use manager_hub::{
     DUE, Findings, Hub, HubSpec, JWT_SECRET, Shape, bearer, manager_choice, run_large,
 };
@@ -581,4 +582,264 @@ fn the_consent_rule_pins_the_managers_own_boundary() {
         let empty = ManagerRequest::default();
         assert!(!consent_permits(Some(&empty), kind), "empty set, {kind:?}");
     }
+}
+
+/// FM23 step 3a (`ah inbox answer` and `ah inbox approve`, FM-AREQ54; B32,
+/// "decided 2026-11-26 by operator, relayed by fm-mgr"). The commands read the
+/// inbox and then post to the session's question-answer route
+/// (`AnswerQuestion`) or its permission route (`DecidePermission`): no new
+/// route. As a Manager, the inbox read is allowed, an answer needs the target's
+/// `questions` consent, an approval needs `permissions`, a target with no
+/// consent takes neither (403 naming consent), and another tenant's session is
+/// 404 for both.
+///
+/// Mutation: dropping `enforce_manager_consent` from the question-answer or the
+/// permission route turns this red.
+#[test]
+fn the_inbox_answer_and_approve_routes_need_the_matching_consent() {
+    run_large("manager-inbox-acts-consent", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let _manager_b = manager_session_of(&hub, ORG_B).await;
+        let token = manager_token(ORG_A, &manager);
+        let mut f = Findings::default();
+
+        let (status, body) = send(&hub, &token, Method::GET, "/inbox", &Value::Null).await;
+        f.check(allowed(status), || {
+            format!("the Manager's read of the inbox is {status}: {body}")
+        });
+
+        for (consent, answer_ok, approve_ok) in [
+            (None, false, false),
+            (Some(&["none"][..]), false, false),
+            (Some(&["questions"][..]), true, false),
+            (Some(&["permissions"][..]), false, true),
+            (Some(&["all"][..]), true, true),
+        ] {
+            let target = target(&hub, ORG_A, consent).await;
+            for (route, want) in [(Route::Answer, answer_ok), (Route::Permission, approve_ok)] {
+                let (status, body) = act(&hub, ORG_A, &target, route, &token).await;
+                if want {
+                    f.check(allowed(status), || {
+                        format!("consent {consent:?}: {route:?} is {status}, not allowed: {body}")
+                    });
+                } else {
+                    f.check(status == 403, || {
+                        format!("consent {consent:?}: {route:?} is {status}, not 403: {body}")
+                    });
+                    f.check(body.to_string().contains("consent"), || {
+                        format!("consent {consent:?}: {route:?} does not name consent: {body}")
+                    });
+                }
+            }
+        }
+
+        // Another tenant's session is 404 on both, even when it consents to all.
+        let theirs = target(&hub, ORG_B, Some(&["all"])).await;
+        for route in [Route::Answer, Route::Permission] {
+            let (method, path, body) = request_of(&hub, ORG_B, &theirs, route).await;
+            let (status, response) = send(&hub, &token, method, &path, &body).await;
+            f.check(status == 404, || {
+                format!("{route:?} on B's session is {status}, not 404: {response}")
+            });
+        }
+        f.finish();
+    });
+}
+
+/// The operator decides approval requests (AREQs, proposals, dispatches): a
+/// Manager's token is refused by the allowlist on every route that decides one,
+/// before any handler, even against a session that consents to everything,
+/// while the installer's own token is not refused by that rule. This is why
+/// `ah inbox approve` takes only a session permission gate.
+///
+/// Mutation: adding one of these routes to `MANAGER_TOKEN_ALLOWLIST` turns this
+/// red.
+#[test]
+fn approval_request_decisions_stay_denied_to_a_manager_token() {
+    run_large("manager-inbox-acts-areq", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = manager_token(ORG_A, &manager);
+        let installer = bearer(ORG_A);
+        let target = target(&hub, ORG_A, Some(&["all"])).await;
+        let session = &target.session;
+        let mut f = Findings::default();
+        let routes = [
+            "/approval-requests/ar-1/decision".to_string(),
+            "/areqs/FM-AREQ1/approve".to_string(),
+            "/areqs/FM-AREQ1/reject".to_string(),
+            "/proposals/p-1/approve".to_string(),
+            "/conversation-dispatches/d-1/approve".to_string(),
+            "/conversation-dispatches/d-1/reject".to_string(),
+            "/inbox/items/item-1/claim".to_string(),
+            format!("/sessions/{session}/suggestions/s-1/approve"),
+        ];
+        let body = json!({ "decision": "approve", "claimant": "manager" });
+        for path in routes {
+            let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+            f.check(
+                status == 403
+                    && response.to_string().contains("a Manager token may not call this route"),
+                || format!("POST {path} with a Manager token is {status}: {response}"),
+            );
+            let (status, response) = send(&hub, &installer, Method::POST, &path, &body).await;
+            f.check(
+                !response
+                    .to_string()
+                    .contains("a Manager token may not call this route"),
+                || format!("POST {path} with the installer's token was refused by the Manager rule ({status}): {response}"),
+            );
+        }
+        f.finish();
+    });
+}
+
+/// What `ah inbox answer` and `ah inbox approve` send for an item of the real
+/// `GET /inbox`: the session and request the item names, and the same route and
+/// body the CLI posts (`plan_answer`, `plan_approve`).
+fn cli_act(item: &Value, approve: bool) -> (String, Value) {
+    let session = item["session"]["id"].as_str().expect("the item's session");
+    let request = item["requestId"].as_str().expect("the item's request");
+    let body = if approve {
+        json!({ "response": { "confirm": true } })
+    } else {
+        json!({ "response": { "text": "SQLite" } })
+    };
+    (
+        format!("/sessions/{session}/feedback/{request}/respond"),
+        body,
+    )
+}
+
+/// Park `session` on a question (`gate` false) or a permission gate (`gate`
+/// true) as an agent does, so the real inbox lists it.
+async fn park(hub: &Hub, session: &str, gate: bool) {
+    use ah_rest_api_contract::{
+        PermissionOptionKind, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
+    };
+    let store = &hub.harness.as_ref().expect("an in-process hub").session_store;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let request = if gate { "gate-1" } else { "q-1" };
+    let option = |id: &str, label: &str, permission| SessionAgentQuestionOption {
+        id: Some(id.to_string()),
+        label: label.to_string(),
+        permission,
+        ..Default::default()
+    };
+    let (options, prompt) = if gate {
+        (
+            vec![
+                option(
+                    "always",
+                    "Always allow",
+                    Some(PermissionOptionKind::AllowAlways),
+                ),
+                option("once", "Allow once", Some(PermissionOptionKind::AllowOnce)),
+                option("reject", "Reject", Some(PermissionOptionKind::RejectOnce)),
+            ],
+            "Run `rm -rf build`?",
+        )
+    } else {
+        (Vec::new(), "SQLite or Postgres?")
+    };
+    for event in [
+        SessionEvent::agent_question(
+            request,
+            SessionAgentQuestionKind::FreeForm,
+            prompt,
+            &options,
+            now,
+        ),
+        SessionEvent::session_awaiting_input(request, now),
+    ] {
+        store.add_session_event(session, event).await.expect("park the session");
+    }
+}
+
+/// The item of the real inbox (read as `token`) of `session`.
+async fn inbox_item_of(hub: &Hub, token: &str, session: &str, kind: &str) -> Value {
+    let (status, body) = send(hub, token, Method::GET, "/inbox", &Value::Null).await;
+    assert!(
+        allowed(status),
+        "the Manager reads the inbox: {status} {body}"
+    );
+    body["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["session"]["id"] == session && item["kind"] == kind)
+        })
+        .unwrap_or_else(|| panic!("no {kind} item of {session} in the inbox: {body}"))
+        .clone()
+}
+
+/// End to end on a real parked question and a real parked permission gate (the
+/// items come from the hub's `GET /inbox`, not a stub): the Manager's `answer`
+/// needs the target's `questions` consent, its `approve` needs `permissions`,
+/// and a gate is a permission whichever way it is answered: `questions` alone
+/// does not let the Manager release a gate by answering it "Allow once" or with
+/// `confirm`. Refused without consent; the act is on the path's session, so
+/// another tenant's session (named by a crafted path) is 404.
+///
+/// Mutation: letting the question-answer route treat a gate as a question
+/// (`ActKind::AnswerQuestion`) turns the gate rows red.
+#[test]
+fn inbox_answer_and_approve_on_real_inbox_items_follow_the_targets_consent() {
+    run_large("manager-inbox-acts-real-items", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = manager_token(ORG_A, &manager);
+        let mut f = Findings::default();
+
+        // (consent, may answer the question, may approve the gate)
+        for (consent, answer_ok, approve_ok) in [
+            (None, false, false),
+            (Some(&["none"][..]), false, false),
+            (Some(&["questions"][..]), true, false),
+            (Some(&["permissions"][..]), false, true),
+            (Some(&["all"][..]), true, true),
+        ] {
+            let target = target(&hub, ORG_A, consent).await;
+            park(&hub, &target.session, false).await;
+            let question = inbox_item_of(&hub, &token, &target.session, "blocked_question").await;
+            let (path, body) = cli_act(&question, false);
+            let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+            f.check(allowed(status) == answer_ok && (answer_ok || status == 403), || {
+                format!("consent {consent:?}: answer is {status}, wanted allowed={answer_ok}: {response}")
+            });
+            // A second session parked on a permission gate (same consent).
+            let gate_target = self::target(&hub, ORG_A, consent).await;
+            park(&hub, &gate_target.session, true).await;
+            let gate = inbox_item_of(&hub, &token, &gate_target.session, "permission_gate").await;
+            let (path, body) = cli_act(&gate, true);
+            let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+            f.check(allowed(status) == approve_ok && (approve_ok || status == 403), || {
+                format!("consent {consent:?}: approve is {status}, wanted allowed={approve_ok}: {response}")
+            });
+            // A gate answered as free text is the same decision.
+            let (path, _) = cli_act(&gate, true);
+            let text = json!({ "response": { "text": "Allow once" } });
+            let (status, response) = send(&hub, &token, Method::POST, &path, &text).await;
+            f.check(allowed(status) == approve_ok && (approve_ok || status == 403), || {
+                format!("consent {consent:?}: a gate answered as text is {status}, wanted allowed={approve_ok}: {response}")
+            });
+        }
+
+        // A crafted path naming another tenant's session: 404 for both acts.
+        let theirs = target(&hub, ORG_B, Some(&["all"])).await;
+        let _manager_b = manager_session_of(&hub, ORG_B).await;
+        for (name, body) in [
+            ("answer", json!({ "response": { "text": "x" } })),
+            ("approve", json!({ "response": { "confirm": true } })),
+        ] {
+            let path = format!("/sessions/{}/feedback/q-1/respond", theirs.session);
+            let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+            f.check(status == 404, || {
+                format!("{name} on B's session is {status}: {response}")
+            });
+        }
+        f.finish();
+    });
 }

@@ -1,0 +1,1658 @@
+[
+ {
+  "name": "account-selection-policy",
+  "repo": "agent-harbor",
+  "rationale": "Scheduling/policy designer: multi-account selection, reserve planning, model access, affinity, plus its test strategy.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Credentials-Management.md",
+   "specs/Account-Selection-Test-Strategy.md",
+   "specs/Remote-LLM-Proxy-Account-Selection.md"
+  ],
+  "est_tokens": 183234,
+  "seams": [
+   "credential-vault-core",
+   "remote-llm-proxy",
+   "usage-limits-and-telemetry"
+  ],
+  "notes": "Credentials-Management.md section is ~101K and Account-Selection-Test-Strategy 74K, so cluster is > 150K even before Account-Limits-Dashboard (90K, moved to usage-limits-and-telemetry). Recommended: split selection policy out of Credentials-Management.md; the test strategy is \"Proposed, nothing implemented\" so reviewable as test-design only. EXCEEDS ~150K tokens (183K): split or flag. Section filter: Credentials-Management.md -> Multi-Account Selection Policy (section only, ~101K of the 141K file).",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Credentials-Management.status.md"
+  ],
+  "companion_tokens": 7897,
+  "est_tokens_with_primer": 198190
+ },
+ {
+  "name": "agent-fault-injection-and-credential-switching",
+  "repo": "agent-harbor",
+  "rationale": "Resilience/test reviewer: fault injection with credential switching, session forking, big agent-specific research (Grok Build, Muse).",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md",
+   "specs/3rd-Party-Agents/Credential-Switching-Measurement.md",
+   "specs/3rd-Party-Agents/Credential-Switching-Shim.md",
+   "specs/3rd-Party-Agents/Credential-Switching.md",
+   "specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md",
+   "specs/3rd-Party-Agents/Grok-Build.md",
+   "specs/3rd-Party-Agents/Muse.md"
+  ],
+  "est_tokens": 101107,
+  "seams": [
+   "third-party-agents-integrations",
+   "credential-sync-and-minting"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 116063
+ },
+ {
+  "name": "agent-supervision-anti-halting",
+  "repo": "agent-harbor",
+  "rationale": "Agent-reliability/formal-methods reviewer: anti-halting, manager agent, supervision (TLA+), halts discovery/metrics, question automation, inbox.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Agent-Anti-Halting.md",
+   "specs/Manager-Agent.md",
+   "specs/Manager-Agent-Invocations.md",
+   "specs/Halt-Discovery.md",
+   "specs/Prevented-Halts-Metric.md",
+   "specs/Implementation-Order.md",
+   "specs/Agent-Session-Supervision.md",
+   "specs/Formal/Agent-Session-Supervision/README.md",
+   "specs/Formal/Agent-Session-Supervision/AgentSessionSupervision.tla",
+   "specs/Coordinator-Agent.md",
+   "specs/Agent-Question-Automation.md",
+   "specs/CLI/manager.md"
+  ],
+  "est_tokens": 145357,
+  "seams": [
+   "long-horizon-and-task-orchestration",
+   "communication-channels"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Agent-Anti-Halting.status.md",
+   "milestones/2026-10-23-Halt-Discovery.milestones.org",
+   "milestones/Agent-Session-Supervision.milestones.org",
+   "milestones/Agent-Question-Automation.milestones.org"
+  ],
+  "companion_tokens": 270200,
+  "est_tokens_with_primer": 160313
+ },
+ {
+  "name": "agentharborfs",
+  "repo": "agent-harbor",
+  "rationale": "Filesystem/VFS reviewer: AgentHarborFS core, snapshots & branching, adapters (FUSE/FsKit/WinFsp), hooks, FS snapshots, time-travel.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md",
+   "specs/AgentHarborFS/AgentHarborFS-CLI.md",
+   "specs/AgentHarborFS/AgentHarborFS-Control-Messages.md",
+   "specs/AgentHarborFS/AgentHarborFS-Core-Testing.md",
+   "specs/AgentHarborFS/AgentHarborFS-Core.md",
+   "specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md",
+   "specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md",
+   "specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md",
+   "specs/AgentHarborFS/AgentHarborFS-Permissions.md",
+   "specs/AgentHarborFS/AgentHarborFS-Persistence.md",
+   "specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md",
+   "specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md",
+   "specs/AgentHarborFS/AgentHarborFS.md",
+   "specs/AgentHarborFS/Branch-Directory-Architecture.md",
+   "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
+   "specs/AgentHarborFS/Cygwin-Binary-Rebasing.md",
+   "specs/AgentHarborFS/FsKit-Resource-Management.md",
+   "specs/AgentHarborFS/Retarget-Behavior-Linux.md",
+   "specs/AgentHarborFS/Retarget-Behavior-Windows.md",
+   "specs/AgentHarborFS/Windows-FS-Hooks.md",
+   "specs/AgentHarborFS/macOS-FS-Hooks.md",
+   "specs/FS-Snapshots/FS-Snapshots-Overview.md",
+   "specs/FS-Snapshots/Git-Based-Snapshots.md",
+   "specs/CLI/snapshot.md",
+   "specs/CLI-FS-Snapshot-Provider-Selection.md",
+   "specs/Schemas/agentharborfs-control.request.logical.json",
+   "specs/Schemas/agentharborfs-control.response.logical.json"
+  ],
+  "est_tokens": 136702,
+  "seams": [
+   "sandboxing-core",
+   "session-core"
+  ],
+  "notes": "AgentHarborFS/CodeReview/AgentHarborFS-review-0.md (13K) is a code-review artifact (not clustered).",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/AgentHarborFS/AgentHarborFS.status.md",
+   "milestones/AgentHarborFS/Branch-Directory-Architecture.plan.org"
+  ],
+  "companion_tokens": 35335,
+  "est_tokens_with_primer": 151658
+ },
+ {
+  "name": "chat-history-encrypted-store",
+  "repo": "agent-harbor",
+  "rationale": "Data/encryption reviewer: encrypted .ahr session+chat history DB, sync-state envelopes, account-key migration, history CLI.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Encrypted-Chat-History-Database.md",
+   "specs/Chat-History-Sync-State.md",
+   "specs/Chat-History-Account-Key-Migration.md",
+   "specs/CLI/chat-history.md",
+   "specs/CLI/history.md",
+   "specs/CLI/chat.md",
+   "specs/evidence/chat-history-sync-state/account-ids-2026-10-25/README.md"
+  ],
+  "est_tokens": 111401,
+  "seams": [
+   "session-core",
+   "credential-sync-and-minting",
+   "session-import-search-archive"
+  ],
+  "notes": "evidence/*/README.md is an evidence note, not a spec.",
+  "primer_tokens": 14956,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 126357
+ },
+ {
+  "name": "cli-command-reference",
+  "repo": "agent-harbor",
+  "rationale": "CLI-UX reviewer: CLI overview + remaining command docs not owned by a domain cluster.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/CLI.md",
+   "specs/CLI/README.md",
+   "specs/CLI/agent-ui.md",
+   "specs/CLI/code.md",
+   "specs/CLI/completion.md",
+   "specs/CLI/config.md",
+   "specs/CLI/db.md",
+   "specs/CLI/desktop.md",
+   "specs/CLI/extensions.md",
+   "specs/CLI/gc.md",
+   "specs/CLI/lint.md",
+   "specs/CLI/onboard.md",
+   "specs/CLI/open.md",
+   "specs/CLI/runtime.md",
+   "specs/CLI/system.md",
+   "specs/CLI/team.md",
+   "specs/CLI/tui.md",
+   "specs/CLI/webui.md",
+   "specs/Output-Modes.md",
+   "specs/Handling-AH-URL-Scheme.md"
+  ],
+  "est_tokens": 40263,
+  "seams": [
+   "rest-service-api",
+   "configuration-system"
+  ],
+  "notes": "Per-command docs for domain commands live in their domain clusters (credentials, session, snapshot, task, server, vm, ...).",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-09-25-Extensions.milestones.org",
+   "milestones/TUI.status.md",
+   "milestones/WebUI.status.md",
+   "milestones/Handling-AH-URL-Scheme.status.md"
+  ],
+  "companion_tokens": 43317,
+  "est_tokens_with_primer": 55219
+ },
+ {
+  "name": "cloud-vm-substrate",
+  "repo": "agent-harbor",
+  "rationale": "Infra/VM-provisioning reviewer: cloud VM adapters, protocol, bootstrap wire, base images, project VM recipes, one-click launchers, ReproOS.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/VM-Orchestration/VM-Orchestration-Overview.md",
+   "specs/Cloud-VM-Adapter-Protocol.md",
+   "specs/Cloud-VM-Adapters.md",
+   "specs/Cloud-VM-Base-Images.md",
+   "specs/Cloud-VM-Bootstrap-Wire.md",
+   "specs/Cloud-Setup-Mixins.md",
+   "specs/One-Click-Cloud-Launchers.md",
+   "specs/Project-VM-Recipes.md",
+   "specs/Dev-VM-Sessions.md",
+   "specs/Dev-VM-Sessions.smoke-procedure.md",
+   "specs/SC8-In-VM-Recording.md",
+   "specs/SC15-NixOS-Incus-E2E.md",
+   "specs/SC16-Stabilization-Report.md",
+   "specs/ReproOS-Integration.md",
+   "specs/CLI/vm.md"
+  ],
+  "est_tokens": 103050,
+  "seams": [
+   "fleet-executors",
+   "multi-os-testing-vms"
+  ],
+  "notes": "",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Cloud-VM-Adapter-Protocol.milestones.org",
+   "milestones/Cloud-VM-Adapters.status.md",
+   "milestones/Cloud-VM-Bootstrap-Wire.plan.org",
+   "milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org",
+   "milestones/Dev-VM-Sessions.status.md"
+  ],
+  "companion_tokens": 54166,
+  "est_tokens_with_primer": 122271
+ },
+ {
+  "name": "code-review-agents-and-bench",
+  "repo": "agent-harbor",
+  "rationale": "Code-review-quality reviewer: reviewer agent definitions (ah-lib symlinks), review-bench scoring, adversarial measurement, benchmarks.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Code-Review-Agents/Accessibility-Reviewer.md",
+   "specs/Code-Review-Agents/Architecture-Layering-Reviewer.md",
+   "specs/Code-Review-Agents/Code-Review-Agents-Overview.md",
+   "specs/Code-Review-Agents/Compatibility-Policy-Reviewer.md",
+   "specs/Code-Review-Agents/Concurrency-Reviewer.md",
+   "specs/Code-Review-Agents/Corner-Cases-Reviewer.md",
+   "specs/Code-Review-Agents/Dependency-Hygiene-Reviewer.md",
+   "specs/Code-Review-Agents/Duplication-DRY-Reviewer.md",
+   "specs/Code-Review-Agents/Goal-Adherence-Reviewer.md",
+   "specs/Code-Review-Agents/Idioms-Conventions-Reviewer.md",
+   "specs/Code-Review-Agents/Performance-Reviewer.md",
+   "specs/Code-Review-Agents/Review-Plans.md",
+   "specs/Code-Review-Agents/Reviewer-Coordination.md",
+   "specs/Code-Review-Agents/Security-Access-Control-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Auth-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Execution-Boundaries-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Injection-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Lifecycle-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Reviewer.md",
+   "specs/Code-Review-Agents/Security-Secrets-Reviewer.md",
+   "specs/Code-Review-Agents/Shared-Review-Harness.md",
+   "specs/Code-Review-Agents/Test-Integrity-Reviewer.md",
+   "specs/Review-Bench/Adjudication.md",
+   "specs/Review-Bench/Contestants.md",
+   "specs/Review-Bench/Current-State.md",
+   "specs/Review-Bench/Data-Sources.md",
+   "specs/Review-Bench/Leaderboards.md",
+   "specs/Review-Bench/Literature.md",
+   "specs/Review-Bench/Match-Ratings.md",
+   "specs/Review-Bench/Methodology-Write-Up.md",
+   "specs/Review-Bench/Rejected-For-Now.md",
+   "specs/Review-Bench/Requirements.md",
+   "specs/Review-Bench/Results-Store.md",
+   "specs/Review-Bench/Score-Contract.md",
+   "specs/Review-Bench/Scoring.md",
+   "specs/Review-Bench/Security-and-Privacy.md",
+   "specs/Review-Bench/Supervisor-Checks.md",
+   "specs/Adversarial-Review-Measurement.md",
+   "specs/Agent-Harbor-Benchmarks.md",
+   "specs/CLI/review.md",
+   "specs/CLI/review-bench.md"
+  ],
+  "est_tokens": 82225,
+  "seams": [
+   "spec-process-and-issue-tooling"
+  ],
+  "notes": "Code-Review-Agents/* are symlinks into ah-lib/review-agents (prompt definitions rather than design specs); candidate to skip.",
+  "primer_tokens": 14956,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 97181
+ },
+ {
+  "name": "communication-channels",
+  "repo": "agent-harbor",
+  "rationale": "Messaging/integration reviewer: channels, AMPA, notification channel and routing, external conversation routing, voice.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Communication-Channels.md",
+   "specs/Agent-Messaging-and-Presence-Adapters.md",
+   "specs/Agent-Notification-Channel.md",
+   "specs/Notification-Routing.md",
+   "specs/External-Conversation-Routing.md",
+   "specs/Inbound-Agent-Policies.md",
+   "specs/Inbox-Prioritization.md",
+   "specs/Forge-CI-Provider-Contracts.md"
+  ],
+  "est_tokens": 137695,
+  "seams": [
+   "agent-supervision-anti-halting",
+   "extensions-plugins",
+   "voice"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-09-26-Agent-Notification-Channel.milestones.org",
+   "milestones/Notification-Routing.milestones.org",
+   "milestones/Inbound-Agent-Policies.milestones.org",
+   "milestones/2026-10-14-Inbox-Prioritization.milestones.org"
+  ],
+  "companion_tokens": 165954,
+  "est_tokens_with_primer": 152651
+ },
+ {
+  "name": "computer-use-and-ui-automation",
+  "repo": "agent-harbor",
+  "rationale": "Desktop-automation reviewer: computer-use, GuiAssert, UI introspection/steering, adapter authoring, accessibility testing.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Computer-Use/Accessibility-Testing.md",
+   "specs/Computer-Use/Agent-Cookbook.md",
+   "specs/Computer-Use/Computer-Use.md",
+   "specs/Computer-Use/GuiAssert-Substrate.md",
+   "specs/Computer-Use/VM-Powered-Computer-Use.md",
+   "specs/Computer-Use/Skills/Desktop-Automation.md",
+   "specs/UI-Automation-Adapter-Authoring.md",
+   "specs/UI-Introspection-and-Steering-Broker.md"
+  ],
+  "est_tokens": 75290,
+  "seams": [
+   "login-capture-and-browser-automation"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Computer-Use/Computer-Use.milestones.org",
+   "milestones/Computer-Use/VM-Powered-Computer-Use.milestones.org",
+   "milestones/2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org"
+  ],
+  "companion_tokens": 137972,
+  "est_tokens_with_primer": 90246
+ },
+ {
+  "name": "configuration-system",
+  "repo": "agent-harbor",
+  "rationale": "Config-system reviewer: layered configuration, keys inventory, schema, logging.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Configuration.md",
+   "specs/configuration-keys-inventory.md",
+   "specs/config.schema.expected.json",
+   "specs/Schemas/config.schema.json"
+  ],
+  "est_tokens": 83874,
+  "seams": [
+   "rest-service-api"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Configuration.status.md"
+  ],
+  "companion_tokens": 7255,
+  "est_tokens_with_primer": 98830
+ },
+ {
+  "name": "credential-sync-and-minting",
+  "repo": "agent-harbor",
+  "rationale": "Distributed-systems/crypto reviewer: sync relay, minting, subscription-backed headless creds, credential automation & refresh, integration guide/audit, onboarding.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/Credential-Minting-and-Sync.md",
+   "specs/Platform-Login-and-Credential-Sync.md",
+   "specs/Credentials-Integration-Guide.md",
+   "specs/Credentials-Integration-Audit.md",
+   "specs/Agent-Subscription-Auth.md",
+   "specs/Credential-Automation.md",
+   "specs/Credential-Automation-Discovery.md",
+   "specs/User-Onboarding.md",
+   "specs/CLI/login.md"
+  ],
+  "est_tokens": 102698,
+  "seams": [
+   "credential-vault-core",
+   "login-capture-and-browser-automation",
+   "platform-identity-access",
+   "webui-gui-desktop"
+  ],
+  "notes": "Credential-Switching* moved to agent-fault-injection cluster.",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Platform-Login-and-Credential-Sync.milestones.org",
+   "milestones/Credential-Automation.milestones.org"
+  ],
+  "companion_tokens": 91206,
+  "est_tokens_with_primer": 121919
+ },
+ {
+  "name": "credential-vault-core",
+  "repo": "agent-harbor",
+  "rationale": "Applied-crypto/credential-custody architect: vault model, accounts, runtime credential switching, key custody, threat model, restricted sessions.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/Credentials-Management.md",
+   "specs/Credential-Threat-Model.md",
+   "specs/Vault-Group-Key-Scaling-Decision.md",
+   "specs/Vault-Account-Registry.md",
+   "specs/Vault-Account-Credentials.md",
+   "specs/Vault-Account-Credentials-Operations.md",
+   "specs/Vault-Account-Credentials-Migration.md",
+   "specs/Hard-Credential-Enrollment-and-Transfer.md",
+   "specs/CLI/credentials.md"
+  ],
+  "est_tokens": 128202,
+  "seams": [
+   "credential-sync-and-minting",
+   "account-selection-policy",
+   "sensitive-data-protection",
+   "platform-identity-access",
+   "remote-llm-proxy"
+  ],
+  "notes": "Credentials-Management.md is 141K tokens, of which 101K is the section \"Multi-Account Selection Policy\" -> recommend physically splitting that section into its own file; here only the remainder (~40K) counts. Section filter: Credentials-Management.md -> everything EXCEPT the Multi-Account Selection Policy section (~40K).",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Credentials-Management.status.md"
+  ],
+  "companion_tokens": 7897,
+  "est_tokens_with_primer": 147423
+ },
+ {
+  "name": "durability-ha",
+  "repo": "agent-harbor",
+  "rationale": "Distributed-systems/HA reviewer: durable execution, state persistence, daemon hot upgrades, session leadership migration, auto-daemonization.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/Durable-Execution-State-and-HA.md",
+   "specs/State-Persistence.md",
+   "specs/Daemon-Hot-Upgrades.md",
+   "specs/Daemon-Hot-Upgrade-Integration-Test-Design.md",
+   "specs/Session-Leadership-Migration.md",
+   "specs/Auto-Daemonization.md",
+   "specs/Local-State-Channels.md",
+   "specs/Local-State-Classes.md",
+   "specs/Local-State-Isolation.md",
+   "specs/Local-State-Messages.md",
+   "specs/Local-State-Recovery.md"
+  ],
+  "est_tokens": 114541,
+  "seams": [
+   "platform-tenancy-isolation",
+   "fleet-executors",
+   "session-core"
+  ],
+  "notes": "Local-State-* (6 files) fit loosely here (state roots/recovery); could go to local-state cluster.",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Durable-Execution-State-and-HA.milestones.org",
+   "milestones/Daemon-Hot-Upgrades.milestones.org",
+   "milestones/Session-Leadership-Migration.milestones.org",
+   "milestones/Auto-Daemonization.status.md",
+   "milestones/2026-10-24-Local-State-Isolation.milestones.org"
+  ],
+  "companion_tokens": 108808,
+  "est_tokens_with_primer": 133762
+ },
+ {
+  "name": "editor-integrations",
+  "repo": "agent-harbor",
+  "rationale": "IDE/editor extension reviewer.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Editor-Support/Editor-Support.md",
+   "specs/Editor-Support/Emacs-Extension-PRD.md",
+   "specs/Editor-Support/VS-Code-Extension-PRD.md",
+   "specs/Editor-Support/Vim-Extension-PRD.md"
+  ],
+  "est_tokens": 60686,
+  "seams": [
+   "webui-gui-desktop"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Editor-Support/Editor-Support.milestones.org"
+  ],
+  "companion_tokens": 68002,
+  "est_tokens_with_primer": 75642
+ },
+ {
+  "name": "extensions-plugins",
+  "repo": "agent-harbor",
+  "rationale": "Extensibility reviewer: extensions, plugin framework, marketplace.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Extensions.md",
+   "specs/Extensions-Marketplace-WebUI.md",
+   "specs/Plugin-Framework.md",
+   "specs/Department-SaaS-Connectors.md",
+   "specs/CLI/extensions.md"
+  ],
+  "est_tokens": 63649,
+  "seams": [
+   "webui-gui-desktop",
+   "communication-channels"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-09-25-Extensions.milestones.org",
+   "milestones/Plugin-Framework.milestones.org",
+   "milestones/2026-10-22-Department-SaaS-Connectors.milestones.org"
+  ],
+  "companion_tokens": 59045,
+  "est_tokens_with_primer": 78605
+ },
+ {
+  "name": "fleet-executors",
+  "repo": "agent-harbor",
+  "rationale": "Fleet/executor-enrollment reviewer: executor enrollment, self-hosted fleet, managed-agent sandbox executor, SSH remote sessions, existing VM fleet, session archive.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/Executor-Enrollment.md",
+   "specs/Self-Hosted-Fleet.md",
+   "specs/Existing-VM-Fleet-Setup.md",
+   "specs/Managed-Agent-Sandbox-Executor.md",
+   "specs/SSH-Remote-Sessions.md",
+   "specs/CLI/executor.md",
+   "specs/CLI/ssh.md"
+  ],
+  "est_tokens": 80616,
+  "seams": [
+   "cloud-vm-substrate",
+   "durability-ha",
+   "sandboxing-core"
+  ],
+  "notes": "",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Executor-Enrollment.milestones.org",
+   "milestones/Executor-Enrollment.plan.org",
+   "milestones/2026-10-13-Self-Hosted-Fleet.milestones.org",
+   "milestones/Managed-Agent-Sandbox-Executor.milestones.org",
+   "milestones/Managed-Agent-Sandbox-Executor.plan.org",
+   "milestones/SSH-Remote-Sessions.milestones.org"
+  ],
+  "companion_tokens": 101209,
+  "est_tokens_with_primer": 99837
+ },
+ {
+  "name": "llm-request-capture-active-proxy",
+  "repo": "agent-harbor",
+  "rationale": "Interception/observability architect: MITM capture, active output correction, command routing, request fixtures, event fusion, prompt caching.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/LLM-Request-Capture.md",
+   "specs/Active-Proxy.md",
+   "specs/Active-Proxy-Subprocess-ADR.md",
+   "specs/Proxy-Driven-Command-Routing.md",
+   "specs/Command-Execution-Tracing.md",
+   "specs/Agent-Request-Fixtures.md",
+   "specs/AHR-Event-Fusion.md",
+   "specs/3rd-Party-Agents/Prompt-Caching.md",
+   "specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md",
+   "specs/3rd-Party-Agents/CLIProxyAPI-Comparison.md"
+  ],
+  "est_tokens": 111961,
+  "seams": [
+   "remote-llm-proxy",
+   "sandboxing-core",
+   "session-core"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/LLM-Request-Capture.milestones.org",
+   "milestones/Active-Proxy.milestones.org",
+   "milestones/Agent-Request-Fixtures.milestones.org",
+   "milestones/AHR-Event-Fusion.milestones.org"
+  ],
+  "companion_tokens": 235769,
+  "est_tokens_with_primer": 126917
+ },
+ {
+  "name": "login-capture-and-browser-automation",
+  "repo": "agent-harbor",
+  "rationale": "Browser-automation/phishing-surface security reviewer: interactive logins, email login-link forwarding, login surface lifecycle, browser sessions, agent browsers (note operator-approved AUP).",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Email-Login-Link-Forwarding.md",
+   "specs/Interactive-Login-Requests.md",
+   "specs/Login-Surface-Lifecycle.md",
+   "specs/Browser-Session-Migration.md",
+   "specs/Browser-Automation/Browser-Command.md",
+   "specs/Browser-Automation/Codex-Testing.md",
+   "specs/Browser-Automation/Codex.md",
+   "specs/Browser-Automation/README.md",
+   "specs/Agent-Browsers/Agent-Browser-Profiles.md",
+   "specs/CLI/browser.md"
+  ],
+  "est_tokens": 113899,
+  "seams": [
+   "credential-sync-and-minting",
+   "computer-use-and-ui-automation",
+   "remote-llm-proxy"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Interactive-Login-Requests.milestones.org",
+   "milestones/Cloud-Providers/Codex.status.md"
+  ],
+  "companion_tokens": 8195,
+  "est_tokens_with_primer": 128855
+ },
+ {
+  "name": "long-horizon-and-task-orchestration",
+  "repo": "agent-harbor",
+  "rationale": "Agent-loop/orchestration reviewer: long-horizon loops, delegation, task SDK, iterative planning, persistent agents, feedback, memory, messaging.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Long-Horizon-Task-Execution.md",
+   "specs/Delegated-Agent-Layer.md",
+   "specs/Task-Orchestration-SDK.md",
+   "specs/Persistent-Agents.md",
+   "specs/Iterative-Planning-Decisions.md",
+   "specs/Iterative-Planning-Risks.md",
+   "specs/Iterative-Planning.md",
+   "specs/IP-M13-Live-Validation.md",
+   "specs/Agent-Memory.md",
+   "specs/Agent-Feedback.md",
+   "specs/Cross-Agent-Messaging.md",
+   "specs/Agentic-Loop-Design-Insights.md",
+   "specs/Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md",
+   "specs/Agentic-Loop-Case-Studies/README.md",
+   "specs/CLI/task.md",
+   "specs/CLI/ai-workflow.md",
+   "specs/CLI/milestone.md"
+  ],
+  "est_tokens": 150919,
+  "seams": [
+   "agent-supervision-anti-halting",
+   "workflow-graphs-and-triggers",
+   "session-core",
+   "spec-process-and-issue-tooling"
+  ],
+  "notes": "EXCEEDS ~150K tokens (150K): split or flag.",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Delegated-Agent-Layer.milestones.org",
+   "milestones/Iterative-Planning.milestones.org"
+  ],
+  "companion_tokens": 42511,
+  "est_tokens_with_primer": 165875
+ },
+ {
+  "name": "multi-os-testing-vms",
+  "repo": "agent-harbor",
+  "rationale": "VM test-infra reviewer: Multi-OS testing, Lima/macOS images, VM recipes for multi-OS.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Multi-OS-Testing.md",
+   "specs/Multi-OS-Domain.schema.json",
+   "specs/Lima-VM-Images.md",
+   "specs/VM-Recipes-for-Multi-OS-Testing.md",
+   "specs/Internal/ADR-macOS-Installation-Images.md",
+   "specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md",
+   "specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md",
+   "specs/Internal/Threading-Model.md",
+   "specs/Internal/macOS-Multi-Version-Support.md",
+   "specs/Test-Filesystem.md",
+   "specs/Linux-Build-Host-Required-Work.md",
+   "specs/Accumulated-Followups.md",
+   "specs/Windows-E2E-Test-Remaining-Work.md"
+  ],
+  "est_tokens": 65630,
+  "seams": [
+   "cloud-vm-substrate",
+   "testing-infrastructure"
+  ],
+  "notes": "Linux-Build-Host-Required-Work / Accumulated-Followups are tracking indexes (SC29), not specs.",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Multi-OS-Testing.status.md",
+   "milestones/VM-Recipes-for-Multi-OS-Testing.status.md"
+  ],
+  "companion_tokens": 50906,
+  "est_tokens_with_primer": 80586
+ },
+ {
+  "name": "platform-admin-operations",
+  "repo": "agent-harbor/platform",
+  "rationale": "SRE/support-ops/enterprise-admin expert: customer admin console, back-office operator console, support runbook, on-prem migration, deployment.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "platform/specs/Enterprise-Admin-Console.md",
+   "platform/specs/Enterprise-Admin-Console.milestones.org",
+   "platform/specs/Operator-Console-PRD.md",
+   "platform/specs/Operator-Console-PRD.milestones.org",
+   "platform/specs/Platform-Support-Runbook.md",
+   "platform/specs/Platform-Support-Runbook.milestones.org",
+   "platform/specs/Platform-Deployment-Topology.md",
+   "platform/specs/Platform-Deployment-Topology.milestones.org",
+   "platform/specs/Platform-On-Prem-Migration.md",
+   "platform/specs/Platform-On-Prem-Migration.milestones.org",
+   "platform/specs/AgentHarborOS.milestones.org",
+   "specs/Breakage-Ingestion-API.md"
+  ],
+  "est_tokens": 145014,
+  "seams": [
+   "platform-identity-access",
+   "platform-billing-commercial",
+   "platform-tenancy-isolation"
+  ],
+  "notes": "Breakage-Ingestion-API is operator-triage + ingest service; is borderline and could stand alone (47K).",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/2026-10-23-Breakage-Ingestion-API.milestones.org"
+  ],
+  "companion_tokens": 28162,
+  "est_tokens_with_primer": 164235
+ },
+ {
+  "name": "platform-billing-commercial",
+  "repo": "agent-harbor/platform",
+  "rationale": "Billing/SaaS monetization architect: plans, entitlements, metering, invoices, analytics, public platform API, spend controls.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "platform/specs/Platform-Commercial.md",
+   "platform/specs/Platform-Commercial.milestones.org",
+   "platform/specs/Platform-Analytics.md",
+   "platform/specs/Platform-Analytics.milestones.org",
+   "platform/specs/Platform-API.md",
+   "platform/specs/Platform-Webhooks-and-Automation.md",
+   "platform/specs/Platform-Webhooks-and-Automation.milestones.org"
+  ],
+  "est_tokens": 136246,
+  "seams": [
+   "platform-identity-access",
+   "platform-admin-operations",
+   "llm-request-capture-active-proxy",
+   "usage-limits-and-telemetry"
+  ],
+  "notes": "Platform-Commercial.milestones.org (68K) is a milestone/plan doc inside the review set: keep for the \"completed milestones whose tests are not done\" lens, but it is bulk. specs/Platform-Commercial.md is a 107-byte redirect stub (excluded).",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Platform-Commercial.milestones.org"
+  ],
+  "companion_tokens": 455,
+  "est_tokens_with_primer": 155467
+ },
+ {
+  "name": "platform-go-to-market",
+  "repo": "agent-harbor/platform",
+  "rationale": "Marketing/positioning reviewer: competitive landscape, personas, one-pagers, commercialization options, brand. Not a design spec; run only if positioning review wanted.",
+  "primer": [
+   "specs/Glossary.md"
+  ],
+  "files": [
+   "platform/specs/Marketing/Blind-Test-Round1.md",
+   "platform/specs/Marketing/Blind-Test-Round1C-Closed-Variant.md",
+   "platform/specs/Marketing/Commercialization-Options.md",
+   "platform/specs/Marketing/Competitors.md",
+   "platform/specs/Marketing/Personas.md",
+   "platform/specs/Marketing/Product-One-Pagers.Closed.md",
+   "platform/specs/Marketing/Product-One-Pagers.md",
+   "platform/specs/Marketing/Rollout-Roadmap.md",
+   "platform/specs/Marketing/Website-IA.md",
+   "platform/specs/Research/Business-Model-Precedents.md",
+   "platform/specs/Research/Competitive-Landscape.md",
+   "specs/Brand-Style-Guide.md"
+  ],
+  "est_tokens": 65368,
+  "seams": [
+   "platform-partner-program",
+   "platform-billing-commercial"
+  ],
+  "notes": "Business docs; Marketing/Blind-Test-* are test material for the copy. Competitors.md 28K.",
+  "primer_tokens": 13152,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 78520
+ },
+ {
+  "name": "platform-identity-access",
+  "repo": "agent-harbor/platform",
+  "rationale": "Identity/authz architect: enterprise identity (SSO/OIDC/SCIM), control plane, hosted front door, org/team model, cross-device login, threat model.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "platform/specs/Enterprise-Control-Plane.md",
+   "platform/specs/Enterprise-Control-Plane.milestones.org",
+   "platform/specs/Platform-Hosted-Front-Door-and-Identity.md",
+   "platform/specs/Hosted-Front-Door-Worker-Contract.md",
+   "platform/specs/Platform-Threat-Model.md",
+   "platform/specs/Platform-Security-Audit.md",
+   "specs/Organizations-and-Teams.md",
+   "specs/Organizational-Context.md",
+   "specs/Platform-Login-and-Credential-Sync.md",
+   "specs/Vault-Group-Key-Scaling-Decision.md"
+  ],
+  "est_tokens": 126089,
+  "seams": [
+   "platform-tenancy-isolation",
+   "platform-billing-commercial",
+   "credential-vault-core",
+   "platform-admin-operations"
+  ],
+  "notes": "",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Platform-Login-and-Credential-Sync.milestones.org"
+  ],
+  "companion_tokens": 13558,
+  "est_tokens_with_primer": 145310
+ },
+ {
+  "name": "platform-partner-program",
+  "repo": "agent-harbor/platform",
+  "rationale": "Partner/channel-program design reviewer: program design + domain-owner handoff (business-heavy; low priority for a technical campaign).",
+  "primer": [
+   "specs/Glossary.md"
+  ],
+  "files": [
+   "platform/specs/Platform-Partner-Program.md",
+   "platform/specs/Platform-Partner-Program.handoff.md"
+  ],
+  "est_tokens": 20893,
+  "seams": [
+   "platform-billing-commercial",
+   "platform-go-to-market"
+  ],
+  "notes": "Program is explicitly \"design, not a legal agreement\". Backlog Platform-Partner-Program.todo.md (105K) intentionally left out (artifact backlog). Below 30K tokens (20K): consider merging with a seam neighbour.",
+  "primer_tokens": 13152,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 34045
+ },
+ {
+  "name": "platform-tenancy-isolation",
+  "repo": "agent-harbor/platform",
+  "rationale": "Multi-tenant SaaS/DB architect: tenant isolation as security+audit boundary, per-org DBs, schema, deployment topology, DB promotion.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md"
+  ],
+  "files": [
+   "specs/Hosted-Tenant-Isolation.md",
+   "platform/specs/Confidential-Per-Org-Databases.decisions.md",
+   "platform/specs/Confidential-Per-Org-Databases.milestones.org",
+   "specs/Proposed-Database-Schema.md",
+   "specs/Database-Promotion-Gates.md",
+   "platform/specs/Platform-Threat-Model.md",
+   "platform/specs/Synthetic-Session-Data.md",
+   "platform/specs/Synthetic-Session-Data.milestones.org"
+  ],
+  "est_tokens": 79125,
+  "seams": [
+   "platform-identity-access",
+   "durability-ha",
+   "platform-admin-operations"
+  ],
+  "notes": "Multi-Tenant-Access-Point.plan.org (milestones/) is the plan the Justfile bundles repeatedly; it is a plan, include as companion.",
+  "primer_tokens": 19221,
+  "companions": [
+   "milestones/Hosted-Tenant-Isolation.milestones.org"
+  ],
+  "companion_tokens": 22484,
+  "est_tokens_with_primer": 98346
+ },
+ {
+  "name": "platform-third-party-web-integration",
+  "repo": "agent-harbor/platform",
+  "rationale": "Partner-integration/OAuth-consent security architect: BYOS embedding of AH in third-party sites; credential never reaches site.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md",
+   "platform/specs/Platform-Architecture-Map.md",
+   "specs/Credential-Threat-Model.md"
+  ],
+  "files": [
+   "platform/specs/Third-Party-Web-Integration.md",
+   "platform/specs/Third-Party-Web-Integration.decisions.md",
+   "platform/specs/Third-Party-Web-Integration.milestones.org"
+  ],
+  "est_tokens": 88714,
+  "seams": [
+   "credential-vault-core",
+   "platform-identity-access",
+   "remote-llm-proxy"
+  ],
+  "notes": "Six part*.milestones.org files (~900K tokens total) are plan history, NOT in cluster; submit only the master milestones index (8K).",
+  "primer_tokens": 22001,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 110715
+ },
+ {
+  "name": "remote-llm-proxy",
+  "repo": "agent-harbor",
+  "rationale": "Network/TLS/proxy security architect: remote LLM proxy, held logins custody, device trust/CA, placeholder logins, per-agent coverage.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Remote-LLM-Proxy.md",
+   "specs/Remote-LLM-Proxy-Account-Selection.md",
+   "specs/Remote-LLM-Proxy-Coverage.md",
+   "specs/Remote-LLM-Proxy-Cursor.md",
+   "specs/Remote-LLM-Proxy-Google-Logins.md",
+   "specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md",
+   "specs/Remote-LLM-Proxy-Held-Login-Custody.md",
+   "specs/Remote-LLM-Proxy-Held-Logins.md",
+   "specs/Remote-LLM-Proxy-Launch.md",
+   "specs/Remote-LLM-Proxy-Placeholder-Logins.md",
+   "specs/Remote-LLM-Proxy-Trust.md",
+   "specs/Remote-Mode.md",
+   "specs/Local-Mode.md"
+  ],
+  "est_tokens": 125548,
+  "seams": [
+   "llm-request-capture-active-proxy",
+   "credential-vault-core",
+   "account-selection-policy",
+   "platform-third-party-web-integration"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-10-16-Remote-LLM-Proxy.milestones.org",
+   "milestones/2026-09-24-Remote-Mode.milestones.org"
+  ],
+  "companion_tokens": 35701,
+  "est_tokens_with_primer": 140504
+ },
+ {
+  "name": "repo-packaging-and-build",
+  "repo": "agent-harbor",
+  "rationale": "Build/release reviewer: repository layout, packaging, versioning, nix/cargo guidelines, ah-lib.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Repository-Layout.md",
+   "specs/Packaging.md",
+   "specs/Versioning-Strategy.md",
+   "specs/Cargo-Workspace-Guidelines.md",
+   "specs/Subcrates-Pattern.md",
+   "specs/Modular-Nix-Configuration-Guidelines.md",
+   "specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md",
+   "specs/Nix-Devcontainer/Devcontainer-Design.md",
+   "specs/Nix-Devcontainer/Devcontainer-Test-Suite.md",
+   "specs/Nix-Devcontainer/Devcontainer-User-Setup.md",
+   "specs/ah-lib/ah-lib-file-inventory.md",
+   "specs/ah-lib/ah-lib-overview.md",
+   "specs/AGENTS.md",
+   "specs/Schemas/AGENTS.md",
+   "specs/Logging-Guidelines.md",
+   "specs/Using-Agent-Harbor-for-CI-Purposes.md",
+   "specs/ArenaMode.md"
+  ],
+  "est_tokens": 101972,
+  "seams": [],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Packaging.plan.org",
+   "milestones/Nix-Devcontainer/Devcontainer-Design.status.md"
+  ],
+  "companion_tokens": 44639,
+  "est_tokens_with_primer": 116928
+ },
+ {
+  "name": "rest-service-api",
+  "repo": "agent-harbor",
+  "rationale": "API-contract reviewer: REST service, server CLI, direct sandbox launch.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/REST-Service/API.md",
+   "specs/REST-Service/Direct-Sandbox-Launch.md",
+   "specs/REST-Service/Tech-Stack.md",
+   "specs/CLI/server.md"
+  ],
+  "est_tokens": 136809,
+  "seams": [
+   "session-core",
+   "configuration-system",
+   "cli-command-reference",
+   "platform-billing-commercial"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 151765
+ },
+ {
+  "name": "review-methodology-and-primers",
+  "repo": "agent-harbor/platform",
+  "rationale": "Meta: campaign method docs and primers (not a review target).",
+  "primer": [
+   "specs/Glossary.md"
+  ],
+  "files": [
+   "platform/specs/Review-Methodology.md",
+   "platform/specs/Platform-Architecture-Map.md",
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "est_tokens": 21123,
+  "seams": [],
+  "notes": "Process doc + primer; not a review target. Needs updating: references to specs/Public paths and a stale Justfile. Below 30K tokens (21K): consider merging with a seam neighbour.",
+  "primer_tokens": 13152,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 34275
+ },
+ {
+  "name": "sandboxing-core",
+  "repo": "agent-harbor",
+  "rationale": "OS-sandbox security reviewer (Linux/macOS): sandbox spec, profiles, egress broker, privileged daemon, sudo broker, agent safety prompts.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md",
+   "specs/Sandboxing/Egress-Broker.md",
+   "specs/Sandboxing/Local-Sandboxing-on-Linux.md",
+   "specs/Sandboxing/Local-Sandboxing-on-macOS.md",
+   "specs/Sandboxing/Privileged-Daemon.md",
+   "specs/Sandboxing/Sandbox-Profile-Catalog.md",
+   "specs/Sandboxing/Sandbox-Spec.md",
+   "specs/Sandboxing/Sudo-Broker.md",
+   "specs/Sandbox-Profiles.md",
+   "specs/CLI/sandbox.md",
+   "specs/Static-Binary-Command-Interception.md",
+   "specs/Static-Binary-Command-Interception.macOS.md",
+   "specs/Privileged-Session-Prerequisites.md"
+  ],
+  "est_tokens": 87651,
+  "seams": [
+   "sandboxing-windows",
+   "agentharborfs",
+   "llm-request-capture-active-proxy"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Sandboxing/Egress-Broker.milestones.org",
+   "milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md",
+   "milestones/Local-Sandboxing-on-macOS.status.md",
+   "milestones/Sandboxing/Sudo-Broker.milestones.org",
+   "milestones/2026-09-29-Sandbox-Profiles.milestones.org",
+   "milestones/Sandbox-Profiles.milestones.org",
+   "milestones/Static-Binary-Command-Interception.milestones.org"
+  ],
+  "companion_tokens": 85574,
+  "est_tokens_with_primer": 102607
+ },
+ {
+  "name": "sandboxing-windows",
+  "repo": "agent-harbor",
+  "rationale": "Windows security/internals reviewer: Windows local sandboxing (72K spec alone).",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Sandboxing/Local-Sandboxing-on-Windows.md",
+   "specs/Sandboxing/Sandbox-Spec.md",
+   "specs/Sandboxing/Privileged-Daemon.md"
+  ],
+  "est_tokens": 80201,
+  "seams": [
+   "sandboxing-core",
+   "agentharborfs"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Sandboxing/Local-Sandboxing-on-Windows.status.md"
+  ],
+  "companion_tokens": 4870,
+  "est_tokens_with_primer": 95157
+ },
+ {
+  "name": "sensitive-data-protection",
+  "repo": "agent-harbor",
+  "rationale": "Data-protection/DLP reviewer: sensitive data sources, store-key custody, outbound secret shielding, restricted sessions, safety prompts.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Sensitive-Data-Sources.md",
+   "specs/Sensitive-Store-Key-Custody.md",
+   "specs/Outbound-Secret-Shielding.md",
+   "specs/Restricted-Sessions-and-Credential-Isolation.md",
+   "specs/Agent-Safety-Prompts.md",
+   "specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md",
+   "specs/Credential-Threat-Model.md"
+  ],
+  "est_tokens": 95303,
+  "seams": [
+   "credential-vault-core",
+   "remote-llm-proxy",
+   "sandboxing-core"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-10-16-Sensitive-Data-Sources.milestones.org",
+   "milestones/Outbound-Secret-Shielding.milestones.org",
+   "milestones/Restricted-Sessions-and-Credential-Isolation.milestones.org",
+   "milestones/2026-10-17-Agent-Safety-Prompts.milestones.org"
+  ],
+  "companion_tokens": 175779,
+  "est_tokens_with_primer": 110259
+ },
+ {
+  "name": "session-core",
+  "repo": "agent-harbor",
+  "rationale": "Session-model reviewer: lifecycle, events, sharing, starting points, multi-participant, sub-session, recorder, schemas.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Session-Lifecycle.md",
+   "specs/Session-Events.md",
+   "specs/Session-Sharing.md",
+   "specs/Session-Starting-Points.md",
+   "specs/Multi-Participant-Sessions.md",
+   "specs/Sub-Session-Reporting.md",
+   "specs/RunningAgent.md",
+   "specs/Automation-Session-Lifecycle.md",
+   "specs/ah-agent-record.md",
+   "specs/Schemas/session-events.ingest.schema.json",
+   "specs/Schemas/session-events.schema.json",
+   "specs/CLI/session.md",
+   "specs/Agent-Time-Travel.md"
+  ],
+  "est_tokens": 109452,
+  "seams": [
+   "chat-history-encrypted-store",
+   "session-import-search-archive",
+   "long-horizon-and-task-orchestration",
+   "fleet-executors",
+   "workspaces-and-execution-profiles",
+   "agentharborfs"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Session-Lifecycle.milestones.org",
+   "milestones/Session-Sharing.milestones.org",
+   "milestones/Session-Starting-Points.plan.org",
+   "milestones/RunningAgent.milestones.org",
+   "milestones/Automation-Session-Lifecycle.milestones.org"
+  ],
+  "companion_tokens": 157455,
+  "est_tokens_with_primer": 124408
+ },
+ {
+  "name": "session-import-search-archive",
+  "repo": "agent-harbor",
+  "rationale": "Search/import reviewer: federated search, native-session ingestion/migration, fleet archive, semantic index, screen activity archive.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Federated-Session-Search.md",
+   "specs/Fleet-Session-Archive.md",
+   "specs/Native-Session-Migration.md",
+   "specs/Semantic-Index.md",
+   "specs/Screen-Activity-Archive.md",
+   "specs/CLI/search.md"
+  ],
+  "est_tokens": 71817,
+  "seams": [
+   "chat-history-encrypted-store",
+   "session-core",
+   "fleet-executors"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-09-25-Federated-Session-Search.milestones.org",
+   "milestones/2026-10-21-Fleet-Session-Archive.milestones.org",
+   "milestones/Native-Session-Migration.milestones.org"
+  ],
+  "companion_tokens": 115341,
+  "est_tokens_with_primer": 86773
+ },
+ {
+  "name": "spec-process-and-issue-tooling",
+  "repo": "agent-harbor",
+  "rationale": "Process reviewer: spec writing/refinement loop, milestone and issue file formats, spec index agent, issue tracking, design-first.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Spec-Writing.md",
+   "specs/Milestones-Files.md",
+   "specs/Spec-Index-Agent.md",
+   "specs/Agentic-Issue-Tracking.md",
+   "specs/Design-First-Product-Development.md",
+   "specs/Implementation-Agent.md"
+  ],
+  "est_tokens": 71917,
+  "seams": [
+   "code-review-agents-and-bench",
+   "long-horizon-and-task-orchestration"
+  ],
+  "notes": "Spec-Writing.md is the doc defining the refinement loop itself.",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Spec-Writing.milestones.org",
+   "milestones/2026-10-07-agentic-issue-tracking.milestones.org",
+   "milestones/2026-10-01-design-first-product-development.milestones.org"
+  ],
+  "companion_tokens": 73961,
+  "est_tokens_with_primer": 86873
+ },
+ {
+  "name": "testing-infrastructure",
+  "repo": "agent-harbor",
+  "rationale": "Test-architecture reviewer: test architecture, resource profiles, E2E designs, scenario format, mock server.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Testing-Architecture.md",
+   "specs/AH-Test-Resource-Profile.md",
+   "specs/E2E-Long-Horizon-Testing-Design.md",
+   "specs/E2E-Orchestration-SDK-Testing-Design.md",
+   "specs/E2E-Test-Migration-Report.md",
+   "specs/E2E-Test-Remaining-Work.md",
+   "specs/Scenario-Format.md",
+   "specs/Terminal-Config.md",
+   "specs/Testing-External-TUI-Programs.md",
+   "specs/Testing-TUI-with-Ratatui-TestBackend.md",
+   "specs/TUI-Testing-Architecture.md",
+   "specs/WebUI-Testing-Architecture.md",
+   "specs/WebUI-Test-Scenarios.md",
+   "specs/Mock-Server-Design.md"
+  ],
+  "est_tokens": 83415,
+  "seams": [
+   "multi-os-testing-vms",
+   "tui-and-multiplexers"
+  ],
+  "notes": "E2E-Test-Migration-Report / E2E-Test-Remaining-Work / WebUI-Test-Performance-Report are dated status reports.",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Scenario-Format.status.md"
+  ],
+  "companion_tokens": 4533,
+  "est_tokens_with_primer": 98371
+ },
+ {
+  "name": "third-party-agents-integrations",
+  "repo": "agent-harbor",
+  "rationale": "Agent-integration reviewer: per-agent behaviour, hooks, ACP, harnesses, launchers.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md",
+   "specs/3rd-Party-Agents/Amp-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Amp.md",
+   "specs/3rd-Party-Agents/AntiGravity.md",
+   "specs/3rd-Party-Agents/Claude-Code-Hooks.md",
+   "specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Claude-Code-Web.md",
+   "specs/3rd-Party-Agents/Claude-Code.md",
+   "specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md",
+   "specs/3rd-Party-Agents/Codex-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Codex.md",
+   "specs/3rd-Party-Agents/Crush.md",
+   "specs/3rd-Party-Agents/Cursor-CLI.md",
+   "specs/3rd-Party-Agents/Cursor-Cloud.md",
+   "specs/3rd-Party-Agents/Cursor-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Cursor.md",
+   "specs/3rd-Party-Agents/Gemini-CLI.md",
+   "specs/3rd-Party-Agents/Gemini-Recording-Notes.md",
+   "specs/3rd-Party-Agents/GitHub-Copilot-CLI.md",
+   "specs/3rd-Party-Agents/GitHub-Copilot-Coding-Agent.md",
+   "specs/3rd-Party-Agents/GitHub-Copilot-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Goose-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Goose.md",
+   "specs/3rd-Party-Agents/Grok-Recording-Notes.md",
+   "specs/3rd-Party-Agents/Groq-Code-CLI.md",
+   "specs/3rd-Party-Agents/Jules-Cloud.md",
+   "specs/3rd-Party-Agents/OpenAI-Codex-CLI.md",
+   "specs/3rd-Party-Agents/OpenAI-Codex-Web.md",
+   "specs/3rd-Party-Agents/OpenCode-Recording-Notes.md",
+   "specs/3rd-Party-Agents/OpenCode.md",
+   "specs/3rd-Party-Agents/OpenHands.md",
+   "specs/3rd-Party-Agents/Qwen-Recording-Notes.md",
+   "specs/3rd-Party-Agents/README.md",
+   "specs/3rd-Party-Agents/Sourcegraph-Cody-CLI.md",
+   "specs/3rd-Party-Agents/VS-Code-Extension-Automation.md",
+   "specs/3rd-Party-Agents/VS-Code-Extensions-Note.md",
+   "specs/ACP.extensions.md",
+   "specs/ACP.md",
+   "specs/ACP.wishlist.md",
+   "specs/Agent-Harnesses/Agent-Harbor-Harnesses.md",
+   "specs/Agent-Harnesses/Coding-Agent-Harness.md",
+   "specs/Agent-Harnesses/Delegating-Agent-Harness.md",
+   "specs/Agent-Harnesses/Workspace-Manager-Harness.md",
+   "specs/Antigravity-Launcher.md",
+   "specs/Cursor-Launcher.md",
+   "specs/CLI/direct-launchers.md"
+  ],
+  "est_tokens": 145753,
+  "seams": [
+   "llm-request-capture-active-proxy",
+   "credential-sync-and-minting"
+  ],
+  "notes": "*-Recording-Notes.md are scratch notes.",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Cloud-Providers/Claude-Code-Web.status.md",
+   "milestones/Cloud-Providers/Codex.status.md",
+   "milestones/Cloud-Providers/Cursor.status.md",
+   "milestones/Antigravity-Launcher.milestones.org",
+   "milestones/Cursor-Launcher.milestones.org"
+  ],
+  "companion_tokens": 19562,
+  "est_tokens_with_primer": 160709
+ },
+ {
+  "name": "tui-and-multiplexers",
+  "repo": "agent-harbor",
+  "rationale": "TUI/terminal reviewer: TUI PRD, dashboards, keyboard, threading, multiplexer research.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/TUI-Color-Theme.md",
+   "specs/TUI-Dashboard-MVP.md",
+   "specs/TUI-Dashboard-Test-Scenarios.md",
+   "specs/TUI-Keyboard-Shortcuts.md",
+   "specs/TUI-PRD.md",
+   "specs/TUI-Threading.md",
+   "specs/Task-Entry-TUI-PRD.md",
+   "specs/Agent-Activity-TUI-PRD.md",
+   "specs/Terminal-Multiplexers/Emacs.md",
+   "specs/Terminal-Multiplexers/GNU-Screen.md",
+   "specs/Terminal-Multiplexers/Ghostty.md",
+   "specs/Terminal-Multiplexers/Kitty.md",
+   "specs/Terminal-Multiplexers/Multiplexer-Description-Template.md",
+   "specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md",
+   "specs/Terminal-Multiplexers/TUI-Rendering-Optimization-Research.md",
+   "specs/Terminal-Multiplexers/Tilix.md",
+   "specs/Terminal-Multiplexers/Vim.md",
+   "specs/Terminal-Multiplexers/WezTerm.md",
+   "specs/Terminal-Multiplexers/Windows-Terminal.md",
+   "specs/Terminal-Multiplexers/Zellij.md",
+   "specs/Terminal-Multiplexers/iTerm2.md",
+   "specs/Terminal-Multiplexers/tmux.md",
+   "specs/CLI/tui.md"
+  ],
+  "est_tokens": 114729,
+  "seams": [
+   "webui-gui-desktop",
+   "testing-infrastructure"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/TUI-Dashboard-MVP.status.md",
+   "milestones/TUI.status.md"
+  ],
+  "companion_tokens": 30327,
+  "est_tokens_with_primer": 129685
+ },
+ {
+  "name": "usage-limits-and-telemetry",
+  "repo": "agent-harbor",
+  "rationale": "Metering/observability reviewer: account limits dashboard, OTel export, public badges, session analytics.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Account-Limits-Dashboard.md",
+   "specs/OpenTelemetry-Observability-Export.md",
+   "specs/Public-Telemetry-Badges.md",
+   "specs/Session-Analytics.md",
+   "specs/Spend-Circuit-Breakers.md"
+  ],
+  "est_tokens": 118410,
+  "seams": [
+   "platform-billing-commercial",
+   "account-selection-policy"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/2026-10-21-Account-Limits-Dashboard.milestones.org",
+   "milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org",
+   "milestones/2026-10-22-Public-Telemetry-Badges.milestones.org",
+   "milestones/Session-Analytics.milestones.org",
+   "milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org"
+  ],
+  "companion_tokens": 210258,
+  "est_tokens_with_primer": 133366
+ },
+ {
+  "name": "voice",
+  "repo": "agent-harbor",
+  "rationale": "Voice UX reviewer.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Voice-Channel.md",
+   "specs/Voice-Backend-System.md",
+   "specs/CLI/voice.md"
+  ],
+  "est_tokens": 16493,
+  "seams": [
+   "communication-channels",
+   "webui-gui-desktop"
+  ],
+  "notes": "Small (<30K): merge into webui-gui-desktop or communication-channels if desired. Below 30K tokens (16K): consider merging with a seam neighbour.",
+  "primer_tokens": 14956,
+  "companions": [],
+  "companion_tokens": 0,
+  "est_tokens_with_primer": 31449
+ },
+ {
+  "name": "webui-gui-desktop",
+  "repo": "agent-harbor",
+  "rationale": "Frontend/product reviewer: WebUI PRD, GUI, Slint launcher, docs site, design system, marketplace UI.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/WebUI-PRD.md",
+   "specs/WebUI-Test-Performance-Report.md",
+   "specs/Agent-Harbor-GUI.md",
+   "specs/Slint-Tier1-Launcher-PRD.md",
+   "specs/Docs-Site-PRD.md",
+   "specs/Design-System/Design-System.md",
+   "specs/Design-System/Docs-Site-Design-Brief.md",
+   "specs/Design-System/Platform-Design-Brief.md",
+   "specs/Design-System/Slint-Tier1-Launcher-Design-Brief.md",
+   "specs/Design-System/TUI-Design-Brief.md",
+   "specs/Design-System/Theme-Dark-NeonCyan.md",
+   "specs/Design-System/Theme-Light-Figma.md",
+   "specs/Design-System/WebUI-Design-Brief.md",
+   "specs/Design-System/Website-Design-Brief.md",
+   "specs/Feature-Catalog.md",
+   "specs/Feature-Catalog-WebUI.md",
+   "specs/Click-To-Open-File.md",
+   "specs/CLI/webui.md",
+   "specs/CLI/desktop.md",
+   "specs/CLI/onboard.md",
+   "specs/Handling-AH-URL-Scheme.md"
+  ],
+  "est_tokens": 91361,
+  "seams": [
+   "tui-and-multiplexers",
+   "extensions-plugins"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Agent-Harbor-GUI.plan.org",
+   "milestones/Agent-Harbor-GUI.status.md",
+   "milestones/WebUI.status.md",
+   "milestones/Handling-AH-URL-Scheme.status.md"
+  ],
+  "companion_tokens": 32510,
+  "est_tokens_with_primer": 106317
+ },
+ {
+  "name": "workflow-graphs-and-triggers",
+  "repo": "agent-harbor",
+  "rationale": "Workflow-DSL/event-trigger reviewer: graph workflows (--loop=custom), workflow commands, scheduled tasks, triggers, server-initiated workflows, capability model, prompt injection.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Graph-Workflows.md",
+   "specs/Workflows.md",
+   "specs/Scheduled-Tasks.md",
+   "specs/Trigger-Bindings.md",
+   "specs/Server-Initiated-Workflows.md",
+   "specs/Agent-Capability-Model.md",
+   "specs/Prompt-Engineering.md"
+  ],
+  "est_tokens": 58584,
+  "seams": [
+   "long-horizon-and-task-orchestration",
+   "communication-channels"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Scheduled-Tasks.milestones.org",
+   "milestones/Agent-Capability-Model.milestones.org"
+  ],
+  "companion_tokens": 26641,
+  "est_tokens_with_primer": 73540
+ },
+ {
+  "name": "workspaces-and-execution-profiles",
+  "repo": "agent-harbor",
+  "rationale": "Workspace/repo-model reviewer: workspaces, repo materialization, execution profiles, task resources, branch workflow, workspace templates.",
+  "primer": [
+   "specs/Glossary.md",
+   "specs/Superseded-Models.md"
+  ],
+  "files": [
+   "specs/Workspaces.md",
+   "specs/Workspace-Repositories.md",
+   "specs/Schemas/project-materializer.v1.schema.json",
+   "specs/Execution-Profiles.md",
+   "specs/Task-Resource-Management.md",
+   "specs/Composable-Branch-Agent-Workflow.md",
+   "specs/CLI-Repository-Selection.md",
+   "specs/Workspace-Templates.md",
+   "specs/Enabled-Practices.md",
+   "specs/CLI/workspace.md",
+   "specs/CLI/repo.md",
+   "specs/CLI/execution-profile.md"
+  ],
+  "est_tokens": 82252,
+  "seams": [
+   "session-core",
+   "agentharborfs",
+   "fleet-executors"
+  ],
+  "notes": "",
+  "primer_tokens": 14956,
+  "companions": [
+   "milestones/Task-Resource-Management.milestones.org",
+   "milestones/2026-10-06-Enabled-Practices.milestones.org"
+  ],
+  "companion_tokens": 88364,
+  "est_tokens_with_primer": 97208
+ }
+]

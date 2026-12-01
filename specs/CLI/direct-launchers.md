@@ -139,6 +139,23 @@ COMMON OPTIONS
                            here, and arguments after `--` are refused.
                            `--api-base-url` wins when both are given. `ah
                            session new` takes the same flag.
+  --label <k=v>           Label the task the launch creates; repeatable. Needs a
+                           server (`--server`, `--api-base-url` or
+                           `AH_API_BASE_URL`): the labels ride the task request,
+                           and a launch on this machine, which records none, is
+                           REFUSED rather than silently dropping them. A value
+                           without `=` is refused before anything is sent. A
+                           Manager marks a worker it starts for a conversation
+                           with `--label ah.conversation=<id>`
+                           (Manager-Agent.md FM-AREQ52). The key is non-empty
+                           without whitespace, and a key given two values is
+                           refused. Keys in the namespaces the server owns
+                           (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+                           `agentHarbor*`) are refused before anything is sent
+                           (the server refuses `ah.workspace.*`, `ah.launch.*`
+                           and unknown `agentHarbor*` keys itself); use the flag
+                           that means them (`--executor`, `--role`). `ah session
+                           new` takes the same flag.
   --executor <ID>         Run on this executor (as `ah executor list` names it)
   --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
                            repeatable; needs a server
@@ -334,7 +351,7 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 
-  # A host-home launch (the `ai --ah-lite` composition): the current
+  # A host-home launch (the fleet's composition): the current
   # checkout, the caller's own HOME and login, recorded, no sandbox
   ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
     --home-isolation host
@@ -454,9 +471,9 @@ and `ah code` follow the same rule.
 
 A **host-home launch** runs an agent the way the operator would run it
 without Agent Harbor, in the same checkout and with the same login, while
-Agent Harbor still records and supervises it. The fleet's `ai --ah-lite`
-wrapper (in the operator's dotfiles, not part of Agent Harbor) is this
-composition:
+Agent Harbor still records and supervises it. The fleet's own launcher
+(not part of Agent Harbor) launches agents, normally in a tmux pane, with
+this composition:
 
 ```text
 ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable \
