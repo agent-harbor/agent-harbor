@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: planned
   :recorded: 2026-12-01
   :observed_in: agent-harbor @ 004a92ac856
   :area: crates/ah-rest-server/src/dependencies.rs, ah-bot-manager
@@ -31,7 +31,10 @@
 
 * Plan
 
-  The GitHub-Channel owner adds the PostgreSQL migration and a PostgreSQL test
-  of both stores ([[file:../milestones/GitHub-Channel.milestones.org][GitHub-Channel]]). The hub-HA plan lists it as a prerequisite
-  of a deployment's cutover, in FHA-M4, and the copy tool gets its delta rule
-  once the table exists.
+  FHA-M4 of [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], under FHA-AREQ3 (every table a PostgreSQL hub
+  uses lives in PostgreSQL). GitHub-Channel has no live owner, so agent-upgrades and
+  main-manager gave the work to the hub-HA campaign on 2026-12-01. The
+  executor is =hub-ha-legacy=, after FHA-M2. The work is the PostgreSQL
+  migration and the store paths, test-first, with the feature's tests run on
+  both backends. The copy tool gets the tables' delta rules once they exist.
+  This issue is closed with the landing sha.

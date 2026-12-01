@@ -500,7 +500,7 @@
     - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
     - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
-    - [ ] Prerequisites of a deployment's cutover, found by FHA-M5's schema survey (2026-12-01): 9 tables exist only in the SQLite migrations, yet the PostgreSQL-mode server queries them. The fixes are their features' owners'; this plan tracks them.
+    - [ ] Prerequisites of a deployment's cutover, found by FHA-M5's schema survey (2026-12-01): 9 tables exist only in the SQLite migrations, yet the PostgreSQL-mode server queries them. Neither feature has a live owner, so they are FHA-M4 work under FHA-AREQ3 (agent-upgrades and main-manager, 2026-12-01), done by =hub-ha-legacy= after FHA-M2. The work is the PostgreSQL migrations and store paths, test-first, with each feature's tests run on both backends. Each issue is closed with its landing sha.
       - GitHub-Channel: =chat_project_bindings=, =chat_webhook_deliveries= ([[file:../issues/2026-12-01-postgresql-mode-github-channel-stores-query-tables-postgresql-does-not-have.org][issue]]).
       - Delegated-Agent-Layer: the seven =delegated_agent*= tables ([[file:../issues/2026-12-01-postgresql-mode-delegated-agent-stores-query-tables-postgresql-does-not-have.org][issue]]).
       Six more SQLite-only tables are not migrated, each for a cited reason:
