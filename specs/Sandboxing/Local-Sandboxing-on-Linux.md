@@ -704,14 +704,64 @@ overlay mounts live in its mount namespace and end with it.
   proposed §21 split.
 - The job's `pids.max`, `memory.max` and `cpu.max` therefore bound all its
   containers together.
-- A container never sits under `runquota/`. Its work counts as the job's work
-  without a lease, even when a leased step started it.
-- Per‑container `--memory`, `--cpus` and `--pids-limit` are not enforced in
-  this phase. The job's limits bound them. Test
+- **Each container is a leased tree** (decision of 2026‑12‑01 by the CI
+  campaign's owner). Container work is admitted by RunQuota like any other
+  leased work, so the rule that only leased work is gated holds for
+  containers too. Podman keeps `cgroups = "disabled"`, so it creates no
+  cgroups of its own. The service's OCI runtime is instead Agent Harbor's
+  wrapper around `crun` (`runtime = "ah-oci-runtime"` in the generated
+  `containers.conf`), and the wrapper gives each container a lease:
+  1. **Create.** `crun create` makes the container's init process, stopped
+     before its program runs. The wrapper then starts one lease holder for the
+     container: a small process of the wrapper that is a RunQuota client of
+     the job's carried endpoint (§5.4.2).
+  2. **Request.** The holder asks for one lease:
+     - width `1:<cores>`, or `1:N` when the container was started with
+       `--cpus N`;
+     - the container's `--memory` as the lease's memory, when given;
+     - stats key `ci/container/<image reference>`;
+     - session `ci/job/<AH_SANDBOX_JOB_ID>/containers`. This is the job's own
+       session group for its containers. The service starts before any step
+       has named its session, and session groups rank requests only within
+       the job's owner, so the step's session is not needed.
+
+     The request waits in admission as a leased step does.
+
+  3. **Grant.** On the grant, the holder creates the placement leaf the
+     RunQuota client creates for a capped tree
+     (`RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/runquota`:
+     `runquota/group-<session>/cap-<…>/` with `cpu.max` = the grant and
+     `memory.max` = the lease's memory). It moves the container's init
+     process into the leaf, and the wrapper runs `crun start`. The container
+     and everything it starts run at the granted width.
+  4. **Release.** The holder watches the init process through a pidfd. When
+     the process exits, the holder removes the leaf once it is empty and
+     closes its connection, which releases the lease. `crun delete` makes
+     sure of both. If the holder itself dies, the daemon reclaims the lease
+     as it does for any lost supervisor. Teardown's recursive `cgroup.kill`
+     ends what is left.
+  5. **Denial.** The daemon may refuse the request, or the endpoint may be
+     unreachable or not carried. Then the container runs **unleased**, in the
+     service's own cgroup inside `job/`, under `job/`'s bounds. The wrapper
+     writes one notice line to the container's log and to the job's standard
+     error, naming the reason. A container is never failed for want of a
+     lease.
+
+  Tests:
+  - `t_ah_sandbox_job_container_holds_a_lease`: `docker run` of a busy loop
+    shows a lease in session `ci/job/<id>/containers` in the daemon's
+    `leases --json`, and the container runs at the granted width above
+    `job/`'s `cpu.max`.
+  - `t_ah_sandbox_job_container_releases_its_lease_on_exit`.
+  - `t_ah_sandbox_job_container_runs_unleased_when_denied`: a daemon that
+    refuses gives a container that still runs, within `job/`'s `cpu.max`,
+    with the notice line.
+
+- Per‑container `--cpus` and `--memory` bound a leased container (above).
+  `--pids-limit`, and both flags for a container that runs unleased, are not
+  enforced in this phase; the job's limits bound them. Test
   `t_ah_sandbox_job_docker_resource_flags_are_bounded_by_the_job` pins what the
   CLI reports.
-- Giving containers their own writable `job/containers/` subtree, under the
-  job's limits, is deferred. It needs the §21 split to land first.
 
 **What `--privileged` maps to.** It grants nothing beyond the job.
 
