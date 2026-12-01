@@ -1615,11 +1615,17 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   (feed, terminal or LLM view) to that session, and the Instructions Card follows it. The
   glyph whose transcript is shown has the selected fill; both glyphs are toggle buttons
   (`aria-pressed`), reachable by Tab, named "Show the Manager's transcript" and "Show
-  <session>'s transcript". The asking agent's terminal is that session's TUI view (TDP-AREQ11). While the form shows
-  the embedded session view, the central column shows the Manager's transcript, and its glyph in
-  the pair is selected. When the form is collapsed or closed, the central column returns to the
-  asking agent's transcript (operator, 2026-11-27). _Approved 2026-11-30 by ZK
-  (ah-manager-questions, ux-home A)._
+  <session>'s transcript". The asking agent's terminal is that session's TUI view
+  (TDP-AREQ11). While the form shows the embedded session view, the central column shows the
+  Manager's transcript, and its glyph in the pair is selected. When the form is collapsed or
+  closed, the central column returns to the asking agent's transcript (operator, 2026-11-27).
+  _Approved 2026-11-30 by ZK (ah-manager-questions, ux-home A)._
+  - Until each session has its own terminal and LLM models, the column's TUI and LLM views of
+    the Manager show "Open the Manager", a link to the Manager fork's own task page, and never
+    another session's content
+    ([plan MQ6b](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)).
+  - When no Manager is live, the pill shows only the asker, and the embedded view stays in the
+    column.
 - **Composing.** While the Manager composes a reframed question, the original item's row shows
   "Manager composing" with a stop button, and the operator can answer the original meanwhile.
   The indicator, like the revealed follow-up questions below, follows `ui.motion` and

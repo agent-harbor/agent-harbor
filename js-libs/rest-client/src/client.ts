@@ -6322,7 +6322,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6486,7 +6486,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared

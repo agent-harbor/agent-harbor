@@ -16,6 +16,8 @@
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 # - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
+# - checks.ah-fleet-hub-no-idle-exit-eval-test: evaluation test that the hub never idles out
+#   and its unit restarts on a clean exit
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 # - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
@@ -153,6 +155,14 @@
           ah-fleet-hub-alone-eval-test = import ./nixos-modules/tests/ah-fleet-hub-alone-eval-test.nix {
             inherit pkgs system;
           };
+
+          # Evaluation test (no VM, a stub binary): the hub never idles out
+          # (`--idle-timeout 0`) and its unit restarts on a clean exit.
+          ah-fleet-hub-no-idle-exit-eval-test =
+            import ./nixos-modules/tests/ah-fleet-hub-no-idle-exit-eval-test.nix
+              {
+                inherit pkgs system;
+              };
 
           # Evaluation test (no VM, a stub binary) of the fleet hub's appliance
           # mode: the /var/lib/ah hierarchy, RequiresMountsFor on every unit

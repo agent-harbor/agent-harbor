@@ -1,0 +1,38 @@
+#+TITLE: stackable-hooks links hook nodes with plain stores that lock-free dispatchers read
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents 89fd6433c2, read from the source (independent review of specs/Stackable-Hooks-Coordination-ABI.md, rq-ahsbx)
+  :area: crates/stackable-hooks/src/ld_preload.rs (insert_node ~901-918, dispatch ~860), crates/stackable-hooks/src/dyld_insert_libraries.rs (~1175-1192)
+  :kind: data race
+  :END:
+
+* Observed
+
+  Registration links a node into a hook registry under the registry's mutex,
+  but with plain stores (~(*node).next = …~ then ~(*shared).head = node~ or
+  ~(*current).next = node~), and every dispatcher and ~call_next~ walks the
+  list with plain loads and no lock. Nothing orders the write of
+  ~node->next~ (and of the node's ~hook~ and ~priority~) before the store
+  that publishes the node, so the compiler or a weakly ordered CPU (arm64)
+  can let another thread see the node before its fields. Hooks register
+  from constructors, so this matters when a participant is loaded with
+  ~dlopen~ into a process whose other threads are already calling hooked
+  functions.
+
+* Expected
+
+  DESIGN.md "Propagation Registry" sets the rule for the other lock-free
+  list in the crate: a writer fills in the node and only then publishes it
+  with ~head.store(node, Release)~, and readers load with ~Acquire~. The hook
+  registries are read the same way and need the same rule.
+  specs/Stackable-Hooks-Coordination-ABI.md (Proposed) § 1 "Publication"
+  requires it for version 1.
+
+* Test
+
+  Conformance check C10 (eight threads calling hooked functions while a
+  participant is loaded with ~dlopen~) on aarch64; a unit test can model the
+  ordering with loom.

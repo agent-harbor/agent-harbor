@@ -153,6 +153,43 @@ pub struct VmMarkerEvidence {
     pub virtualization: String,
 }
 
+impl VmMarkerEvidence {
+    /// Whether the marker checked was the production one ([`MARKER_PATH`]),
+    /// which is the only case in which layer 1 is actually in force.
+    ///
+    /// A stand-in marker ([`crate::fixtures::stand_in_vm_marker`]) passes
+    /// every check above for the same reasons the real one does — it writes
+    /// its own marker, its own `hypervisor` CPU flag, and is accepted only
+    /// because the acting uid is overridden alongside it — so "marker ok"
+    /// alone cannot tell the two apart. **Every macOS run is in that case**:
+    /// nothing provisions a disposable macOS machine, and the probe's three
+    /// sources (`/proc/cpuinfo`, `/sys/class/dmi/id`,
+    /// `/proc/device-tree/compatible`) do not exist on it at all.
+    pub fn is_production_marker(&self) -> bool {
+        self.marker_path == Path::new(MARKER_PATH)
+    }
+
+    /// What a log line or an evidence record adds about *which* marker was
+    /// checked: nothing for the production one, and an explicit `STANDING
+    /// IN` for anything else.
+    ///
+    /// Layer 1 is the strongest layer here — it is what makes allowing a
+    /// destructive command at all defensible — so its absence is the one
+    /// that must never read as a pass. An unqualified `marker ok` did: it is
+    /// what a macOS run printed, where there is no disposable machine to be
+    /// on.
+    pub fn standing_in_note(&self) -> String {
+        if self.is_production_marker() {
+            String::new()
+        } else {
+            format!(
+                " — STANDING IN: not the production marker ({MARKER_PATH}), so this run is NOT \
+                 on a disposable machine and layer 1 is NOT in force"
+            )
+        }
+    }
+}
+
 /// Describe why `path` could be written by `acting_uid`, if it could. Group
 /// and other write bits count regardless of membership; owning the file
 /// counts because an owner can always `chmod` it. POSIX ACLs are not
@@ -297,5 +334,30 @@ mod tests {
         assert!(probe.evidence().is_err());
         std::fs::write(&cpuinfo, "flags\t\t: fpu hypervisor sse2\n").expect("write");
         assert!(probe.evidence().is_ok());
+    }
+
+    /// The note is empty for the production marker and names the production
+    /// path for anything else. Both directions matter: a note that were
+    /// always printed would stop meaning anything, and one that were never
+    /// printed is the gap it exists to close.
+    #[test]
+    fn only_the_production_marker_records_no_stand_in_note() {
+        let production = VmMarkerEvidence {
+            marker_path: PathBuf::from(MARKER_PATH),
+            nonce_prefix: "01234567".to_string(),
+            virtualization: "a hypervisor".to_string(),
+        };
+        assert!(production.is_production_marker());
+        assert_eq!(production.standing_in_note(), "");
+
+        let stand_in = VmMarkerEvidence {
+            marker_path: PathBuf::from("/tmp/somewhere/safety-nonce"),
+            ..production
+        };
+        assert!(!stand_in.is_production_marker());
+        let note = stand_in.standing_in_note();
+        assert!(note.contains("STANDING IN"), "{note}");
+        assert!(note.contains(MARKER_PATH), "{note}");
+        assert!(note.contains("NOT in force"), "{note}");
     }
 }
