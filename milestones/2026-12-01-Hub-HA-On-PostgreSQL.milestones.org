@@ -476,7 +476,7 @@
 *** Deliverables
     - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
     - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
-    - [ ] Bundle import and the backfill sync state work on PostgreSQL. Found 2026-12-01 by hub-ha-history: =PgContentStore= answers =InvalidArgument= to both, so chats reach a PostgreSQL hub only through upsert, and a hub fed by the session import could not cut over. Same semantics as SQLite, tested with an import round-trip over the conformance corpus. Coordinate with fsa-mgr (FSA12's =PgContentStore=) and session-search-mgr (Hub-Synced-Session-Search).
+    - [ ] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call.
 
 *** Verification
     - test_name: history_store_conformance_on_both_backends
