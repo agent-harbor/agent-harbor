@@ -1961,6 +1961,9 @@ pub struct Database {
     /// holds ([`Database::read_pool`]); `None` on PostgreSQL and in-memory
     /// SQLite, whose reads use `pool`.
     sqlite_read_pool: Option<AnyPool>,
+    /// The connect options and the SQLCipher key (SDS3) of a SQLite file
+    /// database, for [`Database::side_read_connection`]; `None` otherwise.
+    sqlite_side: Option<(AnyConnectOptions, Option<DatabaseKey>)>,
     /// Explicit hosted request-context establisher. PostgreSQL tenant stores
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
@@ -2511,6 +2514,8 @@ impl Database {
             } else {
                 None
             };
+            let sqlite_side =
+                sqlite_read_pool.is_some().then(|| (connect_options.clone(), key.clone()));
 
             // Create pool
             let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
@@ -2522,6 +2527,7 @@ impl Database {
                 backend,
                 reader_pool: None,
                 sqlite_read_pool,
+                sqlite_side,
                 tenant_transaction_context: None,
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
@@ -2604,6 +2610,7 @@ impl Database {
             backend,
             reader_pool: None,
             sqlite_read_pool: None,
+            sqlite_side: None,
             tenant_transaction_context: None,
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
@@ -2668,6 +2675,49 @@ impl Database {
     /// in-memory SQLite database, it is [`Database::pool`].
     pub fn read_pool(&self) -> &AnyPool {
         self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// A new read-only connection to this SQLite file database outside its
+    /// pools, for a watcher that polls on its own (the REST server's
+    /// `PRAGMA data_version` probes): one connection, opened lazily, under
+    /// the same key and pragmas as [`Self::read_pool`]'s (`PRAGMA key` first
+    /// on a SQLCipher file, SDS3), `query_only`, with its statements not
+    /// logged. `None` on PostgreSQL and on an in-memory database, which have
+    /// no file another connection could change.
+    ///
+    /// Built from the database URL alone, such a connection opened an
+    /// encrypted `daemon.sqlite` unkeyed and every read failed with
+    /// `SQLITE_NOTADB` ("file is not a database", production 0.6.18 HF9).
+    pub fn side_read_connection(&self) -> Option<AnyPool> {
+        use sqlx::ConnectOptions as _;
+        use sqlx::Executor as _;
+        let (options, key) = self.sqlite_side.clone()?;
+        Some(
+            AnyPoolOptions::new()
+                .min_connections(0)
+                .max_connections(1)
+                .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .after_connect(move |conn, _meta| {
+                    let key = key.clone();
+                    Box::pin(async move {
+                        if let Some(key) = &key {
+                            crate::sqlcipher::key_daemon_connection(conn, key).await?;
+                        }
+                        for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                            conn.execute(statement).await.map_err(|error| {
+                                sqlx::Error::Protocol(format!(
+                                    "failed to configure SQLite side connection {name}: {error}"
+                                ))
+                            })?;
+                        }
+                        conn.execute("PRAGMA query_only = ON").await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with(options.disable_statement_logging()),
+        )
     }
 
     /// Raise `session_id`'s recording high-water mark to `seq` (never lower
@@ -3212,6 +3262,7 @@ impl Database {
             backend,
             reader_pool: None,
             sqlite_read_pool: None,
+            sqlite_side: None,
             tenant_transaction_context: None,
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,

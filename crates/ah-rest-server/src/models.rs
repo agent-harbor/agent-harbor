@@ -183,14 +183,20 @@ fn refresh_projected_session_events(
     cache: &mut HashMap<String, Vec<SessionEvent>>,
 ) {
     for (session_id, events) in projected {
+        // A read never adds a session to the cache (HF-mem): only the entry
+        // of a session that is appending (or was created here) is refreshed.
+        // With no entry there is nothing to merge either, so the projection
+        // is the durable history as read.
+        let Some(current) = cache.get_mut(session_id) else {
+            continue;
+        };
         // An append may publish to the cache after the projection's cache
         // snapshot but before this refresh acquires the write guard. Merge the
         // current value again so refreshing from durable history never erases
         // that concurrently published event.
-        let current = cache.get(session_id).cloned().unwrap_or_default();
-        let refreshed = merge_durable_session_events_with_cache(events.clone(), current);
+        let refreshed = merge_durable_session_events_with_cache(events.clone(), current.clone());
         if !refreshed.is_empty() {
-            cache.insert(session_id.clone(), refreshed.clone());
+            *current = refreshed.clone();
         }
         *events = refreshed;
     }
@@ -3156,7 +3162,7 @@ impl DatabaseSessionStore {
         let store = Self {
             db,
             database_access,
-            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            events: crate::session_event_cache::new_cache(),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
@@ -3222,7 +3228,7 @@ impl DatabaseSessionStore {
         let store = Self {
             db,
             database_access,
-            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            events: crate::session_event_cache::new_cache(),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
@@ -4084,25 +4090,34 @@ impl DatabaseSessionStore {
         // Performance L4): it used to cache every row it listed, which grew
         // the cache to the whole history and took its write lock per list. A
         // session not cached is read from its row, here and by `get_session`.
+        //
+        // Per record, off the async worker (production 0.6.18 HF6): decoding
+        // each row into a session parses its JSON columns, and a
+        // status-filtered list merges every row of the store.
         let mut cached_sessions = cached_sessions;
-        let mut sessions_map = HashMap::new();
-        for record in records {
-            let session_id = record.id.clone();
-            let task_record = task_records.get(&session_id).cloned();
-            let mut persisted = Self::record_to_internal_session(record, task_record);
-            persisted.session.handle = handles.remove(&session_id);
-            let mut internal = if let Some(cached) = cached_sessions.remove(&session_id) {
-                Self::merge_cached_session_with_persisted(cached, persisted)
-            } else {
-                persisted
-            };
+        let org_id = org_id.map(str::to_string);
+        let sessions_map = crate::handlers::sessions::off_worker(move || {
+            let mut sessions_map = HashMap::new();
+            for record in records {
+                let session_id = record.id.clone();
+                let task_record = task_records.get(&session_id).cloned();
+                let mut persisted = Self::record_to_internal_session(record, task_record);
+                persisted.session.handle = handles.remove(&session_id);
+                let mut internal = if let Some(cached) = cached_sessions.remove(&session_id) {
+                    Self::merge_cached_session_with_persisted(cached, persisted)
+                } else {
+                    persisted
+                };
 
-            if let Some(org_id) = org_id {
-                internal.session.org_id = Some(org_id.to_string());
+                if let Some(org_id) = org_id.as_deref() {
+                    internal.session.org_id = Some(org_id.to_string());
+                }
+
+                sessions_map.insert(session_id, internal);
             }
-
-            sessions_map.insert(session_id, internal);
-        }
+            sessions_map
+        })
+        .await?;
 
         Ok(sessions_map)
     }
@@ -4527,6 +4542,7 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+        self.seed_event_cache_for_append(session_id).await?;
 
         // Under the append lock, so two writers of the same terminal status
         // cannot both pass the check.
@@ -4604,8 +4620,28 @@ impl DatabaseSessionStore {
             );
         }
         self.event_observers.notify(session_id, &event);
+        if is_terminal_status_event(&event) {
+            self.release_ended_session_events(session_id).await;
+        }
 
         Ok(true)
+    }
+
+    /// Under the append lock, after a session's terminal status is stored
+    /// and broadcast (HF-mem2): its in-memory history is dropped (durable
+    /// history answers its reads, and an append after it seeds the entry
+    /// again: [`Self::seed_event_cache_for_append`]), and so is its
+    /// broadcaster, unless someone is subscribed to it. Only when events are
+    /// durable in SQLite: otherwise the cache is the history.
+    async fn release_ended_session_events(&self, session_id: &str) {
+        if !self.event_storage_policy.writes_to_sqlite() {
+            return;
+        }
+        self.events.write().await.remove(session_id);
+        let mut broadcasters = self.broadcasters.write().await;
+        if broadcasters.get(session_id).is_some_and(|sender| sender.receiver_count() == 0) {
+            broadcasters.remove(session_id);
+        }
     }
 
     /// Broadcast an event whose durable/cache projections are already
@@ -5107,8 +5143,15 @@ impl DatabaseSessionStore {
             .await?;
         // Appends publish to the cache before durable storage. Sampling the
         // cache after SQL closes the otherwise-visible window where a terminal
-        // event could be absent from both snapshots.
-        let cached = self.events.read().await.clone();
+        // event could be absent from both snapshots. Only the requested
+        // sessions' entries are copied (HF-mem: the whole cache was cloned).
+        let cached: HashMap<String, Vec<SessionEvent>> = {
+            let cache = self.events.read().await;
+            session_ids
+                .iter()
+                .filter_map(|id| cache.get(id).map(|events| (id.clone(), events.clone())))
+                .collect()
+        };
         let mut merged = HashMap::with_capacity(session_ids.len());
         for session_id in session_ids {
             let mut durable_events = Vec::new();
@@ -5144,6 +5187,37 @@ impl DatabaseSessionStore {
 
     async fn cached_session_events(&self, session_id: &str) -> Vec<SessionEvent> {
         self.events.read().await.get(session_id).cloned().unwrap_or_default()
+    }
+
+    /// A read's refresh of the cache: the entry of a session already cached
+    /// (one appending, or created in this process) is replaced; a session
+    /// with no entry is not added (HF-mem: every read used to add its whole
+    /// history, kept until the session was deleted).
+    async fn refresh_cached_session_events(&self, session_id: &str, events: &[SessionEvent]) {
+        if let Some(cached) = self.events.write().await.get_mut(session_id) {
+            *cached = events.to_vec();
+        }
+        if let Some(session) = self.sessions.write().await.get_mut(session_id) {
+            session.events = events.to_vec();
+            session.touch();
+        }
+    }
+
+    /// Under the session's append lock, before its first append in this
+    /// process: seed its cache entry from durable history (HF-mem). The
+    /// entry's length numbers the appended event (its AHR index and topic
+    /// sequence) and the terminal-status check reads it; reads no longer
+    /// create the entry, so a session that was created before a restart has
+    /// none until its first append.
+    async fn seed_event_cache_for_append(&self, session_id: &str) -> anyhow::Result<()> {
+        if !self.event_storage_policy.writes_to_sqlite()
+            || self.events.read().await.contains_key(session_id)
+        {
+            return Ok(());
+        }
+        let durable = self.load_session_events_from_sqlite(session_id).await?;
+        self.events.write().await.entry(session_id.to_string()).or_insert(durable);
+        Ok(())
     }
 
     async fn replace_cached_session_events(&self, session_id: &str, events: &[SessionEvent]) {
@@ -6550,20 +6624,28 @@ impl SessionStore for DatabaseSessionStore {
         db_filter.after = cursor.as_ref().map(crate::session_list_cursor::Cursor::store_key);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
-        let page_record_ids =
-            page.records.iter().map(|record| record.id.clone()).collect::<HashSet<_>>();
-        let mut persisted_agent_config_states = page
-            .records
-            .iter()
-            .map(|record| {
-                let state = PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
-                state.report_if_invalid(&record.id);
-                (record.id.clone(), state)
+        let page_total = page.total;
+        // Per row, off the async worker (production 0.6.18 HF6): a
+        // status-filtered list holds every row of the store.
+        let (page_record_ids, persisted_agent_config_states, records) =
+            crate::handlers::sessions::off_worker(move || {
+                let page_record_ids =
+                    page.records.iter().map(|record| record.id.clone()).collect::<HashSet<_>>();
+                let persisted_agent_config_states = page
+                    .records
+                    .iter()
+                    .map(|record| {
+                        let state =
+                            PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
+                        state.report_if_invalid(&record.id);
+                        (record.id.clone(), state)
+                    })
+                    .collect::<HashMap<_, _>>();
+                (page_record_ids, persisted_agent_config_states, page.records)
             })
-            .collect::<HashMap<_, _>>();
-        let mut sessions_map = self
-            .merge_persisted_records_over_cache(page.records, &task_store, Some(org_id))
             .await?;
+        let mut sessions_map =
+            self.merge_persisted_records_over_cache(records, &task_store, Some(org_id)).await?;
         Self::add_cached_sessions_not_in_db(
             &mut sessions_map,
             cache_only_sessions,
@@ -6574,30 +6656,40 @@ impl SessionStore for DatabaseSessionStore {
             allow_unscoped,
         );
 
-        let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
-        Self::apply_session_filters(&mut sessions, filters);
-        sort_sessions_newest_first(&mut sessions);
+        // The filters, the sort, the count and the cut over the whole list:
+        // off the async worker (production 0.6.18 HF6).
+        let filters = filters.clone();
+        let (sessions, total, persisted_agent_config_states) =
+            crate::handlers::sessions::off_worker(move || {
+                let mut persisted_agent_config_states = persisted_agent_config_states;
+                let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
+                Self::apply_session_filters(&mut sessions, &filters);
+                sort_sessions_newest_first(&mut sessions);
 
-        let total = if filters.agent.is_some() {
-            sessions.len()
-        } else {
-            session_prefix_total(
-                page.total,
-                &page_record_ids,
-                sessions.iter().map(|session| session.id.as_str()),
-            )
-        };
-        // The sessions only in memory are cut at the cursor as the rows were,
-        // after they are counted.
-        if let Some(cursor) = cursor.as_ref() {
-            sessions.retain(|session| cursor.precedes(session));
-        }
-        if let Some(prefix_limit) = prefix_limit {
-            sessions.truncate(prefix_limit);
-        }
-        let listed_ids = sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
-        persisted_agent_config_states
-            .retain(|session_id, _| listed_ids.contains(session_id.as_str()));
+                let total = if filters.agent.is_some() {
+                    sessions.len()
+                } else {
+                    session_prefix_total(
+                        page_total,
+                        &page_record_ids,
+                        sessions.iter().map(|session| session.id.as_str()),
+                    )
+                };
+                // The sessions only in memory are cut at the cursor as the rows
+                // were, after they are counted.
+                if let Some(cursor) = cursor.as_ref() {
+                    sessions.retain(|session| cursor.precedes(session));
+                }
+                if let Some(prefix_limit) = prefix_limit {
+                    sessions.truncate(prefix_limit);
+                }
+                let listed_ids =
+                    sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+                persisted_agent_config_states
+                    .retain(|session_id, _| listed_ids.contains(session_id.as_str()));
+                (sessions, total, persisted_agent_config_states)
+            })
+            .await?;
 
         Ok(SessionListSnapshot {
             sessions,
@@ -6816,7 +6908,7 @@ impl SessionStore for DatabaseSessionStore {
         let durable_events = self.load_session_events_from_sqlite(session_id).await?;
         let events = merge_durable_session_events_with_cache(durable_events, cached_events);
         if !events.is_empty() {
-            self.replace_cached_session_events(session_id, &events).await;
+            self.refresh_cached_session_events(session_id, &events).await;
         }
         Ok(events)
     }
@@ -10291,6 +10383,9 @@ mod tests {
             result??;
         }
 
+        // The cache before the end: the terminal status releases it (HF-mem2).
+        let cached_events = store.cached_session_events(&session_id).await;
+
         // A terminal event flushes buffered AHR frames before reconstruction.
         store
             .add_session_event(
@@ -10311,11 +10406,11 @@ mod tests {
         let ahr_events = crate::ahr_events::reconstruct_session_events(
             &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
         )?;
-        let cached_events = store.cached_session_events(&session_id).await;
 
         assert_eq!(durable_events.len(), PRODUCER_COUNT + 2);
         assert_eq!(
-            durable_events, cached_events,
+            durable_events[..PRODUCER_COUNT + 1],
+            cached_events[..],
             "the cache and durable sequence must share one producer order"
         );
         assert_eq!(
@@ -10787,6 +10882,224 @@ mod tests {
             "deleting one parent must not remove fan-out to remaining parents: {retained_parent_events:?}"
         );
 
+        Ok(())
+    }
+
+    /// HF-mem: a store that did not create the sessions (the hub after a
+    /// restart) reads their histories, one by one and in a batch, and keeps
+    /// none of them in memory.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn reading_histories_adds_no_session_to_the_event_cache() -> anyhow::Result<()> {
+        let mut log = TestLog::new("hf-mem-reads-add-no-cache-entry")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let writer = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let id = writer.create_session(&test_request(None)).await?.pop().expect("session id");
+            writer
+                .push_event(&id, SessionEvent::status(SessionStatus::Running, 1_000 + n))
+                .await?;
+            writer
+                .push_event(
+                    &id,
+                    SessionEvent::status(SessionStatus::Completed, 2_000 + n),
+                )
+                .await?;
+            ids.push(id);
+        }
+        let reader = DatabaseSessionStore::new(Arc::clone(&db));
+        for id in &ids {
+            let history = reader.get_session_events(id).await?;
+            assert!(
+                statuses(&history).ends_with(&[SessionStatus::Running, SessionStatus::Completed]),
+                "a read still answers the durable history, got {:?}",
+                statuses(&history)
+            );
+        }
+        let batch = reader.get_session_events_batch(&ids).await?;
+        for id in &ids {
+            assert_eq!(
+                batch[id],
+                reader.get_session_events(id).await?,
+                "the batch answers each"
+            );
+        }
+        let cached = reader.events.read().await;
+        log.record(format!(
+            "reader cache: {} sessions, {} events",
+            cached.len(),
+            cached.values().map(Vec::len).sum::<usize>()
+        ))?;
+        assert!(
+            cached.is_empty(),
+            "reads must not add sessions to the event cache; it holds {:?}",
+            cached.keys().collect::<Vec<_>>()
+        );
+        drop(cached);
+        let rendered = ah_hub_metrics::hub().render();
+        assert!(
+            rendered.contains("ah_hub_session_event_cache_sessions")
+                && rendered.contains("ah_hub_session_event_cache_events"),
+            "the cache gauges are rendered"
+        );
+        Ok(())
+    }
+
+    /// HF-mem: with reads no longer seeding the cache, a session's first
+    /// append in a new process seeds its entry from durable history, so the
+    /// event is numbered after that history, not from zero.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_append_after_a_restart_numbers_from_the_durable_history() -> anyhow::Result<()> {
+        let mut log = TestLog::new("hf-mem-append-after-restart")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let before = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = before.create_session(&test_request(None)).await?.pop().expect("session id");
+        before
+            .push_event(&id, SessionEvent::status(SessionStatus::Running, 1_000))
+            .await?;
+
+        let after = DatabaseSessionStore::new(Arc::clone(&db));
+        // Not a terminal status: the end releases the entry (HF-mem2).
+        let appended = SessionEvent::status(SessionStatus::Running, 2_000);
+        after.push_event(&id, appended.clone()).await?;
+
+        let durable = after.load_session_events_from_sqlite(&id).await?;
+        let cached = after.cached_session_events(&id).await;
+        log.record(format!(
+            "durable {} events, cached {}",
+            durable.len(),
+            cached.len()
+        ))?;
+        assert_eq!(durable.last(), Some(&appended), "the event is appended");
+        assert!(durable.len() >= 2, "running, then the appended event");
+        assert_eq!(
+            cached, durable,
+            "the appending store's entry is the whole history, so the append was numbered after it"
+        );
+        Ok(())
+    }
+
+    /// HF-mem: the session the cache already holds (created here) is still
+    /// refreshed by a read, and a batch read of other sessions copies none
+    /// of them in.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_read_refreshes_only_a_session_the_cache_already_holds() -> anyhow::Result<()> {
+        let mut log = TestLog::new("hf-mem-read-refreshes-held-entry")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let other = DatabaseSessionStore::new(Arc::clone(&db));
+        let foreign = other.create_session(&test_request(None)).await?.pop().expect("session id");
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let held = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let (kind, payload) =
+            durable_session_event_kind(&SessionEvent::status(SessionStatus::Running, 1_000))?;
+        SessionEventStore::new(db.pool()).append(&held, &kind, Some(&payload)).await?;
+
+        let batch = store.get_session_events_batch(&[held.clone(), foreign.clone()]).await?;
+        log.record(format!(
+            "batch sizes {} {}",
+            batch[&held].len(),
+            batch[&foreign].len()
+        ))?;
+        let cached = store.events.read().await;
+        assert_eq!(
+            statuses(&cached[&held]).last(),
+            Some(&SessionStatus::Running),
+            "the held session's entry is refreshed from durable history"
+        );
+        assert!(
+            !cached.contains_key(&foreign),
+            "the other session is not added"
+        );
+        Ok(())
+    }
+
+    /// HF-mem2: a session's terminal status drops its in-memory history and
+    /// its unsubscribed broadcaster; reads answer from durable history, and
+    /// an append after the end is numbered after that history.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_ended_session_keeps_no_history_in_memory() -> anyhow::Result<()> {
+        let mut log = TestLog::new("hf-mem2-ended-session-released")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .push_event(&id, SessionEvent::status(SessionStatus::Running, 1_000))
+            .await?;
+        assert!(
+            store.events.read().await.contains_key(&id),
+            "a running session is cached"
+        );
+        store
+            .push_event(&id, SessionEvent::status(SessionStatus::Completed, 2_000))
+            .await?;
+
+        let cached = store.events.read().await.contains_key(&id);
+        let broadcaster = store.broadcasters.read().await.contains_key(&id);
+        log.record(format!(
+            "after the end: cached {cached}, broadcaster {broadcaster}"
+        ))?;
+        assert!(
+            !cached,
+            "the ended session's history is dropped from memory"
+        );
+        assert!(
+            !broadcaster,
+            "its broadcaster, with no subscriber, is dropped"
+        );
+        assert!(
+            statuses(&store.get_session_events(&id).await?)
+                .ends_with(&[SessionStatus::Running, SessionStatus::Completed]),
+            "a read answers the durable history"
+        );
+        assert!(
+            !store.events.read().await.contains_key(&id),
+            "and does not cache it"
+        );
+
+        let resumed = SessionEvent::status(SessionStatus::Running, 3_000);
+        store.push_event(&id, resumed.clone()).await?;
+        let durable = store.load_session_events_from_sqlite(&id).await?;
+        assert_eq!(durable.last(), Some(&resumed));
+        assert_eq!(
+            store.cached_session_events(&id).await,
+            durable,
+            "an append after the end is numbered after the durable history"
+        );
+        Ok(())
+    }
+
+    /// HF-mem2: a subscribed broadcaster outlives the session's end, and its
+    /// subscriber receives the terminal status.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_subscribed_broadcaster_outlives_the_end() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut receiver = store.subscribe_session_events(&id).await.expect("a broadcaster");
+        let completed = SessionEvent::status(SessionStatus::Completed, 2_000);
+        store.push_event(&id, completed.clone()).await?;
+        assert!(
+            store.broadcasters.read().await.contains_key(&id),
+            "a subscriber keeps it"
+        );
+        assert!(
+            !store.events.read().await.contains_key(&id),
+            "the history is still dropped"
+        );
+        let mut received = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(
+            received.last(),
+            Some(&completed),
+            "the subscriber saw the end"
+        );
         Ok(())
     }
 }
