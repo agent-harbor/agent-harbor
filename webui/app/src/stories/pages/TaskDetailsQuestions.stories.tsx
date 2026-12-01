@@ -256,6 +256,24 @@ export const ReframedQuestionSessionViewLlm: Story = {
 };
 
 /**
+ * A reframed question with no live Manager: the live-agents pill shows only
+ * the asking agent (no Manager pair), and the asking session's viewer stays
+ * in the centre column; the form's embedded view says so.
+ */
+export const ReframedQuestionNoLiveManager: Story = {
+  render: () => {
+    const base = agentsTaskDetailsFixture(1);
+    const fixture = { ...base, feedback: reframedQuestionExamples(base.session.id) };
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByTestId('embedded-viewer-elsewhere');
+    await expect(canvas.queryByTestId('manager-asker-pair')).toBeNull();
+  },
+};
+
+/**
  * The reframed question at phone width (390 px): the embedded session view
  * starts collapsed to its "Show <session>" row, so the question stays in view.
  */

@@ -210,11 +210,13 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     const reframed = reframedShown();
     return reframed && viewerInForm() && isAsync(reframed) ? askedAtMs(reframed) : undefined;
   };
-  // The top bar's pair while a reframed question is shown.
+  // The top bar's pair while a reframed question is shown. With no live
+  // Manager there is nothing to pair: the pill shows only the asker, and the
+  // focus never moves to a Manager, so the asker's viewer stays in the column.
   const pair = () => {
     const reframed = reframedShown();
     const asker = reframed && askerId(reframed);
-    if (!reframed || !asker) return undefined;
+    if (!reframed || !asker || !managerFocusId(reframed)) return undefined;
     const label = askerLabel(reframed);
     const listedAgent = (id: string) => deps.activeAgents().find(agent => agent.id === id);
     const askerAgent: ActiveAgent = listedAgent(asker) ?? {

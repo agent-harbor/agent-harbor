@@ -420,6 +420,34 @@ describe('a reframed question on the task page', () => {
   });
 });
 
+describe('a reframed question with no live Manager', () => {
+  it('the pill shows only the asker, and its viewer stays in the column', async () => {
+    const base = agentsTaskDetailsFixture(1);
+    renderPage(
+      { ...base, feedback: reframedQuestionExamples(base.session.id) },
+      {
+        openFeedbackId: REFRAMED,
+      },
+    );
+    const row = await screen.findByTestId('active-agents-row');
+    await waitFor(() =>
+      expect(row.querySelectorAll('button[data-testid^="agent-avatar-"]')).toHaveLength(1),
+    );
+    expect(row.querySelector(`[data-testid="agent-avatar-${base.session.id}"]`)).not.toBeNull();
+    expect(screen.queryByTestId('manager-asker-pair')).toBeNull();
+    expect(row.querySelector('[data-testid="manager-chevron-group"]')).toBeNull();
+    // The embedded view is open, but the viewer stays in the column.
+    const view = await screen.findByTestId('embedded-session-view');
+    expect(within(view).getByTestId('embedded-viewer-elsewhere')).toBeTruthy();
+    expect(
+      screen
+        .getByTestId('session-viewer-home')
+        .querySelector('[data-testid="center-view-activity-host"]'),
+    ).not.toBeNull();
+    expect(managerShown()).toBe(false);
+  });
+});
+
 describe("a reframed question on another session's page", () => {
   it('offers "Open <session>" for an asker this page does not read, never another session\'s views', async () => {
     const base = agentsTaskDetailsFixture(3);
