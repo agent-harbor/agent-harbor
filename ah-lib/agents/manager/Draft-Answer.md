@@ -12,7 +12,7 @@ draft step. Prepare a **proposal** they can send with one click; do not deliver 
 
 1. Read the plan, the Manager Journal and the specs the question touches. Search the web when
    the answer turns on facts outside the workspace.
-2. Record one proposal on the item with the provided tool: the option you choose or the answer
+2. Record one proposal on the item: the option you choose or the answer
    text; a one-paragraph rationale citing the spec passage (`path#heading`) or record it rests
    on; and a confidence: `settled-by-spec`, `judgment`, or `needs-operator` when the specs and
    records do not settle it. If a recommendation that still holds is recorded, follow it.
