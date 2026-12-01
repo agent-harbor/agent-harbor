@@ -626,7 +626,7 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
 
 - **The host's RunQuota endpoint** `[status:proposed]` (proposed 2026-12-01;
   not yet approved). When the host configuration names one
-  ([`[sandbox.runquota]`](../Configuration.md#sandbox-runquota-endpoint)),
+  ([`[sandbox.runquota]` or, for a sandbox job, `[sandbox-jobs.runquota]`](../Configuration.md#sandbox-runquota-endpoint)),
   every Seatbelt profile admits a connect to **exactly that socket**, by its
   path as given and as resolved. It is carried read-only by its own path,
   with its ancestors pinned, as the task-manager sockets are (§5.2). The
@@ -638,8 +638,9 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
     and group are what the client sees, and no owner or group override is
     set.
   - **The class.** macOS serves no class sockets yet, so the class is claimed
-    by name over the shared socket. The configured `class` (`ci` on a CI
-    host) becomes `RUNQUOTA_CLASS`.
+    by name over the shared socket. A sandbox job's configured `class` (`ci`)
+    becomes `RUNQUOTA_CLASS`. An agent session's sandbox gets no class unless
+    the operator sets one in `[sandbox.runquota]`.
   - **What it does not do.** No `cpu.max` exists to split, so a leased step's
     width is held by RunQuota's own client-side means, not by the sandbox.
   - **Test:** `t_ah_sandbox_ci_step_holds_host_lease` runs on macOS arm64

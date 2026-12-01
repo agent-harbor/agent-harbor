@@ -198,7 +198,7 @@ that one daemon: CI jobs (sandbox jobs, [Direct-Sandbox-Launch](../REST-Service/
 and agent sessions alike. Every posture hides the host's `/run` (§5.4.1), so
 the daemon's socket is invisible unless the sandbox carries it in. When the
 host configuration names an endpoint
-([`[sandbox.runquota] endpoint`](../Configuration.md#sandbox-runquota-endpoint)),
+([`[sandbox.runquota] endpoint`, or `[sandbox-jobs.runquota] endpoint` for a REST sandbox job](../Configuration.md#sandbox-runquota-endpoint)),
 the setup helper carries **that socket and nothing else**:
 
 1. **Where it appears.** It creates `/run/runquota/` in the sandbox's private
