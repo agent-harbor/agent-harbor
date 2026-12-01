@@ -179,7 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
-            FollowerUpdate::Intent(intent) => apply_viewer_intent(session, intent),
+            FollowerUpdate::Intent(intent) => session.apply_viewer_intent(intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -191,28 +191,6 @@ fn apply_agent_grid_resizes(
         session.resize_native_grid(cols, rows);
     }
     indexes
-}
-
-/// Apply an intent the daemon delivered to this viewer (M9e, `specs/Intents.md`
-/// § "Open a session popup"): open the popup it names, or the Switch Account
-/// confirmation with its account preselected.
-fn apply_viewer_intent(
-    session: &mut crate::switchable::SwitchableSession,
-    intent: ah_core::dashboard_wire::ViewerIntent,
-) {
-    use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
-    match intent {
-        ViewerIntent::Popup { popup } => match popup {
-            ViewerPopup::Cost => session.open_cost_popup(),
-            ViewerPopup::Context => session.open_context_popup(),
-            ViewerPopup::Account => session.open_account_popup(),
-            ViewerPopup::Version => session.open_version_popup(),
-        },
-        ViewerIntent::SwitchAccount { to } => {
-            session.open_account_popup();
-            session.open_account_switch_to(to.as_deref());
-        }
-    }
 }
 
 /// Build the switchable session the viewer loop drives: the native
@@ -1561,7 +1539,7 @@ fn run_agent_activity_loop_sync(
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
-                        apply_viewer_intent(&mut session, intent);
+                        session.apply_viewer_intent(intent);
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {

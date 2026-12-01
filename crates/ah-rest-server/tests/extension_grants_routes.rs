@@ -273,6 +273,7 @@ async fn popup_outcome(fixture: &Fixture, log: &mut TestLog, org: &str) -> Strin
     log.record(format!("popup intent in {org}: {line:?}"));
     match line {
         IntentLine::Answer { result, .. } => result.error.map(|e| e.code).unwrap_or_default(),
+        IntentLine::Deliver { .. } => "deliver".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }

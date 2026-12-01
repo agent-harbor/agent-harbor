@@ -33,7 +33,7 @@ use ah_plugin_protocol::messages::{
 };
 use ah_plugin_protocol::relay::{
     HOST_STATE_EVENT, HostStatePayload, SLOT_FRAME_EVENT, SLOT_UPSERT_EVENT, SlotFramePayload,
-    TUI_FRAME_EVENT, TuiFramePayload,
+    TUI_FRAME_EVENT, TuiFramePayload, VIEWER_INTENT_EVENT,
 };
 use ah_plugin_protocol::slot::place_slot;
 use crossbeam_channel as chan;
@@ -90,9 +90,24 @@ enum FeedMsg {
         ok: bool,
         code: Option<String>,
     },
+    /// A granted intent of the `viewed` path, sent to this viewer by the
+    /// server (`specs/Intents.md` § Where the layer runs). Addressed to
+    /// `viewer`; [`StatusWidgetFeed::drain`] keeps only this viewer's.
+    ViewerIntent {
+        viewer: String,
+        intent: ah_core::dashboard_wire::ViewerIntent,
+    },
     /// The frame stream (re)connected: the server answered the SSE request
     /// with `200`. Sent before the connection's first event.
     Connected,
+}
+
+/// The data of a `plugin.viewer.intent` event: the viewer it is addressed to
+/// and the decided intent.
+#[derive(serde::Deserialize)]
+struct ViewerIntentPayload {
+    viewer: String,
+    intent: ah_core::dashboard_wire::ViewerIntent,
 }
 
 /// The first wait before the dashboard's feed reconnects after its stream
@@ -207,7 +222,10 @@ impl PluginSurfaceFeed {
                 }
                 // The session viewer's status row widgets are not the
                 // dashboard's ([`StatusWidgetFeed`]).
-                FeedMsg::SlotUpsert(_) | FeedMsg::HostState(_) | FeedMsg::IntentResult { .. } => {}
+                FeedMsg::SlotUpsert(_)
+                | FeedMsg::HostState(_)
+                | FeedMsg::IntentResult { .. }
+                | FeedMsg::ViewerIntent { .. } => {}
             }
         }
         changed
@@ -433,6 +451,14 @@ fn dispatch_event(name: &str, data: &str, tx: &chan::Sender<FeedMsg>) {
                 let _ = tx.send(FeedMsg::SlotUpsert(params));
             }
         }
+        VIEWER_INTENT_EVENT => {
+            if let Ok(payload) = serde_json::from_str::<ViewerIntentPayload>(data) {
+                let _ = tx.send(FeedMsg::ViewerIntent {
+                    viewer: payload.viewer,
+                    intent: payload.intent,
+                });
+            }
+        }
         HOST_STATE_EVENT => {
             if let Ok(state) = serde_json::from_str::<HostStatePayload>(data) {
                 let _ = tx.send(FeedMsg::HostState(state));
@@ -463,6 +489,9 @@ pub enum StatusFeedEvent {
         ok: bool,
         code: Option<String>,
     },
+    /// A granted popup or account switch of this viewer's own session, to be
+    /// applied to the session the viewer shows (`specs/Intents.md`).
+    ViewerIntent(ah_core::dashboard_wire::ViewerIntent),
 }
 
 /// The session viewer's live feed of the status row widgets Extensions
@@ -634,6 +663,11 @@ impl StatusWidgetFeed {
                     continue;
                 }
             }
+            if let FeedMsg::ViewerIntent { viewer, .. } = &msg {
+                if viewer != &self.viewer {
+                    continue;
+                }
+            }
             events.push(match msg {
                 FeedMsg::TuiFrame {
                     contribution_id,
@@ -653,6 +687,7 @@ impl StatusWidgetFeed {
                     ok,
                     code,
                 },
+                FeedMsg::ViewerIntent { intent, .. } => StatusFeedEvent::ViewerIntent(intent),
                 FeedMsg::Slot(_) | FeedMsg::Connected => continue,
             });
         }

@@ -20,6 +20,7 @@ import {
 } from '../../stand-ins/task-details';
 import { standInServices } from '../../stand-ins';
 import type { StandInInboxOptions } from '../../stand-ins/inbox';
+import type { CallsServices } from '../../lib/voice/calls/rings';
 
 /** What a story may change about the page's surroundings (not the page itself). */
 export interface TaskDetailsStoryFrame {
@@ -29,6 +30,8 @@ export interface TaskDetailsStoryFrame {
   inbox?: StandInInboxOptions;
   /** Changes one stand-in service, as a failing search, before the ViewModel is built. */
   services?: (services: TaskDetailsServices) => TaskDetailsServices;
+  /** The calls stand-in: a call rings over the page (WCALL-AREQ1); absent: none. */
+  calls?: CallsServices;
 }
 
 /** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
@@ -45,6 +48,7 @@ export function page(
         navbar={false}
         {...(frame.inboxItems ? { inboxItems: frame.inboxItems } : {})}
         {...(frame.inbox ? { inbox: frame.inbox } : {})}
+        {...(frame.calls ? { calls: frame.calls } : {})}
       >
         <TaskDetailsPageView
           vm={createTaskDetailsPageVM(
