@@ -129,6 +129,12 @@ Each test writes an evidence directory containing:
 
 Console output should stay small and point to this directory on failure.
 
+Evidence holds no inherited secret. A probe that inspects a process
+environment, such as a package scriptlet environment probe, records the name
+of every variable and the value of only the variables the proof is about (its
+fault variables); the value of any other variable is never written, so a
+proxy URL or token the runtime injects cannot reach an exported bundle.
+
 ## Core Scenarios
 
 ### Multi-Session Daemon Handoff

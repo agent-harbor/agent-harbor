@@ -34,7 +34,8 @@ There are two APK rollback targets:
 The rollback proof does not use `AH_DAEMON_UPGRADE_FAULT=before-adoption` as
 the effective fault trigger under APK. A real `apk add --allow-untrusted`
 environment probe in the driver installs a tiny APK whose post-install script
-records its environment. On Alpine 3.20 / apk-tools 2.14, the scriptlet sees a
+records its environment (variable names, and values only for the fault
+variables, as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#evidence-model) requires). On Alpine 3.20 / apk-tools 2.14, the scriptlet sees a
 sanitized environment containing only the basic execution variables such as
 `PATH`, `PWD`, and `SHLVL`; `AH_DAEMON_UPGRADE_FAULT` is absent even when it is
 set on the `apk add` command line. The probe also sets
