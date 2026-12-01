@@ -42,8 +42,16 @@ struct Args {
     event_storage_policy: EventStoragePolicy,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before any thread starts (`ah_rest_server::allocator`).
+    ah_rest_server::allocator::bound_malloc_arenas();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     // Initialize logging
@@ -237,6 +245,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The executor-enrollment environment overrides live on the config type
     // so `ah server start` reads them identically.
     config.platform.apply_executor_env_overrides();
+    // The call engine's settings (`[voice.call]`), the same way.
+    config.voice_call.apply_env_overrides();
 
     tracing::info!(
         bind_addr = %config.bind_addr,

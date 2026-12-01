@@ -812,7 +812,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: session
             .task
@@ -834,6 +834,7 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        origin_front_end: None,
         allowed_tools: None,
     })
 }
@@ -1115,6 +1116,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
     }
 }
 
@@ -1276,6 +1278,16 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// stored setting that does not parse, or one on a session that also resumes
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
+/// Whether the execution contract a session launches under was admitted for
+/// the launch caller `manager`: the one test of "this is a Manager session"
+/// that holds whatever labels or settings the request carried.
+fn contract_is_manager_launch(contract: Option<&crate::admission::AdmittedContract>) -> bool {
+    contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    })
+}
+
 fn manager_feed_cli_args(
     session: &Session,
     launched_by_manager: bool,
@@ -1325,6 +1337,25 @@ fn manager_feed_cli_args_in(
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// Put `manager` into the agent environment of a session the Manager host
+/// launched ([`crate::manager_session::MANAGER_ROLE_LABEL`];
+/// [`ah_domain_types::ORIGIN_FRONT_END_ENV`], `specs/Session-Lifecycle.md`
+/// FES-AREQ10), so every worker the Manager's agent starts with an `ah`
+/// launcher (`ah claude`, `ah task create`, `ah session new`) records
+/// `manager`. Every other session's agent gets none: the launcher would take
+/// any other value out of its agent's environment anyway, and a session its
+/// agent starts records `cli`. Applied after the operator's overrides, which
+/// therefore cannot name an origin.
+fn push_origin_front_end_env(env_vars: &mut Vec<(String, String)>, session: &Session) {
+    env_vars.retain(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV);
+    if crate::handlers::changes::is_manager_session(&session.task.labels, None) {
+        env_vars.push((
+            ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+            ah_domain_types::OriginFrontEnd::Manager.to_string(),
+        ));
+    }
 }
 
 /// The variables a Manager baseline's launch configuration adds to its
@@ -1562,7 +1593,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
 const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 
 /// Write the MCP servers a session's Extensions deliver through its launch
-/// (Claude Code; [`crate::extras_consume::ConsumedExtras::launch_mcp_servers`])
+/// (Claude Code; [`crate::extensions_consume::ConsumedExtensions::launch_mcp_servers`])
 /// into an owner-only file in the session's private directory, for
 /// `ah agent start --mcp-config`. The launcher merges it into the session's own
 /// `--mcp-config` under the agent's home, so the servers reach the agent
@@ -1572,7 +1603,7 @@ const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 /// left is removed and `None` is returned.
 ///
 /// Every launch writes it afresh from the request stored with the session
-/// ([`stored_task_extras_request`]): the first launch, and a relaunch, which
+/// ([`stored_task_extensions_request`]): the first launch, and a relaunch, which
 /// cannot reuse the first launch's file because a park removes it
 /// ([`TaskExecutor::cleanup_session_socket`]) and a restarted server may run
 /// with another private directory.
@@ -1617,7 +1648,7 @@ fn session_extension_mcp_config(
 
 /// Hand the task's credentialed connectors (their Extension directories) to
 /// the launcher this server spawns, in
-/// [`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
+/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
 /// Connectors M7d): the launcher starts the session's egress broker for them,
 /// materializes their credentials as broker placeholders and gives their
 /// servers its proxy and CA. Nothing is added when there are none.
@@ -1632,7 +1663,7 @@ fn push_brokered_connectors_env(
     env_vars: &mut Vec<(String, String)>,
     connectors: &[PathBuf],
 ) -> Result<()> {
-    let name = ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
+    let name = ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
     env_vars.retain(|(key, _)| key != name);
     if connectors.is_empty() {
         return Ok(());
@@ -1644,19 +1675,21 @@ fn push_brokered_connectors_env(
 }
 
 /// The Extensions request stored with a session
-/// ([`crate::models::InternalSession::extras_request`]): `None` when its task
+/// ([`crate::models::InternalSession::extensions_request`]): `None` when its task
 /// named no Extension, an error naming the reason when one was stored but
 /// cannot be read. Every launch of the session reads it from there (the first,
 /// and a relaunch after a park or a server restart), so none of them runs
 /// without the Extensions its task asked for.
-fn stored_task_extras_request(
+fn stored_task_extensions_request(
     internal_session: &crate::models::InternalSession,
     session_id: &str,
-) -> Result<Option<ah_rest_api_contract::ExtrasRequest>> {
-    match internal_session.extras_request.as_ref() {
+) -> Result<Option<ah_rest_api_contract::ExtensionsRequest>> {
+    match internal_session.extensions_request.as_ref() {
         None => Ok(None),
-        Some(crate::models::StoredExtrasRequest::Request { request }) => Ok(Some(request.clone())),
-        Some(crate::models::StoredExtrasRequest::Unreadable { error }) => Err(anyhow::anyhow!(
+        Some(crate::models::StoredExtensionsRequest::Request { request }) => {
+            Ok(Some(request.clone()))
+        }
+        Some(crate::models::StoredExtensionsRequest::Unreadable { error }) => Err(anyhow::anyhow!(
             "refusing to launch session {session_id}: its task named Extensions, and the \
              stored request cannot be read ({error})"
         )),
@@ -1758,9 +1791,13 @@ fn apply_grok_max_turns_env(
 
 /// The `ah <agent>` launcher word of a resumed launch: the program of the
 /// agent's native resume recipe in the recovery capability registry
-/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
-/// without a recipe there (no registry entry, a protocol-only resume, the
-/// test mock) is refused: there is no production executable to resume it.
+/// (`ah_core::resume_recipe`), spelled as the launcher's canonical name. The
+/// two differ where the native executable is a launcher alias (MiniMax
+/// Code's `mcode`, the alias of `ah minimax-code`), so a program that names
+/// an agent is answered with that agent's [`AgentSoftware::cli_arg`]. An
+/// agent without a recipe there (no registry entry, a protocol-only resume,
+/// the test mock) is refused: there is no production executable to resume
+/// it.
 pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
     if *agent_type == AgentType::MockAgent {
         anyhow::bail!("mock agent has no production resume executable");
@@ -1768,7 +1805,8 @@ pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static
     let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
         anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
     })?;
-    Ok(recipe.recipe.program.as_str())
+    let program = recipe.recipe.program.as_str();
+    Ok(program.parse::<AgentSoftware>().map_or(program, |software| software.cli_arg()))
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
@@ -2626,13 +2664,13 @@ pub struct TaskExecutor {
     /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
     proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
     /// The paid-Extra entitlement source consulted when materializing a task's
-    /// structured `ExtrasRequest` server-side (EX9). Production wires the real
+    /// structured `ExtensionsRequest` server-side (EX9). Production wires the real
     /// platform HTTP client
-    /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
+    /// ([`crate::extensions_entitlement::PlatformEntitlementSource`]) via
     /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
-    entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    entitlement_source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     /// Whether this executor may claim and start sessions at all. False in a
     /// hosted deployment ([`crate::hosted_placement::local_execution_allowed`]):
     /// there every session runs on its organization's executor, and this one
@@ -3049,6 +3087,85 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// The environment [`Self::push_manager_credential_env`] gives session
+    /// `session_id` of `org_id`, read from the session's stored execution
+    /// contract as a launch reads it: a test's window onto what a launch
+    /// would hand the agent.
+    #[cfg(feature = "test-support")]
+    pub async fn manager_credential_env_for_test(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let tenant = ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(org_id).map_err(|error| anyhow::anyhow!("{error}"))?,
+        );
+        let task_id = ah_local_db::SessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(session_id)
+            .await?
+            .and_then(|record| record.task_id);
+        let contract =
+            crate::admission::contract_for_launch(&self.db, org_id, session_id, task_id.as_deref())
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut env = Vec::new();
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref());
+        Ok(env)
+    }
+
+    /// FM23 (B38): the Manager session's credentials for the ordinary CLI,
+    /// `AH_JWT` and `AH_API_BASE_URL`, appended after the session capability
+    /// environment so no override can substitute them. Only a session whose
+    /// execution contract was admitted for the launch caller `manager` gets
+    /// them; any other session's environment is left as it is. A launch that
+    /// cannot be given them (no URL a session reaches the server by, no
+    /// signing key, no installer) goes without and logs why; the credential
+    /// itself is never logged. The credential lives as long as the session's
+    /// capability token and is minted anew by every launch, relaunch
+    /// included.
+    fn push_manager_credential_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+        org_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) {
+        let Some(credentials) = self
+            .session_capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.manager_credentials())
+        else {
+            return;
+        };
+        if !contract_is_manager_launch(contract) {
+            return;
+        }
+        // Whatever the operator's overrides or the launch plan put under these
+        // names is not the Manager's credential.
+        env_vars.retain(|(key, _)| {
+            key != crate::manager_consent::MANAGER_JWT_ENV
+                && key != crate::manager_consent::API_BASE_URL_ENV
+        });
+        let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
+        match credentials.environment(session_id, org_id, principal) {
+            Ok(entries) => {
+                // The session and organization only: the credential is a
+                // secret and is never logged, nor is its payload.
+                info!(
+                    session_id = %session_id,
+                    org_id = %org_id,
+                    "minted Manager session credentials (AH_JWT, AH_API_BASE_URL)"
+                );
+                env_vars.extend(entries);
+            }
+            Err(why) => warn!(
+                session_id = %session_id,
+                org_id = %org_id,
+                "no Manager session credentials: {why}; the session's CLI has no credential"
+            ),
+        }
+    }
+
     /// Create a new task executor with command tracing option.
     ///
     /// When `enable_command_tracing` is true, each spawned agent will have a
@@ -3146,7 +3263,7 @@ impl TaskExecutor {
             // Fail-closed default: an empty in-memory source refuses every paid
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
-            entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            entitlement_source: Arc::new(ah_extensions::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
             execution_settings: crate::operation_execution::ExecutionSettings::new(
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
@@ -3326,11 +3443,11 @@ impl TaskExecutor {
 
     /// Inject the paid-Extra entitlement source consulted during server-side
     /// Extras materialization (EX9). Production wires the real platform HTTP
-    /// client ([`crate::extras_entitlement::PlatformEntitlementSource`]); the
+    /// client ([`crate::extensions_entitlement::PlatformEntitlementSource`]); the
     /// default is the fail-closed empty in-memory source.
     pub fn with_entitlement_source(
         mut self,
-        source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+        source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     ) -> Self {
         self.entitlement_source = source;
         self
@@ -4537,18 +4654,43 @@ impl TaskExecutor {
         if session.session.status.is_terminal() {
             return Ok(false);
         }
+        let daemon_owned = self.retire_owned_agent_process(session_id).await?;
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
+    /// Retire the agent process of a session paused by budget
+    /// ([`crate::dependencies::TaskController::retire_agent_process`]): as
+    /// [`Self::park_task`] retires it, keeping the workspace, snapshots and
+    /// history, but writing no status, so the session stays
+    /// `paused_by_budget` and an approval resumes it through the dormant
+    /// continuation. A process this executor did not launch is not signalled,
+    /// and neither is the process of a session no longer paused by budget (an
+    /// approval resumed it into that process).
+    pub async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status != SessionStatus::PausedByBudget {
+            return Ok(false);
+        }
+        self.retire_owned_agent_process(session_id).await
+    }
+
+    /// Retire the agent process this executor runs for `session_id`, if it
+    /// runs one, and report whether it did. As in `stop_task`, a retirement
+    /// is deliberate, so the recorder is told over its task-manager
+    /// connection before its process is retired, and does not read the
+    /// retirement as a lost execution.
+    async fn retire_owned_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
-            // As in `stop_task`: a park is deliberate, so the recorder is told
-            // over its task-manager connection before its process is retired,
-            // and does not read the retirement as a lost execution.
             #[cfg(unix)]
             self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
-        }
-        if !matches!(session.session.status, SessionStatus::Paused) {
-            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
     }
@@ -4755,7 +4897,7 @@ impl TaskExecutor {
         // inherited (`push_brokered_connectors_env`).
         envelope
             .env_remove
-            .push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+            .push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -4784,14 +4926,14 @@ impl TaskExecutor {
         }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
-        // the session (`stored_task_extras_request`), because the file the first
+        // the session (`stored_task_extensions_request`), because the file the first
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
         let mut brokered_connectors = Vec::new();
-        if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
+        if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, brokered) = self
-                .consume_task_extras(session_id, &session, None, &extras_request)
+                .consume_task_extras(session_id, &session, None, &extensions_request)
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
@@ -4841,6 +4983,7 @@ impl TaskExecutor {
             session.session.llm_provider.as_ref(),
             session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+        push_origin_front_end_env(&mut env_vars, &session.session);
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -4848,6 +4991,12 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -5584,9 +5733,9 @@ impl TaskExecutor {
     /// The installed Extensions with the built-ins of the server's ah-lib
     /// (packaged or embedded) beneath them: built-ins are installed by default
     /// and contribute their default enablement (Enabled-Practices EP1).
-    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
+    fn extras_store_with_builtins() -> ah_extensions::builtin::InstalledWithBuiltins {
+        ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extensions::store::extensions_store_roots(),
         )
     }
 
@@ -5596,7 +5745,7 @@ impl TaskExecutor {
     /// a credential, before its workspace is provisioned and before its launch
     /// is routed (local, a remote REST executor or a delegated VM). No route
     /// from this server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// ([`crate::extensions_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
     /// may hold a third-party session's connector credential until M8. A
     /// session whose task named no Extensions is not consumed and so not
     /// checked.
@@ -5605,12 +5754,12 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
     ) -> Result<()> {
-        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+        let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unlaunchable_connector_set(
+        crate::extensions_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
@@ -5624,9 +5773,9 @@ impl TaskExecutor {
         .with_context(|| format!("refusing to launch session {session_id}"))
     }
 
-    /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
+    /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]).
+    /// ([`crate::extensions_consume::consume_task_extras`]).
     ///
     /// Fail-closed: an Extension set the final enablement-resolution step
     /// refuses (`specs/Extensions.md` §"Slots"; Enabled-Practices EP1), or one
@@ -5640,13 +5789,13 @@ impl TaskExecutor {
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
     /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extras_consume::ConsumedExtras::brokered_connectors`]).
+    /// ([`crate::extensions_consume::ConsumedExtensions::brokered_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
-        request: &ah_rest_api_contract::ExtrasRequest,
+        request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
@@ -5665,7 +5814,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,
@@ -5693,7 +5842,7 @@ impl TaskExecutor {
                     roles = consumed.roles.len(),
                     artifacts = consumed.artifacts.len(),
                     launch_mcp_servers = consumed.launch_mcp_servers.len(),
-                    "Consumed structured ExtrasRequest into task workspace"
+                    "Consumed structured ExtensionsRequest into task workspace"
                 );
                 let mcp_config =
                     session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
@@ -6639,7 +6788,7 @@ impl TaskExecutor {
             }
         }
 
-        // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
+        // EX13/EX14: CONSUME the structured `ExtensionsRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
         // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
@@ -6650,18 +6799,18 @@ impl TaskExecutor {
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         // The request is the one stored with the session
-        // (`InternalSession::extras_request`), so a relaunch reads the same one;
+        // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
-        let stored_extras = stored_task_extras_request(&internal_session, session_id);
-        let task_extras_request = stored_extras.as_ref().ok().cloned().flatten();
-        let consumed = match (&stored_extras, task_extras_request.as_ref()) {
+        let stored_extras = stored_task_extensions_request(&internal_session, session_id);
+        let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
+        let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
             (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
-            (Ok(_), Some(extras_request)) => Some(
+            (Ok(_), Some(extensions_request)) => Some(
                 self.consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    extras_request,
+                    extensions_request,
                 )
                 .await,
             ),
@@ -6715,7 +6864,7 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
-            task_extras_request.as_ref(),
+            task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
         .await
@@ -6903,6 +7052,7 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        push_origin_front_end_env(&mut env_vars, &internal_session.session);
         // SDS5: the session's capability token, after the envelope so no
         // plan or override can replace it. SDS7: it lists the contract's
         // `data-sources` grant.
@@ -6911,6 +7061,16 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            internal_session
+                .session
+                .org_id
+                .as_deref()
+                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -7304,10 +7464,7 @@ impl TaskExecutor {
 
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
-        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
-            contract.stored.caller_kind
-                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-        });
+        let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -7324,7 +7481,7 @@ impl TaskExecutor {
         env_remove.extend(telemetry_remove);
         // M7d: the launcher brokers only the connectors this server named
         // (`push_brokered_connectors_env`), never ones this process inherited.
-        env_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+        env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent
@@ -8942,30 +9099,20 @@ impl TaskExecutor {
                 "Using a visible workspace cache for AntiGravity provisioning"
             );
         }
-        cmd.arg("branch")
-            .arg("create")
-            .arg("--json")
-            .arg("--branch-id")
-            .arg(&branch_id)
-            .arg("--working-copy")
-            .arg(cli_mode)
-            .arg("--cwd")
-            .arg(&source);
-
-        if let Some(provider) = fs_snapshots.as_deref() {
-            cmd.arg("--fs-snapshots").arg(provider);
-        }
-        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
-            cmd.arg("--from-snapshot").arg(starting_point);
-        }
         // A sub-session that named the branch its checkout starts on
         // (`crate::sub_session_workspace`); validated when it was spawned.
-        if let Some(branch) =
+        let task_branch =
             crate::sub_session_workspace::requested_branch_from_labels(&session.task.labels)
-                .map_err(anyhow::Error::msg)?
-        {
-            cmd.arg("--task-id").arg(branch);
-        }
+                .map_err(anyhow::Error::msg)?;
+        let create = executor_branch_create(
+            &branch_id,
+            cli_mode,
+            &source,
+            fs_snapshots.as_deref(),
+            selected_filesystem_selector.as_deref(),
+            task_branch.map(str::to_string),
+        );
+        cmd.args(create.args());
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.
@@ -8989,20 +9136,11 @@ impl TaskExecutor {
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
 
-        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
-            serde_json::from_str(&stdout)
-                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
-
-        // The obligation names `branch_id`; a workspace allocated under any
-        // other id would be one no obligation names.
-        if let Some(allocated) = workspace_output.branch_id.as_deref() {
-            if allocated != branch_id {
-                return Err(anyhow::anyhow!(
-                    "workspace prepare allocated branch '{allocated}' but the session's \
-                     obligation names '{branch_id}'"
-                ));
-            }
-        }
+        // The obligation names `branch_id`; the parser refuses a workspace
+        // allocated under any other id, which no obligation names.
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput = create
+            .parse_output(stdout.as_bytes())
+            .map_err(|e| anyhow::anyhow!("workspace prepare for session {}: {e}", session.id))?;
 
         info!(
             "Provisioned workspace at: {} (mode: {}, provider: {})",
@@ -11910,6 +12048,26 @@ async fn ingest_event_frame(
     event: &SessionEvent,
 ) -> bool {
     use ah_local_db::AdmitOutcome;
+    // A derived publication (PHM-AREQ1's prevented-halts level) is not source
+    // data and must never become a durable row, so it is refused here, before
+    // either branch: returning `false` makes the caller release the sequence
+    // number it had assigned, exactly as it does for a dropped frame, so the
+    // cumulative-ack space stays gap-free over the frames that ARE delivered
+    // and the NEXT frame simply takes that number. The ingest helpers refuse
+    // it again on their own (`gateway_event_ingest::is_derived_publication`),
+    // which is what protects every other caller of theirs; this early return
+    // exists so the refusal also gets the sequence bookkeeping right on the
+    // ungated path, whose branch below cannot distinguish an append error from
+    // a refusal.
+    if crate::gateway_event_ingest::is_derived_publication(event) {
+        warn!(
+            session = %session_id,
+            seq,
+            event_kind = session_event_kind(event),
+            "recorder ingest: derived publication not appended (computed state, never durable)"
+        );
+        return false;
+    }
     match gate {
         None => {
             if let Err(e) = crate::gateway_event_ingest::ingest_durably(
@@ -13345,3 +13503,75 @@ mod managed_launch;
 
 #[cfg(test)]
 mod tests;
+
+/// The executor's `ah branch create` (WA3b G1-3,
+/// [`ah_core::branch_ops::BranchCreate`]): the branch id its obligation
+/// names, the working copy, the source, the provider and starting point the
+/// session selected, and a sub-session's task branch. Cleanup goes with the
+/// session's obligation (`AH_BRANCH_EPHEMERAL_OWNER`, which the caller also
+/// sets before applying the operator's overrides).
+pub(crate) fn executor_branch_create(
+    branch_id: &str,
+    working_copy: &str,
+    source: &std::path::Path,
+    fs_snapshots: Option<&str>,
+    from_snapshot: Option<&str>,
+    task_branch: Option<String>,
+) -> ah_core::branch_ops::BranchCreate {
+    ah_core::branch_ops::BranchCreate {
+        branch_id: Some(branch_id.to_string()),
+        name: None,
+        working_copy: Some(working_copy.to_string()),
+        fs_snapshots: fs_snapshots.map(str::to_string),
+        cwd: Some(source.to_path_buf()),
+        from_snapshot: from_snapshot.map(str::to_string),
+        task_id: task_branch,
+        base_branch: None,
+        ephemeral_owner: true,
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::executor_branch_create;
+
+    /// WA3b G1-3: the executor's `ah branch create` is the shared
+    /// builder's, with the obligation's branch id; the parser refuses an
+    /// answer for another branch.
+    #[test]
+    fn the_executor_composes_branch_create_through_the_builder() {
+        let create = executor_branch_create(
+            "b-9",
+            "isolated",
+            std::path::Path::new("/src"),
+            Some("btrfs"),
+            Some("sp"),
+            Some("feature".into()),
+        );
+        let args: Vec<String> =
+            create.args().into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "branch",
+                "create",
+                "--json",
+                "--branch-id",
+                "b-9",
+                "--working-copy",
+                "isolated",
+                "--fs-snapshots",
+                "btrfs",
+                "--cwd",
+                "/src",
+                "--from-snapshot",
+                "sp",
+                "--task-id",
+                "feature",
+            ]
+        );
+        assert!(create.ephemeral_owner);
+        let other = br#"{"exec_path":"/w","working_copy":"isolated","provider":"btrfs","cleanup_token":null,"branch_id":"b-8"}"#;
+        assert!(create.parse_output(other).is_err());
+    }
+}

@@ -81,15 +81,29 @@ export type {
   FleetShape,
   LeaderPreference,
   FleetConfig,
-  // Extras management types (EX5)
-  ExtraMcpServerInfo,
-  ExtraCredentialInfo,
-  ExtraInfo,
-  ExtrasListResponse,
-  AddExtraRequest,
-  ExtrasMutationResponse,
+  // Extensions management types (EX5)
+  ExtensionMcpServerInfo,
+  ExtensionCredentialInfo,
+  ExtensionInfo,
+  ExtensionsListResponse,
+  ExtensionListing,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
+  ExtensionPartType,
+  CapabilityAccessDocument,
+  ExtensionInstallPlanRequest,
+  ExtensionPartRequests,
+  ExtensionInstallPlanResponse,
+  ExtensionPartApproval,
+  ExtensionInstallRequest,
+  ExtensionPartState,
+  ExtensionInstallResponse,
+  ExtensionPartGrant,
+  ExtensionGrantsResponse,
+  ExtensionApprovalsRequest,
+  ExtensionRevokeRequest,
   // Marketplace catalog browse types (D10)
-  MarketplaceExtraSummary,
+  MarketplaceExtensionSummary,
   MarketplaceBrowseResponse,
   // Task types
   CreateTaskRequest,
@@ -146,6 +160,7 @@ export type {
   Session,
   SessionCacheWarmth,
   SessionPriority,
+  OriginFrontEnd,
   InboxItem,
   InboxItemKind,
   InboxBoostReason,
@@ -839,20 +854,20 @@ export type {
   SessionAttachment,
   AttachmentRole,
   DowngradeParticipantRequest,
-  // EX13 — per-Extra options schema + editor surface
-  ExtraOptionType,
-  ExtraOptionSchema,
-  ExtraOptionsScope,
-  SetExtraOptionsRequest,
-  ExtraOptionsResponse,
-  ExtrasWithEntry,
-  ExtrasRequest,
+  // EX13 — per-Extension options schema + editor surface
+  ExtensionOptionType,
+  ExtensionOptionSchema,
+  ExtensionOptionsScope,
+  SetExtensionOptionsRequest,
+  ExtensionOptionsResponse,
+  ExtensionsWithEntry,
+  ExtensionsRequest,
   // EX16 — disabled-extra state & remediation
-  ExtraEnablementState,
-  ExtraEnablementEntry,
+  ExtensionEnablementState,
+  ExtensionEnablementEntry,
   // EX17 — per-scope default editors + general config reload
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   MarketplaceCatalogEntry,
   MarketplaceReloadDiff,
   MarketplaceReloadDisabled,
@@ -981,21 +996,21 @@ export {
   isDisabledExtra,
   remediationMarkdown,
   buildDisabledCard,
-} from './extras-disabled-card.js';
-export type { ExtraStateBadge, DisabledExtraCard } from './extras-disabled-card.js';
+} from './extensions-disabled-card.js';
+export type { ExtensionStateBadge, DisabledExtensionCard } from './extensions-disabled-card.js';
 
 // EX13 — the schema-driven options form model (settings + launch dialogs)
 export {
   buildOptionsForm,
-  validateExtraOptions,
+  validateExtensionOptions,
   isOptionsValid,
   resolveEffectiveOptions,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 export type {
   OptionControlKind,
   OptionFormField,
   OptionValidationErrors,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';

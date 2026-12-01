@@ -54,8 +54,9 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
-    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, configured_manager,
+    configured_semantic_index_embedding, handle_acp_connection, load_daemon_rendezvous_url,
+    resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
@@ -91,6 +92,12 @@ pub struct UnifiedServerConfig {
     /// When `true`, the REST listener is not bound and no
     /// `webui.pid` shim is written.
     pub no_rest: bool,
+    /// HTTPS for the REST listener from `<dir>/server-chain.crt` and
+    /// `<dir>/server.key` (`ah server start --rest-tls-dir`, M7).
+    pub rest_tls_dir: Option<PathBuf>,
+    /// Allow a non-loopback REST bind without TLS on a hub serving the
+    /// bootstrap-token redemption (`--rest-allow-plain-http`, M7).
+    pub rest_allow_plain_http: bool,
     /// Override path for the legacy `webui.pid` shim.
     pub webui_pid_file: Option<PathBuf>,
     /// Override path for the recordings directory.
@@ -1196,8 +1203,9 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
 /// it, and install it for every later open of the file in this process
 /// (`ah_local_db::daemon_db_key`). Nothing happens unless
-/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
-/// release build until the openers outside the daemon are migrated.
+/// [`ah_local_db::daemon_db_key::keying_enabled`]: on in a release build on
+/// Linux (plan step 6), off in a release build elsewhere, and in a debug
+/// build only under the test hook.
 ///
 /// A still-plaintext file is converted only when no other process has it
 /// open (decision 3b); otherwise the daemon runs on it as before, logs why,
@@ -1416,6 +1424,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
     {
         ah_local_db::connection::deferred_migrations::defer();
+        // `exec_handover` is `#[cfg(unix)]`-gated in `ah-server` (in-place
+        // hand-over is unix-only; `started_as_new_build()` above always
+        // returns `false` off unix, so this body never runs there, but it
+        // still has to type-check).
+        #[cfg(unix)]
         if std::env::var_os(ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV).is_some() {
             ah_local_db::connection::deferred_migrations::enable_test_extra_migration();
         }
@@ -1504,6 +1517,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest,
+        rest_tls_dir,
+        rest_allow_plain_http,
         webui_pid_file,
         recordings_dir,
         remote_server,
@@ -1921,7 +1936,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
-    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+    // The scheme of this daemon's own REST URL (M7: HTTPS with `--rest-tls-dir`).
+    let rest_scheme = if rest_tls_dir.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    // The daemon database the recording aggregator indexes recordings in:
+    // the handle, not only its pool, so the aggregator's marks go through
+    // the database's group committer (RA-M1a).
+    let mut recording_index_db: Option<ah_local_db::Database> = None;
     // The REST server's task controller, handed to the recording aggregator so
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
@@ -2010,6 +2034,61 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                  set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
             );
         }
+
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls_dir.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
+                 --rest-allow-plain-http when TLS ends in front of the hub"
+            );
+        }
+
+        // M7: the first-start init of a hub without a first-boot unit (the
+        // container image): certificates for an empty `--rest-tls-dir` and the
+        // pinned bootstrap token. After the refusals above (a refused start
+        // leaves no state behind) and before the certificate directory is
+        // opened and anything listens. A failure stops the start. Idempotent,
+        // so the appliance's own run (its first-boot unit runs `Before=` the
+        // hub) changes nothing. The outcome is logged without any secret.
+        match crate::server::first_start::run_from_env(rest_tls_dir.as_deref(), rest_host)
+            .context("first-start init of the hub (AH_HUB_STATE_DIR)")?
+        {
+            crate::server::first_start::FirstStart::NotAHub => {}
+            crate::server::first_start::FirstStart::Claimed => {
+                info!("first-start init: the hub is claimed, nothing changed");
+            }
+            crate::server::first_start::FirstStart::Initialised {
+                certificates_created,
+                outcome,
+            } => info!(
+                certificates_created,
+                token = match outcome {
+                    crate::server::bootstrap_token::Outcome::Initialised { .. } =>
+                        "a new bootstrap token was minted",
+                    _ => "the pending bootstrap token was left unchanged",
+                },
+                "first-start init done"
+            ),
+        }
+
+        // M7: HTTPS from the certificate directory. Opened before anything
+        // binds so a missing file, a key of the wrong owner or mode, or a key
+        // that does not match refuses the start with the reason.
+        let rest_tls = match &rest_tls_dir {
+            Some(dir) => Some(Arc::new(
+                ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
+                    format!("loading the REST TLS files from {}", dir.display())
+                })?,
+            )),
+            None => None,
+        };
 
         // The listener an in-place exec passed (the same port, never closed
         // in between), else a fresh bind.
@@ -2264,8 +2343,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_executor: manager.executor,
@@ -2353,6 +2434,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // for the device daemon and `ah server start` alike (one set of
             // defaults); `None`, the detector off, when it is refused.
             badge_merge_detector: crate::badges_config::configured_detector_settings(),
+            // VAM-M1: the `[vcs-activity-metrics]` section of the same host
+            // files (counting off by default); `None`, the consumer off, when
+            // it is refused.
+            vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2395,6 +2483,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // standalone `ah-rest-server` binary reads, so a host configured once
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
+        // The call engine's settings (`[voice.call]`), the same way.
+        server_config.voice_call.apply_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
         // NSP10: the task executor's `cloud-vm-image` route launches through a
@@ -2434,7 +2524,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
-        recording_index_pool = Some(state.db.pool().clone());
+        recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
         // The sessions whose launch narrowed the browser's network below
@@ -3294,7 +3384,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_database = hub_database.clone();
-                let server_url = format!("http://{bound}");
+                let server_url = format!("{rest_scheme}://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -3455,11 +3545,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             if rest_database_ready.get().await.is_none() {
                 return Ok(());
             }
-            let bound_server = server
+            let mut bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
                 .context("attaching retained REST listener to daemon-hosted server")?
                 .with_session_listener(session_listener);
+            if let Some(tls) = rest_tls {
+                bound_server = bound_server.with_tls(tls);
+            }
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -3687,7 +3780,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
     // Federated-Remote-Daemon M3: route session commands — local when this
     // daemon's REST store holds the session, else to its connected server.
-    if let Some(store) = local_session_store {
+    if let Some(store) = local_session_store.clone() {
         upstream = upstream.with_local_sessions(Arc::new(
             ah_server::session_router::StoreSessionLookup(store),
         ));
@@ -3699,6 +3792,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));
+    // FES-M2: and put the fleet's sessions on this daemon's own lifecycle
+    // feed, with their front-ends, so a surface following the local daemon
+    // sees the federated fleet appear, change and go (OPERATOR DECISION, Note
+    // 373: the local daemon must be properly federated).
+    let fleet_lifecycle_relay = local_session_store.and_then(|store| {
+        ah_rest_server::fleet_lifecycle_relay::spawn_fleet_lifecycle_relay(
+            store,
+            Arc::new(upstream.clone()),
+        )
+    });
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -3763,6 +3866,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // writer"). Opened lazily, on the first request.
     let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
         .into_control_writer();
+    // RA-M1b S2: wrappers' writes of the session registry arrive as
+    // `SessionWrite` requests and are performed here, so the daemon is the
+    // file's only writer. Opened lazily, on the first request that needs it.
+    let session_writer = super::session_writer::DaemonSessionWriter::new(&opened_daemon_database())
+        .into_control_writer();
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -3793,6 +3901,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let fleet = fleet_reconciler.clone();
                 let fleet_status = fleet_status.clone();
                 let queue_writer = queue_writer.clone();
+                let session_writer = session_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
@@ -3808,6 +3917,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
+                        .with_session_writer(Some(session_writer))
                         .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
@@ -3879,8 +3989,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
         // are still consumed by the ACP gateway path; the M10 uploader is
         // strictly REST-based.
-        let self_rest_url =
-            rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
+        let self_rest_url = rest_endpoint
+            .as_ref()
+            .map(|rest| format!("{rest_scheme}://{}:{}", rest.host, rest.port));
         let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
@@ -3997,12 +4108,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
         shutdown_uploader = uploader.clone();
+        // Where the upload state of each session is kept, for the marks of the
+        // sessions a server has not accepted yet (below).
+        let upstream_recordings_dir = recordings_dir.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
-                recording_index_pool.clone(),
+                recording_index_db.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
@@ -4010,7 +4124,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
-            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            Some(state) => aggregator
+                .with_reconnect_window(state.reconnect_window.clone())
+                // Checkpoint heartbeats are noted in memory, not recorded,
+                // and laid over the recording on session reads (RA-M1a).
+                .with_checkpoint_liveness(state.checkpoint_liveness.clone()),
             None => aggregator,
         };
         // The recordings the aggregator writes are listed from the REST
@@ -4049,6 +4167,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 pid_file_path.clone(),
                 Arc::clone(&recheck),
                 aggregator.upgrade_frames(),
+                upstream_recordings_dir.clone(),
             ));
             // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
             // runner of a session with an upgrade pending is asked to prepare
@@ -4309,28 +4428,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
-    // M14: start the background credential-sync driver for an enrolled,
-    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
-    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
-    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
-    // `ah login` stored for the daemon's configured platform server. It is
-    // gated on session+vault presence: a host with no platform session or no
-    // initialized vault simply does not start the driver (no error). The
-    // returned handle is shut down cleanly below alongside the other tasks.
-    let vault_sync_handle = match remote_server.as_deref() {
-        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
-            match ah_credentials::CredentialsConfig::default().storage_dir() {
-                Ok(credentials_dir) => {
-                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
-                    None
-                }
+    // M14: start the background credential-sync driver on a vault device. The
+    // driver runs `ah-vault-sync-client`'s `run_interval` on a config-driven
+    // interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon knob, default 5 min)
+    // against the server `ah credentials pull` would use, with the credential
+    // it would present: the catalog entry's API key (a self-hosted single-user
+    // `ah server`, which issues no `ah login` session) or the session `ah login`
+    // stored (Self-Hosted-Fleet.md § 3.6.2, decision of 2026-10-31). That is
+    // why the target is resolved from the configuration when the daemon has
+    // no `remote_server`: `resolve_daemon_remote_server` requires a login
+    // session. A host that does not qualify does not start the driver (no
+    // error) and the log says why. The returned handle is shut down cleanly
+    // below alongside the other tasks.
+    let vault_sync_handle = match crate::daemon::vault_sync_startup::resolve_daemon_sync_target(
+        remote_server.as_deref(),
+        loaded_config.as_ref(),
+    ) {
+        Ok(target) => match ah_credentials::CredentialsConfig::default().storage_dir() {
+            Ok(credentials_dir) => {
+                crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &target)
             }
-        }
-        _ => {
-            debug!("no http(s) platform server configured; background credential sync disabled");
+            Err(err) => {
+                warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                None
+            }
+        },
+        Err(skip) => {
+            crate::daemon::vault_sync_startup::log_skip(&skip);
             None
         }
     };
@@ -4658,6 +4782,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // The elevated streams and the lifecycle feeds ride those connections;
     // stop them first.
     watchdog.phase("upstream-shutdown");
+    if let Some(relay) = fleet_lifecycle_relay {
+        relay.abort();
+    }
     upstream.shutdown();
     // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
     // first. What they still owe is on disk and paid by the next daemon.
@@ -5110,8 +5237,9 @@ fn autostart_self_heal_targets_this_daemon(
 /// `interrupted` (a lost execution nobody decided:
 /// `specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session), before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder and those in
-/// `live_runner_sessions`, whose runner lives
+/// `recordings_dir` still awaits its recorder, those in
+/// `live_runner_sessions`, whose runner lives, and the direct sessions other
+/// machines registered here, which their origins decide
 /// (`ah_server::session_adoption::interrupt_persisted_running_sessions`),
 /// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
@@ -5547,6 +5675,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port_pref: Some(0),
             no_rest: false,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             webui_pid_file: None,
             recordings_dir: None,
             remote_server: None,

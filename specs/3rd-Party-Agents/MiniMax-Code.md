@@ -67,10 +67,32 @@ model API.**
 
 - Open source and buildable (`pnpm install --frozen-lockfile && pnpm build`,
   pnpm `9.12.0`), but the published npm tarball is ahead of the public source.
-  Packaging plan (M15): a Nix derivation that installs the **npm tarball** for
-  each pinned version (`buildNpmPackage` / fixed-output fetch with
-  `better-sqlite3` rebuilt), and a `vendor/minimax-code` submodule of the
-  source for study and instrumentation only.
+- Packaged (M15): numtide's `llm-agents.nix` builds the **npm tarball**
+  (`buildNpmPackage` with `--ignore-scripts`, then `npm rebuild
+better-sqlite3` for the native addon) from its own `package-lock.json`. The
+  dev shell takes that expression from the flake input
+  `llm-agents-minimax-code` (source only, pinned to a revision with 0.7.6) and
+  builds it with `nixpkgs-agents` (`nix/package-sets/rust-toolchain.nix`), so
+  `mcode` is on the dev-shell `PATH`. A `vendor/minimax-code` submodule of the
+  source, for study and instrumentation only, is not added yet.
+- Rolling window (M21): `nix/agent-versions.nix` lists `minimax-code`
+  (default `minimax-code-default`, the measured version) with, per version,
+  the npm tarball's hash and the fetched dependencies' hash, and
+  `nix/npm/minimax-code/<version>/package-lock.json`; each version is the
+  expression above rebuilt from that tarball and lock
+  (`minimax-code-version` in `nix/package-sets/rust-toolchain.nix`), exposed
+  as `bin/mcode-<version>` in `agentVersionMatrix` and checked by
+  `checks.agent-version-packaging` (`mcode --version`). A new version's lock
+  comes from `npm install --package-lock-only --ignore-scripts` on its
+  tarball; its dependency hash from the fixed-output fetch (fetcher version
+  2). `scripts/check-agent-archive-coverage.py` gates the
+  `agent-requests/minimax-code/` change points over the window. Captured
+  2026-11-25 from each version's ACP session (the tools of its first
+  `/v1/messages` request): 0.7.7 rewrote six tool descriptions (`ask_user`'s
+  among them; its schema is unchanged) and `mcp_invoke`'s `arguments`; 0.7.8
+  rewrote `skill`, `task` and `task_append` and added `tool_search`'s
+  `namespace` parameter; 0.7.9 equals 0.7.8. So the archives are 0.7.6, 0.7.7
+  and 0.7.8.
 
 ## Integration Path Decision: native `AgentSoftware` adapter (plus the existing OpenCode provider mapping)
 
@@ -184,8 +206,12 @@ A plugin's `hooks/hooks.json` (Claude-Code-compatible reader,
 `SubagentStop`. Hooks run before the permission decision. Plugins come from the
 `official` marketplace or the `local` marketplace = `<data-dir>/plugins`.
 For Agent Time Travel, AH installs a local plugin with a `PostToolUse` hook
-into the synthetic data dir _(shape and enablement without a TUI step: measure
-in M1)_.
+into the synthetic data dir. Measured with 0.7.6 (§ Measured behaviour): a
+directory `<data-dir>/plugins/<name>/` holding `.claude-plugin/plugin.json`
+and `hooks/hooks.json` is listed as `<name>@local enabled` with no install or
+enablement step, and its hooks run in a headless `exec` turn as in the TUI.
+The adapter writes `plugins/agent-harbor/` for a launch with snapshot or
+activity commands (`crates/ah-agents/src/minimax_code.rs`, `AH_PLUGIN_DIR`).
 
 ## Path-triggered instruction rules
 
@@ -217,7 +243,7 @@ list is not documented _(measure in M1)_.
 
   ```yaml
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
-  permissionMode: bypassPermissions # default | auto | bypassPermissions | off
+  permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
   ```
 
@@ -231,10 +257,13 @@ list is not documented _(measure in M1)_.
 ## Checkpointing (point-in-time restore of chat + filesystem)
 
 `/rewind` restores the conversation to an earlier message and `/fork` branches
-a session. Whether `/rewind` also restores files is not documented; the session
-directory has a `snapshots/` subfolder _(source)_, which suggests file
-snapshots. _(measure in M1.)_ AH time travel relies on its own FS snapshots plus
-the `PostToolUse` hook, as for other agents.
+a session. `/rewind` restores files too, when asked (measured with 0.7.6,
+§ Measured behaviour): it picks a user message, previews the files the turns
+after it changed (`[created] g.txt`), then offers the scope **Conversation
+only** (the default) or **Conversation and files**, and a final confirmation
+that skips files changed since the preview. AH time travel still relies on its
+own FS snapshots plus the `PostToolUse` hook, as for other agents: the agent's
+rewind covers only the files its own tools changed.
 
 ## Session continuation (conversation resume)
 
@@ -259,10 +288,11 @@ _(source: `packages/shared/src/local-runtime-paths.ts`,
 ## What is the format of the persistent chat sessions?
 
 JSONL (`messages.jsonl`) plus a SQLite index. The record schema (pi message
-shape with MiniMax extensions) and whether a trimmed `messages.jsonl` is
-accepted without also rewriting `ledger.jsonl` and the index are _(measure in
-M1/M4)_. The index makes session writing (M10) harder than for pure-JSONL
-agents.
+shape with MiniMax extensions), the rows a written or trimmed session needs,
+and the absolute paths in `manifest.json` that a writer rewrites are in
+[MiniMax-Code-Session-File-Format.md](../../docs/research/MiniMax-Code-Session-File-Format.md#writing-a-session-measured-m10):
+`messages.jsonl` is authoritative for the model, and a new session id needs
+its `runtime-state.sqlite` rows.
 
 ## Reverse‑engineering policy for session formats
 
@@ -293,13 +323,52 @@ _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
    with `auth-state.json` and `auth.lock` beside it. Legacy:
    `<data-dir>/auth/credentials.enc` (encrypted). The credential key is named
    `com.minimax.mcode.oauth.<buildEnv>.<region>`. This draws the account's
-   Token Plan / M Plan credits. Refresh/rotation semantics: _(measure in M3)_.
+   Token Plan / M Plan credits. Read from the OAuth core of the 0.7.6 bundle
+   (M3), not yet observed against a live account:
+   - **Login** is the OAuth 2.0 device authorization grant with PKCE against
+     the region's account host (`account.minimax.io` for `MAVIS_REGION=en`,
+     `account.minimax.cn` otherwise; § Measured behaviour), client
+     `mcode-public`, scope `agent.default`, audience `agent-backend`.
+   - **`auth.json`** is `{ "schemaVersion": 1, "records": { "<service>\0<account>":
+<credential> } }`, written `0600`. A credential is `{ schemaVersion: 1,
+accessToken, refreshToken, tokenType: "Bearer", clientId: "mcode-public",
+scopes: ["agent.default"], audience: "agent-backend", expiresAtMs,
+generation, loginEpoch, subject?, accountId? }`; one that does not
+     match the client, audience or token type is refused.
+   - **`auth-state.json`** holds the login state machine (`anonymous`,
+     `authorizing`, `authenticated`, `refreshing`, `expired`,
+     `logging_out`), its `generation`, the store kind (`file`), `buildEnv`
+     and `region`; a state for another `buildEnv`/`region` is refused.
+     `auth.lock` serializes writers. A refresh is committed in two phases
+     (a pending `refresh` in the state, then the credential), so a run that
+     dies mid-refresh is recovered on the next start (`AUTH_REFRESH_COMMIT_PENDING`
+     until it is).
+   - **Refresh** happens on demand: when a caller needs more validity than
+     the access token has left, or after a 401. It posts
+     `grant_type=refresh_token` with the client, scope and audience. A
+     refresh token in the response **replaces** the stored one (the client
+     honours rotation; whether the server rotates is unmeasured); without
+     one the old one is kept. Each refresh increments `generation`; a new
+     login also changes `loginEpoch`. An `invalid_grant` answer clears the
+     login (`AUTH_REQUIRED`: sign in again).
+   - **Logout** revokes the refresh token at the revocation endpoint
+     (`token_type_hint=refresh_token`).
+     So two homes holding copies of one login race: the first to refresh may
+     invalidate the other's refresh token if the server rotates (M18 measures
+     it with a live account).
 2. **MiniMax API key** (Token Plan key): `mcode provider set-minimax-key
 [--api-key-env NAME]` reads `MCODE_PROVIDER_API_KEY` by default;
-   `config.yaml` `minimaxModelSource: minimax_api_key` selects it. Where the
-   key is persisted (in `config.yaml` or the auth store) is _(measure in M3)_.
-   AH's existing `KeyPlan::Minimax` account (key + `group_id`) is the natural
-   source; whether `mcode` needs the `group_id` is _(measure in M3)_.
+   `config.yaml` `minimaxModelSource: minimax_api_key` selects it. The key
+   persists **in `config.yaml`, in plain text, as `minimax_api.apiKey`**
+   (measured 2026-11-25: a hand-written `minimax_api: { apiKey: … }` with
+   that source makes `mcode provider list` report the "MiniMax API Key"
+   provider active with the key present; the bundle's diagnostics read
+   `config.minimax_api.apiKey`). AH's existing `KeyPlan::Minimax` account
+   (key + `group_id`) is the natural source. **`mcode` does not need the
+   `group_id`**: nothing takes one from the user, and the only group id it
+   uses (`op_group_id`) comes from the account's Token Plan membership
+   response, on the OAuth path, for quota display. The `group_id` companion
+   stays Agent Harbor's, for the remains collector.
 3. **BYOK custom providers**: `config.yaml` `custom_provider` entries
    (`mcode provider add --name --base-url --api-format
 anthropic-messages|openai-completions|openai-responses|google-generative-ai
@@ -310,7 +379,7 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
 native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
-rotation: unknown
+rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
@@ -340,12 +409,15 @@ inputs for the probe:
   the key path, the variable / `config.yaml` entry.
 - Reaching the probe: `mcode` is Node; it honours `HTTP(S)_PROXY`,
   `ALL_PROXY`, `NO_PROXY` (localhost always bypassed) _(docs)_. CA trust via
-  `NODE_EXTRA_CA_CERTS` is _(measure in M1)_; the alternative is a
-  `custom_provider` base URL pointing at the proxy.
+  `NODE_EXTRA_CA_CERTS` (or `SSL_CERT_FILE`) works (measured, § Measured
+  behaviour); the alternative is a `custom_provider` base URL pointing at the
+  proxy.
 - Inference hosts _(source)_: `api.minimax.io` (global) and `api.minimaxi.com`
   (China), Anthropic-compatible paths (`/anthropic`, a `messages-api` compat
-  path) and `/v1`. Auth and account hosts for the OAuth flow are _(measure in
-  M1)_ and must be forwarded untouched.
+  path) and `/v1`. Auth and account hosts for the OAuth flow
+  (`account.minimax.io` / `account.minimax.cn`, `agent.minimax.io` /
+  `agent.minimax.cn`, per `MAVIS_REGION`; § Measured behaviour) must be
+  forwarded untouched.
 
 ## OpenCode provider-mapping path (existing; complementary)
 
@@ -363,28 +435,44 @@ variable `MINIMAX_API_KEY`:
 | `minimax-cn`             | `https://api.minimax.cn/anthropic/v1` | China                                       |
 | `minimax-cn-coding-plan` | `https://api.minimax.cn/anthropic/v1` | China, plan pricing                         |
 
-Gaps to close (M22), none of which blocks the native adapter:
+The gaps M22 closed (none of which blocks the native adapter):
 
-1. `minimax` is a models.dev id, so OpenCode resolves it (unlike `kimi-code`),
-   but a Token Plan key is a plan credential; `minimax-coding-plan` is the
-   matching id (same endpoint; plan pricing and model list). Decide whether to
-   re-key the member or alias both.
-2. No region: a China-region (`minimaxi.com` / `minimax.cn`) key has no member.
-   The onboarding contract needs a region companion and the `-cn` ids.
-3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) has no MiniMax
-   entry, so `MINIMAX_API_KEY` is never exported from the account.
-4. `opencode_policy_model_for_provider` pins no model for MiniMax, so the
-   OpenCode default can pick a non-MiniMax model.
+1. **Member id — decided: re-key to `minimax-coding-plan`.** A Token Plan
+   key is a plan credential, and `minimax-coding-plan` is models.dev's id for
+   it (same endpoint as `minimax`, plan pricing and model list), as Z.ai's
+   plan is sealed under `zai-coding-plan`. `ah accounts add minimax` seals
+   new keys there (`KeyPlan::opencode_member`); the limit collector
+   (`account_ref::OPENCODE_COLLECTOR_KEYS`) and the coding-plan member list
+   (`provider_headers::CODING_PLAN_OPENCODE_MEMBERS`) read both ids, so an
+   account sealed under `minimax` before the change keeps working.
+2. **Region.** The MiniMax recipe declares an optional companion `region`
+   (`global`, the default, or `cn`; `ah accounts add minimax --field
+region=cn`, an optional field of the onboarding descriptor). A China key
+   is sealed under `minimax-cn-coding-plan` (`api.minimax.cn`). It is stored
+   **unverified**: the Token Plan remains collector reads the international
+   origin only (`ah_account_limits::bodies`, as for Kimi and Z.ai), which
+   refuses a China account, so its limits stay unknown too. A region other
+   than those two is refused before any request.
+3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
+   `MINIMAX_API_KEY` for all four ids.
+4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
+   four providers offer.
 
 ## Agent Harbor Output Options Mapping
 
-| AH Options                    | Agent Native Option                         | Notes                                |
-| ----------------------------- | ------------------------------------------- | ------------------------------------ |
-| `--output-format=text`        | `mcode [prompt]` (TUI)                      | Full TUI                             |
-| `--output-format=basic-text`  | `mcode exec --output-format text`           | Final text only; no live line stream |
-| `--output-format=json`        | `mcode exec --output-format json`           | One `ExecResult`                     |
-| `--output-format=stream-json` | `mcode exec --output-format stream-json`    | NDJSON events                        |
-| `--non-interactive`           | `mcode exec --permission full` (or `smart`) | `ask` is refused headless            |
+| AH Options                    | Agent Native Option                      | Notes                                |
+| ----------------------------- | ---------------------------------------- | ------------------------------------ |
+| `--output-format=text`        | `mcode [prompt]` (TUI)                   | Full TUI                             |
+| `--output-format=basic-text`  | `mcode exec --output-format text`        | Final text only; no live line stream |
+| `--output-format=json`        | `mcode exec --output-format json`        | One `ExecResult`                     |
+| `--output-format=stream-json` | `mcode exec --output-format stream-json` | NDJSON events                        |
+| `--non-interactive`           | `mcode exec --permission smart`          | `ask` is refused headless            |
+
+The permission level follows the launch's restriction, never its output
+format or interactivity: `--permission full` and `permissionMode:
+bypassPermissions` only for an unrestricted launch (Agent Harbor owns
+containment, and the launch has no tool allow-list); every other launch
+keeps `smart`, which refuses risky calls headless instead of approving them.
 
 | Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
 | ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
@@ -456,6 +544,59 @@ pointing into a temporary directory).
   `llm-call.json`.
 - **Self-update**: the updater rewrites the npm install root it runs from;
   a Nix-store install is read-only, so it cannot stage an update.
+- **CA trust** (2026-11-25): against an HTTPS `custom_provider` endpoint
+  with a self-signed certificate, `mcode exec` fails with `Connection error`
+  by default and succeeds with `NODE_EXTRA_CA_CERTS=<cert>`, and also with
+  `SSL_CERT_FILE=<cert>` alone. So an AH MITM CA can be injected either way.
+- **Hosts** (2026-11-25, `HTTPS_PROXY` at a logging `CONNECT` proxy that
+  refuses every tunnel): the region comes from `MAVIS_REGION` (`en` or `cn`)
+  and is **`cn` when unset**, whatever `MCODE_REGION` says (that variable is
+  passed only to the bundled tool runtime). With the region unset, `exec`
+  (with a `custom_provider` endpoint or the built-in provider alike) opens
+  `agent.minimax.cn:443`, and the TUI also opens `data.hailuoai.com:443`,
+  the telemetry reporter (`/meerkat-reporter/api/report`), even with
+  `dataContribution.enabled: false`. With `MAVIS_REGION=en` the same `exec`
+  opens `agent.minimax.io:443` and `models.dev:443` instead. A refused tunnel
+  does not fail a `custom_provider` turn. Behind that proxy no separate update
+  host was seen; with direct network access the TUI announces a newer
+  release (`A new version of MCode is available … Run '/update' to install
+MCode 0.7.9`), so the version check rides on one of the hosts above (a
+  Nix-store install still cannot apply the update). Hosts per region, from the bundle: agent services
+  `agent.minimax.io` / `agent.minimax.cn` (model catalog, skill hub
+  `/minimax-cloud/api/v1/skill-hub`, the account LLM gateway
+  `/mavis/api/v1/llm/v1`, OAuth client metadata
+  `/minimax-code/oauth/mcp-client.json`); accounts `account.minimax.io` /
+  `account.minimax.cn`; platform `platform.minimax.io` /
+  `www.minimaxi.com`; Token Plan inference `api.minimax.io/anthropic` /
+  `api.minimaxi.com/anthropic`; telemetry `data.hailuo.ai` /
+  `data.hailuoai.com`; model metadata `models.dev` /
+  `filecdn.minimax.chat/public/models-dev`. The built-in provider's turn
+  itself was not reached: without a reachable catalog it fails with `BYOK
+model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
+  inference path is confirmed only against a live account (M17).
+- **Plugin hooks** (2026-11-25): a plugin directory in the `local`
+  marketplace (`<data-dir>/plugins/<name>/` with `.claude-plugin/plugin.json`
+  and `hooks/hooks.json`) is enabled as found. In a headless `exec` turn its
+  `UserPromptSubmit`, `PostToolUse` and `Stop` hooks run, with Claude Code's
+  payload on stdin (`hook_event_name`, `tool_name` in Claude Code's naming —
+  `Bash`, `Write` —, `tool_input`, `tool_response`, `session_id`, `cwd`,
+  `permission_mode`, and a `transcript_path` under
+  `/tmp/minimax-plugin-hooks/transcripts/`). The matcher `Bash|Write|Edit`
+  selects `Write` calls.
+- **Plan Mode and approvals in the TUI** (2026-11-25, 80x24 PTY): with
+  `permissionMode: default` the status bar shows `Ask`; `Shift+Tab` in an
+  idle composer adds a `PLAN next` badge before it (`~/work │ PLAN next │ Ask
+│ …`), so Plan Mode is armed for the next prompt. In `Ask` mode a harmless
+  `bash` call (`echo hi > f.txt`) runs without an approval prompt. A call
+  that needs one (`rm old.log`) never showed it: in four runs the TUI died of
+  the teardown abort below as the turn started, so the approval prompt is
+  not captured yet.
+- **`/rewind`** (2026-11-25, TUI, `bypassPermissions`): after a turn whose
+  `write` created `g.txt` in a workspace that already held `keep.txt`,
+  `/rewind` → the prompt → the preview (`1 turn affected · 1 file`,
+  `[created] g.txt`) → scope **Conversation and files** → **Confirm rewind**
+  left the workspace with `keep.txt` only: the created file was removed and
+  the other file kept.
 - **Teardown abort**: about a third of runs die with SIGABRT in
   better-sqlite3's teardown, in fresh and reused data dirs alike
   (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`).
@@ -464,10 +605,22 @@ pointing into a temporary directory).
 
 - The public source lags npm by several releases; fixtures and parsers must be
   validated against the npm build AH pins, not the source mirror.
-- `mcode login` defaults to the **China** region; AH must always pass the
-  region explicitly.
+- `mcode login` and the runtime both default to the **China** region. AH
+  derives the region from the session's account (its `region` companion,
+  `global` when absent) and passes it on every launch surface: `--region` to
+  `mcode login` and `mcode acp login`, and `MAVIS_REGION` (`en` for `global`,
+  `cn` for `cn`) in the environment of every `mcode` run, TUI, `exec` and
+  ACP alike, including custom-provider launches. `MCODE_REGION` does not
+  select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
+- A run's outcome comes from its events, not its exit status, because a run
+  can abort in teardown (§ Measured behaviour). A run that emitted
+  `exec.completed` (over ACP, a completed prompt) is complete whatever its
+  exit. A run that ended before its first `turn.started` failed before doing
+  anything and may be retried. A run that ended after `turn.started` without
+  a terminal event is indeterminate: AH records it so, with its `runId`,
+  `turnId` and last event, and never replays it automatically.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
   this must be disabled or isolated under AH-pinned versions.
 - The desktop app shares `~/.minimax`; the synthetic data dir avoids
@@ -486,8 +639,9 @@ variant with a native launcher), so every obligation applies:
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into
    `ALL`, `label`, `from_name`, `fixture_key` (`minimax-code`) and
    `software_key` → `AgentSoftware::MinimaxCode`.
-2. **Capability descriptor** (version scope `0.7.x`, refined per pinned
-   version): genuine question tool **`ask_user`** _(source:
+2. **Capability descriptor** (version scope: from 0.7.6, a change point; the
+   window's 0.7.7 and 0.7.8 archives and 0.7.9's live request declare the
+   same `ask_user` parameter schema, with only its description reworded): genuine question tool **`ask_user`** _(source:
    `packages/agent-tools/src/desktop/builtin-defs.ts`)_ — `mode:
 "questionnaire"`, optional `title`, `requiresExplicitResponse`; `steps`
    1–4 (`max_questions = 4`), each with `question`, optional `header`,
@@ -521,7 +675,15 @@ variant with a native launcher), so every obligation applies:
 7. **Real-agent E2E**: `matrix_native_tui.rs` entry in which `mcode` asks via
    `ask_user` against the mock LLM, the M12 pipe parks it, and it is answered
    via the human path and the Manager path (assembled-prompt golden). A host
-   without the binary is a tracked skip.
+   without the binary is a tracked skip, and so is a host whose `mcode` is
+   0.7.6: under the recorder it aborts in its `better-sqlite3` teardown
+   before its first model request
+   (`AgentType::native_tui_host_unavailable_reason`). The harness types the
+   prompt only once `mcode` draws its empty-prompt placeholder (`Ask Mcode
+to do anything`) after `Starting server...`; input written earlier meets
+   a PTY still in cooked mode, whose line discipline turns the submit `\r`
+   into `\n` (MiniMax Code's Ctrl+J newline), so the prompt becomes a
+   two-line "Long draft" that is never sent. Measured with 0.7.9.
 8. **Upkeep**: the weekly release cadence makes CM3 automation essential;
    TBD markings above are kept explicit so the workflow can resolve them.
 

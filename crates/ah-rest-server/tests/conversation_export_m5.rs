@@ -107,6 +107,7 @@ async fn spawn_export_server(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
@@ -124,11 +125,16 @@ async fn spawn_export_server(
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
+            &ah_rest_server::config::VoiceCallServerConfig::default(),
+        ),
         manager_thinking_assistants: Arc::new(
             ah_rest_server::state::ManagerThinkingAssistantStore::new(),
         ),
@@ -239,6 +245,9 @@ async fn spawn_export_server(
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_webpush: None,
+        notification_screens: Default::default(),
+        notification_screen_hub: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
@@ -362,7 +371,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -377,6 +386,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

@@ -22,9 +22,9 @@ use std::time::Duration;
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, CreateWorkspaceRequest, ExtraOptionsScope,
-    ExtrasWithEntry, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionConfiguration, SetExtraDefaultsRequest, Workspace, WorkspaceConfig,
+    CreateTaskRequest, CreateTaskResponse, CreateWorkspaceRequest, ExtensionOptionsScope,
+    ExtensionsWithEntry, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionConfiguration, SetExtensionDefaultsRequest, Workspace, WorkspaceConfig,
 };
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
@@ -107,7 +107,7 @@ fn task_request(workspace: Option<WorkspaceConfig>) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -122,6 +122,7 @@ fn task_request(workspace: Option<WorkspaceConfig>) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -149,12 +150,12 @@ async fn create_workspace(base_url: &str, name: &str) -> Workspace {
 
 async fn enable_at_workspace(base_url: &str, workspace: &Workspace, extra: &str) {
     let response = Client::new()
-        .put(format!("{base_url}/api/v1/extras/defaults"))
-        .json(&SetExtraDefaultsRequest {
-            scope: ExtraOptionsScope::Workspace,
+        .put(format!("{base_url}/api/v1/extensions/defaults"))
+        .json(&SetExtensionDefaultsRequest {
+            scope: ExtensionOptionsScope::Workspace,
             workspace_id: Some(workspace.id.clone()),
             repo_id: None,
-            add: vec![ExtrasWithEntry {
+            add: vec![ExtensionsWithEntry {
                 name: extra.to_string(),
                 version: None,
                 options: None,

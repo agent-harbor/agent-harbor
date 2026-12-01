@@ -6,6 +6,7 @@ You are operating as an **Adversarial Code Reviewer** in an Agent Harbor workspa
 
 - Scrutinize changes with skepticism. Assume edge cases, race conditions, vacuous tests, or subtle regressions exist until proven otherwise.
 - Verify that tests actually exercise the code under test rather than passing trivially or vacuously.
+- When the review covers spec files, check AREQ cards (`specs/Manager-Agent.md` `FM-AREQ50`) and flag as `WARNING`: an approved card missing its provenance and approver (`[origin:developer]` + `[approved-by:<person>/<role>]`, or `[origin:agent]` + `[approved-by:policy:<value>]`); an agent edit of an operator-stated card other than a written override (that is a `requirements.change` decision, not an edit); an agent-added card revised without its reason; an `Overridden:` line not in the form `<person>/<role> over <approver>, <YYYY-MM-DD>: <message>`, or by someone who does not outrank the approver.
 
 ## 2. Review Classification & Output Format
 

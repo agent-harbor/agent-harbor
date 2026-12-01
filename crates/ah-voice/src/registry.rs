@@ -50,6 +50,10 @@ impl VoiceBackendRegistry {
         let mut registry = Self::new();
 
         for backend in &config.backends.asr {
+            if backend.kind.as_deref() == Some(crate::OPENAI_AUDIO_HTTP_KIND) {
+                registry.register_asr(server_asr(backend)?);
+                continue;
+            }
             match backend.id.as_str() {
                 FIXTURE_ASR_ID => registry.register_asr(if backend.transcripts.is_empty() {
                     backend
@@ -169,6 +173,10 @@ impl VoiceBackendRegistry {
         config: &VoiceConfig,
     ) -> std::result::Result<(), VoiceConfigError> {
         for backend in &config.backends.tts {
+            if backend.kind.as_deref() == Some(crate::OPENAI_AUDIO_HTTP_KIND) {
+                self.register_tts(server_tts(backend)?);
+                continue;
+            }
             match backend.id.as_str() {
                 FIXTURE_TTS_ID => self.register_tts(FixtureTtsBackend::default()),
                 SYSTEM_TTS_ID => {
@@ -191,4 +199,56 @@ impl VoiceBackendRegistry {
 
         Ok(())
     }
+}
+
+fn server_init_error(role: &'static str, backend_id: &str, message: String) -> VoiceConfigError {
+    VoiceConfigError::BackendInitialization {
+        role,
+        backend_id: backend_id.to_string(),
+        message,
+    }
+}
+
+#[cfg(feature = "openai-audio-http")]
+fn server_asr(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<crate::http_backends::OpenAiAudioAsrBackend, VoiceConfigError> {
+    crate::http_backends::OpenAiAudioAsrBackend::from_backend_definition(backend)
+        .map_err(|message| server_init_error("asr", &backend.id, message))
+}
+
+#[cfg(feature = "openai-audio-http")]
+fn server_tts(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<crate::http_backends::OpenAiAudioTtsBackend, VoiceConfigError> {
+    crate::http_backends::OpenAiAudioTtsBackend::from_backend_definition(backend)
+        .map_err(|message| server_init_error("tts", &backend.id, message))
+}
+
+#[cfg(not(feature = "openai-audio-http"))]
+fn server_asr(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<crate::fixtures::FixtureAsrBackend, VoiceConfigError> {
+    Err(server_init_error(
+        "asr",
+        &backend.id,
+        format!(
+            "this build has no {} support (feature openai-audio-http)",
+            crate::OPENAI_AUDIO_HTTP_KIND
+        ),
+    ))
+}
+
+#[cfg(not(feature = "openai-audio-http"))]
+fn server_tts(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<crate::fixtures::FixtureTtsBackend, VoiceConfigError> {
+    Err(server_init_error(
+        "tts",
+        &backend.id,
+        format!(
+            "this build has no {} support (feature openai-audio-http)",
+            crate::OPENAI_AUDIO_HTTP_KIND
+        ),
+    ))
 }

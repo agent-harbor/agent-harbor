@@ -22,12 +22,16 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Terminal Status**
 
-- **Definition**: A session status meaning no further events will arrive for
-  that session. `completed`, `failed`, `cancelled`, `stopped`, `finished` and
-  `reclaimed`.
+- **Definition**: A session status meaning no further events of the session's
+  current execution will arrive. `completed`, `failed`, `cancelled`,
+  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `interrupted` end only the execution: the session is `Dormant`, keeps its
+  resources and can be resumed under the same id, and a resumed execution
+  produces events again
+  ([Agent Session Supervision](Agent-Session-Supervision.md) § 2.1).
 - **Code**: `SessionStatus::is_terminal`;
   `ah_notification_routing::agent_session_records::TERMINAL_STATUSES` for the
-  raw column.
+  raw column. Both hold all seven statuses above.
 - **Notes**: Distinct from **Terminal Outcome**. A status omitted from the
   terminal set does not produce an error; it strands every monitor and waiter
   that exits on one.
@@ -407,6 +411,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
 - **Notes**: Flow: record → transcribe → correct → parse intent → read back → OK → route. See [Communication-Channels.md](Communication-Channels.md#voice-channel).
 
+**Rough Note**
+
+- **Definition**: A voice memo recorded on the go that expects no answer; kept as a note draft and later distilled, with other notes, into proposals the user reviews.
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md#rough-notes). _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 **Transcription**
 
 - **Definition**: The process of converting audio speech to text via an ASR (Automatic Speech Recognition) engine. The raw transcript then undergoes domain error correction.
@@ -487,6 +496,12 @@ agentic` sits inside.
 - **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
 - **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
 - **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+
+**Session Subset**
+
+- **Definition**: The narrowed workspace a session runs in: a copy-on-write instance of a full workspace baseline holding only the repositories (and, for a repository, the path prefixes) the session selected, prepared and published as a record rather than a path ([Workspace-Repositories.md § Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
+- **Code**: `crates/ah-session-subset` (`SessionSubsetStore`, `PublishedSessionSubset`, `SessionSubsetRequest`); a preparer keeps its state in `subsets/`.
+- **Notes**: Formerly "session view". Not the session viewer (`ah session view`, the TUI and WebUI session views) nor the REST `SessionView`, which show a session's activity.
 
 **Execution Strategy**
 
@@ -822,7 +837,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
 - **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`tenant_id`) stays
+  org-level), never an isolation boundary — the organization (`org_id`) stays
   the RLS key. Do not conflate a Team with an Organization.
 
 **Active Team**
@@ -1069,7 +1084,32 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   audit, review sweep, test gap or QA session.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
-  It stops when its yield of confirmed issues falls below its floor.
+  It stops when its yield of confirmed issues falls below its floor. It is
+  started by an issue-hunting trigger or by hand, never by a remedy on its
+  own (amended 2026-11-26).
+
+**Issue-Hunting Trigger**
+
+- **Definition**: A trigger binding or scheduled task in a workspace that
+  starts issue-hunting campaigns, set up by the fleet manager with the
+  operator's agreement, for example when ready work falls below a level, at
+  night while the operator is away, or when quota is about to reset unused.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Triggers.md](../ah-lib/guides/Issue-Hunting-Triggers.md)
+  and [Backlog-Remedies.md → Hunt](Fleet-Balance/Backlog-Remedies.md#6-hunt).
+  Recorded in `.ah/manager/issue-hunting.md`.
+
+**Low-Backlog Alert** (`fleet.backlog_low`)
+
+- **Definition**: A default fleet condition raised when ready work runs
+  quite low (by default at most 0.8 times what compute and inference could
+  run, for 4 hours) after a period of plenty (at least 1.5 times, for 24
+  hours within 14 days). It prompts the fleet manager to start a
+  conversation with the operator about hunting triggers.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Backlog-Remedies.md → The low-backlog condition](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low).
+  It never pages a person; it wakes the fleet manager and feeds trigger
+  bindings. A new period of plenty re-arms it.
 
 **Provisional Issue**
 

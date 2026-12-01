@@ -308,6 +308,72 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
+OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+  --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
+                              `<DIR>/server-chain.crt` and `<DIR>/server.key`,
+                              the files `ah server tls-internal` writes (a
+                              custom certificate is mounted in the same
+                              layout). Honors AH_REST_TLS_DIR. There is no
+                              plain-HTTP companion listener; the fleet QUIC
+                              service is unchanged. The server refuses to start
+                              when a file is missing, the key is not owned by
+                              the server's user or has a mode wider than 0600,
+                              or the key does not belong to the certificate.
+                              The two files are re-read when their
+                              modification time changes, so the weekly
+                              renewal needs no restart; a replacement that
+                              fails the same checks is logged and the previous
+                              certificate keeps serving. A request on this
+                              listener counts as HTTPS for the remote LLM-proxy
+                              token routes and for the WebUI session cookie's
+                              `Secure` attribute (Q29), as one behind a TLS
+                              front end does. Without the flag the listener
+                              stays plain HTTP, as today.
+  --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
+                              `--rest-tls-dir` on a hub that serves the
+                              bootstrap redemption (`AH_HUB_STATE_DIR` set).
+                              Without this flag that combination is refused at
+                              start, because the bootstrap token, the owner
+                              key and every session would cross the network in
+                              clear text. The appliance binds loopback behind
+                              nginx and is unaffected.
+  (first-start init, no flag)  When `AH_HUB_STATE_DIR` names the state
+                              directory and the hub has not been claimed
+                              (no `bootstrap/redeemed.marker`, no owner key),
+                              `ah server start` runs the
+                              `ah server bootstrap-token --init` step in
+                              process before it listens: the same code path as
+                              `ah-hub-first-boot.service`. With
+                              `--rest-tls-dir` naming a directory that holds
+                              no certificate it first creates the internal CA
+                              and the server certificate as
+                              `ah server tls-internal` does, for `127.0.0.1`,
+                              `localhost` and the addresses in `AH_TLS_SANS`
+                              (an empty `AH_TLS_SANS` on a non-loopback bind
+                              refuses the start). The token carries the `_fp_`
+                              pin of `<DIR>/root-ca.crt` when that file
+                              exists, none for a mounted certificate without a
+                              root. The plaintext goes to
+                              `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to the
+                              data volume. A failure of the step stops the
+                              start: the hub never listens unclaimed without a
+                              token pending. A claimed hub, or a pending token
+                              whose plaintext exists, is left unchanged
+                              (idempotent), so on the appliance, whose
+                              first-boot unit has already run the step, the
+                              hub's own run changes nothing. A pending token
+                              whose plaintext is gone (a container restart
+                              empties the tmpfs) is minted again, pinned to
+                              the same root, and the old one stops working;
+                              the log says whether a token was minted or left
+                              alone, never the token. The init runs after the
+                              start's other refusals, so a refused start
+                              leaves no state behind. A directory of the
+                              internal CA that a first start was killed in the
+                              middle of is finished; a directory holding only
+                              one of an operator's two files is refused with
+                              the missing file named, never completed.
+
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
                               endpoint that enrolled executors dial.
@@ -901,6 +967,37 @@ OPTIONS
   `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
+
+### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+
+```text
+ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
+                      [--timeout <SECONDS>]
+```
+
+The probe of the hub's container image (`HEALTHCHECK`), which has neither a shell
+nor `curl`. It sends `GET /api/v1/healthz` to the local listener and exits `0`
+only when the answer is `200` with `{"status":"ok", ...}`; otherwise it exits `1`
+and prints one line naming the reason (refused connection, timeout, certificate,
+status) and nothing else, never a token or a key. It is hidden from `--help`.
+
+- `--url <URL>`: The listener to probe. Default: the hub's own address, from
+  `AH_REST_HOST` (an unspecified address is probed on loopback: `127.0.0.1`, or
+  `localhost` for `::`) and
+  `AH_REST_PORT`, with the scheme `https` when `--tls-dir` (default
+  `$AH_REST_TLS_DIR`) is set. With neither a URL nor a port it fails, naming
+  both.
+- `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
+  `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
+  part. Without `root-ca.crt` (a mounted certificate) the host's trust store is
+  used. The probe never goes through a proxy named in the environment.
+- `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
+  address in the URL (which must be an address). For a mounted certificate that
+  does not cover `127.0.0.1`.
+- `--timeout <SECONDS>`: Default 5.
+
+It never skips verification. The certificates the first-start init creates cover
+`127.0.0.1` and `localhost`, so the default probe validates in full.
 
 ### ah server tls-internal
 
@@ -1602,6 +1699,15 @@ Notification Routing. When the edge is advisory (or `--advisory`/a human recipie
 enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
+
+Server and credential (FM23 step 4a, approved 2026-11-28 by operator, relayed by fm-mgr): unless the
+launch carries a parent endpoint for a message to its parent, the request is a
+`POST /api/v1/sessions/<AH_SESSION_ID>/messages` (the sender's own session; the recipient is in the
+body and the server resolves it, so no lookup precedes it) to `AH_API_BASE_URL`, else to
+`AH_REMOTE_SERVER`, with the credential the other REST commands present (`AH_API_KEY`, `AH_JWT`,
+`AH_BEARER`, …); with neither server set the command fails. A Manager session's environment
+carries `AH_API_BASE_URL` and `AH_JWT`, and its token may post this route to any session of its
+tenant with no consent check ([REST-Service/API.md](../REST-Service/API.md), the Manager allowlist).
 
 #### ah agent command fork
 
@@ -2871,30 +2977,48 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     session), and a stop the recorder's command supervisor sends to every
     process of the recorded tree. On Linux the supervisor marks those
     (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
-    has no queued signals, so there the supervisor names itself to its
-    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
-    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
-    variable when it installs its handling and removes it before the agent
-    starts: it never reaches the agent, the agent's tools, or a launch the
-    agent makes. Anything else is forwarded, including `kill <launch pid>`.
-    The rule is the one every forwarding launcher follows
-    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
-    process-group kill sent with `kill(2)` from outside the group has the
-    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
-    agent receives it twice. On macOS, where the origin of a terminal's signal
-    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
-    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
-    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
-    `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything. That holds only for
-    a signal delivered at once. Darwin keeps one `si_pid` per process, which
-    every signal posted to it overwrites: a signal that waits while blocked
-    is reported with the sender of the last signal posted after it, such as
-    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
-    reads its signals with its handlers installed and unblocked, so the
-    window is short, but it is open:
-    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
+    has no queued signals, and does not report who sent a signal that was
+    pending (below), so there the supervisor writes each such stop down
+    before it sends it: it appends the recipient's pid and the signal to a
+    file in a private (0700) temporary directory, made with mode 0600 and
+    open close-on-exec in the supervisor only, and names the file to its
+    command in `AH_TREE_STOP_RECORD` (`ah_proc_contain::tree_stops`). A
+    launch that receives a stop counts the entries for its own pid and that
+    signal, and each entry it has not yet accounted for stands for one copy
+    that reached the agent directly: that delivery is not forwarded. Every
+    other delivery is, including `kill <launch pid>` and one that arrives
+    after the tree's stop. Counting keeps the number right whichever order
+    the copies arrive in: the agent receives as many as the launch
+    received. Two copies of one signal that are pending together are merged
+    by the kernel into one delivery, so a stop addressed to the launch that
+    arrives while the tree's is still pending is not forwarded; the agent
+    has the tree's. The launch reads the variable when it installs its
+    handling and removes it before the agent starts (it passes it to its
+    request-capture wrapper and to a re-run of itself, which are members of
+    the tree with entries of their own): it never reaches the agent, the
+    agent's tools, or a launch the agent makes. The rule is the one every
+    forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`; on macOS
+    `darwin_command_received_forwarded_signal`). A process-group kill sent
+    with `kill(2)` from outside the group has the same `siginfo_t` as a kill
+    of the launch alone, so it is forwarded and the agent receives it twice.
+    On macOS, where the origin of a terminal's signal is not reported,
+    `SIGINT` follows the terminal rule and `SIGTERM` / `SIGHUP` not written
+    down are forwarded. (Darwin 25 was measured delivering a `kill(2)`, the
+    terminal's Ctrl-C and its hangup alike with `si_code` 0, not `SI_USER`.
+    `si_pid` names the process that sent the signal, wrote the `^C` or
+    closed the terminal only when the signal is delivered at once. A signal
+    that was pending — it arrived while blocked, while the receiver ran
+    another handler that blocks it, or while the receiver was stopped — is
+    delivered with `si_pid` 0. The one exception is a child's exit, stop or
+    continue posted to the receiver meanwhile: that sets the receiver's
+    `si_pid` to the child, and the next signal delivered reads it. Measured
+    on Darwin 25.5, 2026-11-26, with senders that are not children of the
+    receiver; an earlier measurement, with senders that were, read the
+    senders' exits as "the last signal posted". So `si_pid` cannot tell a
+    tree-wide stop: a launch stopped with its agent and continued by the
+    supervisor's retirement read the supervisor's `SIGTERM` with the agent's
+    pid or 0, and forwarded it.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2954,17 +3078,31 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     writes the request there (the signal number) before it signals the
     supervisor. The supervisor acts on what the channel says and treats a
     `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
-    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
-    tree. The supervisor removes the variable from its command's environment
-    and keeps the descriptor close-on-exec, so no process of the tree is
-    handed the channel, and once it has opened the FIFO it removes it and its
-    directory, so a recorder that dies leaves nothing in the temporary
-    directory. A supervisor started without a channel accepts a
+    sent it. A terminal hangup still retires the tree. On Linux the
+    supervisor reads it from the signal (`SIGHUP` with `si_code`
+    `SI_KERNEL`). On macOS the signal cannot tell it: a hangup reports the
+    pid of the process that closed the terminal (the recorder), and a stray
+    `SIGHUP` that was pending reports 0, as a kernel signal would. So there
+    a `SIGHUP`, whoever sent it, only makes the supervisor ask its
+    controlling terminal, the standard stream that is it: the tree is
+    retired once `poll(2)` reports `POLLHUP` there, which no signal can
+    fake. From the first `SIGHUP` on it asks at every wake. A supervisor
+    none of whose standard streams is its controlling terminal cannot
+    confirm a hangup on macOS, and retires on none. A `SIGHUP` it inherited
+    ignored (`nohup`) never asks. The supervisor removes the channel's
+    variable from its command's environment and keeps the descriptor
+    close-on-exec, so no process of the tree is handed the channel, and once
+    it has opened the FIFO it removes it and its directory, so a recorder
+    that dies leaves nothing in the temporary directory. A supervisor started without a channel accepts a
     `kill(2)` from its parent, read from `si_pid`. That was the only rule
-    until 2026-11-19, and on macOS it could drop the recorder's stop: the
-    supervisor keeps its signals blocked while it walks its tree, a stop
-    that arrives meanwhile waits, and Darwin then reports it with the sender
-    of whatever signal was posted after it (above). The stop must also be
+    until 2026-11-19, and on macOS it drops the recorder's stop that waited:
+    the supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile is pending, and Darwin then reports `si_pid` 0 or
+    a child's pid (above). Until 2026-11-26 a macOS supervisor also took any
+    `SIGHUP` with `si_pid` 0 for the terminal's hangup, so a stray
+    `kill -HUP 0` that arrived while its signals were blocked, or while it
+    was stopped, retired the tree; and with a channel it missed a real
+    hangup delivered at once, which names the recorder. The stop must also be
     _read_ within the 5 s: on macOS the supervisor observes its tree between
     signals by descending it (`proc_listchildpids`), not by listing the
     host's process table, which on a loaded host was measured taking up to

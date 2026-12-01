@@ -125,8 +125,17 @@ impl RepositoryState {
 /// The Git commands a [`MirrorReader`] runs: ones that read a repository
 /// and write nothing to it (a lazy blob fetch aside, which only
 /// [`MirrorReader::fetching_missing_objects`] allows).
+///
+/// `check-attr` (<https://git-scm.com/docs/git-check-attr>) reads the
+/// attributes of paths; with `--source=<tree-ish>` (Git 2.40 or later) it
+/// reads the `.gitattributes` files of that commit's tree instead of a work
+/// tree, which a bare mirror has none of. VCS activity metrics read
+/// `linguist-generated`, `linguist-vendored` and `linguist-documentation`
+/// with it
+/// (`specs/VCS-Activity-Metrics.md` § "Generated, vendored and lock files").
 const READ_ONLY_COMMANDS: &[&str] = &[
     "cat-file",
+    "check-attr",
     "cherry",
     "describe",
     "diff",
@@ -214,6 +223,11 @@ pub struct MirrorReader {
     runner: GitRunner,
     lazy: LazyFetch,
     lazy_enabled: bool,
+    /// Whether [`Self::fetching_missing_objects`] may enable lazy fetching:
+    /// never in a multi-tenant fetcher's mirror, whose fetches are vetted and
+    /// address-pinned per round, which a promisor fetch would bypass (its
+    /// mirrors are full, so it has nothing to fetch lazily either).
+    lazy_allowed: bool,
     alternate: Option<PathBuf>,
     patch_diff_limit: usize,
 }
@@ -308,6 +322,32 @@ impl MirrorReader {
     /// ended there), so neither it nor `patch-id`'s input and output (a line
     /// per commit of it) can grow without bound.
     pub fn patch_ids(&self, diff_args: &[&str]) -> anyhow::Result<Vec<(String, String)>> {
+        let diff = self.diff(diff_args)?;
+        let ids = self.runner.clone().with_output_limit(self.patch_diff_limit).bytes_with_input(
+            Some(&self.mirror.path),
+            &["patch-id", "--stable"],
+            diff,
+        )?;
+        Ok(String::from_utf8_lossy(&ids)
+            .lines()
+            .filter_map(|line| {
+                let (patch, commit) = line.trim().split_once(' ')?;
+                Some((patch.to_string(), commit.to_string()))
+            })
+            .collect())
+    }
+
+    /// The diff `diff_args` prints, checked and bounded as
+    /// [`Self::patch_ids`] reads it: a reading diff command (`diff`,
+    /// `diff-tree`, `log`, `show`) run in the mirror with `--no-ext-diff
+    /// --no-textconv --no-color` (`--ext-diff` and `--textconv` refused), at
+    /// most [`Self::with_patch_diff_limit`] bytes. A longer diff fails with
+    /// a [`crate::GitFailure`] of kind
+    /// [`crate::GitFailureKind::OutputTooLarge`], so a consumer can tell a
+    /// commit too large to read from a read that failed. With
+    /// [`Self::fetching_missing_objects`] the diff may fetch the blobs it
+    /// needs (under the mirror's lock).
+    pub fn diff(&self, diff_args: &[&str]) -> anyhow::Result<Vec<u8>> {
         let command = diff_args.first().copied().unwrap_or_default();
         if !PATCH_DIFF_COMMANDS.contains(&command) {
             anyhow::bail!("{command:?} is not a diff command a patch id is computed from");
@@ -321,19 +361,7 @@ impl MirrorReader {
         let mut limited = self.clone();
         limited.runner = limited.runner.with_output_limit(limit);
         limited.lazy.runner = limited.lazy.runner.with_output_limit(limit);
-        let diff = limited.bytes(&args)?;
-        let ids = limited.runner.bytes_with_input(
-            Some(&self.mirror.path),
-            &["patch-id", "--stable"],
-            diff,
-        )?;
-        Ok(String::from_utf8_lossy(&ids)
-            .lines()
-            .filter_map(|line| {
-                let (patch, commit) = line.trim().split_once(' ')?;
-                Some((patch.to_string(), commit.to_string()))
-            })
-            .collect())
+        limited.bytes(&args)
     }
 
     /// [`Self::bytes`], as trimmed text.
@@ -357,12 +385,88 @@ impl MirrorReader {
         Ok(self.bytes(&["merge-base", "--is-ancestor", ancestor, descendant]).is_ok())
     }
 
+    /// How far `a` and `b` have diverged: the commits reachable from `a` and
+    /// not from `b`, and those reachable from `b` and not from `a` — the
+    /// counts `git rev-list --left-right --count a...b` prints
+    /// (<https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---left-right>).
+    /// **Unknown** (`Ok(None)`), not an error, when the mirror (with the
+    /// transient alternate, when the reader has one) holds either commit
+    /// not, so a consumer can tell "not fetched yet" from an answer; an error
+    /// for a revision that is not one (empty, or an option) and for a read
+    /// that failed. Neither side is fetched: every command runs without lazy
+    /// fetching (`specs/Repository-State-Fetcher.md` § "Reading and
+    /// subscribing").
+    pub fn ahead_behind(&self, a: &str, b: &str) -> anyhow::Result<Option<(u64, u64)>> {
+        if !self.holds_both(a, b)? {
+            return Ok(None);
+        }
+        let text = self.relation_reader().text(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{a}...{b}"),
+            "--",
+        ])?;
+        let mut numbers = text.split_whitespace().map(str::parse::<u64>);
+        match (numbers.next(), numbers.next(), numbers.next()) {
+            (Some(Ok(left)), Some(Ok(right)), None) => Ok(Some((left, right))),
+            _ => anyhow::bail!("unexpected `rev-list --left-right --count` output {text:?}"),
+        }
+    }
+
+    /// Whether `commit` is reachable from `tip` (`git merge-base
+    /// --is-ancestor commit tip`, which exits 0 for yes and 1 for no;
+    /// <https://git-scm.com/docs/git-merge-base#Documentation/git-merge-base.txt---is-ancestor>).
+    /// A commit contains itself. **Unknown** (`Ok(None)`), not an error, when
+    /// the mirror holds either commit not, as [`Self::ahead_behind`]; an
+    /// error for a revision that is not one and for a read that failed
+    /// otherwise.
+    pub fn contains(&self, tip: &str, commit: &str) -> anyhow::Result<Option<bool>> {
+        if !self.holds_both(tip, commit)? {
+            return Ok(None);
+        }
+        match self.relation_reader().bytes(&["merge-base", "--is-ancestor", commit, tip]) {
+            Ok(_) => Ok(Some(true)),
+            Err(error) => match error.downcast_ref::<crate::GitFailure>() {
+                Some(failure)
+                    if failure.kind == crate::GitFailureKind::Exited
+                        && failure.exit_code == Some(1) =>
+                {
+                    Ok(Some(false))
+                }
+                _ => Err(error),
+            },
+        }
+    }
+
+    /// This reader without lazy fetching, whatever it was asked: a relation
+    /// answers what the mirror holds.
+    fn relation_reader(&self) -> Self {
+        let mut reader = self.clone();
+        reader.lazy_enabled = false;
+        reader
+    }
+
+    /// Whether the mirror holds both commits; an error for a revision that
+    /// is not one (empty, or starting with `-`, which Git would read as an
+    /// option).
+    fn holds_both(&self, a: &str, b: &str) -> anyhow::Result<bool> {
+        for revision in [a, b] {
+            if revision.is_empty() || revision.starts_with('-') {
+                anyhow::bail!("{revision:?} is not a revision a mirror reader relates");
+            }
+        }
+        let reader = self.relation_reader();
+        Ok(reader.has_commit(a) && reader.has_commit(b))
+    }
+
     /// The same reader, letting Git fetch objects the mirror lacks (a
     /// blob-less mirror's blobs, for a diff) from the remote when `lazy`,
     /// with the fetcher's no-prompt environment and the mirror's write lock
-    /// held for each command; or not (the default).
+    /// held for each command; or not (the default). A multi-tenant
+    /// fetcher's reader never fetches lazily, whatever it is asked.
     pub fn fetching_missing_objects(mut self, lazy: bool) -> Self {
-        self.lazy_enabled = lazy;
+        self.lazy_enabled = lazy && self.lazy_allowed;
         self
     }
 }
@@ -385,7 +489,7 @@ impl RepositoryFetcher {
         if !mirror.path.join("HEAD").is_file() {
             anyhow::bail!("remote {remote_id} has no mirror yet");
         }
-        let base = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let base = self.base_runner()?.with_timeout(self.settings.probe_timeout);
         let runner = base.clone().with_env("GIT_NO_LAZY_FETCH", "1");
         let ssh = effective_ssh_command(&runner, &mirror.path);
         let lazy = LazyFetch {
@@ -401,6 +505,7 @@ impl RepositoryFetcher {
             runner,
             lazy,
             lazy_enabled: false,
+            lazy_allowed: self.settings.url_policy == crate::RepositoryUrlPolicy::AnyUrl,
             alternate: None,
             patch_diff_limit: PATCH_DIFF_LIMIT,
         })

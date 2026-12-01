@@ -16,6 +16,8 @@ import wave
 
 import numpy as np
 
+from node_auth import NodeAuth
+
 RATE = 16000
 LOCAL_MODELS = {
     "small": "mlx-community/whisper-small-mlx",
@@ -56,8 +58,12 @@ def transcriptions_url(url):
 
 
 class HttpSTT:
-    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS):
+    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS,
+                 node_auth: NodeAuth | None = None):
+        """`node_auth`: the inference node's key (node_auth.py), sent when `url` is on the
+        node; None reads it from the dev-credentials set."""
         self.url = transcriptions_url(url)
+        self.node_auth = node_auth if node_auth is not None else NodeAuth.from_credentials()
         self.model = model or os.environ.get("STT_MODEL", "whisper-1")
         self.api_key = api_key or os.environ.get("STT_API_KEY")
         if self.api_key is None and "api.openai.com" in url:
@@ -94,8 +100,10 @@ class HttpSTT:
         if prompt:
             form.add_field("prompt", prompt)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers.update(self.node_auth.headers(self.url))
         async with self.session().post(self.url, data=form, headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=60)) as r:
+            self.node_auth.check(r.status, self.url)
             if r.status != 200:
                 raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
             body = await r.json(content_type=None)
@@ -109,10 +117,11 @@ class HttpSTT:
 class LocalSTT:
     """MLX Whisper on one worker thread (MLX binds its stream to a thread)."""
 
-    def __init__(self, model="small"):
+    def __init__(self, model="small", language="en"):
         from concurrent.futures import ThreadPoolExecutor
 
         self.model = LOCAL_MODELS.get(model, model)
+        self.language = language
         self.name = f"mlx-whisper {self.model}"
         self._pool = ThreadPoolExecutor(max_workers=1)
 
@@ -120,7 +129,7 @@ class LocalSTT:
         import mlx_whisper
 
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language="en",
+        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language=self.language,
                                         condition_on_previous_text=False, initial_prompt=prompt or None)
         return (result.get("text") or "").strip()
 
@@ -147,22 +156,23 @@ def _answers(url, timeout=1.0):
     return False
 
 
-def make_stt(spec, model=None):
+def make_stt(spec, model=None, language="en"):
+    """The STT for `spec`; `language`: the language it is pinned to (a Bulgarian call: "bg")."""
     if spec == "none":
         return None
     if spec == "auto":
         url = os.environ.get("VOICE_STT_URL")
         if url:
-            return HttpSTT(url, model)
+            return HttpSTT(url, model, language=language)
         if _answers(DEFAULT_SPEECH_URL):
-            return HttpSTT(DEFAULT_SPEECH_URL, model)
-        return LocalSTT(model or "small")
+            return HttpSTT(DEFAULT_SPEECH_URL, model, language=language)
+        return LocalSTT(model or "small", language=language)
     if spec == "local" or spec.startswith("local:"):
-        return LocalSTT(spec.partition(":")[2] or model or "small")
+        return LocalSTT(spec.partition(":")[2] or model or "small", language=language)
     if spec == "openai":
-        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe")
+        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe", language=language)
     if spec.startswith(("http://", "https://")):
-        return HttpSTT(spec, model)
+        return HttpSTT(spec, model, language=language)
     raise SystemExit(f"--stt: expected a URL, local[:model], openai, auto or none, got {spec!r}")
 
 

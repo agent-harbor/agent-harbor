@@ -140,6 +140,17 @@ pub struct SchemaRoot {
     /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
     pub tui: Option<ah_config_types::ui::TuiSection>,
 
+    /// The tools the session TUI opens in a task's workspace
+    /// (`[workspace-tools]`: `terminal`, `changes`, `editor`, `placement`).
+    /// See `specs/Configuration.md` § `[workspace-tools]` Section; resolved,
+    /// with the `tui-user-shell` alias, by
+    /// `ah_config_types::workspace_tools::WorkspaceToolsKeys::resolve`. The
+    /// schema is the section's own, as for `sandbox`, so a misspelled key
+    /// inside it is reported by name.
+    #[serde(default, rename = "workspace-tools")]
+    #[schemars(with = "ah_config_types::workspace_tools::WorkspaceToolsConfig")]
+    pub workspace_tools: Option<ah_config_types::workspace_tools::WorkspaceToolsConfig>,
+
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
     /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`
@@ -161,6 +172,19 @@ pub struct SchemaRoot {
     /// ignores a repository or workspace layer's section.
     #[serde(default, rename = "captcha-solver")]
     pub captcha_solver: Option<ah_config_types::captcha_solver::CaptchaSolverSection>,
+
+    /// The agent notification channel (`[notifications]`): the `session.slow`
+    /// thresholds and the bounds on the LLM API proxy's re-arm of an ended
+    /// monitor watch (`monitor-rearm-min-interval`, `monitor-rearm-max`). See
+    /// `specs/Configuration.md` § "`[notifications]` Section". The section's
+    /// own object schema (not `anyOf [section, null]`), so a misspelled key
+    /// is reported by name. The same key also carries `ah task
+    /// --notifications <yes|no>`'s scalar toggle, which the schema admits
+    /// ([`ah_config_types::notifications::notifications_key_schema`]); the
+    /// table is read by `NotificationsConfig::from_resolved`.
+    #[serde(default)]
+    #[schemars(schema_with = "ah_config_types::notifications::notifications_key_schema")]
+    pub notifications: Option<serde_json::Value>,
 
     /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
     /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
@@ -252,6 +276,14 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
     pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
 
+    /// `[semantic-index]`: the Semantic Index and its embedding provider
+    /// (`specs/Semantic-Index.md` § Configuration). `embedding-endpoint` and
+    /// the `embedding-api-key-*` references are security-critical; see
+    /// `ah_config_types::semantic_index`.
+    #[serde(default, rename = "semantic-index")]
+    #[schemars(with = "ah_config_types::semantic_index::SemanticIndexConfig")]
+    pub semantic_index: Option<ah_config_types::semantic_index::SemanticIndexConfig>,
+
     /// `[repository-fetcher]`: the repository state fetcher of the daemon
     /// (`specs/Repository-State-Fetcher.md` § "Configuration"). Every key is
     /// security-critical (`TrustedScopesOnly`), and the daemon reads the
@@ -271,6 +303,18 @@ pub struct SchemaRoot {
     #[serde(default)]
     #[schemars(with = "ah_config_types::badges::BadgesConfig")]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer of the
+    /// daemon (`specs/Configuration.md` § "`[vcs-activity-metrics]`
+    /// Section", VAM-M1). Every key is security-critical
+    /// (`TrustedScopesOnly`), and the daemon reads the section only from the
+    /// system, managed and user files; see
+    /// `ah_config_types::vcs_activity_metrics`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    #[schemars(with = "ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
 
     /// `[intents]`: how `agent-harbor://` intents from links are decided
     /// (`specs/Intents.md` § Open a session popup). Its one key,

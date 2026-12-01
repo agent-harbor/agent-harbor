@@ -327,12 +327,14 @@ impl SessionStore for MockControlSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -387,7 +389,7 @@ impl SessionStore for MockControlSessionStore {
                 }
             }
             return Ok(Some(InternalSession {
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
@@ -788,7 +790,7 @@ mod tests {
     fn make_internal_session(session_id: &str) -> InternalSession {
         let now = Utc::now();
         InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
@@ -851,12 +853,14 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                manager: None,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 allowed_tools: None,
             },
             logs: Vec::new(),

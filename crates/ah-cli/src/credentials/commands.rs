@@ -102,6 +102,20 @@ pub enum CredentialCommands {
         profile_dir: Option<PathBuf>,
         #[command(flatten)]
         cdp: crate::credentials::cdp_consent::CdpMintSettings,
+        /// Mint Claude Code's full claude.ai login (the one cloud sessions,
+        /// `--teleport` and the cloud-session API need) instead of a setup
+        /// token: run Claude Code's own OAuth grant in the signed-in
+        /// `--browser-profile` / `--profile-dir`, approve its consent page,
+        /// and hold the login on this vault device (CLD-M1).
+        #[arg(long, conflicts_with_all = ["from_stdin", "from_file"])]
+        full_login: bool,
+        /// With `--full-login`: the Claude account the login must belong to,
+        /// as at least 12 hex characters of the SHA-256 of its account uuid;
+        /// a profile signed in to another account stores nothing.
+        #[arg(long, value_name = "FINGERPRINT", requires = "full_login")]
+        expect_account_fingerprint: Option<String>,
+        #[command(flatten)]
+        full_login_endpoints: crate::credentials::mint::FullLoginSettings,
         #[command(flatten)]
         into: MintIntoArgs,
     },
@@ -359,6 +373,33 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
     },
+    /// Re-login a held Claude full login without the operator: mint it again
+    /// in the account's managed browser profile, signing the profile in to
+    /// claude.ai through the email magic-link channel first when it is signed
+    /// out, and store it as a re-authentication (Cloud Sessions CLD-M1).
+    Relogin {
+        /// The Claude account (a held full login of this device).
+        account: String,
+        /// The re-login's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::full_login::ReloginArgs>,
+        /// Clear the wait after failed re-logins first (the operator's
+        /// override; the daily login-mail cap still applies). Not offered by
+        /// `materialize`, so a launcher never resets it.
+        #[arg(long)]
+        reset_backoff: bool,
+    },
+    /// Write a held Claude full login into the account's own Claude Code
+    /// configuration directory for one launch (the access token and a
+    /// placeholder refresh token; refreshed first under the held lock when it
+    /// expires soon), re-logging in first with `--relogin` when it is dead.
+    Materialize {
+        /// The Claude account (a held full login of this device).
+        account: String,
+        /// The materialization's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::full_login::MaterializeArgs>,
+    },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
         /// Account name or alias
@@ -473,6 +514,11 @@ pub enum CredentialCommands {
     },
     /// Lock the vault session (zeroize the cached UMK + keys) (M5).
     Lock,
+    /// The vault passphrase of this device (CRED-AREQ12).
+    Passphrase {
+        #[command(subcommand)]
+        command: PassphraseCommands,
+    },
     /// Zero-knowledge account recovery: Emergency Kit, Shamir social-recovery
     /// shards, and opt-in organizational escrow (M11). Every path is another
     /// parallel wrapping of the UMK — the server never decrypts.
@@ -1026,6 +1072,40 @@ pub enum UnlockMethodCommands {
     },
 }
 
+/// `ah credentials passphrase …` — the vault passphrase of this device
+/// (CRED-AREQ12, `specs/CLI/credentials.md` § ah credentials passphrase change).
+#[derive(Debug, Clone, Subcommand)]
+pub enum PassphraseCommands {
+    /// Change the passphrase that protects this device's copy of the vault.
+    ///
+    /// Re-wraps everything on this store the current passphrase protects (the
+    /// vault key, this device's keys, the 2FA factors and the credentials
+    /// encrypted under it) under the new one, all or nothing. The vault's
+    /// contents, its other unlock methods, the server and the other devices
+    /// are not changed. The new passphrase is typed twice without echo, or
+    /// read from a file or stdin; never from an argument. Never writes a
+    /// passphrase source: one that supplied the current passphrase is
+    /// reported as stale.
+    Change {
+        /// The current passphrase (step 1 of the VAULT UNLOCK ORDER; else
+        /// AH_VAULT_PASSPHRASE, AH_VAULT_PASSPHRASE_FILE, the systemd
+        /// credential, the default file without AH_HOME, then the prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Read the new passphrase from this file (trailing line terminators
+        /// removed).
+        #[arg(long, value_name = "PATH", conflicts_with = "new_passphrase_stdin")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Read the new passphrase from the first line of stdin (refused on a
+        /// terminal).
+        #[arg(long)]
+        new_passphrase_stdin: bool,
+        /// Print the report as JSON (also accepted before the subcommand).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// `ah credentials recovery …` — Emergency Kit, Shamir shards, org escrow (M11).
 #[derive(Debug, Clone, Subcommand)]
 pub enum RecoveryCommands {
@@ -1239,6 +1319,9 @@ impl CredentialsArgs {
                 browser_profile,
                 profile_dir,
                 cdp,
+                full_login,
+                expect_account_fingerprint,
+                full_login_endpoints,
                 into,
             } => {
                 let cdp = match (browser_profile, profile_dir) {
@@ -1264,6 +1347,10 @@ impl CredentialsArgs {
                         encrypted,
                         browser_cmd,
                         cdp,
+                        full_login: full_login.then_some(crate::credentials::mint::FullLoginMint {
+                            expect_account_fingerprint,
+                            endpoints: full_login_endpoints,
+                        }),
                         same_account: into.same_account,
                         device_code: into.device_code,
                         ui_to_stderr: false,
@@ -1679,6 +1766,31 @@ impl CredentialsArgs {
                     .await
                 }
             },
+            CredentialCommands::Relogin {
+                account,
+                args,
+                reset_backoff,
+            } => {
+                crate::credentials::full_login::run_relogin_command(
+                    config,
+                    &credentials_config,
+                    &account,
+                    *args,
+                    reset_backoff,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Materialize { account, args } => {
+                crate::credentials::full_login::run_materialize_command(
+                    config,
+                    &credentials_config,
+                    &account,
+                    *args,
+                    self.json,
+                )
+                .await
+            }
             CredentialCommands::Reauth {
                 account,
                 passphrase,
@@ -1918,6 +2030,25 @@ impl CredentialsArgs {
                 self.json,
             ),
             CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Passphrase {
+                command:
+                    PassphraseCommands::Change {
+                        passphrase,
+                        new_passphrase_file,
+                        new_passphrase_stdin,
+                        json,
+                    },
+            } => {
+                use crate::credentials::passphrase_change::{
+                    NewPassphraseFrom, run_passphrase_change,
+                };
+                let new_from = match (new_passphrase_file, new_passphrase_stdin) {
+                    (Some(path), _) => NewPassphraseFrom::File(path),
+                    (None, true) => NewPassphraseFrom::Stdin,
+                    (None, false) => NewPassphraseFrom::Prompt,
+                };
+                run_passphrase_change(&credentials_config, passphrase, new_from, self.json || json)
+            }
             CredentialCommands::Recovery { command } => {
                 run_recovery_command(&credentials_config, command, self.json)
             }
@@ -4033,6 +4164,9 @@ async fn import_account(
     // Store in registry
     registry.add_account(account.clone()).await?;
     registry.save().await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the imported account.
+    vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
 
     // Write credential file
     let kdf = if encrypted {
@@ -5433,43 +5567,40 @@ async fn verify_usage(
     if health.limit_windows.is_empty() && !path.is_file() {
         return Ok(None);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let database =
-        ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default()).await?;
-    let store = ah_local_db::AccountLimitStore::for_database(&database);
-    let read = async {
-        if !health.limit_windows.is_empty() {
-            let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
-            let now_ms = Utc::now().timestamp_millis();
-            for observation in ah_credentials::account_limits::probe_observations(
-                account,
-                &health.limit_windows,
-                &device_id,
-                now_ms,
-            ) {
-                store
-                    .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
-                    .await?;
-            }
-        }
-        let id = ah_account_limits::account_id(account.agent, &account.name);
-        let limits = ah_credentials::StoreLimitSnapshots::load_account(
-            &store,
+    // RA-M1b S4c: the probe's windows are recorded through the daemon while
+    // one runs; the read-back below opens the file read-only.
+    if !health.limit_windows.is_empty() {
+        let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let observations = ah_credentials::account_limits::probe_observations(
+            account,
+            &health.limit_windows,
+            &device_id,
+            now_ms,
+        );
+        crate::limit_write::record_observations(
+            &path,
             ah_local_db::DEFAULT_TENANT_ID,
-            &id,
+            &observations,
         )
         .await?;
-        Ok::<_, anyhow::Error>(
-            limits.account_limits(account).usage_window().cloned().or_else(|| {
-                limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests")
-            }),
-        )
     }
-    .await;
-    database.close().await;
-    read
+    let pool = ah_local_db::connection::open_sqlite_read_only(&path).await?;
+    let store = ah_local_db::AccountLimitStore::new(&pool);
+    let id = ah_account_limits::account_id(account.agent, &account.name);
+    let limits = ah_credentials::StoreLimitSnapshots::load_account(
+        &store,
+        ah_local_db::DEFAULT_TENANT_ID,
+        &id,
+    )
+    .await?;
+    let usage = limits
+        .account_limits(account)
+        .usage_window()
+        .cloned()
+        .or_else(|| limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests"));
+    pool.close().await;
+    Ok(usage)
 }
 
 /// The daemon database `verify` records the probe's windows in and reads the

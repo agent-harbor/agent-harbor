@@ -1,0 +1,121 @@
+#+TITLE: The focused test recipe builds every test binary of the package, whatever the filter selects
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-27: dev-bin/cargo narrows a filtered nextest build of a heavy package to the binaries its filter names exactly, or refuses it; the focused recipe bounds its own build too)
+  :recorded: 2026-11-27
+  :observed_in: nixos-ci-bare-002 (spec-review-attach, =agent-harbor-wt-verify2=; ra-db-routing), home-pc (fes-m2), overnight 2026-11-26/27; agent-harbor =agents= at about 73d4702ccb
+  :area: Justfile =test-rust-package-focused= (and the recipes built the same way); =cargo nextest run -p <pkg> -E <filter>=
+  :spec: AGENTS.md (the focused recipe is "the fastest single-test loop": "Run one package's tests, building only that package")
+  :END:
+
+* Observed
+
+  Three overnight runs of =just test-rust-package-focused ah-rest-server ...=
+  (twice) and =... ah-cli ...= wrote 11-14 GB a minute and took =/home= down
+  to 14-23 GB free on nixos-ci-bare-002 and home-pc. Promotions SIGSTOPped
+  them. The stopped =ah-cli= run on nixos-ci-bare-002, read through =/proc=
+  without signalling it:
+
+  - =cargo-nextest nextest run -p ah-cli --profile single -E
+    '(binary_id(=ah-cli::daemon_live_upgrade_m2) & test(=...)) |
+    (binary_id(=ah-cli::daemon_reconnect) & test(=...))'=: a filter naming
+    two test binaries;
+  - its child, =cargo test --no-run --message-format json-render-diagnostics
+    --package ah-cli=, with nine =rustc= children compiling unrelated
+    integration tests (=per_role_extras_launch=, =account_limits_hub_view=,
+    =cloud_vm_session_launcher_m2=, =team_cli=, ...);
+  - =CARGO_TARGET_DIR=/home/zahary/.cache/ah/cargo-target/8347d21b8cd087e0=,
+    the checkout's usual relocated target (=nix/devshell.nix=), stable across
+    runs, so the target directory is reused. The checkout's in-tree
+    =target/= holds only 292 KB because nothing builds there.
+
+  That target holds 464 =ah-cli= integration-test binaries (of 475
+  =crates/ah-cli/tests/*.rs=): 54 GiB together, 119 MiB each on average
+  (=CARGO_PROFILE_DEV_DEBUG=0=). =ah-rest-server= has 387 such files. A
+  change to the package's library relinks every one of them, so one focused
+  run after a rebase writes the whole set, about 54 GiB for =ah-cli=, at
+  =CARGO_BUILD_JOBS=8=. That is the 11-14 GB a minute.
+
+* Expected
+
+  A focused run builds what it runs. nextest applies a =-E= filter only
+  after it has built every test target of the selected packages (the build
+  is =cargo test --no-run= for the package), so a filter alone never narrows
+  the build. Cargo narrows it with target options: =--test <name>=, =--lib=.
+  When every test the filter can select lies in binaries it names exactly
+  (=binary_id(=<pkg>::<name>)=, =binary(=<name>)=), the recipe can pass
+  those as =--test= options and build only them.
+
+* Why the disk went, not just the bandwidth
+
+  The binaries are rewritten in place, so the target directory does not
+  grow (27 GB on disk, compressed). On nixos-ci-bare-002 the free space fell
+  anyway: =zfs_root/root/home= carries six =ah_snapshot_branch-*= snapshots
+  of the whole home dataset (436 GB =usedbysnapshots=), and each one keeps
+  every block a rebuild overwrites. That retention is recorded in
+  =issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org=;
+  this issue is the write volume it multiplies.
+
+* Resolution (2026-11-27)
+
+  =just test-rust-package-focused= now asks =scripts/focused_test_targets.py=
+  for Cargo target options before the caller's arguments. When every term of
+  the =-E= filter names an exact binary of the package (=binary_id(=<pkg>::<test>)=,
+  =binary_id(=<pkg>)=, =binary_id(=<pkg>::bin/<name>)=, =binary(=<name>)=,
+  checked against =cargo metadata --no-deps=), it passes =--test=, =--lib=
+  or =--bin= for them, inside the =bash -c= string, so =run-test-suite.sh='s
+  =--no-run= pre-build is bounded too. Otherwise (a term like =test(...)=,
+  =not=, name filters outside =-E=, target options the caller gave) it adds
+  nothing and says on stderr that the whole package is built.
+
+  Measured on nixos-ci-bare-003: =just test-rust-package-focused ah-cli -E
+  'binary(=team_cli)'= linked one integration-test binary (=team_cli=, 88
+  MB), =ah= itself and the small probe binaries the tests' setup builds;
+  before, the same command builds all 464 =ah-cli= test binaries (54 GiB).
+  Tests: =scripts/test_focused_test_targets.py= (which filters bound the
+  build and which do not), and =test_focused_recipe_builds_only_the_binaries_its_filter_names=
+  in =scripts/test_just_variadic_args.py= (the real recipe: the run and the
+  pre-build both carry the bound; an unbounded filter gains nothing).
+
+* The guard every nextest run goes through (2026-11-27)
+
+  The recipe was not the only way in: a plain =cargo nextest run -p
+  ah-rest-server --locked --no-fail-fast -E "test(/read_cache/) |
+  binary(/account_limits/)"= (hub-perf-roster's =~/roster-hotfix-run.sh= on
+  home-pc) ran away the same way, taking =/home= there from 126 to 28 GB.
+  So the bound moved to =dev-bin/cargo=, in front of every =cargo= of the dev
+  shell, as its =cargo test= block already was. The choice is NARROW OR
+  REFUSE, not warn: a warning does not stop an unattended script, and making
+  the binaries opt-in would change every test target of two packages.
+
+  For =cargo nextest run|list|archive= naming packages (=-p=) with at least
+  100 test targets (=ah-cli=: 475, =ah-rest-server=: 387), and a filter (=-E=
+  or name filters) but no target options of its own:
+
+  - one package, and a filter that names its binaries exactly: the build is
+    narrowed to them (=--test=, =--lib=, =--bin= inserted), with a note;
+  - otherwise: refused before cargo runs, with the ways to bound it (name
+    the binaries in the filter, =--test= / =--lib=) and the opt-in
+    =AH_ALLOW_FULL_PACKAGE_BUILD=1= for a whole-package build made on
+    purpose.
+
+  Unchanged: a run without a filter (the whole package, on purpose), a light
+  package, =--workspace= or no package, target options the caller gave, and
+  every other cargo command. Without =python3= or the script, the wrapper
+  runs cargo as before, and an internal error in the guard never blocks a
+  build. =test-tpwi-m18-credential-isolation=, whose filter mixes =test(...)=
+  terms across four packages, opts in, with a comment. Every other =ah-cli= /
+  =ah-rest-server= run in the Justfile and the workflows passes =--test=
+  already.
+
+  Not covered: =dev-bin/cargo.cmd= (Windows), and nextest run as
+  =cargo-nextest= directly rather than through =cargo=.
+
+  Tests: =scripts/test_focused_test_targets.py= =Guard= (the decisions) and
+  =DevBinCargo= (the real wrapper in front of a recording cargo: narrowed,
+  refused before cargo runs, passed; it fails against the wrapper without
+  the guard).
+
+  Still open: a filter that is not exact (=binary(/regex/)=, a glob,
+  =test(...)= alone) cannot be narrowed; on a heavy package it is refused.

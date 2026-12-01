@@ -1,11 +1,14 @@
 ---
-status: Draft
-last_updated: 2026-11-25
+status: Approved
+last_updated: 2026-11-26
 ---
 
 # Balance Model
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
+> with both fixes". The fixes, made the same day, are the operator block's
+> `away_until` and the snapshot example's operator supply split by running and
+> ready work ([Snapshot additions](#snapshot-additions)). Proposed 2026-11-09. Serves
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
@@ -25,7 +28,7 @@ pure function of the verdicts and measurements
 signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the four are not symmetric. The operator: "The ultimate objective of agent
 harbor is to develop projects as fast as possible. The ultimate bottleneck
@@ -51,14 +54,24 @@ work requires
 
 - Each ready work item belongs to the pool of its requirements. Work without
   requirements belongs to the pool `any`.
-- An executor counts in every pool whose requirements it satisfies. Its spare
-  capacity is split across pools in proportion to their ready work, so one host
-  is never counted twice towards the fleet total.
-- Inference is fleet-wide. An account serves a session whatever executor the
-  session runs on
-  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). Inference supply is therefore
-  computed once, and each pool's share is proportional to its running and ready
-  work.
+- An executor counts in every pool whose requirements it satisfies. The
+  executors' spare capacity is assigned to pools so that it covers as much of
+  the pools' ready work as the requirements allow (a maximum flow from each
+  executor's spare to the ready work of the pools it satisfies), so work that
+  any host can run does not take a capacity that only some hosts have. Spare
+  left once the ready work is covered goes to `any`. One host is never counted
+  twice towards the fleet total (☐ Proposed 2026-11-30).
+- Inference is fleet-wide across executors: an account serves a session
+  whatever executor the session runs on
+  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). It is not fungible across
+  agent families: an account serves only work that may run on its agent
+  family, the agent the work pins or else its workspace's default agents
+  ([Model-Selection.md](../Model-Selection.md)). Inference supply is assigned
+  to running and ready work the way spare compute is, as a maximum flow from
+  each account to the work it may serve, and a pool's `I` is what reaches its
+  work. Quota no work may use is not supply; it is the family's surplus,
+  which [`inference.widen_agents`](Inference-Remedies.md#4-widen-agents) can
+  open to other work (☐ Proposed 2026-11-30).
 - _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
   operator answers a session whatever executor it runs on. It is computed once
   and shared across pools like inference.
@@ -98,8 +111,14 @@ spare_cpu      = max(0, cores × (1 − min_headroom) − busy_cores)
 spare_sessions = min(floor(spare_cpu    / cpu_per_session),
                      floor(spare_memory / memory_per_session),
                      free_slots)                      (only when a cap is configured)
-C_executor     = running_sessions + spare_sessions
+C_executor     = working_sessions + spare_sessions
 ```
+
+- `working_sessions` are the executor's sessions that are not waiting on the
+  operator. A waiting session uses almost no CPU, so its idle cores are already
+  in `spare_cpu`; its memory and slot are already out of `spare_memory` and
+  `free_slots`. Counting it again would let `C` exceed what the executor can
+  run (☐ Proposed 2026-11-30).
 
 - `busy_cores` and `min_headroom` (`fleet.capacity.min-headroom`) are Signal 1's
   measure and threshold. The model defines no CPU measure of its own: it keeps
@@ -113,7 +132,7 @@ C_executor     = running_sessions + spare_sessions
   each one added (`fleet.balance.footprint-window`, default 7 days). An executor with
   fewer than 5 observed sessions uses the fleet median, and the fleet uses the
   priors `1.0` core and `4 GiB`.
-- A `full` executor contributes its running sessions and no spare. An `unknown`
+- A `full` executor contributes its working sessions and no spare. An `unknown`
   executor contributes nothing and is listed under `unknown`.
 
 ### Inference supply `I`
@@ -122,7 +141,8 @@ For each account in rotation, from its limit windows
 ([Fleet-Capacity.md → Signal 2](../Fleet-Capacity.md#signal-2-token-surplus)):
 
 ```text
-sessions_w = remaining_w / (burn_per_session_w × min(H, resets_in_w))
+sessions_w = min over the periods k of window w that overlap the horizon of
+               quota_k / (burn_per_session_w × overlap_k)
 I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
 ```
 
@@ -133,17 +153,22 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
-- A window that resets before the horizon ends limits only the time until its
-  reset, which is why `resets_in_w` enters the formula. After the reset the
-  account's capacity is unbounded until the next window binds.
+- The current period has `quota_k = remaining_w` and `overlap_k =
+min(H, resets_in_w)`; each later period that starts before the horizon ends
+  has `quota_k = 1` and the hours of it inside the horizon. A session counts
+  only if it can run for the whole horizon, so every period it crosses must
+  hold it. A period with no overlap (a window resetting at the evaluation
+  instant) is skipped (☐ Proposed 2026-11-30).
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes
   nothing and is listed under `unknown`. The fleet manager probes it before
   relying on it ([Fleet-Capacity.md → Know the quota before using it](../Fleet-Capacity.md#know-the-quota-before-using-it)).
 
-`I` is the sum over accounts. The breakdown keeps one row per account so that the
-CLI and the remedies can name the accounts that matter.
+`I` is the sum over the pools of what the accounts give their work ([Capacity
+pools](#capacity-pools)). The breakdown keeps one row per account, with its
+agent family, so that the CLI and the remedies can name the accounts that
+matter.
 
 ### Backlog supply `B`
 
@@ -183,6 +208,10 @@ O_fit = A_H / a
 O     = O_fit                                                  unless the verdict is overwhelmed
 O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 ```
+
+`present_latency_p50` is the verdict's median present latency. When the verdict
+is `overwhelmed` without one (fewer than 3 responses in the last 2 h, or a
+median that is not positive), no cap applies and `O = O_fit`.
 
 - `a` is the operator's handling time plus the active time in surfaces
   attributed to a session ([Operator-Capacity.md → S3, S4](Operator-Capacity.md#s3-handling-time)),
@@ -235,6 +264,12 @@ the same for three or four resources):
 | `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
 | `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
 
+An `unknown` pool has no binding resource and raises no deficit. It is raised
+as a level-triggered condition keyed `balance:unknown:<pool>`, naming the
+executors and accounts that are `unknown` or offline, so that the remedies that
+recover them ([Compute-Remedies.md → Revive](Compute-Remedies.md#2-revive))
+have a condition to answer (☐ Proposed 2026-11-30).
+
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
 finished sessions from flipping the verdict back and forth.
@@ -268,11 +303,19 @@ A surplus is **perishable** when its value is lost if it goes unused.
 | Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window`, projected to its auto-stop     |
 
 Idle owned compute is reported as slack but is not perishable: its cost is the
-same whether it works or not. Perishable surplus raises the urgency of whichever
-remedy would use it. Quota that resets within the next 24 hours, next to a
-backlog deficit, is what makes the fleet manager start a hunting campaign
-without waiting for the operator
-([Backlog-Remedies.md → Who acts](Backlog-Remedies.md#who-acts)).
+same whether it works or not. The exception is the away hours (_amended
+2026-11-26_): compute and inference left unused while the operator is away,
+when their unused share raises the `away-capacity-unused` evidence, are reported
+as waste beside the perishable surplus, in the snapshot's `away_waste`
+([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)). They do
+not raise any remedy's urgency the way perishable surplus does.
+
+Perishable surplus raises the urgency of whichever remedy would use it.
+(_Amended 2026-11-26:_ it no longer makes the fleet manager start a
+hunting campaign without waiting for the operator; hunting starts from the
+triggers the manager sets up with the operator,
+[Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt), and quota about
+to reset is one reason the guide gives for such a trigger.)
 
 ## Executor ownership
 
@@ -302,7 +345,7 @@ per `fleet.balance.sample-interval` (default 5 minutes). It also records
   inference had slack.
 - `operator_bound` (_amended 2026-11-24_): hours in which the operator bound
   while the other three had slack, tagged `present` or `away`.
-- `away_unused` (_proposed 2026-11-25_): per [away window](Away-Hours.md#away-windows),
+- `away_unused` (_approved 2026-11-26 with [Away-Hours.md](Away-Hours.md)_): per [away window](Away-Hours.md#away-windows),
   the session-hours of compute and of inference no session used, and the
   session-hours worked by origin. The samples also record `I_away`, the
   inference the operator's own hours do not need
@@ -335,6 +378,18 @@ turns into recommendations.
   and HELP text, is
   [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics).
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
+- **The fleet event stream** (proposed 2026-11-25, approved 2026-11-26). The stream
+  this section and [Remedies.md](Remedies.md#rest) call "the fleet event
+  stream" is `GET /api/v1/fleet/events` (Server-Sent Events): it sends the
+  current snapshot as a `balance` event on connect, when one exists, then the
+  events above, and later the `remedy` events of Remedies.md, each under its
+  own event name. A server that does not compute the balance (none does
+  before FBAL-M1 and FBAL-M2) answers both with `501 Not Implemented` and a
+  problem body, which the WebUI and the tray read as the designed unavailable
+  state (gap G2 of [Fleet-Summary.md](Fleet-Summary.md#data-sources-and-gaps)).
+  A server that computes it answers the snapshot endpoint with `501` until
+  the first snapshot exists; the stream is open from the start and sends that
+  snapshot when it is computed.
 - **History fields** `[status:proposed]` (2026-11-24): the history sample's
   `running`, `ready` and `waiting_on_operator`, its `detail=executors`
   per-executor CPU samples and the response shape are specified in
@@ -358,12 +413,12 @@ example includes the proposed additions below:
       "compute": 14,
       "inference": 22,
       "backlog": 6,
-      "operator": 16,
+      "operator": 14,
       "throughput": 6,
       "state": "backlog",
       "deficit_sessions": 8,
       "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
-      "unknown": { "executors": 1, "accounts": 1 }
+      "unknown": { "executors": 1, "accounts": 1, "operator": 0 }
     },
     {
       "pool": "macos-arm64",
@@ -371,22 +426,22 @@ example includes the proposed additions below:
       "compute": 2,
       "inference": 18.33,
       "backlog": 5,
-      "operator": 7.5,
+      "operator": 11.67,
       "throughput": 2,
       "state": "compute",
       "deficit_sessions": 3,
       "waiting_on_operator": { "specs": 0, "plans": 0, "initiatives": 0, "inbox": 0, "issues": 0 },
-      "unknown": { "executors": 0, "accounts": 1 }
+      "unknown": { "executors": 0, "accounts": 1, "operator": 0 }
     }
   ],
   "total": {
     "compute": 16,
     "inference": 40.33,
     "backlog": 11,
-    "operator": 23.5,
+    "operator": 25.67,
     "throughput": 8,
     "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
-    "unknown": { "executors": 1, "accounts": 1 }
+    "unknown": { "executors": 1, "accounts": 1, "operator": 0 }
   },
   "perishable": [
     {
@@ -424,19 +479,19 @@ example includes the proposed additions below:
     "verdict": "ok",
     "basis": "measured",
     "attention_per_session_minutes": 1.2,
-    "attention_available_minutes_per_hour": 28.2,
+    "attention_available_minutes_per_hour": 30.8,
     "present_latency_p50_seconds": 410,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 1260,
-    "capped": false
+    "capped": false,
+    "away_until": null
   }
 }
 ```
 
-### Snapshot additions `[status:proposed]`
+### Snapshot additions
 
-Proposed 2026-11-19 for the operator's approval together with the rest of
-this file. They add what the approved [Fleet popup](Fleet-Popup.md#layout)
+Proposed 2026-11-19 and approved with the rest of this file on 2026-11-26. They add what the approved [Fleet popup](Fleet-Popup.md#layout)
 shows and the shape before 2026-11-19 lacked, and they settle points the text
 above leaves open. The tray header's numbers and its `degraded` suffix are not
 added: they stay on the tray feed, so the popup and the icon read one source
@@ -492,6 +547,14 @@ for them.
   largest `session_hours` first, then the compute entries, largest
   `idle_hours` first. The popup shows the first entry that qualifies (quota
   resetting within 24 hours, or rented compute idle for more than an hour).
+- **`away_waste`** (_proposed 2026-11-26_): present only while the
+  `away-capacity-unused` evidence holds. `away_nights`, and `compute` and
+  `inference`: the session-hours each left unused per night over the
+  evidence's span, capped by the observed peak, `null` for a resource whose
+  unused share does not raise the evidence
+  ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)). The
+  presentations list them after the perishable entries; the popup shows
+  them only when no perishable entry qualifies.
 - **Breakdown rows.** The one row per account that
   [Inference supply](#inference-supply-i) keeps, and one row per executor, are
   not in the default snapshot. `GET /api/v1/fleet/balance?detail=accounts,executors`
@@ -527,6 +590,14 @@ for them.
   from S1 and S2, `priors`); the two derived numbers `a` (in minutes per
   session-hour) and `A_H` (in minutes per hour); the median present latency
   of the last 2 hours and the target; the oldest present wait; and `capped`.
+  _Approved fix, 2026-11-26:_ `away_until` is when the operator is expected
+  back, the end of the current away span in the
+  [presence](Operator-Capacity.md#presence) forecast, so the headline can say
+  "Limited by you, away until 09:00". It is `null` when the verdict is not
+  `away` or the forecast does not say. The example's operator supply is
+  `A_H / a = 30.8 / 1.2 = 25.67`, split by running and ready work as
+  [Capacity pools](#capacity-pools) requires: 6 of 11 to `any` (14) and 5 of
+  11 to macOS (11.67), as its inference is (22 and 18.33).
   `unknown` gains `operator` (0 or 1). The states gain `operator` and its
   combinations, joined by `+` in alphabetical order (`backlog+operator`).
 
@@ -541,14 +612,23 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
   latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
   applies the latency cap; manager-answered items do not raise `a`; the cap
   at `max-sessions` sets `capped`.
-- **Pools.** An executor satisfying two pools is split by ready work and never
-  counted twice. A pool with ready work and no executors reports a compute
+- **Pools.** An executor satisfying two pools is never counted twice. With a
+  Mac whose 2 spare sessions could serve `any` or `macos`, 10 ready `any`
+  items, ample Linux spare and 2 ready macOS items, the Mac's spare goes to
+  macOS and macOS has no compute deficit. A pool with ready work and no executors reports a compute
   deficit equal to its demand.
 - **State.** Every boundary of `tolerance`, the `window` hysteresis with a test
   clock, and `unknown-limit`.
 - **History.** A window rollover with known unused quota records one
   `quota_expired` event of the expected size. A rented executor idle for two
   hours records two idle hours tagged `managed`.
+- **Fixtures** (proposed 2026-11-25, approved 2026-11-26). `fixtures/fleet-balance/`
+  holds complete snapshots for each state (each resource binding, two and
+  three binding, balanced, unknown), perishable surplus and a fleet of more
+  than six machines, with offered-remedy lists and a scenario index (render
+  time, daemon awake or asleep) for the popup's screenshot tests. A contract
+  test validates every snapshot against the schema and checks its arithmetic
+  against the rules above, so the fixtures cannot drift from this file.
 - **End to end.** A hub with two enrolled test executors, the LLM proxy scenario
   mock reporting limit headers, and a fixture milestones file. Making each
   resource scarce in turn names it the binding resource in REST, SSE and the

@@ -108,7 +108,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         with_desktop: None,
@@ -123,6 +123,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
@@ -346,7 +347,7 @@ async fn test_create_task_response_has_phase_fields() {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         with_desktop: None,
@@ -361,6 +362,7 @@ async fn test_create_task_response_has_phase_fields() {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 

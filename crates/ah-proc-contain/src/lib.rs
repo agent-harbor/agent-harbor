@@ -187,6 +187,7 @@
 pub mod bounded_output;
 pub mod error;
 pub mod id;
+pub mod identity;
 pub mod launch_secrets;
 pub mod reap_on_drop;
 pub mod server_secrets;
@@ -258,6 +259,8 @@ pub mod deferral;
 pub mod retirement;
 #[cfg(all(test, unix))]
 mod test_log;
+#[cfg(unix)]
+pub mod tree_stops;
 #[cfg(unix)]
 pub mod walk;
 // Termination signals a launcher passes on to the command it waits for.

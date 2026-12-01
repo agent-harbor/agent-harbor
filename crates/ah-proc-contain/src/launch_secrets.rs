@@ -184,7 +184,7 @@ pub fn take_at_process_start() {
     #[cfg(unix)]
     {
         let fd = crate::server_secrets::var(FD_ENV).ok();
-        let socket = std::env::var_os(SOCKET_ENV);
+        let socket = crate::server_secrets::var_os(SOCKET_ENV);
         if fd.is_none() && socket.is_none() {
             return;
         }

@@ -88,7 +88,7 @@ pub enum ApprovalStepKind {
     /// a person always decides.
     SitePack,
     /// Adding an exact version of a site pack (and the Extension version
-    /// that carries it) to the organization's set in `.ah/org/extras`
+    /// that carries it) to the organization's set in `.ah/org/extensions`
     /// (`specs/Extensions.md` § "Promotion and publication", SITE-AREQ2).
     /// The `details` carry the pack, its content hash (`packHash`), the
     /// Extension version identity (`extension`) and the set (`orgSet`); an

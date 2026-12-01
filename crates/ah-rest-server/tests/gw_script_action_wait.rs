@@ -667,6 +667,7 @@ async fn create_task(replica: &Replica, workspace: &Path) -> anyhow::Result<Stri
     fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -695,7 +696,7 @@ async fn create_task(replica: &Replica, workspace: &Path) -> anyhow::Result<Stri
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

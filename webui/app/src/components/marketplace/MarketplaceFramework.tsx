@@ -3,33 +3,44 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * EX17 — the OSS Marketplace FRAMEWORK (browse / install / manage). This is the
- * always-rendered, OSS-available surface of the unified Extras model: it browses
- * the offered catalog (`GET /api/v1/marketplace/extras`), reloads it through the
+ * always-rendered, OSS-available surface of the unified Extensions model: it browses
+ * the offered catalog (`GET /api/v1/marketplace/extensions`), reloads it through the
  * admin-gated general config reload (`POST /api/v1/config/reload` with the
- * `marketplace` subsystem, EX15), and installs an Extra in-product over the ONE
- * install path — `POST /api/v1/extras` lands both the Extra's agent pieces AND
- * its `[[ui_plugins]]`, then `PUT /api/v1/extras/defaults` records enablement by
- * adding it to a scope's enabled set. The install reflects in the effective
- * default set (`GET /api/v1/extras`).
+ * `marketplace` subsystem, EX15), and installs an Extension in-product over the
+ * ONE install path: Install fetches what each part requests
+ * (`POST /api/v1/extensions/install/plan`) and shows the approval screen
+ * (`ExtensionGrants`, intent forms included); the approved install
+ * (`POST /api/v1/extensions/install`) verifies the Extension, records its
+ * install and the approvals in the organization's owner grants record and
+ * stages its `[[ui_plugins]]` into the plugin host; then
+ * `PUT /api/v1/extensions/defaults` records enablement at the chosen scope. An
+ * installed Extension's Grants button opens the same screen over its grants
+ * (`/api/v1/extensions/{name}/grants`): approve, deny, revoke one grant.
  *
  * Only the paid-purchase / entitlement flow and multi-tenant admin are commercial
  * (rendered by the `MarketplacePage` behind `PlatformOnly`); everything here is
- * OSS. See `specs/Extras-Marketplace-WebUI.md`.
+ * OSS. See `specs/Extensions-Marketplace-WebUI.md`.
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
 import {
   apiClient,
-  type MarketplaceExtraSummary,
-  type ExtrasListResponse,
-  type ExtraOptionsScope,
+  type CapabilityAccessDocument,
+  type ExtensionGrantsResponse,
+  type ExtensionInstallPlanResponse,
+  type ExtensionPartApproval,
+  type ExtensionPartType,
+  type MarketplaceExtensionSummary,
+  type ExtensionsListResponse,
+  type ExtensionOptionsScope,
 } from '~/lib/api';
+import { ExtensionGrants } from './ExtensionGrants';
 
 /** The scopes an install can record enablement at (EX11 fragment tiers). */
-const INSTALL_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+const INSTALL_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
-/** A one-line summary of the Extra's landed pieces, split agent vs UI. */
-function pieceSummary(extra: MarketplaceExtraSummary): {
+/** A one-line summary of the Extension's landed pieces, split agent vs UI. */
+function pieceSummary(extra: MarketplaceExtensionSummary): {
   agent: string[];
   ui: string[];
 } {
@@ -41,45 +52,114 @@ function pieceSummary(extra: MarketplaceExtraSummary): {
   return { agent, ui };
 }
 
-/** The Extras calls the framework makes. */
+/** The calls the framework makes. */
 export type MarketplaceApi = Pick<
   typeof apiClient,
-  'browseMarketplace' | 'listExtras' | 'addExtra' | 'setExtraDefaults' | 'reloadConfig'
+  | 'browseMarketplace'
+  | 'listExtras'
+  | 'setExtensionDefaults'
+  | 'reloadConfig'
+  | 'planExtensionInstall'
+  | 'installExtension'
+  | 'getExtensionGrants'
+  | 'setExtensionApprovals'
+  | 'revokeExtensionGrant'
 >;
 
 export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
   const api: MarketplaceApi = props.api ?? apiClient;
-  const [catalog, { mutate: mutateCatalog }] = createResource(() => api.browseMarketplace());
-  const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
+  const [catalog, { mutate: mutateCatalog, refetch: refetchCatalog }] = createResource(() =>
+    api.browseMarketplace(),
+  );
+  const [effective, { refetch: refetchEffective }] = createResource<ExtensionsListResponse>(() =>
     api.listExtras(),
   );
-  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
+  const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);
   const [reloading, setReloading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [installed, setInstalled] = createSignal<string[]>([]);
 
+  // The approval screen: an install's plan, or an installed Extension's grants.
+  const [plan, setPlan] = createSignal<ExtensionInstallPlanResponse | null>(null);
+  const [grants, setGrants] = createSignal<ExtensionGrantsResponse | null>(null);
+  const [screenError, setScreenError] = createSignal<string | undefined>(undefined);
+
   const isInEffective = (name: string) =>
     (effective()?.default ?? []).includes(name) || installed().includes(name);
 
-  /** The unified in-product install: land the artifacts (agent pieces AND its
-   *  `[[ui_plugins]]`) then record enablement at the chosen scope. */
-  const handleInstall = async (extra: MarketplaceExtraSummary) => {
+  const message = (err: unknown, fallback: string) =>
+    err instanceof Error ? err.message : fallback;
+
+  /** Install, first step: what each part requests, for the approval screen. */
+  const handleInstall = async (extra: MarketplaceExtensionSummary) => {
     if (busy()) return;
     setBusy(extra.name);
     setError(null);
     try {
-      // One install path — POST /api/v1/extras lands agent pieces + [[ui_plugins]].
-      await api.addExtra({ name: extra.name });
-      // Enablement is recorded by adding the Extra to the scope's enabled set.
-      await api.setExtraDefaults({
-        scope: scope(),
-        add: [{ name: extra.name }],
+      setScreenError(undefined);
+      setPlan(
+        await api.planExtensionInstall({
+          name: extra.name,
+          marketplace: catalog()?.registry ?? '',
+        }),
+      );
+    } catch (err) {
+      setError(message(err, `Failed to read what ${extra.name} requests`));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Install, second step: install with the approvals, then record enablement
+   *  by adding the Extension to the scope's enabled set. */
+  const confirmInstall = async (approvals: ExtensionPartApproval[]) => {
+    const pending = plan();
+    if (!pending || busy()) return;
+    setBusy(pending.extension);
+    setScreenError(undefined);
+    try {
+      await api.installExtension({
+        name: `${pending.extension}@${pending.version}`,
+        marketplace: catalog()?.registry ?? '',
+        approvals,
       });
-      setInstalled(prev => (prev.includes(extra.name) ? prev : [...prev, extra.name]));
+      await api.setExtensionDefaults({ scope: scope(), add: [{ name: pending.extension }] });
+      setInstalled(prev =>
+        prev.includes(pending.extension) ? prev : [...prev, pending.extension],
+      );
+      setPlan(null);
       await refetchEffective();
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Failed to install ${extra.name}`);
+      setScreenError(message(err, `Failed to install ${pending.extension}`));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const openGrants = async (name: string) => {
+    if (busy()) return;
+    setBusy(name);
+    setError(null);
+    try {
+      setScreenError(undefined);
+      setGrants(await api.getExtensionGrants(name));
+    } catch (err) {
+      setError(message(err, `Failed to read ${name}'s grants`));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeGrants = async (change: () => Promise<ExtensionGrantsResponse>) => {
+    const current = grants();
+    if (!current || busy()) return;
+    setBusy(current.extension);
+    setScreenError(undefined);
+    try {
+      setGrants(await change());
+    } catch (err) {
+      setScreenError(message(err, `Failed to change ${current.extension}'s grants`));
     } finally {
       setBusy(null);
     }
@@ -124,12 +204,66 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
 
   return (
     <div class="mx-auto max-w-5xl space-y-6 px-4 py-6" data-testid="marketplace-framework">
+      <Show when={plan()}>
+        {pending => (
+          <ExtensionGrants
+            mode="install"
+            extension={pending().extension}
+            version={pending().version}
+            publisher={pending().publisher}
+            parts={pending().parts.map(part => ({
+              ...part,
+              approved: [],
+              effective: [],
+              missingRequired: [],
+            }))}
+            busy={busy() === pending().extension}
+            error={screenError()}
+            onInstall={approvals => void confirmInstall(approvals)}
+            onCancel={() => setPlan(null)}
+          />
+        )}
+      </Show>
+      <Show when={grants()}>
+        {current => (
+          <div>
+            <ExtensionGrants
+              mode="installed"
+              extension={current().extension}
+              version={current().version}
+              publisher={current().publisher}
+              parts={current().parts}
+              busy={busy() === current().extension}
+              error={screenError()}
+              onSetApproval={approval =>
+                void changeGrants(() =>
+                  api.setExtensionApprovals(current().extension, { approvals: [approval] }),
+                )
+              }
+              onRevoke={(
+                partType: ExtensionPartType,
+                partId: string,
+                access: CapabilityAccessDocument,
+              ) =>
+                void changeGrants(() =>
+                  api.revokeExtensionGrant(current().extension, { partType, partId, access }),
+                )
+              }
+            />
+            <div class="flex justify-end">
+              <button type="button" class="btn btn-secondary" onClick={() => setGrants(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+      </Show>
       <div class="flex items-center justify-between">
         <div>
           <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
-            Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
-            agent pieces and its workspace UI surfaces under the one install path.
+            Browse the offered catalog and install an Extension in-product. Installing lands the
+            Extension's agent pieces and its workspace UI surfaces under the one install path.
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -140,7 +274,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
             id="mp-scope"
             aria-label="Install scope"
             value={scope()}
-            onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+            onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
             class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
           >
             <For each={INSTALL_SCOPES}>{s => <option value={s}>{s}</option>}</For>
@@ -170,88 +304,122 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         fallback={<p class="text-sm text-secondary">Loading catalog…</p>}
       >
         <Show
-          when={(catalog()?.extras?.length ?? 0) > 0}
-          fallback={<p class="text-sm text-secondary">No Extras offered.</p>}
+          when={!catalog.error}
+          fallback={
+            <div
+              role="alert"
+              class="flex items-center gap-3 text-sm text-status-error-text"
+              data-testid="marketplace-catalog-error"
+            >
+              <span>
+                The catalog could not be read:{' '}
+                {catalog.error instanceof Error ? catalog.error.message : String(catalog.error)}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => void refetchCatalog()}
+              >
+                Retry
+              </button>
+            </div>
+          }
         >
-          <div class="space-y-3" data-testid="marketplace-catalog">
-            <For each={catalog()?.extras ?? []}>
-              {extra => {
-                const pieces = pieceSummary(extra);
-                return (
-                  <div class="rounded-xl border border-default bg-surface-overlay p-4">
-                    <div class="flex items-start justify-between gap-4">
-                      <div>
-                        <div class="flex items-center gap-2">
-                          <p class="text-sm font-medium text-heading">
-                            {extra.title ?? extra.name}
-                          </p>
-                          <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary">
-                            v{extra.latestVersion}
-                          </span>
-                          <Show when={extra.privileged}>
-                            <span class="rounded-full bg-warning/20 px-2 py-0.5 text-xs text-warning">
-                              privileged
+          <Show
+            when={(catalog()?.extras?.length ?? 0) > 0}
+            fallback={<p class="text-sm text-secondary">No Extensions offered.</p>}
+          >
+            <div class="space-y-3" data-testid="marketplace-catalog">
+              <For each={catalog()?.extras ?? []}>
+                {extra => {
+                  const pieces = pieceSummary(extra);
+                  return (
+                    <div class="rounded-xl border border-default bg-surface-overlay p-4">
+                      <div class="flex items-start justify-between gap-4">
+                        <div>
+                          <div class="flex items-center gap-2">
+                            <p class="text-sm font-medium text-heading">
+                              {extra.title ?? extra.name}
+                            </p>
+                            <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary">
+                              v{extra.latestVersion}
                             </span>
+                            <Show when={extra.privileged}>
+                              <span class="rounded-full bg-warning/20 px-2 py-0.5 text-xs text-warning">
+                                privileged
+                              </span>
+                            </Show>
+                          </div>
+                          <p class="mt-1 text-xs text-secondary">{extra.description}</p>
+                          <div
+                            class="mt-2 flex flex-wrap gap-1.5"
+                            data-testid={`pieces-${extra.name}`}
+                          >
+                            <For each={pieces.agent}>
+                              {p => (
+                                <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] text-brand">
+                                  {p}
+                                </span>
+                              )}
+                            </For>
+                            <For each={pieces.ui}>
+                              {p => (
+                                <span
+                                  class="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent"
+                                  data-testid={`ui-plugin-${extra.name}`}
+                                >
+                                  ui: {p}
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                        <div class="shrink-0">
+                          <Show
+                            when={!isInEffective(extra.name)}
+                            fallback={
+                              <div class="flex items-center gap-2">
+                                <span
+                                  class="rounded-full bg-brand/20 px-3 py-1 text-xs text-brand"
+                                  data-testid={`installed-${extra.name}`}
+                                >
+                                  installed
+                                </span>
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary btn-sm"
+                                  disabled={busy() === extra.name}
+                                  aria-label={`Grants of ${extra.name}`}
+                                  onClick={() => void openGrants(extra.name)}
+                                >
+                                  Grants
+                                </button>
+                              </div>
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={busy() === extra.name}
+                              onClick={() => void handleInstall(extra)}
+                              aria-label={`Install ${extra.name}`}
+                              class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
+                            >
+                              {busy() === extra.name ? 'Installing…' : 'Install'}
+                            </button>
                           </Show>
                         </div>
-                        <p class="mt-1 text-xs text-secondary">{extra.description}</p>
-                        <div
-                          class="mt-2 flex flex-wrap gap-1.5"
-                          data-testid={`pieces-${extra.name}`}
-                        >
-                          <For each={pieces.agent}>
-                            {p => (
-                              <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] text-brand">
-                                {p}
-                              </span>
-                            )}
-                          </For>
-                          <For each={pieces.ui}>
-                            {p => (
-                              <span
-                                class="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent"
-                                data-testid={`ui-plugin-${extra.name}`}
-                              >
-                                ui: {p}
-                              </span>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                      <div class="shrink-0">
-                        <Show
-                          when={!isInEffective(extra.name)}
-                          fallback={
-                            <span
-                              class="rounded-full bg-brand/20 px-3 py-1 text-xs text-brand"
-                              data-testid={`installed-${extra.name}`}
-                            >
-                              installed
-                            </span>
-                          }
-                        >
-                          <button
-                            type="button"
-                            disabled={busy() === extra.name}
-                            onClick={() => void handleInstall(extra)}
-                            aria-label={`Install ${extra.name}`}
-                            class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
-                          >
-                            {busy() === extra.name ? 'Installing…' : 'Install'}
-                          </button>
-                        </Show>
                       </div>
                     </div>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
         </Show>
       </Show>
 
       <div class="rounded-xl border border-default bg-surface-overlay p-4">
-        <h2 class="text-sm font-semibold text-heading">Effective default Extras</h2>
+        <h2 class="text-sm font-semibold text-heading">Effective default Extensions</h2>
         <p class="mt-1 text-xs text-secondary">The layered enabled set installs reflect into.</p>
         <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-set">
           <For

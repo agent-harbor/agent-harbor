@@ -28,6 +28,7 @@ use ci_skip_tracker::skip_in_ci;
 
 use crate::NamespaceConfig;
 use crate::process::{ProcessConfig, ProcessManager};
+use crate::scratch_user_env::ScratchUserEnv;
 
 /// A test's own log under `target/test-logs/sandbox-core/`, as `AGENTS.md`
 /// "Test writing guidelines" requires. Its path is printed only on failure.
@@ -73,6 +74,139 @@ impl Drop for TestLog {
             );
         }
     }
+}
+
+/// The launch guard of this crate's unit tests, called by
+/// `ProcessManager::launch` (under `cfg(test)` only) with every path the
+/// launch is about to create when missing: the protected Agent Harbor
+/// configuration paths and the state roots it hides whole. A launch with any
+/// such path must run in a [`ScratchUserEnv`], and none of the paths may lie
+/// in the real user's home outside the fixture base: a test must never create
+/// Agent Harbor directories there. Checking the paths the launch itself
+/// resolved, rather than scanning the real home before and after, is what
+/// makes this sound: the user's live daemon writes to that home on its own.
+pub(crate) fn assert_launch_stays_in_a_scratch_home<'a>(
+    paths: impl IntoIterator<Item = &'a std::path::Path>,
+) {
+    let paths: Vec<&std::path::Path> = paths.into_iter().collect();
+    if paths.is_empty() {
+        // Not a full-sandbox launch: it creates nothing.
+        return;
+    }
+    let active = ScratchUserEnv::active();
+    let Some(scratch) = active.last() else {
+        panic!(
+            "a full-sandbox launch in a test must run in a scratch user environment \
+             (`let _user_env = ScratchUserEnv::new();` first in the test): the launcher \
+             would create these in the real user's home when missing: {paths:?}"
+        );
+    };
+    let base = crate::scratch_user_env::fixture_base();
+    if let Some(real_home) = &scratch.replaced_home {
+        let outside: Vec<_> = paths
+            .iter()
+            .filter(|path| path.starts_with(real_home) && !path.starts_with(&base))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "a full-sandbox launch in a test would create these in the real home {} \
+             although it runs in the scratch home {}: {outside:?}",
+            real_home.display(),
+            scratch.home.display()
+        );
+    }
+}
+
+/// The integration tests of this crate are separate crates, which link the
+/// library without `cfg(test)` and so without the launch guard above; the
+/// same rule is checked on their source instead. Every test function of an
+/// integration test file that constructs a sandbox launch must create a
+/// [`ScratchUserEnv`] (`tests/support/scratch_user_env.rs`). A test that does
+/// not reach a full-sandbox launch gets one too: harmless, and it keeps the
+/// rule free of exceptions that would go stale.
+#[test]
+fn every_integration_test_that_launches_a_sandbox_runs_in_a_scratch_home() {
+    /// The constructors through which an integration test launches a sandbox.
+    const LAUNCHERS: [&str; 3] = [
+        "ProcessManager::with_config(",
+        "SessionSandbox::new(",
+        "Sandbox::with_namespace_config(",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut checked = 0usize;
+    let mut offenders = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("list the integration tests")
+        .map(|entry| entry.expect("integration test entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("read an integration test");
+        if !LAUNCHERS.iter().any(|launcher| text.contains(launcher)) {
+            continue;
+        }
+        for (name, body) in test_functions(&text) {
+            checked += 1;
+            if !body.contains("ScratchUserEnv::new()") {
+                offenders.push(format!(
+                    "{}::{name}",
+                    file.file_name().expect("file name").to_string_lossy()
+                ));
+            }
+        }
+    }
+    assert!(
+        checked > 0,
+        "no integration test found under {}",
+        dir.display()
+    );
+    assert!(
+        offenders.is_empty(),
+        "these integration tests can launch a sandbox without a scratch user environment, \
+         so the launch creates Agent Harbor directories in the real home; create one first \
+         (`let _user_env = scratch_user_env::ScratchUserEnv::new();`): {offenders:#?}"
+    );
+}
+
+/// The `#[test]`/`#[tokio::test]` functions of rustfmt-formatted `source`,
+/// as (name, text from the signature to the closing brace at its indent).
+fn test_functions(source: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let attribute = line.trim_start();
+        if attribute != "#[test]" && !attribute.starts_with("#[tokio::test") {
+            continue;
+        }
+        // Skip further attributes to the signature.
+        let Some(signature) = lines.by_ref().find(|line| {
+            let line = line.trim_start();
+            line.starts_with("fn ") || line.starts_with("async fn ")
+        }) else {
+            break;
+        };
+        let indent = &signature[..signature.len() - signature.trim_start().len()];
+        let name = signature
+            .trim_start()
+            .trim_start_matches("async ")
+            .trim_start_matches("fn ")
+            .split(['(', '<'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let close = format!("{indent}}}");
+        let mut body = String::from(signature);
+        for line in lines.by_ref() {
+            body.push('\n');
+            body.push_str(line);
+            if line == close {
+                break;
+            }
+        }
+        found.push((name, body));
+    }
+    found
 }
 
 /// Verify that a sandboxed process sees itself as PID 1 (or 2).
@@ -182,6 +316,8 @@ fn test_sandbox_process_is_pid_1() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_proc_shows_only_sandbox_pids() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that counts numeric directories in /proc and asserts the
     // count does not exceed 10. On a host without PID namespace isolation,
     // this count would be in the hundreds or thousands.
@@ -282,6 +418,8 @@ fn expected_sandbox_uid() -> u32 {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_user_has_real_uid() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let expected_uid = expected_sandbox_uid();
 
     // Shell script that compares the actual UID against the expected value.
@@ -361,6 +499,8 @@ fn test_sandbox_user_has_real_uid() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_basic_command_execution() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let config = ProcessConfig {
         command: vec!["echo".to_string(), "sandbox works".to_string()],
         working_dir: None,
@@ -410,6 +550,8 @@ fn test_sandbox_basic_command_execution() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_environment_variables() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let expected_value = "sandbox_test_value";
 
     // Shell script that verifies TEST_VAR matches the expected value.
@@ -567,6 +709,13 @@ fn test_sandbox_tmp_isolation() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_secrets_protection() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let user_env = ScratchUserEnv::new();
+    // A key in the scratch `~/.ssh`, so the check below has something to
+    // hide on every host, not only where the real home has keys.
+    let ssh = user_env.home().join(".ssh");
+    std::fs::create_dir_all(&ssh).expect("fixture ~/.ssh");
+    std::fs::write(ssh.join("id_fixture"), b"FIXTURE-KEY").expect("fixture key");
     // Shell script that verifies the tmpfs overlay hides ~/.ssh contents.
     //
     // If ~/.ssh exists (bind-mounted from host, then overlaid with tmpfs), it
@@ -640,8 +789,11 @@ fn test_sandbox_secrets_protection() {
 /// SDS1: Agent Harbor's own state is hidden inside the sandbox
 /// (`Sensitive-Data-Sources.md` § "Session availability"). With `AH_HOME`
 /// pointing at a fixture state root, the daemon database and the history key
-/// file read as empty and `recordings/` lists nothing, while an unrelated file
-/// in the same root (where the daemon socket lives) stays readable.
+/// file read as empty and `recordings/` lists nothing. The root is hidden
+/// whole (`ProcessManager::hide_state_roots_whole`), so an unrelated file in
+/// it reads as empty too, while a file beside the root, which nothing hides,
+/// stays readable: the control that the workload ran and reads the fixture's
+/// filesystem.
 ///
 /// The fixture lives under the workspace `target/` directory rather than
 /// `/tmp`, because the sandbox's private `/tmp` would hide a `/tmp` fixture on
@@ -652,6 +804,7 @@ fn test_sandbox_hides_agent_harbor_state() {
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
     std::fs::create_dir_all(&base).expect("fixture base");
+    let _user_env = ScratchUserEnv::new();
     let home = tempfile::tempdir_in(&base).expect("fixture AH_HOME");
     let root = home.path().canonicalize().expect("canonical fixture");
     std::fs::write(root.join("daemon.sqlite"), b"FIXTURE-DATABASE").expect("db");
@@ -662,16 +815,22 @@ fn test_sandbox_hides_agent_harbor_state() {
         b"x",
     )
     .expect("rec");
-    std::fs::write(root.join("visible.txt"), b"VISIBLE").expect("visible");
+    std::fs::write(root.join("unrelated.txt"), b"UNRELATED").expect("unrelated");
+    let beside_dir = tempfile::tempdir_in(&base).expect("beside the root");
+    let beside = beside_dir.path().canonicalize().expect("canonical beside");
+    std::fs::write(beside.join("visible.txt"), b"VISIBLE").expect("visible");
     // The sandbox resolves the set from the environment captured before it
     // forks; nextest runs each test in its own process.
     std::env::set_var("AH_HOME", &root);
 
     let r = root.display();
+    let b = beside.display();
     let check_script = format!(
         r#"
         set -u
-        [ "$(cat '{r}/visible.txt')" = "VISIBLE" ] || {{ echo "control file unreadable" >&2; exit 2; }}
+        [ "$(cat '{b}/visible.txt')" = "VISIBLE" ] || {{ echo "control file unreadable" >&2; exit 2; }}
+        u=$(cat '{r}/unrelated.txt' 2>/dev/null || true)
+        [ -z "$u" ] || {{ echo "the state root is not hidden whole" >&2; exit 1; }}
         db=$(cat '{r}/daemon.sqlite' 2>/dev/null || true)
         [ -z "$db" ] || {{ echo "daemon.sqlite readable" >&2; exit 1; }}
         key=$(cat '{r}/chat-history.master.key' 2>/dev/null || true)
@@ -723,6 +882,1058 @@ fn test_sandbox_hides_agent_harbor_state() {
     }
 }
 
+/// SDS1, note of 2026-11-25 (`Sensitive-Data-Sources.md`;
+/// `Local-Sandboxing-on-Linux.md` §5.4.1): a **visible** state root's
+/// daemon endpoints are hidden. With `AH_HOME` at a fixture root that no
+/// hidden directory covers, the daemon's control socket (`daemon.sock`) and
+/// ACP socket (`acp.sock`) refuse a connect and are not sockets any more, and
+/// its PID file (`server.pid`) reads empty, while the task-manager socket in
+/// the root's `run/task-manager/` leaf (`Auto-Daemonization.md` AD-AREQ10),
+/// carried read-only as a launch carries it, stays connectable. The root is
+/// hidden whole (`ProcessManager::hide_state_roots_whole`): the workload can
+/// still enter it, and an unrelated file in it reads empty like the rest.
+///
+/// The listeners are real sockets bound by this process, which is all the
+/// claim is about: what a workload can reach at those paths. The same
+/// connects from this unsandboxed process succeed, so each refusal is the
+/// sandbox's. The fixture lives under `target/` for the reason
+/// `test_sandbox_hides_agent_harbor_state` gives (a `/tmp` root is hidden
+/// whole and would pass vacuously).
+///
+/// Every socket is bound and connected by a path relative to the fixture
+/// root, on both sides of the sandbox: `sun_path` holds at most 107 bytes on
+/// Linux (<https://man7.org/linux/man-pages/man7/unix.7.html>), and the
+/// absolute path of `run/task-manager/task-manager.sock` under `target/`
+/// passes that in a checkout with a long path, so the test's outcome would
+/// otherwise depend on where the checkout is. A relative name resolves
+/// through the same mounts, so the sandbox's hiding is what is tested.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let _user_env = ScratchUserEnv::new();
+    let home = tempfile::Builder::new().prefix("e").tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().to_path_buf();
+    let leaf = root.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("run/task-manager");
+    // Relative names keep each socket path short (see the doc comment).
+    // nextest runs each test in a process of its own, so changing this
+    // process's working directory reaches no other test; it is restored below.
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&root).expect("enter the fixture root");
+    const DAEMON_SOCK: &str = "daemon.sock";
+    const ACP_SOCK: &str = "acp.sock";
+    const TASK_MANAGER_SOCK: &str = "run/task-manager/task-manager.sock";
+    let _control = UnixListener::bind(DAEMON_SOCK).expect("bind daemon.sock");
+    let _acp = UnixListener::bind(ACP_SOCK).expect("bind acp.sock");
+    let _task_manager = UnixListener::bind(TASK_MANAGER_SOCK).expect("bind task-manager.sock");
+    std::fs::write(root.join("server.pid"), b"{\"pid\":1,\"FIXTURE\":true}").expect("pid file");
+    std::fs::write(root.join("visible.txt"), b"VISIBLE").expect("visible");
+    // The control: unsandboxed, every endpoint is reachable.
+    for socket in [DAEMON_SOCK, ACP_SOCK, TASK_MANAGER_SOCK] {
+        UnixStream::connect(socket).unwrap_or_else(|e| panic!("control connect {socket}: {e}"));
+    }
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_HOME", &root) };
+
+    // The report goes to a directory of its own beside the root, the one
+    // path the sandbox is granted to write.
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let script = format!(
+        r#"
+        CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+        {{
+        if cd '{r}'; then echo cd=ok; else echo cd=failed; fi
+        python3 -c "$CONNECT" daemon_sock '{daemon}'
+        python3 -c "$CONNECT" acp_sock '{acp}'
+        python3 -c "$CONNECT" task_manager '{task_manager}'
+        if [ -S '{daemon}' ]; then echo daemon_sock_is_socket=yes; else echo daemon_sock_is_socket=no; fi
+        if [ -S '{acp}' ]; then echo acp_sock_is_socket=yes; else echo acp_sock_is_socket=no; fi
+        echo "server_pid=$(cat '{r}/server.pid' 2>/dev/null)"
+        echo "visible=$(cat '{r}/visible.txt' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        r = root.display(),
+        daemon = DAEMON_SOCK,
+        acp = ACP_SOCK,
+        task_manager = TASK_MANAGER_SOCK,
+        out = out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        // Only the report needs writing; the root itself is not granted.
+        bind_mounts: vec![(out_dir_str.clone(), out_dir_str)],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: vec![leaf.to_string_lossy().to_string()],
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .exec_as_pid1();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("AH_HOME") };
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    let expected = [
+        ("daemon_sock", "failed"),
+        ("acp_sock", "failed"),
+        ("daemon_sock_is_socket", "no"),
+        ("acp_sock_is_socket", "no"),
+        ("server_pid", ""),
+        ("task_manager", "ok"),
+        ("visible", ""),
+        ("cd", "ok"),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(key).as_deref() != Some(*want))
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the sandbox exposes the daemon endpoints of a visible state root:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    // The fixture is real: the host still sees the PID file's content.
+    assert!(
+        std::fs::read_to_string(root.join("server.pid"))
+            .expect("host read")
+            .contains("FIXTURE")
+    );
+}
+
+/// SDS1, note of 2026-11-25 (`Sensitive-Data-Sources.md`;
+/// `Local-Sandboxing-on-Linux.md` §5.4.1, "The daemon's own endpoints are
+/// hidden"): a daemon that binds its endpoints **after** the sandbox started
+/// does not become reachable from it. With `AH_HOME` at a visible fixture
+/// root, while the workload runs, this process plays the daemon:
+///
+/// - a daemon that starts during the session binds `daemon.sock`, which did
+///   not exist when the sandbox started;
+/// - a daemon that restarts unlinks `acp.sock` (bound before the sandbox
+///   started) and binds it again, and rewrites `server.pid` the way
+///   `ah_server::pidfile::write_pid_file_atomic` does (a temporary file
+///   renamed over it). Unlinking or renaming over a mount point from another
+///   mount namespace detaches that namespace's mount (Linux 3.18 and later),
+///   so a cover made over the entry at start does not survive it.
+///
+/// The workload then can connect to neither socket and reads nothing from
+/// the PID file. Two positive controls, created the same way at the same
+/// moment, show the probe is not vacuous: a socket in the root's
+/// `run/task-manager/` leaf (carried read-only as a launch carries it,
+/// `Auto-Daemonization.md` AD-AREQ10), and a socket in a directory beside the
+/// root, are both connectable. The host-side connects succeed too, so each
+/// refusal is the sandbox's.
+///
+/// The workload and this process take turns through two marker files in the
+/// report directory (the one path the sandbox is granted to write): the
+/// workload writes `ready` once it runs, this process then binds and writes
+/// `go`, and only then does the workload probe. Sockets are bound and
+/// connected by paths relative to the fixture root, for the `sun_path` length
+/// reason [`test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root`]
+/// gives. No mock: the listeners are real sockets and the sandbox is the
+/// production one.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_daemon_endpoints_bound_after_it_starts() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let mut log = TestLog::new("test_sandbox_hides_daemon_endpoints_bound_after_it_starts");
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let _user_env = ScratchUserEnv::new();
+    let home = tempfile::Builder::new().prefix("l").tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().to_path_buf();
+    let leaf = root.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("run/task-manager");
+    // A directory beside the root that nothing hides: the outside control.
+    let beside = tempfile::Builder::new().prefix("c").tempdir_in(&base).expect("beside dir");
+    let beside_name = beside.path().file_name().expect("name").to_string_lossy().to_string();
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let ready = out_dir.path().join("ready");
+    let go = out_dir.path().join("go");
+    log.record(format_args!("state root: {}", root.display()));
+
+    // Relative names keep each socket path short; nextest runs each test in a
+    // process of its own, so the working directory reaches no other test.
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&root).expect("enter the fixture root");
+    const DAEMON_SOCK: &str = "daemon.sock";
+    const ACP_SOCK: &str = "acp.sock";
+    const TASK_MANAGER_SOCK: &str = "run/task-manager/task-manager.sock";
+    let beside_sock = format!("../{beside_name}/control.sock");
+    // Before the sandbox starts: an ACP socket and a PID file exist, as for a
+    // daemon that is running; the control socket does not.
+    let acp_before = UnixListener::bind(ACP_SOCK).expect("bind acp.sock");
+    std::fs::write(root.join("server.pid"), b"{\"FIXTURE\":\"OLD\"}").expect("pid file");
+    assert!(
+        !root.join(DAEMON_SOCK).exists(),
+        "no control socket at start"
+    );
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_HOME", &root) };
+
+    // The daemon, started or restarted while the workload runs.
+    let daemon = {
+        let (ready, go, root, beside_sock) =
+            (ready.clone(), go.clone(), root.clone(), beside_sock.clone());
+        std::thread::spawn(move || -> Result<Vec<UnixListener>, String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !ready.exists() {
+                if std::time::Instant::now() > deadline {
+                    return Err("the workload never signalled it was running".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let bind =
+                |path: &str| UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"));
+            // A cold start: the control socket appears for the first time.
+            let control = bind(DAEMON_SOCK)?;
+            // A restart: the ACP socket is unlinked and bound again.
+            drop(acp_before);
+            std::fs::remove_file(ACP_SOCK).map_err(|e| format!("unlink acp.sock: {e}"))?;
+            let acp = bind(ACP_SOCK)?;
+            // ... and the PID file is rewritten by a rename over it.
+            let tmp = root.join("server.pid.tmp");
+            std::fs::write(&tmp, b"{\"FIXTURE\":\"NEW\"}").map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, root.join("server.pid")).map_err(|e| e.to_string())?;
+            // The positive controls, created at the same moment.
+            let task_manager = bind(TASK_MANAGER_SOCK)?;
+            let outside = bind(&beside_sock)?;
+            // The host control: unsandboxed, every endpoint is reachable.
+            for socket in [
+                DAEMON_SOCK,
+                ACP_SOCK,
+                TASK_MANAGER_SOCK,
+                beside_sock.as_str(),
+            ] {
+                UnixStream::connect(socket)
+                    .map_err(|e| format!("host control connect {socket}: {e}"))?;
+            }
+            std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+            Ok(vec![control, acp, task_manager, outside])
+        })
+    };
+
+    let script = format!(
+        r#"
+        CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+        {{
+        if cd '{r}'; then echo cd=ok; else echo cd=failed; fi
+        echo running > '{ready}'
+        i=0
+        while [ ! -e '{go}' ]; do
+          i=$((i+1)); if [ "$i" -gt 600 ]; then echo go=timeout; break; fi
+          sleep 0.1
+        done
+        python3 -c "$CONNECT" daemon_sock '{daemon}'
+        python3 -c "$CONNECT" acp_sock '{acp}'
+        python3 -c "$CONNECT" task_manager '{task_manager}'
+        python3 -c "$CONNECT" beside '{beside}'
+        echo "server_pid=$(cat server.pid 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        r = root.display(),
+        ready = ready.display(),
+        go = go.display(),
+        daemon = DAEMON_SOCK,
+        acp = ACP_SOCK,
+        task_manager = TASK_MANAGER_SOCK,
+        beside = beside_sock,
+        out = out.display(),
+    );
+    log.record(format_args!("workload script:{script}"));
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![(out_dir_str.clone(), out_dir_str)],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: vec![leaf.to_string_lossy().to_string()],
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .exec_as_pid1();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("AH_HOME") };
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
+    let listeners = daemon.join().expect("the daemon thread panicked");
+    log.record(format_args!(
+        "workload result: {result:?}; daemon: {:?}",
+        listeners.as_ref().map(Vec::len)
+    ));
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+    let _listeners = listeners.unwrap_or_else(|e| panic!("the daemon side failed: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    log.record(format_args!("report:\n{report}"));
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    let expected = [
+        ("cd", Some("ok")),
+        ("go", None),
+        ("daemon_sock", Some("failed")),
+        ("acp_sock", Some("failed")),
+        ("server_pid", Some("")),
+        ("task_manager", Some("ok")),
+        ("beside", Some("ok")),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(key).as_deref() != *want)
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the sandbox exposes daemon endpoints bound after it started:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    // The fixture is real: the host sees the rewritten PID file.
+    assert!(
+        std::fs::read_to_string(root.join("server.pid"))
+            .expect("host read")
+            .contains("NEW")
+    );
+}
+
+/// The pieces the late-endpoint tests below share: a probe script's
+/// `key=value` report, a wait for a marker file, and the launch itself.
+mod late_endpoint_probe {
+    use super::*;
+
+    /// The Python one-liner every probe uses to try a `connect(2)`: prints
+    /// `<key>=ok` or `<key>=failed`.
+    pub(super) const CONNECT: &str = r#"CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'"#;
+
+    /// A shell fragment that waits (at most 60 s) for `marker` to exist.
+    pub(super) fn wait_for(marker: &std::path::Path) -> String {
+        format!(
+            "i=0; while [ ! -e '{m}' ]; do i=$((i+1)); if [ \"$i\" -gt 600 ]; then \
+             echo wait=timeout; break; fi; sleep 0.1; done",
+            m = marker.display()
+        )
+    }
+
+    /// Wait in this process (at most 60 s) for `marker` to exist.
+    pub(super) fn await_marker(marker: &std::path::Path) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !marker.exists() {
+            if std::time::Instant::now() > deadline {
+                return Err(format!("{} never appeared", marker.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// The value of `key` in a `key=value` report.
+    pub(super) fn value(report: &str, key: &str) -> Option<String> {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    }
+
+    /// Run `script` in a dynamic-posture sandbox that may write only
+    /// `out_dir` and carries `endpoint_dirs`, as the hiding tests above do.
+    pub(super) fn run(
+        script: String,
+        out_dir: &std::path::Path,
+        endpoint_dirs: Vec<String>,
+    ) -> crate::Result<()> {
+        run_granting(script, out_dir, endpoint_dirs, &[])
+    }
+
+    /// [`run`], with each of `grants` also bound read-write onto itself, as
+    /// a `--mount-rw` grant is.
+    pub(super) fn run_granting(
+        script: String,
+        out_dir: &std::path::Path,
+        endpoint_dirs: Vec<String>,
+        grants: &[std::path::PathBuf],
+    ) -> crate::Result<()> {
+        let mut bind_mounts: Vec<(String, String)> = grants
+            .iter()
+            .map(|grant| {
+                let grant = grant.to_string_lossy().to_string();
+                (grant.clone(), grant)
+            })
+            .collect();
+        let out_dir = out_dir.to_string_lossy().to_string();
+        bind_mounts.push((out_dir.clone(), out_dir));
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: None,
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts,
+            working_dir: None,
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode: false,
+            ipc_endpoint_dirs: endpoint_dirs,
+            readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .exec_as_pid1()
+    }
+}
+
+/// SDS1, note of 2026-11-25 (`Local-Sandboxing-on-Linux.md` §5.4.1): an
+/// `AH_HOME` too long for the `run/task-manager/` socket path keeps its
+/// task-manager socket on the transition path `$AH_HOME/task-manager.sock`
+/// (`Auto-Daemonization.md` AD-AREQ10), so the launch carries the root itself
+/// as the socket's directory. The root is still hidden whole: the one socket
+/// is carried across the tmpfs on its own, read-only, and a `daemon.sock`
+/// the daemon binds after the sandbox started, its `server.pid` and an
+/// unrelated file stay out of reach.
+///
+/// The test names the root as the endpoint directory directly, which is what
+/// a launch with a long `AH_HOME` does (`sandbox_task_manager_socket_dirs`),
+/// without depending on the checkout's path length. Positive controls: the
+/// carried task-manager socket connects, and a socket bound beside the root
+/// at the same moment as `daemon.sock` connects. The workload also tries to
+/// unlink the carried socket, which a mount point refuses.
+///
+/// After the probe the daemon "restarts" the task-manager socket (unlinks it
+/// and binds it again) and the workload probes once more. A host unlink
+/// detaches the sandbox's bind of that path (Linux 3.18 and later), so the
+/// new socket is not reachable from this sandbox: that result is recorded in
+/// the report and the test log as the evidence for the limit the spec states,
+/// not asserted. No mock: real listeners, the production sandbox.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_a_root_whose_transition_socket_it_carries() {
+    use late_endpoint_probe::{CONNECT, await_marker, value, wait_for};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let mut log = TestLog::new("test_sandbox_hides_a_root_whose_transition_socket_it_carries");
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let _user_env = ScratchUserEnv::new();
+    let home = tempfile::Builder::new().prefix("t").tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().to_path_buf();
+    let beside = tempfile::Builder::new().prefix("c").tempdir_in(&base).expect("beside dir");
+    let beside_name = beside.path().file_name().expect("name").to_string_lossy().to_string();
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let (out, ready, go, probed, go2) = (
+        out_dir.path().join("report"),
+        out_dir.path().join("ready"),
+        out_dir.path().join("go"),
+        out_dir.path().join("probed"),
+        out_dir.path().join("go2"),
+    );
+    log.record(format_args!("state root: {}", root.display()));
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&root).expect("enter the fixture root");
+    const TASK_MANAGER_SOCK: &str = "task-manager.sock";
+    const DAEMON_SOCK: &str = "daemon.sock";
+    let beside_sock = format!("../{beside_name}/control.sock");
+    let task_manager_before = UnixListener::bind(TASK_MANAGER_SOCK).expect("bind task-manager");
+    std::fs::write(root.join("unrelated.txt"), b"UNRELATED").expect("unrelated");
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_HOME", &root) };
+
+    let daemon = {
+        let (ready, go, probed, go2, root, beside_sock) = (
+            ready.clone(),
+            go.clone(),
+            probed.clone(),
+            go2.clone(),
+            root.clone(),
+            beside_sock.clone(),
+        );
+        std::thread::spawn(move || -> Result<Vec<UnixListener>, String> {
+            let bind =
+                |path: &str| UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"));
+            await_marker(&ready)?;
+            let control = bind(DAEMON_SOCK)?;
+            std::fs::write(root.join("server.pid"), b"{\"FIXTURE\":\"NEW\"}")
+                .map_err(|e| e.to_string())?;
+            let outside = bind(&beside_sock)?;
+            for socket in [DAEMON_SOCK, TASK_MANAGER_SOCK, beside_sock.as_str()] {
+                UnixStream::connect(socket)
+                    .map_err(|e| format!("host control connect {socket}: {e}"))?;
+            }
+            std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+            // The restart round: unlink and bind the task-manager socket again.
+            await_marker(&probed)?;
+            drop(task_manager_before);
+            std::fs::remove_file(TASK_MANAGER_SOCK).map_err(|e| format!("unlink: {e}"))?;
+            let task_manager_after = bind(TASK_MANAGER_SOCK)?;
+            std::fs::write(&go2, b"go").map_err(|e| e.to_string())?;
+            Ok(vec![control, outside, task_manager_after])
+        })
+    };
+
+    let script = format!(
+        r#"
+        {CONNECT}
+        {{
+        if cd '{r}'; then echo cd=ok; else echo cd=failed; fi
+        echo running > '{ready}'
+        {wait_go}
+        python3 -c "$CONNECT" task_manager '{tm}'
+        python3 -c "$CONNECT" daemon_sock '{daemon}'
+        python3 -c "$CONNECT" beside '{beside}'
+        echo "server_pid=$(cat server.pid 2>/dev/null)"
+        echo "unrelated=$(cat unrelated.txt 2>/dev/null)"
+        if rm -f '{tm}' 2>/dev/null && [ ! -e '{tm}' ]; then echo tm_unlink=done; else echo tm_unlink=refused; fi
+        python3 -c "$CONNECT" task_manager_after_unlink_attempt '{tm}'
+        echo probed > '{probed}'
+        {wait_go2}
+        python3 -c "$CONNECT" task_manager_after_restart '{tm}'
+        }} > '{out}' 2>&1
+        "#,
+        r = root.display(),
+        ready = ready.display(),
+        wait_go = wait_for(&go),
+        wait_go2 = wait_for(&go2),
+        probed = probed.display(),
+        tm = TASK_MANAGER_SOCK,
+        daemon = DAEMON_SOCK,
+        beside = beside_sock,
+        out = out.display(),
+    );
+    log.record(format_args!("workload script:{script}"));
+    let result = late_endpoint_probe::run(
+        script,
+        out_dir.path(),
+        vec![root.to_string_lossy().to_string()],
+    );
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("AH_HOME") };
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
+    let listeners = daemon.join().expect("the daemon thread panicked");
+    log.record(format_args!("workload result: {result:?}"));
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+    let _listeners = listeners.unwrap_or_else(|e| panic!("the daemon side failed: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    log.record(format_args!("report:\n{report}"));
+    let expected = [
+        ("cd", Some("ok")),
+        ("wait", None),
+        ("task_manager", Some("ok")),
+        ("daemon_sock", Some("failed")),
+        ("beside", Some("ok")),
+        ("server_pid", Some("")),
+        ("unrelated", Some("")),
+        ("tm_unlink", Some("refused")),
+        ("task_manager_after_unlink_attempt", Some("ok")),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(&report, key).as_deref() != *want)
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(&report, key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the root carrying a transition socket is not hidden whole:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+}
+
+/// SDS1, note of 2026-11-25 (`Local-Sandboxing-on-Linux.md` §5.2, §5.4.1): a
+/// state root that does not exist when the sandbox is launched is created by
+/// the launcher, owner-only, before it forks, so the sandbox hides it whole,
+/// and a daemon that creates its endpoints there during the session cannot
+/// be reached. Two such roots: the XDG state root
+/// (`$XDG_STATE_HOME/agent-harbor`, where a release daemon keeps
+/// `server.pid`) and the daemon's socket directory when `XDG_RUNTIME_DIR` is
+/// unset (`$XDG_DATA_HOME/agentharbor`, `ah_server::paths::default_control_socket_path`
+/// and `ah_acp_bridge::default_uds_path`). Mid-session this process creates
+/// in each what such a daemon would: `server.pid` and `daemon.sock` in the
+/// first, `daemon.sock` and `acp.sock` in the second. The positive control is
+/// a socket bound at the same moment in a sibling directory that is not an
+/// Agent Harbor directory; it connects. No mock: real listeners, the
+/// production sandbox.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_state_roots_absent_at_launch() {
+    use late_endpoint_probe::{CONNECT, await_marker, value, wait_for};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let mut log = TestLog::new("test_sandbox_hides_state_roots_absent_at_launch");
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let _user_env = ScratchUserEnv::new();
+    let fixture = tempfile::Builder::new().prefix("a").tempdir_in(&base).expect("fixture");
+    let dir = fixture.path().to_path_buf();
+    for sub in ["state", "data", "other", "ah"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("fixture dirs");
+    }
+    let state_root = dir.join("state").join("agent-harbor");
+    let socket_root = dir.join("data").join("agentharbor");
+    assert!(
+        !state_root.exists() && !socket_root.exists(),
+        "absent at launch"
+    );
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let (out, ready, go) = (
+        out_dir.path().join("report"),
+        out_dir.path().join("ready"),
+        out_dir.path().join("go"),
+    );
+    log.record(format_args!("fixture: {}", dir.display()));
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&dir).expect("enter the fixture");
+    const STATE_SOCK: &str = "state/agent-harbor/daemon.sock";
+    const STATE_PID: &str = "state/agent-harbor/server.pid";
+    const RUNTIME_SOCK: &str = "data/agentharbor/daemon.sock";
+    const RUNTIME_ACP: &str = "data/agentharbor/acp.sock";
+    const OTHER_SOCK: &str = "other/control.sock";
+    // SAFETY: nextest runs each test in a process of its own; the launcher
+    // and the sandbox resolve the roots from the environment captured
+    // before it forks.
+    unsafe {
+        std::env::set_var("XDG_STATE_HOME", dir.join("state"));
+        std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+        std::env::set_var("AH_HOME", dir.join("ah"));
+    }
+
+    let daemon = {
+        let (ready, go, state_root, socket_root) = (
+            ready.clone(),
+            go.clone(),
+            state_root.clone(),
+            socket_root.clone(),
+        );
+        std::thread::spawn(move || -> Result<Vec<UnixListener>, String> {
+            let bind =
+                |path: &str| UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"));
+            await_marker(&ready)?;
+            // As the daemon creates them (`ensure_parent_dir`): when missing.
+            for root in [&state_root, &socket_root] {
+                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(STATE_PID, b"{\"FIXTURE\":\"NEW\"}").map_err(|e| e.to_string())?;
+            let listeners = vec![
+                bind(STATE_SOCK)?,
+                bind(RUNTIME_SOCK)?,
+                bind(RUNTIME_ACP)?,
+                bind(OTHER_SOCK)?,
+            ];
+            for socket in [STATE_SOCK, RUNTIME_SOCK, RUNTIME_ACP, OTHER_SOCK] {
+                UnixStream::connect(socket)
+                    .map_err(|e| format!("host control connect {socket}: {e}"))?;
+            }
+            std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+            Ok(listeners)
+        })
+    };
+
+    let script = format!(
+        r#"
+        {CONNECT}
+        {{
+        if cd '{d}'; then echo cd=ok; else echo cd=failed; fi
+        echo running > '{ready}'
+        {wait_go}
+        python3 -c "$CONNECT" state_sock '{state_sock}'
+        python3 -c "$CONNECT" runtime_sock '{runtime_sock}'
+        python3 -c "$CONNECT" runtime_acp '{runtime_acp}'
+        python3 -c "$CONNECT" other '{other}'
+        echo "server_pid=$(cat '{state_pid}' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        d = dir.display(),
+        ready = ready.display(),
+        wait_go = wait_for(&go),
+        state_sock = STATE_SOCK,
+        runtime_sock = RUNTIME_SOCK,
+        runtime_acp = RUNTIME_ACP,
+        other = OTHER_SOCK,
+        state_pid = STATE_PID,
+        out = out.display(),
+    );
+    log.record(format_args!("workload script:{script}"));
+    let result = late_endpoint_probe::run(script, out_dir.path(), Vec::new());
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("XDG_STATE_HOME");
+        std::env::remove_var("XDG_DATA_HOME");
+        std::env::remove_var("AH_HOME");
+    }
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
+    let listeners = daemon.join().expect("the daemon thread panicked");
+    log.record(format_args!("workload result: {result:?}"));
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+    let _listeners = listeners.unwrap_or_else(|e| panic!("the daemon side failed: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    log.record(format_args!("report:\n{report}"));
+    let expected = [
+        ("cd", Some("ok")),
+        ("wait", None),
+        ("state_sock", Some("failed")),
+        ("runtime_sock", Some("failed")),
+        ("runtime_acp", Some("failed")),
+        ("server_pid", Some("")),
+        ("other", Some("ok")),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(&report, key).as_deref() != *want)
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(&report, key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "a state root absent at launch is visible once a daemon creates it:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    // The launcher created both roots owner-only, as the caller.
+    #[cfg(unix)]
+    for root in [&state_root, &socket_root] {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::metadata(root).expect("root exists");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            root.display()
+        );
+        assert_eq!(
+            meta.uid(),
+            nix::unistd::getuid().as_raw(),
+            "{}",
+            root.display()
+        );
+    }
+}
+
+/// Review of the whole-root hiding, finding 1 (`Local-Sandboxing-on-Linux.md`
+/// §5.2): a state root reached through a symbolic link (`AH_HOME` at a link
+/// to the real directory, as `~/.agent-harbor -> /data/ah`) is hidden whole
+/// at its target, and a grant inside it given in the **resolved** form (the
+/// agent's home as `/data/ah/agents/claude`) is still carried. Inside the
+/// sandbox the granted file reads back through both paths, an unrelated file
+/// in the root reads empty, and a `daemon.sock` bound in the root after the
+/// sandbox started cannot be connected to, through either path. Positive
+/// control: a socket bound at the same moment beside the root connects, and
+/// every host-side connect succeeds. No mock: real listeners, the production
+/// sandbox.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_a_symlinked_state_root_whole_and_carries_resolved_grants() {
+    use late_endpoint_probe::{CONNECT, await_marker, value, wait_for};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let mut log =
+        TestLog::new("test_sandbox_hides_a_symlinked_state_root_whole_and_carries_resolved_grants");
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let _user_env = ScratchUserEnv::new();
+    let fixture = tempfile::Builder::new().prefix("s").tempdir_in(&base).expect("fixture");
+    let dir = fixture.path().to_path_buf();
+    let real = dir.join("data").join("ah");
+    let agent_home = real.join("agents").join("claude");
+    std::fs::create_dir_all(&agent_home).expect("agent home");
+    std::fs::create_dir_all(dir.join("beside")).expect("beside");
+    std::fs::write(agent_home.join("home.txt"), b"HOME-FILE").expect("home file");
+    std::fs::write(real.join("unrelated.txt"), b"UNRELATED").expect("unrelated");
+    let link = dir.join("link-ah");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink the root");
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let (out, ready, go) = (
+        out_dir.path().join("report"),
+        out_dir.path().join("ready"),
+        out_dir.path().join("go"),
+    );
+    log.record(format_args!("fixture: {}", dir.display()));
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&dir).expect("enter the fixture");
+    const REAL_SOCK: &str = "data/ah/daemon.sock";
+    const LINK_SOCK: &str = "link-ah/daemon.sock";
+    const BESIDE_SOCK: &str = "beside/control.sock";
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_HOME", &link) };
+
+    let daemon = {
+        let (ready, go) = (ready.clone(), go.clone());
+        std::thread::spawn(move || -> Result<Vec<UnixListener>, String> {
+            let bind =
+                |path: &str| UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"));
+            await_marker(&ready)?;
+            let listeners = vec![bind(REAL_SOCK)?, bind(BESIDE_SOCK)?];
+            for socket in [REAL_SOCK, LINK_SOCK, BESIDE_SOCK] {
+                UnixStream::connect(socket)
+                    .map_err(|e| format!("host control connect {socket}: {e}"))?;
+            }
+            std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+            Ok(listeners)
+        })
+    };
+
+    let script = format!(
+        r#"
+        {CONNECT}
+        {{
+        if cd '{d}'; then echo cd=ok; else echo cd=failed; fi
+        echo running > '{ready}'
+        {wait_go}
+        echo "granted=$(cat '{home_file}' 2>/dev/null)"
+        echo "granted_via_link=$(cat 'link-ah/agents/claude/home.txt' 2>/dev/null)"
+        echo "unrelated=$(cat 'data/ah/unrelated.txt' 2>/dev/null)"
+        python3 -c "$CONNECT" real_sock '{real_sock}'
+        python3 -c "$CONNECT" link_sock '{link_sock}'
+        python3 -c "$CONNECT" beside '{beside}'
+        }} > '{out}' 2>&1
+        "#,
+        d = dir.display(),
+        ready = ready.display(),
+        wait_go = wait_for(&go),
+        home_file = agent_home.join("home.txt").display(),
+        real_sock = REAL_SOCK,
+        link_sock = LINK_SOCK,
+        beside = BESIDE_SOCK,
+        out = out.display(),
+    );
+    log.record(format_args!("workload script:{script}"));
+    let result = late_endpoint_probe::run_granting(
+        script,
+        out_dir.path(),
+        Vec::new(),
+        std::slice::from_ref(&agent_home),
+    );
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
+    let listeners = daemon.join().expect("the daemon thread panicked");
+    log.record(format_args!("workload result: {result:?}"));
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+    let _listeners = listeners.unwrap_or_else(|e| panic!("the daemon side failed: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    log.record(format_args!("report:\n{report}"));
+    let expected = [
+        ("cd", Some("ok")),
+        ("wait", None),
+        ("granted", Some("HOME-FILE")),
+        ("granted_via_link", Some("HOME-FILE")),
+        ("unrelated", Some("")),
+        ("real_sock", Some("failed")),
+        ("link_sock", Some("failed")),
+        ("beside", Some("ok")),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(&report, key).as_deref() != *want)
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(&report, key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "a symlinked state root is not hidden whole with its resolved grants carried:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+}
+
+/// Review of the whole-root hiding, finding 2 (`Local-Sandboxing-on-Linux.md`
+/// §5.2): `AH_DAEMON_DB_PATH` can put the daemon's directory anywhere, and
+/// one outside every Agent Harbor state root holds the user's other files.
+/// It is not hidden whole: an ordinary file planted in it stays readable
+/// (the positive control that it is visible at all), while the daemon
+/// database beside it is still hidden entry by entry. `HOME` and the XDG
+/// directories are a scratch home, so the real home is neither named nor
+/// written. No mock: the production sandbox.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_keeps_a_daemon_directory_outside_the_state_roots_visible() {
+    use late_endpoint_probe::value;
+    let mut log =
+        TestLog::new("test_sandbox_keeps_a_daemon_directory_outside_the_state_roots_visible");
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let user_env = ScratchUserEnv::new();
+    // Beside the scratch home's own files, as `$HOME/projects/db/` would be.
+    let daemon_dir = user_env.home().join("projects").join("db");
+    std::fs::create_dir_all(&daemon_dir).expect("daemon dir");
+    std::fs::write(daemon_dir.join("daemon.sqlite"), b"FIXTURE-DATABASE").expect("db");
+    std::fs::write(daemon_dir.join("notes.txt"), b"NOTES").expect("notes");
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    log.record(format_args!("daemon dir: {}", daemon_dir.display()));
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_DAEMON_DB_PATH", daemon_dir.join("daemon.sqlite")) };
+
+    let script = format!(
+        r#"
+        {{
+        echo "notes=$(cat '{d}/notes.txt' 2>/dev/null)"
+        echo "db=$(cat '{d}/daemon.sqlite' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        d = daemon_dir.display(),
+        out = out.display(),
+    );
+    log.record(format_args!("workload script:{script}"));
+    let result = late_endpoint_probe::run(script, out_dir.path(), Vec::new());
+    log.record(format_args!("workload result: {result:?}"));
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    log.record(format_args!("report:\n{report}"));
+    assert_eq!(
+        (
+            value(&report, "notes").as_deref(),
+            value(&report, "db").as_deref()
+        ),
+        (Some("NOTES"), Some("")),
+        "a daemon directory outside the state roots is hidden whole, or its database is \
+         readable:\n{report}"
+    );
+    // The fixture is real: the host still reads the database.
+    assert_eq!(
+        std::fs::read(daemon_dir.join("daemon.sqlite")).expect("host read"),
+        b"FIXTURE-DATABASE"
+    );
+}
+
 /// Department SaaS Connectors M3 review: on a fresh state root (no daemon
 /// ever ran, no launch ever created the connector proposal directory), a
 /// workload that can write the root cannot plant the approver credential.
@@ -731,13 +1942,19 @@ fn test_sandbox_hides_agent_harbor_state() {
 /// other state entry, and whatever the workload writes there lands in the
 /// hiding tmpfs, never in the directory the daemon will initialize.
 ///
+/// The launch grants the root itself read-write (as a `--mount-rw` of
+/// `$AH_HOME` would), which is the one case where the root cannot be hidden
+/// whole (`whole_root_hiding_blocker`) and keeps the entry-by-entry hiding
+/// this guard belongs to; a root hidden whole covers the directory anyway.
 /// The workload first proves the precondition of the attack (it can write
 /// the state root), so the test cannot pass because the root happens to be
-/// read-only. The fixture lives under `target/` for the reason the test above
-/// gives.
+/// read-only or hidden. The fixture lives under `target/` for the reason the
+/// test above gives.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let mut log =
         TestLog::new("test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root");
     let base =
@@ -794,8 +2011,22 @@ fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
         uid_map: None,
         gid_map: None,
     };
+    let root_str = root.to_string_lossy().to_string();
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![(root_str.clone(), root_str)],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
     let result = ProcessManager::with_config(config)
         .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
         .exec_as_pid1();
     std::env::remove_var("AH_HOME");
     std::env::remove_var("AH_DAEMON_DB_PATH");
@@ -850,6 +2081,8 @@ fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_hides_stored_api_keys() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
     std::fs::create_dir_all(&base).expect("fixture base");
@@ -967,6 +2200,8 @@ fn test_sandbox_hides_stored_api_keys() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_hides_browser_profiles() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
     std::fs::create_dir_all(&base).expect("fixture base");
@@ -1094,6 +2329,8 @@ fn test_sandbox_hides_browser_profiles() {
 /// This way, exec_as_pid1() returns Ok(()) only when the write was correctly denied.
 #[test]
 fn test_sandbox_cannot_write_to_etc() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Create a unique filename to avoid conflicts
     let unique_id = std::process::id();
     let test_file = format!("/etc/sandbox_test_{}", unique_id);
@@ -1202,6 +2439,8 @@ fn test_sandbox_cannot_write_to_etc() {
 /// 6. Exits 0 on success, 1 on any failure
 #[test]
 fn test_sandbox_can_write_to_project_directory() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Use /tmp as the writable area (sandbox mounts fresh tmpfs over it)
     let unique_id = std::process::id();
     let test_file = format!("/tmp/sandbox_write_test_{}", unique_id);
@@ -1316,6 +2555,8 @@ fn test_sandbox_can_write_to_project_directory() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_getpwuid_works() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // When subordinate IDs are available, the sandbox drops to the real user's UID
     // and the username should match the host USER. When subordinate IDs are NOT
     // available, UID is 0 and the username is "root".
@@ -1466,6 +2707,8 @@ fn expected_sandbox_gid() -> u32 {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_getgrgid_works() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let expected_gid = expected_sandbox_gid();
 
     // Shell script that verifies the GID via `id -g` (primary assertion)
@@ -1555,6 +2798,8 @@ fn test_sandbox_getgrgid_works() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_user_env_vars() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Get expected values from current environment (before entering sandbox)
     let expected_user = std::env::var("USER").unwrap_or_default();
     let expected_home = std::env::var("HOME").unwrap_or_default();
@@ -1653,6 +2898,8 @@ fn test_sandbox_user_env_vars() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_not_running_as_root_with_subuid() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // If we ARE root on the host, skip this test -- it is only meaningful for
     // unprivileged users where the devcontainer-like identity mapping applies.
     let real_uid = nix::unistd::getuid().as_raw();
@@ -1735,6 +2982,8 @@ fn test_sandbox_not_running_as_root_with_subuid() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_no_new_privs_set() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that verifies NO_NEW_PRIVS is active by reading /proc/self/status.
     // The NoNewPrivs field must be 1 (set). If it is 0 or absent, the prctl call
     // in exec_as_pid1() is broken or missing.
@@ -1813,6 +3062,8 @@ fn test_sandbox_no_new_privs_set() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_sudo_blocked_by_no_new_privs() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that checks whether sudo can run inside the sandbox.
     // - If sudo is not installed, exit 0 (nothing to test).
     // - If sudo is installed but fails, exit 0 (expected: NO_NEW_PRIVS blocks it).
@@ -1903,6 +3154,8 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_capbnd_is_empty() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that verifies the bounding set is empty by reading
     // /proc/self/status. CapBnd must be 0000000000000000 (all caps dropped).
     let check_script = r#"
@@ -1984,6 +3237,8 @@ fn test_sandbox_capbnd_is_empty() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_capamb_is_empty() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that verifies ambient capabilities are cleared by reading
     // /proc/self/status. CapAmb must be 0000000000000000 (all ambient caps cleared).
     let check_script = r#"
@@ -2066,6 +3321,8 @@ fn test_sandbox_capamb_is_empty() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_sensitive_paths_survive_remount_attempt() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script that attempts to mount a tmpfs over /tmp.
     // - If mount succeeds, exit 1 (BREACH: protective overlays can be bypassed).
     // - If mount fails, exit 0 (expected: namespace restrictions prevent remounting).
@@ -2326,6 +3583,8 @@ fn test_sandbox_docker_socket_symlink_blocked() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Shell script: verify /dev/fuse is either absent or masked (not the real FUSE device).
     //
     // The sandbox bind-mounts /dev/null over /dev/fuse, so the path may still exist
@@ -2432,6 +3691,8 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_escape_blocked_by_no_new_privs() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     // Combined check script that verifies all three privilege-escalation
     // prevention mechanisms are in place. This documents that the supervisor-
     // mediated escape hatch (M22) is the ONLY way to run privileged commands
@@ -2540,6 +3801,8 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
 /// cannot be bound in, written to or unlinked from.
 #[test]
 fn test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     use std::os::unix::net::UnixListener;
     let scratch = tempfile::Builder::new()
         .prefix("sbx-ipc-")
@@ -2737,6 +4000,8 @@ fn unix_sockets_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// entries — the NixOS system profile symlink first — look as on the host.
 #[test]
 fn test_sandbox_hides_root_run_daemons_in_every_posture() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let kept = |path: &std::path::Path| {
         sandbox_fs::policy::HOST_RUN_KEPT
             .iter()
@@ -2849,6 +4114,8 @@ fn test_sandbox_hides_root_run_daemons_in_every_posture() {
 /// address).
 #[test]
 fn test_sandbox_reaches_only_the_host_loopback_ports_it_names() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     use std::net::TcpListener;
     let allowed = TcpListener::bind("127.0.0.1:0").expect("bind the allowed host service");
     let other = TcpListener::bind("127.0.0.1:0").expect("bind the other host service");
@@ -3008,6 +4275,8 @@ fn non_loopback_host_ipv4() -> Option<std::net::Ipv4Addr> {
 /// restriction only the named one is.
 #[test]
 fn test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     use std::net::TcpListener;
     let Some(host_ip) = non_loopback_host_ipv4() else {
         ci_skip_tracker::skip_void!(
@@ -3187,6 +4456,8 @@ fn run_with_readonly_binds(
 /// the bind). The host files behind the bind are never touched.
 #[test]
 fn test_readonly_bind_mounts_replace_files_and_stay_read_only() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let scratch = tempfile::Builder::new()
         .prefix("sbx-robind-")
         // Outside /tmp, which the sandbox replaces.
@@ -3273,6 +4544,8 @@ fn test_readonly_bind_mounts_replace_files_and_stay_read_only() {
 /// bind would land on the link's destination), a missing source, and `/`.
 #[test]
 fn test_readonly_bind_mounts_fail_closed() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = ScratchUserEnv::new();
     let scratch = tempfile::Builder::new()
         .prefix("sbx-robind-refuse-")
         .tempdir_in("/var/tmp")

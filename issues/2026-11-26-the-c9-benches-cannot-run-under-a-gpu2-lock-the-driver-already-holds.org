@@ -1,0 +1,32 @@
+#+TITLE: The C9 benches cannot run under a gpu2 lock the driver already holds: they wait on it forever, then release it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/brief/nudging.py= (=run=) and =PoC/voice-mode/brief/delegation.py= (=acquire_lock=)
+  :area: PoC/voice-mode/brief/nudging.py, PoC/voice-mode/brief/delegation.py
+  :END:
+
+* Observed
+
+  =nudging.py run= always takes the gpu2 lock itself (=delegation.acquire_lock=,
+  =mkdir ~/vuc-work.noindex/gpu2-lock=, with retries) and releases it at the end.
+  On 2026-11-26 the driver held the lock across a talker redeploy and the M12
+  runs, so that no other client could come in between. Run as committed, the
+  bench would have waited forever on the driver's lock. Had it got through, it
+  would have released the driver's lock at the end. The file is bound by
+  sha256 in the pre-registration (=de6b5092fa2=), so it could not be edited for
+  the run. M12 ran through a wrapper that replaced only the two lock calls with
+  a check that the lock exists with the driver's owner line.
+
+* Expected
+
+  A bench can run under a lock its caller already holds: an option, recorded in
+  the export, that checks the lock and its owner without taking or releasing
+  it. That keeps the protocol in the bench rather than in an ad-hoc wrapper.
+
+* Evidence
+
+  - =~/vuc-work.noindex/m12/tools/run_m12.py= (the wrapper) and the M12 export's
+    deploy note.

@@ -1527,6 +1527,7 @@ fn parent_record(id: &str, work: &std::path::Path) -> SessionRecord {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         },
         id,
@@ -1819,7 +1820,7 @@ impl PriorityServer {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
@@ -1834,6 +1835,7 @@ impl PriorityServer {
             origin: None,
             sub_session_launch: None,
             priority: Some(priority),
+            origin_front_end: None,
             allowed_tools: None,
         };
         let created = self.client()?.create_task(&request).await?;

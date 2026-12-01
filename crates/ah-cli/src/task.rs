@@ -1087,18 +1087,30 @@ impl TaskCreateArgs {
     /// The REST base URL the caller NAMED, if any.
     ///
     /// Precedence follows `specs/Configuration.md`: the `--remote-server`
-    /// flag, then `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
+    /// flag, then `--api-base-url` / `AH_API_BASE_URL`, then
+    /// `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
     /// `remote-server` configuration key (whose documented meaning is exactly
     /// "determines local vs remote mode").
     fn named_rest_base_url(&self, resolved_config: &serde_json::Value) -> Option<String> {
-        self.loop_driver_rest_base_url_from_args_or_env().or_else(|| {
-            resolved_config
-                .get("remote-server")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
+        // The Direct API base URL every other REST-backed command honours
+        // (`--api-base-url` / `AH_API_BASE_URL`, which is all a Manager
+        // session's environment names): an explicit `--remote-server` on this
+        // command line still wins, then the shared resolver's answer, then the
+        // environment and configuration sources below. Reusing
+        // `direct_api_base_url_for` keeps `ah task create` from deciding on
+        // its own what names a server (FM23).
+        self.cli_remote_server()
+            .map(ToOwned::to_owned)
+            .or_else(|| crate::rest_cli::direct_api_base_url_for(&self.schedule_rest))
+            .or_else(|| self.loop_driver_rest_base_url_from_args_or_env())
+            .or_else(|| {
+                resolved_config
+                    .get("remote-server")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
     }
 
     /// The `--remote-server` value given on THIS command line (not env, not
@@ -1187,31 +1199,31 @@ impl TaskCreateArgs {
     /// `options`). `None` without `--with`, so a task with no Extension
     /// request sends exactly what it sent before. The server expands a
     /// connector or preset and fails closed on an unknown name
-    /// ([`crate::extras_resolve::expand_with_references`] semantics).
+    /// ([`crate::extensions_resolve::expand_with_references`] semantics).
     ///
     /// An entry that does not parse is passed through verbatim for the server
     /// to refuse rather than dropped; [`Self::validate_with_extras`] has
     /// already refused it before any side effect on every real run.
-    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtrasRequest> {
+    fn rest_extensions_request(&self) -> Option<ah_rest_api_contract::ExtensionsRequest> {
         if self.with_extras.is_empty() {
             return None;
         }
         let with = self
             .with_extras
             .iter()
-            .map(|entry| match ah_extras::parse_with_selector(entry) {
+            .map(|entry| match ah_extensions::parse_with_selector(entry) {
                 Ok(selector) => {
                     let mut parsed =
-                        ah_rest_api_contract::ExtrasWithEntry::from(selector.reference);
+                        ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
                     if !selector.options.is_empty() {
                         parsed.options = Some(selector.options);
                     }
                     parsed
                 }
-                Err(_) => ah_rest_api_contract::ExtrasWithEntry::from(entry.as_str()),
+                Err(_) => ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str()),
             })
             .collect();
-        Some(ah_rest_api_contract::ExtrasRequest {
+        Some(ah_rest_api_contract::ExtensionsRequest {
             with,
             ..Default::default()
         })
@@ -1237,17 +1249,17 @@ impl TaskCreateArgs {
         match route {
             TaskExecutionRoute::Server { .. } => {
                 for entry in &self.with_extras {
-                    ah_extras::parse_with_selector(entry)
+                    ah_extensions::parse_with_selector(entry)
                         .map_err(|message| anyhow::anyhow!(message))?;
                 }
             }
             TaskExecutionRoute::Local => {
-                let store = crate::extras_resolve::resolution_store_in(
+                let store = crate::extensions_resolve::resolution_store_in(
                     resolved_json,
                     provenance,
-                    ah_extras::store::extensions_store_roots(),
+                    ah_extensions::store::extensions_store_roots(),
                 );
-                crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
+                crate::extensions_resolve::expand_with_flags(&self.with_extras, &store)?;
             }
         }
         Ok(())
@@ -1308,7 +1320,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
-            extras: self.rest_extras_request(),
+            extensions: self.rest_extensions_request(),
             // Manager consent boundary for this task: carry the resolved
             // `--auto-answer` categories to the server so the loop driver's
             // Manager knows which blocked questions / async feedback / product
@@ -1344,6 +1356,7 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            origin_front_end: Some(crate::origin_front_end::from_environment()),
             allowed_tools: None,
         }
     }
@@ -1854,6 +1867,7 @@ impl TaskCreateArgs {
                 &actual_branch_name,
             );
             let mut launch_params = TaskLaunchParams::builder()
+                .origin_front_end(crate::origin_front_end::from_environment())
                 .starting_point(resolved_sp)
                 .working_copy_mode(working_copy_mode)
                 .description(processed_prompt.clone())
@@ -2153,6 +2167,7 @@ impl TaskCreateArgs {
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
+                origin_front_end: Default::default(),
                 governing_data_sources: Vec::new(),
             };
 
@@ -5620,11 +5635,11 @@ kind = "fixture"
 
         // REST request: bare names stay bare, a pin becomes a version, an
         // option suffix becomes the per-task option map.
-        let request = args.rest_extras_request().expect("--with yields an extras request");
+        let request = args.rest_extensions_request().expect("--with yields an extras request");
         assert_eq!(request.with.len(), 3);
         assert_eq!(
             request.with[0],
-            ah_rest_api_contract::ExtrasWithEntry::name("finance-suite")
+            ah_rest_api_contract::ExtensionsWithEntry::name("finance-suite")
         );
         assert_eq!(request.with[1].name, "stripe-finance");
         assert_eq!(
@@ -5637,7 +5652,7 @@ kind = "fixture"
         );
         assert_eq!(request.with[2].reference(), "legal-suite@1.0.0");
         assert!(
-            base_task_args().rest_extras_request().is_none(),
+            base_task_args().rest_extensions_request().is_none(),
             "no --with, no extras request"
         );
 

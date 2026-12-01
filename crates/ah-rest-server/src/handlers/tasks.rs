@@ -171,12 +171,15 @@ fn requested_hosted_executor_id(labels: &HashMap<String, String>) -> Option<&str
 /// [`crate::hosted_placement::place_session`]'s.
 ///
 /// `priority` is the level the session starts at, resolved by the caller with
-/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`).
+/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`), and
+/// `origin_front_end` the front-end it records as its origin, resolved with
+/// [`crate::models::creation_origin_front_end`] (FES-AREQ10).
 pub(crate) fn hosted_task_session(
     session_id: &str,
     request: &CreateTaskRequest,
     agent: &AgentChoice,
     priority: ah_domain_types::SessionPriority,
+    origin_front_end: &ah_domain_types::OriginFrontEnd,
 ) -> InternalSession {
     let session_id = session_id.to_string();
     let now = chrono::Utc::now();
@@ -184,8 +187,8 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -243,12 +246,14 @@ pub(crate) fn hosted_task_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority,
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: request.allowed_tools.clone(),
         },
         logs: Vec::new(),
@@ -311,6 +316,14 @@ async fn task_repository_id(
         .map(|repo| repo.id))
 }
 
+/// What a session starts with that the request may leave to its parent
+/// (`parentSessionId`): its priority ([`crate::models::creation_priority`])
+/// and its origin ([`crate::models::creation_origin_front_end`]).
+struct CreationDefaults<'a> {
+    priority: ah_domain_types::SessionPriority,
+    origin_front_end: &'a ah_domain_types::OriginFrontEnd,
+}
+
 /// The durable row of a session `POST /api/v1/tasks` creates. `repo_id` is the
 /// task's catalog repository ([`task_repository_id`]).
 fn task_session_record(
@@ -319,9 +332,13 @@ fn task_session_record(
     request: &CreateTaskRequest,
     agent: Option<&AgentChoice>,
     is_executor_startup_anchor: bool,
-    priority: ah_domain_types::SessionPriority,
+    defaults: CreationDefaults<'_>,
     repo_id: Option<i64>,
 ) -> SessionRecord {
+    let CreationDefaults {
+        priority,
+        origin_front_end,
+    } = defaults;
     ah_local_db::SessionRecord {
         id: session_id.to_string(),
         task_id: Some(task_id.to_string()),
@@ -388,6 +405,7 @@ fn task_session_record(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority,
+        origin_front_end: origin_front_end.clone(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -440,18 +458,25 @@ async fn place_hosted_task_session(
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    let origin_front_end =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,
         crate::hosted_placement::PlacedSession {
-            internal: hosted_task_session(session_id, request, agent, priority),
+            internal: hosted_task_session(session_id, request, agent, priority, &origin_front_end),
             record: task_session_record(
                 session_id,
                 task_id,
                 request,
                 Some(agent),
                 false,
-                priority,
+                CreationDefaults {
+                    priority,
+                    origin_front_end: &origin_front_end,
+                },
                 repo_id,
             ),
             launch_params: Some(task_launch_params(session_id, request, Some(agent))),
@@ -462,7 +487,7 @@ async fn place_hosted_task_session(
             // The task request's Extension selection shapes the session's
             // assembled prompt, which is assembled and recorded as it is
             // placed (Enabled-Practices EP2).
-            extras_request: request.extras.clone(),
+            extensions_request: request.extensions.clone(),
             workspace_uid: workspace_uid.map(str::to_string),
         },
     )
@@ -562,6 +587,10 @@ async fn create_executor_startup_anchor_session(
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    let origin_front_end =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let now_ms = now.timestamp_millis() as u64;
@@ -586,8 +615,8 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -643,12 +672,14 @@ async fn create_executor_startup_anchor_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority,
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: request.allowed_tools.clone(),
         },
         logs: vec![],
@@ -929,6 +960,31 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
                 .cloned()
         })
 }
+
+/// Whether a create-task body still sends the per-task Extension overrides
+/// under their retired top-level key `extras`.
+///
+/// The key is `extensions` since the Extensions rebrand
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M5), with no read alias:
+/// serde drops unknown fields on `CreateTaskRequest`, so without this check an
+/// old client's `{"extras": {"without": [...]}}` would launch the task with the
+/// Extensions it asked to remove, and tell it nothing.
+fn request_uses_retired_extras_key(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|body| task_payload_uses_retired_extras_key(&body))
+}
+
+/// [`request_uses_retired_extras_key`] for a task request already parsed as
+/// JSON: a scheduled task's payload and an Extension's schedule template are
+/// refused the same way, so neither launches without the Extensions it names.
+pub(crate) fn task_payload_uses_retired_extras_key(payload: &serde_json::Value) -> bool {
+    payload.get("extras").is_some()
+}
+
+/// The refusal [`request_uses_retired_extras_key`] answers with.
+pub(crate) const RETIRED_EXTRAS_KEY_REFUSAL: &str = "the per-task Extension overrides are the field \"extensions\"; \"extras\" is its retired \
+     name and is not read";
 
 // =============================================================================
 // Task Endpoints
@@ -1373,6 +1429,11 @@ pub(crate) async fn create_task_from_body(
         return Err(ServerError::BadRequest(
             "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
                 .to_string(),
+        ));
+    }
+    if request_uses_retired_extras_key(body_bytes) {
+        return Err(ServerError::BadRequest(
+            RETIRED_EXTRAS_KEY_REFUSAL.to_string(),
         ));
     }
     if let Some(key) = misspelled_budget_field_in(body_bytes) {
@@ -2133,9 +2194,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking
@@ -2429,9 +2494,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking
@@ -2625,8 +2694,8 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
-    // session (`InternalSession::extras_request`, set by the session store from
+    // EX13/EX14: the structured `ExtensionsRequest` is stored with each created
+    // session (`InternalSession::extensions_request`, set by the session store from
     // the request), and the executor consumes it from there on every launch of
     // the session, a relaunch included. A session placed on an organization's
     // executor consumed its selection when it was placed, where its prompt was
@@ -2645,6 +2714,12 @@ pub(crate) async fn create_task_from_body(
     let session_priority = crate::models::creation_priority(state.session_store.as_ref(), &request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    // Likewise the origin each session records (FES-AREQ10); the row's
+    // upsert keeps the one the store wrote first in any case.
+    let session_origin =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), &request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     for (idx, session_id) in session_ids.iter().enumerate() {
         if hosted_byo_jobs.iter().any(|job| job.session_id() == session_id) {
             // Placed: its row, launch parameters and executor assignment were
@@ -2667,7 +2742,10 @@ pub(crate) async fn create_task_from_body(
             &request,
             agent,
             is_executor_startup_anchor,
-            session_priority,
+            CreationDefaults {
+                priority: session_priority,
+                origin_front_end: &session_origin,
+            },
             repository_id,
         );
 
@@ -5761,6 +5839,7 @@ fn merge_context_files(
             score: 1.0,
             snippet,
             match_type: MatchType::Keyword,
+            section: None,
         });
     }
 
@@ -7196,6 +7275,7 @@ mod tests {
                 score: 0.8,
                 snippet: "Auth snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
             RankedResult {
                 document: DocumentMeta {
@@ -7209,6 +7289,7 @@ mod tests {
                 score: 0.6,
                 snippet: "Other snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
         ];
 

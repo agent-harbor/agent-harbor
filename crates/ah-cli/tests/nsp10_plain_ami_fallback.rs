@@ -1394,7 +1394,7 @@ fn task_request(starting_point: &str, workspace: &Path, key: &str) -> serde_json
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: Default::default(),
         webhooks: Vec::new(),
@@ -1409,6 +1409,7 @@ fn task_request(starting_point: &str, workspace: &Path, key: &str) -> serde_json
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     serde_json::to_value(request).expect("JSON")

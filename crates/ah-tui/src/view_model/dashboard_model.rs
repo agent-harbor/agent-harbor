@@ -1418,6 +1418,7 @@ impl ViewModel {
             });
             let working_copy_mode = working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::InPlace);
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
+                .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())
@@ -1566,6 +1567,7 @@ impl ViewModel {
                     single_instance_agent.count = 1;
 
                     let mut agent_builder = ah_core::task_manager::TaskLaunchParams::builder()
+                        .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
                         .starting_point(base_params.starting_point().clone())
                         .working_copy_mode(*base_params.working_copy_mode())
                         .description(base_params.description().to_string())

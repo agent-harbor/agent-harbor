@@ -988,8 +988,14 @@ async fn grant_cover(
 ) -> Result<ah_rest_server::handlers::session_capabilities::CaptchaCover> {
     let database = open_database(context).await?;
     let tenant = tenant(context)?;
+    // The registry the daemon's server resolves the policy under, built the
+    // way the server builds it at start (from the connectors its Extension
+    // store serves): the workspace policy and the organization cap may name
+    // connector keys, and a cap key the registry does not know fails the cap
+    // closed (APR-AREQ9). This process has no server state to borrow it from.
+    let registry = ah_rest_server::handlers::connector_catalog::load_capability_registry().await?;
     ah_rest_server::handlers::session_capabilities::reserve_captcha_cover(
-        &database, &tenant, session_id, site, attempt_id,
+        &database, &tenant, &registry, session_id, site, attempt_id,
     )
     .await
     .map_err(|error| anyhow!("{error}"))

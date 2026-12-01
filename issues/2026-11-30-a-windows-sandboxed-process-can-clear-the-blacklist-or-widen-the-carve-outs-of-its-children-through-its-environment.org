@@ -1,0 +1,79 @@
+#+TITLE: A Windows sandboxed process can clear the blacklist or widen the carve-outs of its children, because each child's shim reads that policy from the parent's environment
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: crates/agentharborfs-interpose-shim/src/windows/mod.rs, crates/agentharborfs-interpose-shim/src/windows/process_hooks.rs, crates/ah-cli/src/sandbox.rs, specs/Sandboxing/Local-Sandboxing-on-Windows.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The launcher passes the interpose policy to the shim only through
+  environment variables. At init the Windows shim sets its blacklist,
+  carve-out and overlay lists from ~std::env::var(ENV_INTERPOSE_BLACKLIST)~,
+  ~ENV_INTERPOSE_CARVEOUT~ and ~ENV_INTERPOSE_OVERLAY~
+  (=windows/mod.rs=). When a shimmed process creates a child,
+  ~build_propagated_env_block~ (=process_hooks.rs=) copies the calling
+  process's own current values of =PROPAGATED_ENV_VARS= into the child's
+  block, and leaves the child's entry alone when the caller has removed a
+  variable. A native sandboxed process can call =SetEnvironmentVariableW=
+  before spawning and so clear the blacklist or widen the writable
+  carve-outs of every child. =AGENTHARBORFS_DEVICE_MAP_DIRECTORY= travels
+  the same way; the fail-closed device-map gate may catch a changed
+  directory, so that variable is the least exposed. The research log's
+  2026-09-30 entry ("Where I may be wrong") records the same residual as
+  not fixed.
+
+* Expected
+
+  =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 2.1, "Shim policy
+  comes from the launcher": every setting that bounds a shimmed process
+  reaches each shim from the launcher's session configuration written at
+  injection time; a child's shim never reads its parent's environment for
+  policy; a shim with no configuration for its session refuses to run the
+  process.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran (the host is Linux). An independent reader upheld the
+  finding as written. The spec rule, previously stated for the broker
+  policy alone, was extended to all shim policy in =77196a5b1= (branch
+  =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:crates/agentharborfs-interpose-shim/src/windows/mod.rs | grep -n "std::env::var(ENV_INTERPOSE_"
+  369:    if let Ok(list) = std::env::var(ENV_INTERPOSE_BLACKLIST) {
+  387:    if let Ok(list) = std::env::var(ENV_INTERPOSE_CARVEOUT) {
+  408:    if let Ok(list) = std::env::var(ENV_INTERPOSE_OVERLAY) {
+  $ git show origin/agents:crates/agentharborfs-interpose-shim/src/windows/process_hooks.rs | sed -n 1621,1625p
+      //    If our env doesn't have it, leave the entry alone (don't blank).
+      for name in PROPAGATED_ENV_VARS {
+          let our_value = match std::env::var_os(name) {
+              Some(v) => v.to_string_lossy().into_owned(),
+              None => continue,
+  #+end_example
+
+* Related
+
+  =docs/AgentHarborFS-Overhead-Research-Log.md=, entry 2026-09-30 "Out-of-process
+  activation brokers are gated at the client chokepoint", § 5.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix is a Windows e2e test beside
+  =e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside=
+  (attack-shaped; it stays in this INTERNAL repository): inside an
+  interpose sandbox with a blacklisted host path, a native helper sets
+  =AGENTHARBORFS_INTERPOSE_BLACKLIST= to empty and
+  =AGENTHARBORFS_INTERPOSE_CARVEOUT= to a protected host directory, then
+  spawns a child that writes into both; assert both writes are refused and
+  the host directory is unchanged. Control: the same child spawned without
+  the environment change is refused the same way. Windows x64, interpose
+  transport.

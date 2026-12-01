@@ -61,9 +61,8 @@
       "description": "How long a promotion pull request stays red with no push before it needs someone."
     }
   ],
+  "consumes": [{ "interface": "forge.provider", "version": "1.1", "cardinality": "one" }],
   "capabilities": {
-    "network": ["api.github.com"],
-    "secrets": ["github_token"],
     "sessions": ["read"]
   }
 }

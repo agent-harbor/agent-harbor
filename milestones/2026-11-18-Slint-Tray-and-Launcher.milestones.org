@@ -613,20 +613,25 @@
    from fixture snapshots so that nothing here waits for the daemon.
 
 *** Deliverables
-    - [ ] Tests first: screenshot tests from fixture snapshots covering each binding state, two binding, balanced, unknown, perishable surplus, no remedies, stale snapshot and daemon asleep, in both themes.
-    - [ ] A 360 px wide borderless window, height following content up to 560 px, remedies scrolling beyond.
-    - [ ] The layout: header, balance bars with the throughput rule, fleet rows, up to two remedies, footer. No dollar figure anywhere.
-    - [ ] Every section of Fleet-Popup.md is complete from fixtures, with its interactions: the headline wording for each state (limited by X: n of m sessions, balanced, unknown), up to two other pools in deficit worst first, the perishable-surplus line with its deadline and warning glyph, the Machines row (counts by host-room verdict, offline hollow, names when six or fewer), the Accounts row (in rotation, exhausted with the soonest reset, needing a login), the Work row (running, ready, on you), the remedies and the footer; every row emits the navigation target the spec names (capacity panel filtered to the pool, =agent-harbor://account-limits=, the inbox, Health).
+    _Amended 2026-11-26 (driver):_ the popup's content is the shared fleet summary of
+    =specs/Fleet-Balance/Fleet-Summary.md= → "Tray presentation" (settled 2026-11-25/26, landed as
+    89cbcb8518), which supersedes the 2026-11-18 bars and fleet rows below the header. The window,
+    lifetime and keyboard rules of Fleet-Popup.md stand. Build only what the status table marks Settled
+    for the tray; its "do not build" list stays out.
+    - [ ] Tests first: screenshot tests from the shared fixtures =specs/Fleet-Balance/fixtures/= (calm, busy, overloaded, limit, remedies-left, capped, away, today), plus stale snapshot, daemon asleep with a snapshot and daemon asleep with none, in both themes.
+    - [ ] A 360 px wide borderless window, height following content up to 560 px, scrolling beyond; the verdict stays on the first screen.
+    - [ ] The layout of Tray presentation: header in the tooltip's words with the =degraded= suffix; the optional saving line (only with G10 and a recorded price; no other money anywhere); the three 24 px indicator plots of the last hour (sessions, burn vs target, CPU vs the 75 % ideal with executor status), each opening =agent-harbor://fleet?focus=…=; the bottleneck sentence and two remedies in the three verdict states (capped-acquisition ending, =release.*= excluded); "Capacity now" rows (You, Inference, Machines, Ready work) with bars and the throughput rule, each opening =agent-harbor://fleet/capacity/factor:<factor>=; "Going to waste"; footer. Every read that is a gap shows its designed unavailable state.
+    - [ ] The derivations are ports of the WebUI's =webui/shared/src/lib/fleet-summary/= with the same wording, so the tray and the WebUI dialog say the same thing for the same reads; layout data-driven and every visual constant in one Slint style global.
     - [ ] Created on first open and destroyed after =AH_BACKGROUND_POPUP_KEEP_SECS= (default 300) hidden.
-    - [ ] Bars and headline exposed in the accessibility tree; Tab, Enter and Esc.
+    - [ ] Capacity rows and the bottleneck sentence exposed in the accessibility tree as Fleet-Summary.md → Accessibility gives them; Tab, Enter and Esc.
 
 *** Verification
     - test_name: test_fleet_popup_renders_each_fixture_state_in_both_themes
-      description: Every fixture state renders a non-blank capture in light and dark, and the captures differ pairwise.
+      description: Every shared-fixture scenario and the stale and asleep cases render a non-blank 360-wide capture no taller than 560 in light and dark, and the captures differ pairwise.
       status: pending
 
     - test_name: test_fleet_popup_has_no_dollar_figure
-      description: No rendered text in any fixture state contains a currency symbol or amount.
+      description: No rendered or accessible text in any state contains a currency symbol or amount, except the saving line where Fleet-Summary.md allows it; it is absent when G10 or a recorded price is absent.
       status: pending
 
     - test_name: test_fleet_popup_window_is_destroyed_after_keep_secs
@@ -634,7 +639,7 @@
       status: pending
 
     - test_name: test_fleet_popup_bars_expose_values_in_the_accessibility_tree
-      description: The tree carries "Inference: 22 sessions; Compute: 14; Backlog: 6, limiting" for the matching fixture.
+      description: The capacity rows carry their values in the form Fleet-Summary.md → Accessibility gives (e.g. "Ready work: 6 sessions, the bottleneck"), and the bottleneck sentence is in the tree.
       status: pending
 
 *** Modules to Study & Entry Points

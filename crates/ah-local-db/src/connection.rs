@@ -140,6 +140,25 @@ pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
 /// The schema is whatever the owner last migrated it to; callers read only
 /// tables they know exist in it.
 pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
+    open_sqlite_read_only_inner(path, 2, None).await
+}
+
+/// [`open_sqlite_read_only`] with at most `max_connections` connections: a
+/// process that only follows another's rows (the session proxy reading the
+/// cached limit windows, RA-M1b) holds one.
+pub async fn open_sqlite_read_only_with_max(
+    path: &Path,
+    max_connections: u32,
+) -> crate::Result<AnyPool> {
+    // RA-M7b: such a process holds no descriptor on the file between reads.
+    open_sqlite_read_only_inner(path, max_connections, Some(Duration::from_secs(5))).await
+}
+
+async fn open_sqlite_read_only_inner(
+    path: &Path,
+    max_connections: u32,
+    idle_timeout: Option<Duration>,
+) -> crate::Result<AnyPool> {
     if path.as_os_str().is_empty() || path.to_str().is_none() {
         return Err(crate::Error::generic(
             "SQLite filename must be nonempty UTF-8",
@@ -165,9 +184,14 @@ pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
     let options = AnyConnectOptions::from_str(&url)
         .map_err(|error| crate::Error::generic(format!("invalid SQLite URL: {error}")))?
         .disable_statement_logging();
-    AnyPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(10))
+    let mut pool_options = AnyPoolOptions::new()
+        .min_connections(0)
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(10));
+    if let Some(idle) = idle_timeout {
+        pool_options = pool_options.idle_timeout(idle);
+    }
+    pool_options
         .after_connect(move |conn, _meta| {
             let key = key.clone();
             Box::pin(async move {
@@ -1956,7 +1980,14 @@ pub struct Database {
     /// use and shared by the clones of this handle
     /// ([`Database::bump_acknowledged_seq_grouped`]).
     hwm_committer: Arc<OnceLock<crate::group_commit::HwmCommitter>>,
+    /// State a higher layer keeps once per database, shared by the clones of
+    /// this handle ([`Database::extension`]).
+    extensions: Arc<std::sync::Mutex<DatabaseExtensions>>,
 }
+
+/// [`Database::extension`]'s values, one per type.
+type DatabaseExtensions =
+    std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>;
 
 impl Database {
     /// Get the default agent-harbor base directory based on AH_HOME environment variable or platform defaults.
@@ -2495,6 +2526,7 @@ impl Database {
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
+                extensions: Default::default(),
                 hwm_committer: Default::default(),
             })
         })
@@ -2576,6 +2608,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            extensions: Default::default(),
             hwm_committer: Default::default(),
         })
     }
@@ -2736,6 +2769,29 @@ impl Database {
     /// ([`crate::AccountLimitStore::for_database`]).
     pub fn account_limit_changes(&self) -> &Arc<crate::AccountLimitChanges> {
         &self.account_limit_changes
+    }
+
+    /// This database's one value of `T`, made with `T::default()` on first
+    /// use and shared by every clone of this handle: state a higher layer
+    /// keeps per database, such as an in-memory view of some of its tables
+    /// (the REST server's view of the account limits, Hub Hot-Path
+    /// Performance R4), without a field in each of its owners.
+    pub fn extension<T>(&self) -> Arc<T>
+    where
+        T: std::any::Any + Send + Sync + Default,
+    {
+        let mut extensions =
+            self.extensions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = extensions
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()) as Arc<dyn std::any::Any + Send + Sync>)
+            .clone();
+        drop(extensions);
+        match value.downcast::<T>() {
+            Ok(value) => value,
+            // Keyed by `T`'s type id: the entry is a `T`.
+            Err(_) => unreachable!("a database extension of another type under T's type id"),
+        }
     }
 
     /// Subscribe to every change of the account limits tables: this
@@ -3160,6 +3216,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            extensions: Default::default(),
             hwm_committer: Default::default(),
         })
     }

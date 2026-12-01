@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 (2026-11-18) and SP2 (2026-11-19) are done; SP3 runs on m3 next, after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 follows SP3.
-:last_updated: 2026-11-19
-:current_milestone: SP3
+:next_steps: SP1 (2026-11-18), SP2 (2026-11-19), SP3 (2026-11-26, landed through acq-gaps/sp3) and SP4 (2026-11-26, landed through acq-gaps/sp4) are done; SP5 (end-of-run teardown of what a pack started) is planned.
+:last_updated: 2026-11-26
+:current_milestone: SP4
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -271,7 +271,7 @@ Serves SITE-AREQ2.
 
 ** SP3: Scheduled health checks and repair tasks
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: SP1
 :complexity: medium
 :requires: os.macos desktop.automation
@@ -281,23 +281,151 @@ Serves SITE-AREQ2.
 Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
 
 *** Deliverables
-- [ ] The real-site suite takes its sites and flows from installed packs'
+- [X] The real-site suite takes its sites and flows from installed packs'
   health checks, on a schedule, reporting pass, challenge, blocked or broken.
-- [ ] A broken pack raises an issue for its publisher, or a repair task for
+  Every run of =ah browser real-sites= (and so every run of its installed
+  per-user schedule) checks each installed pack's =health_check= besides the
+  suite file's sites; installing a pack schedules its check without touching
+  the schedule (=schedule status= lists =pack_checks= and =pack_checks_scheduled=, false while no schedule is installed). One attempt: the
+  suite's flow judges =health_check.url= as a start page, the pack's script
+  runs on it through the SP1 gate and confinement (=run-script --pack
+  --instance=), and a failed script's page is judged again, so a challenge or
+  a block is never a broken pack. Outcomes =pass=, =challenge=, =block=,
+  =broken=, =error= (=unapproved= when the version is not approved: nothing
+  is loaded). Read-only profile =real-sites-pack-<extension>-<pack>=;
+  =operator-only= packs are skipped. Report =packs/<id>.json=
+  (=crates/ah-cli/src/browser_real_sites.rs=,
+  =crates/ah-cli/src/browser_real_sites_flow.js= modes =health=start|after=,
+  =ah_extensions::site_pack::installed_site_packs=).
+- [X] A broken pack raises an issue for its publisher, or a repair task for
   the workspace that wrote it; blocked sites are not retried past the
-  configured bound.
+  configured bound. Owner from the pack's source: bundled (publisher
+  =agent-harbor=) or a verified Marketplace install raise a publisher issue
+  (=PublisherIssueSink=; this build's =OutboxIssueSink= writes
+  =<Extensions store>/site-pack-issues/<publisher>/<id>.json=, no network);
+  a local =--from= install, which now records its =source_dir= in
+  =.provenance.toml=, raises a repair task for the git work tree holding it
+  (=RepairTaskSink=; =DraftRepairSink= writes a task draft to the daemon's
+  database, launched by a person). The fix is a new pack version, so the next
+  check is refused by the SP1 gate and raises its approval request until a
+  person approves it. Ledger =<Extensions store>/site-pack-health.json=
+  (locked) deduplicates: one issue or repair task per broken version, an
+  open repair draft reused for a later version, a pass resolves the issue.
+  A block is retried at most =[defaults] retries= (0-3) times in a run, a
+  challenge or a broken pack never (=crates/ah-cli/src/browser_site_pack_health.rs=).
 
 *** Verification
 - test_name: installed_pack_health_check_scheduled_and_reported
   description: Installing a pack with a fixture health check schedules it; a run records pass, and a fixture change makes the next run report broken.
-  status: pending
+  status: passing
+  file: crates/ah-cli/tests/browser_site_pack_health.rs
+  evidence: 2026-11-25 on macOS (implementation agent, real =ah= and Electron host, loopback fixture site): the five tests of =browser_site_pack_health= passed 5/5 under =just test-rust-package-focused ah-cli -E 'binary(browser_site_pack_health)'=, and on the final tree 15/15 (each test three times, one process per test, from the built test binary). The schedule is installed under =_AH_TEST_HOME= (no supervisor tool), =schedule status --json= lists no =pack_checks= before the install and =shop-tools/shop= after it, with the unit file unchanged; the unit file's own command line records =pass= (catalog and item page loaded, GETs only, ledger =pass=, audit =health_checked=), and after the fixture's markup changes the next scheduled run reports the same version =broken= (=script_failed=, one attempt). Revert checks: =installed_site_packs= returning nothing fails it ("the installed pack's check is in the scheduled run"); =pack_run_verdict= passing every run fails it ("the next run reports the same version broken").
 - test_name: broken_workspace_pack_raises_repair_task
   description: A broken agent-written pack raises one repair task in its workspace, and the fix needs approval before it runs.
-  status: pending
+  status: passing
+  file: crates/ah-cli/tests/browser_site_pack_health.rs
+  evidence: 2026-11-25 on macOS (implementation agent, same run): an unsigned pack installed from a workspace's =tools/= is first refused unloaded (=error= / =unapproved=, one =site_pack= approval request, no request reached the site); approved and broken, it raises one task draft for the workspace (=file://= URL of its git work tree; the prompt names the pack, the source directory, the reason and that the fix runs only after a person approves it); a second broken run raises nothing new; the repaired, reinstalled version is not run (a second, pending approval request for the new hash; the site gets no request; =ah browser run-script --pack= refuses it with =SITE_PACK_UNAPPROVED=) until a person approves it, and then passes with still exactly one draft. Revert checks: a per-run repair-task id and no ledger dedupe fails it ("a second broken run raises nothing new"); letting the suite run past the gate's refusal fails it ("an unreviewed version is not run and asks for approval").
+
+*** Status (2026-11-25, implementation agent)
+- What was built: =ah browser real-sites= runs every installed site pack's
+  health check besides the suite file's sites, on the suite's existing
+  per-user schedule (BRW-AREQ1); a broken version raises one publisher issue
+  (bundled or Marketplace pack) or one repair task (a task draft for the
+  workspace an unsigned local install came from), deduplicated by a locked
+  health ledger; the fix is a new pack version that the SP1 gate holds until
+  a person approves it. Code: =crates/ah-cli/src/browser_site_pack_health.rs=
+  (new), =crates/ah-cli/src/browser_real_sites.rs=,
+  =crates/ah-cli/src/browser_real_sites_flow.js= (=health= modes),
+  =crates/ah-cli/src/browser_real_sites_schedule.rs= (=pack_checks=,
+  =AH_DAEMON_DB_PATH= carried), =crates/ah-cli/src/browser_site_pack.rs=
+  (=gate_as=), =crates/ah-extensions/src/site_pack.rs=
+  (=installed_site_packs=), =crates/ah-extensions/src/provenance.rs= and
+  =manage.rs= (=source_dir= of a =--from= install). Specs: Extensions.md
+  "Health checks (SP3)", Browser-Command.md "Site packs' health checks" and
+  "On a schedule", a cross-reference in Scheduled-Tasks.md.
+- Further tests (same file): =broken_publisher_pack_raises_one_issue= (a
+  signed registry install: one outbox issue for the publisher, =runs= 2
+  after two broken runs, no draft, resolved by a pass);
+  =pack_health_check_classifies_challenge_and_block= (a captcha interstitial
+  or a =403= on the check's page or on the page the script opens is
+  =challenge= / =block=, never =broken=, raises nothing; a challenge is one
+  attempt, a block =retries+1=); =blocked_pack_site_is_not_retried_past_the_bound=
+  (=retries= 2 three attempts and three loads, again in the next run, =retries=
+  0 one). Unit tests: the ledger and sinks in =browser_site_pack_health=
+  (one repair task per version even after its draft was launched, an open
+  draft reused, an issue updated and resolved, an unknown owner raising
+  nothing, id folding), =browser_real_sites= (=pack_run_verdict=, the retry
+  bound for =broken= / =challenge= / =block=, a suite file without sites,
+  the reserved =pack-= id, the health flow script), =provenance= (the
+  recorded source directory, an older sidecar still loading).
+- Revert checks (each an env-switched mutation, all in one build; files
+  restored from a copy and =cmp=-identical, no =SP3_MUT= left in the tree):
+  =installed_site_packs= empty → =installed_pack_health_check_scheduled_and_reported=
+  fails (no =pack_checks=); every pack run judged passed → same test fails
+  (no =broken=); repair-task id per run and no ledger dedupe →
+  =broken_workspace_pack_raises_repair_task= fails (second task); suite
+  past the gate's refusal → same test fails (unreviewed version run); a
+  Marketplace pack's owner unknown → =broken_publisher_pack_raises_one_issue=
+  fails (no issue); issue id per run → same test fails (second issue); the
+  after-failure judgement ignored → =pack_health_check_classifies_challenge_and_block=
+  fails (=challenge-later= reported broken); one retry more →
+  =blocked_pack_site_is_not_retried_past_the_bound= fails (four attempts).
+- Final-tree runs (2026-11-25, macOS): the five new tests three times each,
+  15/15; =just test-rust-package ah-extensions= 290/290; ah-cli
+  =browser_real_sites= 9/9 and =browser_site_packs= 5/5 (one process per
+  test); ah-cli unit tests of the touched modules (=just
+  test-rust-package-focused ah-cli --lib -E
+  'test(/browser_real_sites|browser_site_pack|browser_real_sites_schedule/)'=)
+  38/38; =cargo clippy -p ah-extensions -p ah-cli --all-targets -- -D
+  warnings= clean; =prek run --files <changed>= with no hook skipped (cspell
+  flagged one word, reworded). The whole ah-cli package was not run: it
+  builds every ah-cli test binary, more than the disk allowed.
+- Decisions the spec left open, settled in the specs above: the schedule is
+  the suite's opt-in supervisor job (installing a pack never installs or
+  rewrites it; the next run picks the pack up); health checks run read-only
+  whatever the pack's terms posture; =operator-only= packs are skipped;
+  =broken= is a new outcome of pack checks only; a repair task is a task
+  draft (a person launches it); a publisher issue goes to a local outbox
+  until the hosted Marketplace has an issue endpoint (what it needs is in the
+  spec).
+- No live step: no real pack exists before SP4's bundled packs, and the
+  behaviour is fully exercised against fixtures with the real Electron host
+  on macOS; SP4's bundled packs get their first real-site health checks.
+
+*** Review (2026-11-26, review agent)
+- Fix: with installed packs, =ah browser real-sites= treated any failure to
+  load the suite file as "no suite file" and ran only the packs on the
+  defaults, so a suite file that does not parse (or is refused inside a git
+  work tree) silently dropped the operator's sites. Only a missing file falls
+  back now; regression test
+  =malformed_suite_file_is_not_ignored_when_packs_are_installed= (same file).
+- Revert checks, each a source mutation built and run on its own, then
+  restored by a targeted edit (the tree matched the committed state after):
+  the after-failure page judged =broken= instead of =challenge= / =block= →
+  =pack_health_check_classifies_challenge_and_block= fails (=challenge-later=);
+  no ledger dedupe and a per-run repair-task id →
+  =broken_workspace_pack_raises_repair_task= fails ("a second broken run
+  raises nothing new"); a per-run issue id → =broken_publisher_pack_raises_one_issue=
+  fails ("the second broken run files nothing new"); one attempt past the
+  bound → =blocked_pack_site_is_not_retried_past_the_bound= fails;
+  =challenge= and =broken= retryable → =pack_health_check_classifies_challenge_and_block=
+  and =broken_workspace_pack_raises_repair_task= fail; the suite running past
+  the gate's refusal → =broken_workspace_pack_raises_repair_task= fails
+  ("an unreviewed version is not run"); =pack_checks_scheduled= always true →
+  =installed_pack_health_check_scheduled_and_reported= fails; a workspace
+  pack's owner made a publisher → =broken_workspace_pack_raises_repair_task=
+  fails (owner kind); an unapproved refusal reported =pack_invalid= → the same
+  test fails.
+- Runs after merging origin/agents (418a618649), macOS m3:
+  =browser_site_pack_health= 6/6 (twice); =just test-rust-package
+  ah-extensions= 322/322; ah-cli =browser_real_sites= and
+  =browser_site_packs= 14/14; ah-cli unit tests of the touched modules 38/38;
+  pre-commit hooks (clippy of the touched packages, fmt, cspell, markdown)
+  passed.
 
 ** SP4: Bundled global packs and reuse-first guidance
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: SP1 SP2 SP3
 :complexity: medium
 :END:
@@ -305,18 +433,90 @@ Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
 Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
 
 *** Deliverables
-- [ ] Bundled, disabled-by-default packs in =ah-lib/extensions/= for an initial
+- [X] Bundled, disabled-by-default packs in =ah-lib/extensions/= for an initial
   set of global sites: eBay (=operator-only=, alert-mail reading only) and at
   least one large hosting provider's public pages, with fixtures and health
-  checks.
-- [ ] The accounting and acquisition skills tell agents to reuse before they
+  checks. =ah-lib/extensions/ebay/= (=forbids-agents=, citing eBay's User
+  Agreement section 3, effective 2026-06-28, read 2026-11-26; one read-only
+  =read-item= script; the alert-mail knowledge in its README) and
+  =ah-lib/extensions/hetzner-server-auction/= (=allows-reading= with
+  =default_mode = "read-only"=: Hetzner's General Terms v2.0.1 and System
+  Policies are silent on automated reading of the public site, robots.txt
+  allows =/=, read 2026-11-26; one read-only =list-lots= script; never
+  orders). Neither declares =default_enabled=. The gate refuses a bundled
+  pack whose Extension is not enabled (=SITE_PACK_DISABLED=), the suite checks
+  enabled bundled packs (=checked_site_packs=), =ah extensions list= shows
+  each Extension's site packs, and enabling writes the pack's default mode
+  into every profile (below). Specs: Extensions.md "Bundled packs (SP4)",
+  Browser-Command.md, Agent-Browser-Profiles.md (the rule =source=).
+- [X] The accounting and acquisition skills tell agents to reuse before they
   write (API or email first, then an installed pack, then the marketplace) and
-  to shape new tools as site packs.
+  to shape new tools as site packs. =ah-lib/skills/Accounting-Operations.md=
+  and its packaged copy (kept identical but for links by the existing
+  =builtin.rs= test), =ah-lib/guides/Acquiring-Compute.md= ("Reading sellers'
+  and providers' sites: reuse before you write") and its template.
+
+*** Decisions (manager, 2026-11-26; settled by the approved specs)
+- Q1, which profiles: on enable, one rule per declared domain in every
+  existing profile with no rule covering it; an existing rule is never
+  touched; the rule carries =source = "site-pack:<extension>/<pack>"= (the
+  stated reason), added to the Rust parser, the Electron validator and the
+  shared vectors; a later profile gets the enabled packs' rules; disable
+  removes only rules with that source. Built so; a written rule is the
+  stricter of the profile's default and the pack's mode.
+- Q2, eBay's content: one read-only =read-item= script, refused while eBay is
+  =operator-only=; the alert-mail knowledge in the README and the skill; its
+  health check skipped while operator-only (as SP3 skips such packs).
+- Q3, the hosting provider: Hetzner's public server auction; posture from a
+  read-only reading of the public terms, cited with the date; not clearly
+  allowing automated reading, so =read-only= at most; ordering never in the
+  pack.
+- Q4, the skills: both accounting copies kept in step (already enforced by
+  a test in =crates/ah-extensions/src/builtin.rs=, so no new test); the
+  acquisition guide is =ah-lib/guides/Acquiring-Compute.md=.
+- Q5, fixtures: a bundled pack's check is redirected to a loopback fixture by
+  test-only configuration (=AH_TEST_SITE_PACK_REDIRECT=, honored only under
+  the test harness), never by editing the shipped pack; a normal run refuses
+  the override (tested).
 
 *** Verification
 - test_name: bundled_ebay_pack_defaults_operator_only
   description: Enabling the bundled eBay pack sets the site's mode to operator-only; an agent navigation to it is refused.
-  status: pending
+  status: passing
+  file: crates/ah-cli/tests/browser_bundled_site_packs.rs
+  evidence: 2026-11-26 on Linux (home-pc, real =ah= and Electron host): =ah extensions enable ebay= wrote =operator-only= with source =site-pack:ebay/ebay= for the 13 domains an existing profile had no rule for and left its =ebay.de: read-only= rule alone; a profile created afterwards got all 14; an agent's =browser.goto= and =browser.fetch= to =https://www.ebay.com/= were refused (=SITE_MODE_REFUSED=, =operator-only=) after the test had checked the rules were written, so no request could reach eBay; =disable= left only the operator's rule.
 - test_name: bundled_packs_disabled_until_enabled
   description: A fresh install lists the bundled packs as available but runs none of them until a person enables one.
+  status: passing
+  file: crates/ah-cli/tests/browser_bundled_site_packs.rs
+  evidence: 2026-11-26 on Linux (same run): =ah --json extensions list= lists =ebay= and =hetzner-server-auction= with their =sitePacks=, built-in, =enabled: false=; =run-script --pack= refuses =SITE_PACK_DISABLED= naming =ah extensions enable hetzner-server-auction=; =schedule status= lists no pack check and the fixture site got no request; once enabled, the check is listed and the suite's run against the pack's own fixtures (loopback, through the test-only redirect) passes as =bundled=, owner publisher =agent-harbor=, with only GETs of =/sb/= and the auction data.
+- Further test (same file): =bundled_pack_redirect_refused_outside_the_test_harness= (a run without =NEXTEST= / =AH_TEST_HARNESS= refuses =AH_TEST_SITE_PACK_REDIRECT= before loading anything; no report, no request). Unit tests: =agent-browser-profiles= =site_pack_rules= (uncovered domains only, idempotent, removal by source, never looser than the profile's default, a malformed block left untouched, profile listing) and the =source= vectors (Rust 44/44; the Electron validator 25/25, including a policy that dropped a source not being the profile's); =ah-extensions= =bundled_packs_are_offered_and_checked_only_once_enabled= (offered, checked only once enabled, shadowed by an installed copy); =ah-cli= redirect tests (followed only under the harness, loopback only, path and query kept).
+- Revert checks (2026-11-26, Linux; each an env-switched mutation in one build, run against its test; the four mutated files restored from saved copies, =cmp=-identical, no =SP4_MUT= left): the gate ignoring enablement → =bundled_packs_disabled_until_enabled= fails ("refused with SITE_PACK_DISABLED"); disabled built-ins checked → same test fails (the disabled pack in =pack_checks=); enabling writing no rules → =bundled_ebay_pack_defaults_operator_only= fails (no =ebay.com= rule); a covered domain given a rule anyway → same test fails (=enable= exits non-zero: the duplicate of the operator's =ebay.de= rule is refused by the write's own validation, so the operator's rule is never shadowed); disable removing every rule → same test fails (the operator's rule gone); a later profile given no rules → same test fails; the redirect honored outside the harness → =bundled_pack_redirect_refused_outside_the_test_harness= fails (the run exits 0). Without a mutation the three tests pass.
+- First e2e run: all three failed on the test's own flag placement (=--json= is a top-level =ah= flag, and =browser-profiles='s own); the second found =list-lots= read an empty body, because =browser.fetch= returns a body only when the run asks for it (=include_body=), so the script now reads the data with a page-side fetch, the request the auction page itself makes. Third run 3/3.
+
+** SP5: The run's confinement outlasts what the run started
+:PROPERTIES:
+:status: planned
+:depends_on: SP1
+:complexity: small
+:END:
+
+Serves SITE-AREQ3. Spec: specs/Browser-Automation/Browser-Command.md "Site
+packs", "Confinement in the host" and "Durable instances". Today the run's
+end disposes of the script sandbox and sets =instance.sitePackPolicy= to
+=undefined= (=electron-app/src/main/automation-rpc.ts=); a durable
+instance's page, its timers and workers keep running under the profile's
+ordinary modes.
+
+*** Deliverables
+- [ ] Before the pack policy is cleared, every page and popup of the session
+  is sent to =about:blank= (popups closed) and every service worker
+  registered during the run is unregistered; the run's timeout covers this
+  teardown.
+- [ ] The next command on a durable instance after a pack's run starts on
+  =about:blank=.
+
+*** Verification
+- test_name: pack_policy_outlives_timers_and_workers_left_by_the_run
+  description: On a durable instance, a pack script schedules a delayed fetch, starts a dedicated worker that fetches later, and registers a service worker, all aimed at an undeclared loopback fixture host, then returns. After the run reports success the fixture host receives no request, and the instance's page is =about:blank=. Control: the same delayed fetch to a declared domain from a non-pack command reaches its host.
   status: pending

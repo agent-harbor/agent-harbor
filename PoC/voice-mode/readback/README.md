@@ -103,7 +103,7 @@ silence, so a hold of 800 ms ends on pauses of about 650 ms.
 
 ## The model fallback (VUC-R4)
 
-<!-- cspell:ignore Qdrant pgvector -->
+<!-- cspell:ignore Qdrant pgvector GBNF -->
 
 The fallback of
 [Voice-Read-Back.md § Answering a Read-Back](../../../specs/Voice-Read-Back.md#answering-a-read-back)
@@ -111,8 +111,9 @@ for answers no pattern matches, milestone VUC-R4.
 
 - `fallback.py`: `answer(transcript, readback, config, client)` runs R3's
   parser and, only on `NoMatch`, asks gpu-server-001's llama.cpp
-  (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off, a JSON schema)
-  through `../brief/llm.py`. The model answers `confirm`, `cancel`,
+  (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off; the reply
+  constrained to compact JSON by a GBNF grammar in prompt revision 4, by the
+  JSON schema in revision 3) through `../brief/llm.py`. The model answers `confirm`, `cancel`,
   `correction` (a few `{old, new}` edits, applied to the read-back text) or
   `ask`. Every doubt is `ask`, never `confirm`: a failed call, a reply cut
   short, a reply that is not the schema's, or edits that do not apply.
@@ -122,20 +123,25 @@ for answers no pattern matches, milestone VUC-R4.
   set of development answers; and the pre-registered scoring and threshold.
   [corpus/r4-manifest.json](corpus/r4-manifest.json) freezes them with the
   prompt and its sha256, and was committed before any call on the held-out
-  answers.
+  answers. Prompt revision 4 has its own
+  [corpus/r4-rev4-manifest.json](corpus/r4-rev4-manifest.json), which
+  differs only in the prompt
+  ([corpus/r4-rev4.md](corpus/r4-rev4.md): what changed and why).
 - `r4_bench.py`: `dev` sends development answers only (at most 5 calls per
-  prompt revision, 3 revisions; a ledger in `~/vuc-work.noindex/r4/`);
-  `run` is the measured run from m4, under the gpu-server-001 lock.
+  prompt revision, 3 revisions and the approved 4th; ledgers in
+  `~/vuc-work.noindex/r4/` and `~/vuc-work.noindex/r4b/`); `run` is the
+  measured run from m4 with revision 4, under the gpu-server-001 lock.
 - `check_r4_results.py`: re-decodes every stored model reply, re-scores it,
   recomputes the summary, and verifies the corpus against the
-  pre-registration commit (exit 0: PASS; 2: valid, FAIL; 1: invalid).
+  pre-registration commit of the export's own prompt revision (exit 0:
+  PASS; 2: valid, FAIL; 1: invalid).
 
 Threshold (approved 2026-11-25 by Zahary Karadjov): at least 80 %
 interpreted right, at most 15 % asked about, 0 wrong commits (a non-OK taken
 as OK), and latency p90 at most 1.5 s.
 
 ```sh
-python3 r4_corpus.py --check
+python3 r4_corpus.py --check            # revision 4; --revision rev3 for the first run's
 python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fallback
 python3 check_r4_results.py results/<date>-m4-r4-fallback.json
 ```
@@ -147,3 +153,52 @@ median 0.93 s (p10 0.73, p90 1.96): **FAIL** on latency alone
 gpu-server-001's load was 121-140 during the run, and the server's own time
 per call had a median of 0.78 s; the reply's pretty-printed JSON about
 doubles the tokens generated.
+
+**Result, prompt revision 4 (2026-11-26, m4):** compact JSON. 39 of 40
+interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
+median 0.70 s (p10 0.49, p90 1.10): **PASS**
+([results/2026-11-26-m4-r4-fallback-rev4.md](results/2026-11-26-m4-r4-fallback-rev4.md)).
+gpu-server-001's load was 127-130, and llama.cpp reused no cached prompt
+(`cache_n` 0).
+
+## Read-back latency (VUC-R1)
+
+The read-back's latency of
+[Voice-Read-Back.md § Measurements](../../../specs/Voice-Read-Back.md#measurements),
+milestone VUC-R1: from the true end of speech to the read-back shown and to
+its first audio sample, with a per-stage breakdown.
+
+- `r1_readback.py`: the pipeline after the STT: T4 correction only
+  (`../correction/compound_terms.py`), the read-back composed as R3's
+  `answers.ReadBack`, the CLI render (corrections underlined), the fixture
+  page render ([fixtures/r1-readback.html](fixtures/r1-readback.html), each
+  correction in a `<mark>`), and the spoken text.
+- `r1_bench.py`: feeds VUC-T1's 120 WAVs in real time to the conductor's
+  turn detector; every turn end sends the audio so far to voice-stt with the
+  context's prompt, then corrects, composes, shows the read-back in a
+  pseudo-terminal and the page, and has voice-tts speak it to a WAV (never
+  played). Run on m1-mini with the conductor venv, under the load guard and
+  the gpu-server-002 lock.
+- [r1_prereg.json](r1_prereg.json): the pre-registration (threshold, end
+  rules, stage definitions, validity), committed with the code and the
+  checker before any measured run.
+- `check_r1_results.py`: recomputes every stage and the verdict from the
+  stored timestamps, re-runs the pipeline on every stored transcript, and
+  verifies the corpus and the pipeline files against the pre-registration
+  commit (exit 0: PASS; 2: valid, FAIL; 1: invalid).
+
+```sh
+python3 r1_bench.py run --stamp <stamp>                 # m1-mini, conductor venv
+python3 r1_bench.py export --stamp <stamp> --prereg-commit <sha> --export results/<date>-m1-mini-r1-latency
+python3 check_r1_results.py results/<date>-m1-mini-r1-latency.json
+```
+
+**Result (2026-11-26, m1-mini under its everyday load, voice-stt and voice-tts on
+gpu-server-002):** with the conductor's 0.6 s turn end, the read-back is shown
+1.29 s after the true end of speech (median; p10 1.06, p90 1.47) and its first
+audio sample comes at 1.48 s (p10 1.25, p90 1.72), 240 records over two runs:
+**PASS**
+([results/2026-11-26-m1-mini-r1-latency.md](results/2026-11-26-m1-mini-r1-latency.md)).
+With the spec's 1500 ms end of input instead, shown 2.16 s (p90 2.37, over the
+1.5 s median) and first audio 2.34 s. Per stage (0.6 s rule): turn end 0.64 s,
+STT 0.64 s, TTS first byte 0.19 s; correction, compose and render under 3 ms.

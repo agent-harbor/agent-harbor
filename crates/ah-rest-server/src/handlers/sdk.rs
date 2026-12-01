@@ -1651,12 +1651,14 @@ async fn admit_sub_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority,
+        origin_front_end: Default::default(),
         // A sub-session runs under its task's tool allow-list, as it runs under its
         // sandbox: a bounded task must not be able to spawn an unbounded agent. An
         // agent whose launcher cannot enforce the list refuses to start with it.
@@ -1688,7 +1690,7 @@ async fn admit_sub_session(
     };
 
     let mut internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
@@ -1827,7 +1829,7 @@ async fn admit_sub_session(
                         team: owning_team.clone(),
                         executor_id: executor_id.clone(),
                         request: execute,
-                        extras_request: None,
+                        extensions_request: None,
                         workspace_uid: None,
                     },
                 ))
@@ -3781,6 +3783,7 @@ async fn record_ask_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3788,6 +3791,7 @@ async fn record_ask_session(
         },
         // An ask is work done for the task: it sorts with the task's sessions.
         priority: template.map(|session| session.priority).unwrap_or_default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
 
@@ -3812,7 +3816,7 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session,

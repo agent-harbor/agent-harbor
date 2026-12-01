@@ -1892,7 +1892,7 @@
 
 ** M15: Performance & Load Tests
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :commit: 83bc19655cc5999121c6ca3b383e8db91d4841af
    :END:
 
@@ -1954,7 +1954,8 @@
     - Performance API for resource timing and navigation timing
     - DOM MutationObserver for SSE latency measurement
 
-    Performance Targets (all met):
+    Performance Targets (PRD values; the dev-sensitive tests assert the larger
+    dev budgets of webui/e2e-tests/PERFORMANCE-TESTING.md and only log these):
     - FCP < 1.5s (1500ms)
     - LCP < 2.5s (2500ms)
     - TTI < 2s on 3G Fast (PRD requirement)
@@ -1976,7 +1977,13 @@
     - webui/e2e-tests/M15-VERIFICATION-SUMMARY.md (verification mapping)
 
 *** Outstanding Tasks
-    None - M15 complete
+    - Add the production-build performance recipe (`webui-test-perf-prod`) that
+      runs the suite against a production build and asserts the PRD targets
+      above; until it passes, FCP < 1.5s, TTI < 2s on 3G Fast and TTI < 3.5s
+      with concurrent sessions are measured and logged, not verified
+      (performance-tests.spec.ts asserts 3500 ms, 4000 ms and 12000 ms).
+    - Record the measured baselines, with the build and environment they were
+      taken on, in PERFORMANCE-TESTING.md § Performance Baselines.
 
 ** M16: Documentation & CI Integration
    :PROPERTIES:

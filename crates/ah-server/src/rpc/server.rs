@@ -177,6 +177,17 @@ pub type QueueWriter = Arc<
 /// viewer reads it as "write the file yourself".
 pub const QUEUE_WRITER_UNCONFIGURED: &str = "queue writer not configured in this daemon";
 
+/// RA-M1b S2: the daemon-side callable that performs a wrapper's write to the
+/// session registry (`daemon.sqlite`) that a `SessionWrite` control request
+/// carries. Injected for the reason [`QueueWriter`] is (the registry code
+/// lives in `ah-cli`); the argument is the request's JSON payload and the `Ok`
+/// value the JSON reply, both defined by `ah-cli`'s `session_write`.
+pub type SessionWriter = QueueWriter;
+
+/// What a daemon with no session writer wired in answers `SessionWrite` with.
+/// The wrapper reads it as "write the registry yourself".
+pub const SESSION_WRITER_UNCONFIGURED: &str = "session writer not configured in this daemon";
+
 /// What a daemon with no upstream connection pool answers to
 /// `GetServerConnections` (an error, not an empty list, for the same reason as
 /// [`FLEET_RECONCILER_UNCONFIGURED`]).
@@ -756,6 +767,10 @@ pub struct ControlPeer {
     /// Performs `QueueWrite` requests. `None` on a daemon with no notification
     /// queue, which answers them with [`QUEUE_WRITER_UNCONFIGURED`].
     queue_writer: Option<QueueWriter>,
+    /// Performs `SessionWrite` requests (RA-M1b S2). `None` on a daemon with no
+    /// session registry writer, which answers them with
+    /// [`SESSION_WRITER_UNCONFIGURED`].
+    session_writer: Option<SessionWriter>,
     /// The primary-dashboard registry (M11, AUL-AREQ2). `None` on a daemon
     /// that keeps none, which answers `Dashboard` requests `unconfigured`.
     dashboards: Option<Arc<crate::dashboards::DashboardService>>,
@@ -773,6 +788,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            session_writer: None,
             dashboards: None,
         }
     }
@@ -789,6 +805,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            session_writer: None,
             dashboards: None,
         }
     }
@@ -813,6 +830,23 @@ impl ControlPeer {
             // builds every peer with [`Self::new`]. Refusing here would
             // refuse every such caller without refusing a single sandboxed
             // one, because nothing sandboxed reaches those listeners.
+            false => Ok(()),
+        }
+    }
+
+    /// Whether this connection may start or reconfigure work: the launch
+    /// boundary (`LaunchTask`, `SetMcpConfigPath`, `SaveDraftTask`,
+    /// `PrepareWorkspace`; see
+    /// `steering_request` for each verdict and [`authorize_work_start`] for
+    /// the attestation, which is the steering gate's).
+    ///
+    /// # Errors
+    ///
+    /// Carries why, for the refusal the client is sent.
+    pub fn may_start_work(&self) -> Result<(), String> {
+        match self.attested {
+            true => authorize_work_start(&self.peer),
+            // Unattested connections, as in [`Self::may_steer_sessions`].
             false => Ok(()),
         }
     }
@@ -867,6 +901,14 @@ impl ControlPeer {
         self
     }
 
+    /// Perform `SessionWrite` requests with `writer` (RA-M1b S2: the daemon is
+    /// the registry's only writer). A connection without one answers them
+    /// [`SESSION_WRITER_UNCONFIGURED`].
+    pub fn with_session_writer(mut self, writer: Option<SessionWriter>) -> Self {
+        self.session_writer = writer;
+        self
+    }
+
     /// Serve `Dashboard` requests from `dashboards`, the daemon's one shared
     /// registry (M11). A connection without one answers them `unconfigured`.
     pub fn with_dashboards(
@@ -899,6 +941,33 @@ async fn answer_queue_write(
         Err(e) => ControlResponse::internal(
             request.request_id,
             &format!("encode QueueWrite result: {e}"),
+        ),
+    }
+}
+
+/// Perform a wrapper's session-registry write and wrap the answer. The reply's
+/// `result_json` is a JSON `Result<serde_json::Value, String>`: the writer's
+/// JSON reply on `Ok`, and on `Err` why the daemon could not even attempt it.
+async fn answer_session_write(
+    request: &ah_core::control_plane_wire::SessionWriteWireRequest,
+    control_peer: &ControlPeer,
+) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.session_writer.as_ref() {
+        Some(write) => write(request.payload_json.clone()).await.and_then(|raw| {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode the session write reply: {e}"))
+        }),
+        None => Err(SESSION_WRITER_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => {
+            ControlResponse::SessionWrite(ah_core::control_plane_wire::SessionWriteWireResponse {
+                request_id: request.request_id,
+                result_json,
+            })
+        }
+        Err(e) => ControlResponse::internal(
+            request.request_id,
+            &format!("encode SessionWrite result: {e}"),
         ),
     }
 }
@@ -1002,17 +1071,39 @@ pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), St
 /// steering call is refused — failing closed on a platform Agent Harbor does
 /// not ship rather than failing open on one it does.
 pub fn authorize_session_steering(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    authorize_unsandboxed(peer, "steer a session")
+}
+
+/// Whether `peer` may start or reconfigure work through the daemon: ask it to
+/// launch (`LaunchTask`, locally or on a connected server), point the MCP
+/// configuration of every session it prepares next at a path
+/// (`SetMcpConfigPath`), write a draft (`SaveDraftTask`), or prepare a
+/// workspace at a path of its choosing (`PrepareWorkspace`).
+///
+/// The same attestation as [`authorize_session_steering`], with its own
+/// wording: a sandboxed process that may not steer a session may not conjure
+/// one or reconfigure the next one either, since the daemon launches it
+/// outside that sandbox's policy (`specs/Halt-Discovery.md` § "Investigation
+/// of silent sessions", the launch boundary decided on 2026-11-25).
+pub fn authorize_work_start(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    authorize_unsandboxed(peer, "start or reconfigure work through the daemon")
+}
+
+/// The attestation both control-socket gates share: `Ok` for a peer the
+/// kernel attests runs outside every sandbox (and on Windows, see
+/// [`authorize_session_steering`]); otherwise why `peer` cannot `what`.
+fn authorize_unsandboxed(peer: &ah_ipc::PeerProcess, what: &str) -> Result<(), String> {
     if cfg!(windows) {
         return Ok(());
     }
     match peer.sandbox_attestation() {
         ah_ipc::SandboxAttestation::Unsandboxed => Ok(()),
-        ah_ipc::SandboxAttestation::Sandboxed(reason) => Err(format!(
-            "a sandboxed process cannot steer a session: {reason}"
-        )),
+        ah_ipc::SandboxAttestation::Sandboxed(reason) => {
+            Err(format!("a sandboxed process cannot {what}: {reason}"))
+        }
         ah_ipc::SandboxAttestation::Unknown(reason) => Err(format!(
             "the connecting process could not be attested to run outside every sandbox, so it \
-             cannot steer a session: {reason}"
+             cannot {what}: {reason}"
         )),
     }
 }
@@ -1122,15 +1213,16 @@ fn answer_dashboard(
     let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
     let handled = service.handle(&peer, connection, op);
     // The first registration on this connection made its outbox: from now on
-    // targets for its dashboards are written onto this socket as pushes,
-    // between the replies, until the connection closes.
+    // the targets of its dashboards and the intents of its session viewers are
+    // written onto this socket as pushes, between the replies, until the
+    // connection closes.
     if let Some(mut outbox) = connection.take_outbox_receiver() {
         let writer = Arc::clone(writer);
         connection.set_forwarder(tokio::spawn(async move {
-            while let Some((dashboard_id, target)) = outbox.recv().await {
+            while let Some((registration_id, payload)) = outbox.recv().await {
                 let push = ah_core::control_plane_wire::DashboardPush {
-                    dashboard_id: dashboard_id.into_bytes(),
-                    target_json: serde_json::to_vec(&target).unwrap_or_default(),
+                    dashboard_id: registration_id.into_bytes(),
+                    target_json: payload,
                 };
                 if !try_send(&writer, ControlResponse::DashboardPush(push)).await {
                     return;
@@ -1517,7 +1609,10 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         // handler: a request that can reach a running session (`StopTask`,
         // `ClearTask`, `SendPrompt`, the session-socket tunnel, the routed
         // attach and M3's routed stop and prompt) is refused to a peer that
-        // does not attest unsandboxed ([`authorize_session_steering`]).
+        // does not attest unsandboxed ([`authorize_session_steering`]), and
+        // so is a request that starts or reconfigures work (`LaunchTask`,
+        // `SetMcpConfigPath`, `SaveDraftTask`, `PrepareWorkspace`: the launch boundary,
+        // [`authorize_work_start`]).
         //
         // Its position is load-bearing, not tidiness. The handlers below
         // `continue` or hijack the stream, so a gate placed after any of
@@ -1583,6 +1678,14 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         // refuses it to a peer that is not attested unsandboxed.
         if let ControlRequest::QueueWrite(r) = &req {
             let response = answer_queue_write(r, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
+        // RA-M1b S2: a wrapper's session-registry write, likewise past the
+        // steering gate: the write names a session, and a sandboxed agent
+        // must not edit another session's row.
+        if let ControlRequest::SessionWrite(r) = &req {
+            let response = answer_session_write(r, &control_peer).await;
             send(&writer, response).await;
             continue;
         }
@@ -1851,17 +1954,34 @@ where
 /// See [`SteeringKind::refusal`] for the shapes, one per request.
 fn refuse_steering(req: &ControlRequest, control_peer: &ControlPeer) -> Option<ControlResponse> {
     let (request_id, kind) = steering_request(req)?;
-    let Err(reason) = control_peer.may_steer_sessions() else {
+    let verdict = if kind.starts_work() {
+        control_peer.may_start_work()
+    } else {
+        control_peer.may_steer_sessions()
+    };
+    let Err(reason) = verdict else {
         return None;
     };
-    tracing::warn!(
-        target: "ah_audit",
-        event = "session_steering_refused",
-        peer_pid = ?control_peer.peer.pid(),
-        request = kind.name(),
-        reason = %reason,
-        "refusing a session-steering request from a peer that is not attested unsandboxed"
-    );
+    if kind.starts_work() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "work_start_refused",
+            peer_pid = ?control_peer.peer.pid(),
+            request = kind.name(),
+            reason = %reason,
+            "refusing a request that starts or reconfigures work from a peer that is not \
+             attested unsandboxed"
+        );
+    } else {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "session_steering_refused",
+            peer_pid = ?control_peer.peer.pid(),
+            request = kind.name(),
+            reason = %reason,
+            "refusing a session-steering request from a peer that is not attested unsandboxed"
+        );
+    }
     Some(kind.refusal(request_id, reason))
 }
 
@@ -1977,9 +2097,14 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // input, or retract a stall notice the supervisor needs. The legitimate
         // callers are the viewers (`ah` launchers, recorders, reviewers), which
         // create sandboxes and so are not inside one; a viewer that is inside
-        // one is refused, and falls back to the direct write the sandbox then
-        // denies, as it did before this request existed.
+        // one is refused with a typed failure (RA-M1b S4), which no client answers
+        // by writing the file itself.
         ControlRequest::QueueWrite(r) => Some((r.request_id, SteeringKind::QueueWrite)),
+        // RA-M1b S2: a wrapper's session-registry write names a session and
+        // changes its row; the legitimate callers are the launchers, which
+        // create sandboxes and so are not inside one. A wrapper that is inside
+        // one is refused with a typed failure, not a fallback to the direct write.
+        ControlRequest::SessionWrite(r) => Some((r.request_id, SteeringKind::SessionWrite)),
         // ── Outside the gate, one stated verdict each ───────────────────
         //
         // Every variant below carries its own reason, not a position in a
@@ -1992,36 +2117,56 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // verdict is not written here has not been audited, whatever the
         // compiler says.
 
-        // Starts work rather than touching existing work: the separate
-        // boundary recorded in
-        // `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
-        // `LocalTaskManager::launch_task` is in fact a hard failure today
-        // ("launch_task moved to ah-tui-multiplexer's SessionLauncher"), so
-        // on this socket it starts nothing at all.
-        ControlRequest::LaunchTask(_) => None,
-        // Pure function: `TaskManager::launch_commands` computes the argv a
-        // launch would use from the caller's own params and mutates nothing.
+        // ── The launch boundary ─────────────────────────────────────────
+        //
+        // Requests that start or reconfigure work rather than act on a
+        // session that exists. Decided on 2026-11-25 (manager ruling on the
+        // launch-boundary issue 2026-10-31 and on the visible-`AH_HOME`
+        // issue of 2026-11-25; `specs/Halt-Discovery.md` § "Investigation of
+        // silent sessions"): a peer that may not steer a session may not
+        // conjure one or reconfigure the next one, because the daemon
+        // launches it outside the asking sandbox's policy. Same attestation
+        // ([`authorize_work_start`]), its own refusal wording and audit
+        // event ([`SteeringKind::starts_work`]). No sandboxed caller is lost:
+        // the senders are `RpcTaskManager`'s production callers, the
+        // dashboard, the TUI and the CLI, which create sandboxes.
+
+        // Starts work. `LocalTaskManager::launch_task` is a hard failure
+        // today ("launch_task moved to ah-tui-multiplexer's
+        // SessionLauncher"), but since Self-Hosted-Fleet M14 a launch whose
+        // `fleet` names a connected server is created on that server through
+        // the daemon's pooled, credentialed connection (`launch_on_fleet`),
+        // before the task manager is consulted.
+        ControlRequest::LaunchTask(r) => Some((r.request_id, SteeringKind::Launch)),
+        // Daemon-wide: `get_agent_command` appends the path as
+        // `--mcp-config <path>` to every session the daemon prepares
+        // afterwards, and an MCP configuration names programs the next agent
+        // starts. Carries no session id, which is why the steering reading
+        // missed it.
+        ControlRequest::SetMcpConfigPath(r) => Some((r.request_id, SteeringKind::McpConfig)),
+        // Upserts a draft — a dashboard composition nobody has launched —
+        // under a caller-chosen `draft_id` (`LocalTaskManager::save_draft_task`
+        // → `db_manager.save_draft`). A collision defaces someone's unsent
+        // draft; it reaches no session and spawns nothing, but it is
+        // persisted state no sandboxed caller has a reason to write.
+        ControlRequest::SaveDraftTask(r) => Some((r.request_id, SteeringKind::SaveDraft)),
+        // Creates a workspace at a caller-chosen path: the daemon serves it
+        // itself (`prepare_workspace_local` runs `ah branch create` there, or
+        // the remote proxy forwards it), and the daemon is unsandboxed, so it
+        // would let a sandboxed workload create files outside its sandbox
+        // (manager ruling of 2026-11-26). That a name collision fails at
+        // allocation, and that the rollback verifies the caller's own branch
+        // and lease ids, keeps it from overwriting a workspace; it does not
+        // keep it inside the asking sandbox. Its one production sender,
+        // `RpcTaskManager::prepare_workspace`, is the TUI's launch path,
+        // which also sends the already-gated `PrepareSession`.
+        ControlRequest::PrepareWorkspace(r) => Some((r.request_id, SteeringKind::PrepareWorkspace)),
+        // Of the same boundary, but answered, for a stated reason: a pure
+        // function. `TaskManager::launch_commands` computes the argv a launch
+        // would use from the caller's own params and mutates nothing. It
+        // discloses the daemon's MCP configuration path, if one is set,
+        // which the caller cannot change.
         ControlRequest::LaunchCommands(_) => None,
-        // Daemon-wide, and genuinely a poisoning primitive for every FUTURE
-        // launch (`ah_core::agent_executor`) — but it carries no session id
-        // and touches no existing session, so it belongs to the launch
-        // boundary above rather than to this one. Named in that issue.
-        ControlRequest::SetMcpConfigPath(_) => None,
-        // Resource creation at a caller-chosen path, which is the same
-        // launch boundary. Its payload carries a caller-chosen `task_id`
-        // that becomes `ah branch create --task-id`, so it is not keyed by
-        // the repository path alone; what makes it safe is that a name
-        // collision fails at allocation rather than overwriting, and the
-        // rollback path (`cleanup_workspace_exact`) verifies the caller's
-        // own branch and lease ids rather than accepting a key.
-        ControlRequest::PrepareWorkspace(_) => None,
-        // Upserts a draft — a dashboard composition nobody has launched — under a
-        // caller-chosen `draft_id` (`LocalTaskManager::save_draft_task` →
-        // `db_manager.save_draft`). A collision defaces someone's unsent
-        // draft, which is persisted state and so is recorded in the launch
-        // boundary issue; it reaches no session, spawns nothing and destroys
-        // no workspace, so it is not this gate's.
-        ControlRequest::SaveDraftTask(_) => None,
         // Takes no caller-chosen field at all (`ReconcileFleetRequest` is a
         // bare `request_id`) and runs an injected closure with no arguments
         // that enrols *this* host. There is no key with which to name
@@ -2165,9 +2310,25 @@ enum SteeringKind {
     CleanupArena,
     CleanupWorkspace,
     QueueWrite,
+    // The launch boundary: requests that start or reconfigure work.
+    Launch,
+    McpConfig,
+    SaveDraft,
+    PrepareWorkspace,
+    SessionWrite,
 }
 
 impl SteeringKind {
+    /// Whether this request starts or reconfigures work (the launch
+    /// boundary) rather than acting on a session that exists. Both are
+    /// refused to the same peers; the refusal says which boundary.
+    fn starts_work(self) -> bool {
+        matches!(
+            self,
+            Self::Launch | Self::McpConfig | Self::SaveDraft | Self::PrepareWorkspace
+        )
+    }
+
     /// The request's wire name, for the audit record.
     fn name(self) -> &'static str {
         match self {
@@ -2183,6 +2344,11 @@ impl SteeringKind {
             Self::CleanupArena => "CleanupArenaWorkspace",
             Self::CleanupWorkspace => "CleanupWorkspace",
             Self::QueueWrite => "QueueWrite",
+            Self::Launch => "LaunchTask",
+            Self::McpConfig => "SetMcpConfigPath",
+            Self::SaveDraft => "SaveDraftTask",
+            Self::PrepareWorkspace => "PrepareWorkspace",
+            Self::SessionWrite => "SessionWrite",
         }
     }
 
@@ -2195,6 +2361,41 @@ impl SteeringKind {
     /// own message, which still refuses.
     fn refusal(self, request_id: u64, reason: String) -> ControlResponse {
         match self {
+            // The launch reply carries a `TaskLaunchResult`, whose failure
+            // the client already surfaces.
+            Self::Launch => {
+                let result = TaskLaunchResult::Failure { error: reason };
+                ControlResponse::LaunchTask(LaunchTaskResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // So does the draft reply, with a `SaveDraftResult`.
+            Self::SaveDraft => {
+                let result = SaveDraftResult::Failure { error: reason };
+                ControlResponse::SaveDraftTask(SaveDraftResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // The workspace reply carries a JSON `Result`, the same shape its
+            // handler sends; `RpcTaskManager::prepare_workspace` surfaces the
+            // `Err` as the launch's error.
+            Self::PrepareWorkspace => {
+                let result: Result<PreparedWorkspace, String> = Err(reason);
+                ControlResponse::PrepareWorkspace(PrepareWorkspaceResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // `SetMcpConfigPath`'s acknowledgement carries no result at all,
+            // so it is refused as a control-plane error of its own kind
+            // rather than acknowledged: an acknowledgement would read as
+            // "applied".
+            Self::McpConfig => ControlResponse::refused(request_id, &reason),
             Self::Prompt => {
                 let result: Result<(), String> = Err(reason);
                 ControlResponse::SendPrompt(SendPromptResponse {
@@ -2255,12 +2456,41 @@ impl SteeringKind {
                 })
             }
             Self::QueueWrite => {
-                let result: Result<serde_json::Value, String> = Err(reason);
+                // RA-M1b S4: a typed refusal that is not "write it yourself".
+                // As an `Err(string)` the client read the gate as a daemon that
+                // is down and wrote the file itself, so the gate held only as
+                // far as the sandbox hid the file. `Failed` is the daemon's
+                // answer for a write it will not perform and the caller must
+                // not retry directly (`RefusalKind::falls_back_to_direct_write`).
+                let reply = ah_notification_routing::queue_forward::QueueWriteReply::Refused {
+                    kind: ah_notification_routing::queue_forward::RefusalKind::Failed,
+                    message: format!("denied by the control socket's gate: {reason}"),
+                };
+                let result: Result<serde_json::Value, String> =
+                    serde_json::to_value(&reply).map_err(|error| error.to_string());
                 ControlResponse::QueueWrite(QueueWriteWireResponse {
                     request_id,
                     result_json: serde_json::to_vec(&result)
                         .unwrap_or_else(|error| error.to_string().into_bytes()),
                 })
+            }
+            Self::SessionWrite => {
+                // RA-M1b S4, as for `QueueWrite`: the registry write and the
+                // proxy ledger's writes (the same request) both read
+                // `{"Failed":{"message":..}}` as a failure of the operation,
+                // not as a daemon to bypass.
+                let result: Result<serde_json::Value, String> = Ok(serde_json::json!({
+                    "Failed": {
+                        "message": format!("denied by the control socket's gate: {reason}")
+                    }
+                }));
+                ControlResponse::SessionWrite(
+                    ah_core::control_plane_wire::SessionWriteWireResponse {
+                        request_id,
+                        result_json: serde_json::to_vec(&result)
+                            .unwrap_or_else(|error| error.to_string().into_bytes()),
+                    },
+                )
             }
             Self::CleanupWorkspace => {
                 let result: Result<(), String> = Err(reason);
@@ -2913,6 +3143,17 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 ControlResponse::internal(
                     r.request_id,
                     "queue writes are answered only by the connection loop",
+                ),
+            )
+            .await;
+        }
+        ControlRequest::SessionWrite(r) => {
+            // Answered by the connection loop, which carries the writer.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "session writes are answered only by the connection loop",
                 ),
             )
             .await;

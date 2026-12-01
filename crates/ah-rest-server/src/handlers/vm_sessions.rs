@@ -1773,7 +1773,7 @@ async fn record_vm_session_state(
                     .filter_map(|message| vm_session_log_event(message, timestamp)),
             );
             let session = InternalSession {
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
@@ -1816,12 +1816,14 @@ async fn record_vm_session_state(
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
                     priority: Default::default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: None,
                 },
                 logs: Vec::new(),

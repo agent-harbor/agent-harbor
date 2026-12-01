@@ -365,6 +365,15 @@ must never repoint an existing artifact identity at different backing content or
 a different provider-native reference. Instead, it must create a new artifact
 record and update starting-point selection to reference the new identity.
 
+The provider-native artifact reference in either identity names content that
+cannot change: an `oci-image` reference is a manifest digest
+(`<repository>@sha256:<digest>`), and a tag given at creation is resolved to its
+digest then and kept only as mutable metadata. Other kinds record the provider's
+immutable version (a snapshot id, an AMI id, an image version, a file digest).
+A restore resolves the artifact by that reference alone and refuses a provider
+answer whose content does not match it, so a moved tag never changes what an
+identity restores.
+
 ### Portable Recipe Semantics
 
 The project recipe is the source of truth for Layer 3 and Layer 4 setup. The
@@ -1225,12 +1234,12 @@ Validation expectations for VM/devcontainer review sessions:
 
 ☐ Prepare starting points keyed by workspace source revision, repository commit
 map, dependency closure, materializer/build inputs, platform, and tenant. Derive
-each session view as a copy-on-write clone of the baseline in which excluded
+each session subset as a copy-on-write clone of the baseline in which excluded
 repositories are renamed into a parking directory hidden from the agent; preserve
 shared baselines, warm artifacts, dependency closure, and linked Git metadata. No
 move journal is kept: a crash discards the clone. Providers without copy-on-write
 clones materialize only the selected closure. See
-[Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-views).
+[Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets).
 
 ☐ Name starting points, build them from a workspace or a subset of one (a
 monorepo included), declare how their caches are produced and combined (composable

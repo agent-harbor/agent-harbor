@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
@@ -101,7 +101,9 @@ resource. This suite adds four things:
 - **Remedies** for each kind of deficit. These are offered, prepared or carried
   out by Agent Harbor: buying LLM capacity, adding or renting compute
   (including the Agent Harbor team's managed TEE-based executors), growing
-  the backlog by planning, issue intake and issue-hunting campaigns, and
+  the backlog by planning, issue intake and issue-hunting campaigns (whose
+  triggers the fleet manager sets up with the operator, _amended
+  2026-11-26_), and
   reducing what the fleet needs of the operator by dreaming sessions and an
   operator interview that codifies policy
   ([Operator-Remedies.md](Operator-Remedies.md)).
@@ -148,7 +150,7 @@ the fleet idles. Observed: from an inference-deficit notice, the operator
 reaches the provider's purchase step with the choice prepared, and the new
 account joins rotation without further setup.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess)". So
@@ -174,6 +176,22 @@ software to QA sessions. Rationale: idle inference and compute are paid for
 whether or not there is work for them. Observed: from a backlog-deficit notice,
 the operator can start a planning step, an issue intake or a hunting campaign,
 and the ready work it produces is counted in the balance.
+
+_Amended 2026-11-26 (☐ proposed):_ the operator: "I think it's the manager
+agent job to set up the workspace properly with triggers for issue hunting
+campaigns. our guide can provide suggestions and examples. We may have some
+default alert that prompts the manager agent to start a conversation when
+the backlog runs quite low after a period of plenty". Hunting campaigns run
+from the triggers the fleet manager sets up in the workspace with the
+operator's agreement, or by hand; the remedies never decide on their own to
+hunt. The `backlog.hunt` remedy asks the manager to set the triggers up,
+and the default `fleet.backlog_low` alert prompts the same conversation
+when ready work runs low after a period of plenty
+([Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt)). Observed: with
+a backlog deficit and quota about to reset, no campaign starts until a
+trigger the operator agreed to fires; after a period of plenty, a drop in
+ready work starts one conversation in which the manager proposes hunting
+triggers.
 
 ### FBAL-AREQ6: Agent Harbor helps decide how to grow or shrink the fleet
 
@@ -404,7 +422,7 @@ offered; after the manager sets up work that uses them, the evidence clears
 within a week and the remedy is not offered again; a policy that runs but
 leaves the capacity idle does not clear it.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "You may be right that spending subscriptions during the
 offline hours of the operators may just move the spendind around, but when
@@ -481,7 +499,7 @@ interview taken and nothing else applicable, it is reassured.
 | [Remedies.md](Remedies.md)                               | The remedy record and lifecycle, autonomy levels, spend authority, prices, delivery, REST                                                |
 | [Inference-Remedies.md](Inference-Remedies.md)           | Adding LLM capacity: reclaiming accounts, plan upgrades, new subscriptions, the purchase request                                         |
 | [Compute-Remedies.md](Compute-Remedies.md)               | Adding compute: reclaiming executors, enrolling owned machines, managed TEE executors, cloud credits                                     |
-| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                                                       |
+| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, the hunting request, and the `fleet.backlog_low` alert                           |
 | [Operator-Capacity.md](Operator-Capacity.md)             | The operator signals (response latency, waiting, handling, surfaces, input, reading), presence, verdict, privacy                         |
 | [Operator-Remedies.md](Operator-Remedies.md)             | Needing less of the operator: delegation, dreaming, the operator interview, codification, the knowledge base                             |
 | [Away-Hours.md](Away-Hours.md)                           | Capacity unused while the operator is away: the evidence, the `operator.away_work` remedy, the `fleet.away_spare` condition              |

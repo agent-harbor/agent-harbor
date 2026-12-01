@@ -595,7 +595,9 @@ DESCRIPTION
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
   with the session's workspace as its working directory: directly for a local
-  session, inside the container or VM for a devcontainer or VM session, and on
+  session (for a snapshot session, whose workspace is a clone bound over the
+  source path, in a path-preserving view of that workspace, where `sudo` is
+  unavailable), inside the container or VM for a devcontainer or VM session, and on
   the session's executor over its terminal channel for a remote one. `--tty`
   allocates a terminal for an interactive tool. It runs with the caller's
   rights, not under the agent's sandbox policy. This is how the session TUI's
@@ -1202,11 +1204,15 @@ DESCRIPTION
   refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
   session's other ceilings of one level (branch, campaign, role, department
   or org) with it: every ceiling of that level in the delta's unit that
-  would trip again, each by the same amount. When raising the tripped
-  ceiling alone would leave any other ceiling tripping again (an
-  ancestor's, a narrower level's, or another window of the tripped level),
-  the approval is refused and names each level's minimum, the largest gap
-  among its ceilings; nothing is ever topped up automatically.
+  would trip again, each by the same amount when DELTA is an addition, or
+  each to the same new ceiling when it is absolute (`org=$150`; refused
+  when it would lower any of those ceilings or leave any of them tripping
+  again). When raising the tripped ceiling alone would leave any other
+  ceiling tripping again (an ancestor's, a narrower level's, another window
+  of the tripped level, or the own ceiling of a sibling session the
+  approval resumes), the approval is refused and names each level's
+  minimum, the largest gap among its ceilings, and each such sibling;
+  nothing is ever topped up automatically.
   The approver needs `spend.approve` authority within their `[org.spend]`
   monthly envelope; --reason is kept in the override's audit row.
 
@@ -1974,7 +1980,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record
@@ -2358,7 +2373,7 @@ third-party agent started for itself, as leaves marked `observed`:
   be prompted or stopped; `--json` gives them `"kind": "observed"`.
 
 The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
 
 #### Branching / Forking Agent-Native Sessions
 
@@ -2371,9 +2386,13 @@ When branching or forking an `agent_native` session discovered via federated sea
 - **Non-Interactive Bypass**: For scripts and automation, `--no-snapshot-warning` or `--yes` (`-y`) acknowledges the warning without prompting.
 - **Child Session Behavior**: The child session imports the full conversation history from the native session up to the fork point. Subsequent operations in the child session are fully snapshotted with AgentHarborFS and recorded in AHR.
 
-`ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
-local-only ideas tied to a terminal multiplexer or namespace launcher. They do
-not currently have REST endpoints or implemented top-level CLI commands.
+`ah session attach <SESSION_ID>` is an implemented top-level CLI command
+([ah session attach](#ah-session-attach)). It has no REST endpoint of its own: a
+session on another machine is attached over the session terminal stream,
+`WS /api/v1/sessions/{id}/terminal` (see "Remote sessions" above).
+`ah session run <SESSION_ID>` has no REST endpoint; its CLI command is
+implemented for a session on this machine only
+([ah session run](#ah-session-run)).
 
 ### ah session contract
 
@@ -2402,7 +2421,7 @@ options) accepts:
   --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
-  --seed-from <SESSION_ID>    Start with a fork of that session's history (`ah session new` only)
+  --seed-from <SESSION_ID>    Start with that session's history, imported (`ah session new` only)
 ```
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
@@ -2429,9 +2448,17 @@ by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
 and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
-`--seed-from` starts the new session from a fork of the named session's history at
-its latest completed turn, with the new session's own role, working directory and
-task; the named session is not changed. See
+☐ `--seed-from` starts the new session with the named session's history up to its
+latest completed turn, with the new session's own role, working directory and
+task; the named session is not changed. The history is the parent's recording,
+imported into the agent `--agent` names, which may differ from the parent's,
+through that agent's `AhrImportCapability` and its import preflight, not a process
+or reconstruction fork. A recording with no completed turn, and a launch with no
+task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
+`note: seeded from …` line to stderr and `--json` reports the import's coverage;
+the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
+the operator (relayed by fm-mgr; FM2 Spec Changes record 10); not built yet (FM2
+slice S3). See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:
@@ -2560,6 +2587,14 @@ DESCRIPTION
   superseded branch work, and optionally deliver an updated premise prompt so
   the session resumes from the clean state.
 
+  A rewind is one recorded operation, all or nothing across a crash. The
+  session's agent is stopped before anything is changed, and nothing is
+  delivered to the session while the operation is open. After a restart, an
+  open rewind is finished or undone before the session is resumed, so a
+  session never runs with the working tree of one turn and the transcript of
+  another. Retrying the same rewind after a failure or a restart rewinds
+  once.
+
   Used by the Manager Agent when an upstream spec/AREQ change, operator
   distillation, or sibling campaign invalidates the premise an in-flight worker
   was building on, avoiding sunk-cost continuation on an obsolete trajectory.
@@ -2634,8 +2669,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
-beside the event id `ah inbox watch --since` takes.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
 
 ---
 

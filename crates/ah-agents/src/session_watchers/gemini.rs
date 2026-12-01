@@ -79,7 +79,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherResult,
+    SessionFileWatcher, SessionWatcherResult, TailWake,
 };
 
 /// Flatten a `@google/genai` `PartListUnion` value into plain text.
@@ -580,8 +580,19 @@ pub struct GeminiSessionWatcher {
     /// ([`SessionFileWatcher::prepare_complete_read`]): a legacy document
     /// that does not parse then ends the read instead of being read again.
     complete_read: bool,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     /// Shutdown signal sender.
     shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+/// How a watch loop reads: where it starts, whether the source is complete,
+/// and how it waits for more.
+struct LoopMode {
+    start_from_end: bool,
+    complete_read: bool,
+    tail_wake: TailWake,
 }
 
 impl GeminiSessionWatcher {
@@ -596,6 +607,7 @@ impl GeminiSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             complete_read: false,
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -634,22 +646,18 @@ impl GeminiSessionWatcher {
         offset: Arc<AtomicU64>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
-        complete_read: bool,
+        mode: LoopMode,
     ) {
         if is_legacy_session_document(&session_path) {
-            Self::watch_document_loop(
-                session_path,
-                running,
-                offset,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-                complete_read,
-            )
-            .await;
+            Self::watch_document_loop(session_path, running, offset, event_tx, shutdown_rx, mode)
+                .await;
             return;
         }
+        let LoopMode {
+            start_from_end,
+            tail_wake,
+            ..
+        } = mode;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 8192];
         let mut reader = GeminiRecordReader::default();
@@ -671,7 +679,7 @@ impl GeminiSessionWatcher {
                         "GeminiSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -718,7 +726,7 @@ impl GeminiSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -783,9 +791,13 @@ impl GeminiSessionWatcher {
         offset: Arc<AtomicU64>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
-        complete_read: bool,
+        mode: LoopMode,
     ) {
+        let LoopMode {
+            start_from_end,
+            complete_read,
+            tail_wake,
+        } = mode;
         let mut reader = GeminiRecordReader::default();
         let mut event_index: u64 = 0;
         let mut forward = !start_from_end;
@@ -807,7 +819,7 @@ impl GeminiSessionWatcher {
                 }
             };
             if last_read.as_ref() == Some(&bytes) {
-                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                tail_wake.wait().await;
                 continue;
             }
             let records = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -850,7 +862,7 @@ impl GeminiSessionWatcher {
             forward = true;
             offset.store(bytes.len() as u64, Ordering::Relaxed);
             last_read = Some(bytes);
-            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+            tail_wake.wait().await;
         }
     }
 }
@@ -859,6 +871,9 @@ impl GeminiSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for GeminiSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -893,19 +908,14 @@ impl SessionFileWatcher for GeminiSessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
-        let complete_read = self.complete_read;
+        let mode = LoopMode {
+            start_from_end,
+            complete_read: self.complete_read,
+            tail_wake: self.tail_wake.clone(),
+        };
 
         tokio::spawn(async move {
-            Self::watch_loop(
-                session_path,
-                running,
-                offset,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-                complete_read,
-            )
-            .await;
+            Self::watch_loop(session_path, running, offset, event_tx, shutdown_rx, mode).await;
         });
 
         debug!(
@@ -923,6 +933,7 @@ impl SessionFileWatcher for GeminiSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
         debug!(
             "GeminiSessionWatcher: Stopped watching {}",
             self.session_path.display()
@@ -940,6 +951,10 @@ impl SessionFileWatcher for GeminiSessionWatcher {
 
     fn prepare_complete_read(&mut self) {
         self.complete_read = true;
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 }
 

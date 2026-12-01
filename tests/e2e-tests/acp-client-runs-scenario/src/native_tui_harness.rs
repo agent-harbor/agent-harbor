@@ -329,6 +329,7 @@ fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
             | AgentType::AntiGravity
             | AgentType::Goose
             | AgentType::Zcode
+            | AgentType::MinimaxCode
     )
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
@@ -3786,10 +3787,12 @@ impl NativeTuiHarness {
                 // (`agent_start_args_have_request_capture_target`), so the MITM still
                 // engages. The prompt is TYPED into cursor's composer by the harness
                 // after this launches.
+                let cursor_model = ah_domain_types::model_defaults::provider_model("cursor");
                 Ok(format!(
-                    "{env_prefix} {ah} agent start --agent cursor-cli --model gpt-4o \
+                    "{env_prefix} {ah} agent start --agent cursor-cli --model {cursor_model} \
                      --working-copy in-place --home-isolation isolated",
                     ah = esc(ah_bin.to_string_lossy().into_owned()),
+                    cursor_model = esc(cursor_model),
                 ))
             }
             AgentType::AntiGravity => {
@@ -6867,6 +6870,16 @@ impl NativeTuiHarness {
     /// with the permission mode (`╭─ Yolo ─…`) holds the `Type a prompt`
     /// placeholder (measured; specs/3rd-Party-Agents/Zai-ZCode.md § Measured
     /// behaviour).
+    /// MiniMax Code's composer is mounted once its empty-prompt placeholder is
+    /// drawn, which 0.7.9 does only after its "Starting server..." spinner.
+    /// Input written before that reaches a PTY still in cooked mode, where
+    /// the line discipline turns the submit `\r` into `\n` (MiniMax Code's
+    /// Ctrl+J newline), so the prompt lands as a two-line "Long draft" and is
+    /// never sent.
+    fn minimax_code_composer_ready_on_screen(screen: &str) -> bool {
+        screen.contains("Ask Mcode to do anything") && !screen.contains("Starting server")
+    }
+
     fn zcode_composer_ready_on_screen(screen: &str) -> bool {
         screen.contains("\u{256d}\u{2500} Yolo") && screen.contains("Type a prompt")
     }
@@ -6904,6 +6917,7 @@ impl NativeTuiHarness {
                 .is_some_and(|version| Self::copilot_composer_ready_in_output(output, version)),
             AgentType::Goose => Self::goose_composer_ready_on_screen(output),
             AgentType::Zcode => Self::zcode_composer_ready_on_screen(output),
+            AgentType::MinimaxCode => Self::minimax_code_composer_ready_on_screen(output),
             _ => false,
         };
         self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
@@ -7022,6 +7036,7 @@ impl NativeTuiHarness {
                     | AgentType::AntiGravity
                     | AgentType::Goose
                     | AgentType::Zcode
+                    | AgentType::MinimaxCode
             ),
             "rendered prompt gate is unsupported for {:?}",
             self.agent_type
@@ -7033,6 +7048,7 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => "AntiGravity",
             AgentType::Goose => "Goose",
             AgentType::Zcode => "ZCode",
+            AgentType::MinimaxCode => "MiniMax Code",
             _ => unreachable!("validated screen-gated prompt agent"),
         };
         self.write_screen_gated_prompt_text(input)?;
@@ -7088,6 +7104,7 @@ impl NativeTuiHarness {
             // wait (`wait_for_antigravity_composer`) rather than this one.
             AgentType::AntiGravity => "AntiGravity",
             AgentType::Zcode => "ZCode",
+            AgentType::MinimaxCode => "MiniMax Code",
             _ => unreachable!("validated composer-gated agent"),
         };
         let wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -8252,7 +8269,11 @@ impl TestHarness for NativeTuiHarness {
             self.send_ink_prompt(prompt).await?;
         } else if matches!(
             self.agent_type,
-            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot | AgentType::Zcode
+            AgentType::Codex
+                | AgentType::ClaudeCode
+                | AgentType::Copilot
+                | AgentType::Zcode
+                | AgentType::MinimaxCode
         ) {
             self.wait_for_native_composer().await?;
             self.send_screen_gated_prompt(prompt).await?;
@@ -8391,6 +8412,117 @@ impl TestHarness for NativeTuiHarness {
 }
 
 impl NativeTuiHarness {
+    /// Start only the deterministic `llm-api-proxy test-server` for this
+    /// harness's agent type and scenario file, returning the bound loopback
+    /// port. Used by real-terminal (`tmux`) parity tests that drive the agent
+    /// directly in an external terminal emulator instead of an in-process PTY.
+    pub async fn start_scenario_proxy(&self) -> Result<u16> {
+        self.start_proxy().await?;
+        Ok(self.effective_proxy_port())
+    }
+
+    /// Stop the deterministic `llm-api-proxy test-server` started by
+    /// [`Self::start_scenario_proxy`].
+    pub async fn stop_scenario_proxy(&self) -> Result<()> {
+        self.kill_proxy().await?;
+        self.effective_proxy_port.store(self.requested_proxy_port, Ordering::Release);
+        Ok(())
+    }
+
+    /// Path to the proxy's recorded request trace for diagnostics.
+    pub fn proxy_request_log(&self) -> PathBuf {
+        self.proxy_request_log_path()
+    }
+
+    /// Path to the proxy's stdout/stderr process log for diagnostics.
+    pub fn proxy_process_log(&self) -> PathBuf {
+        self.proxy_process_log_path()
+    }
+
+    /// Prepare all isolated home/config/credential fixtures for `self.agent_type`
+    /// pointed at the active proxy port and return the shell command string that
+    /// launches the agent in interactive native-TUI mode.
+    pub fn prepare_isolated_native_command_string(&self) -> Result<String> {
+        if matches!(self.agent_type, AgentType::OpenCode) {
+            let needs_config = self.opencode_config_path.lock().unwrap().is_none();
+            if needs_config {
+                let config_path = config_gen::generate_opencode_config_with_options(
+                    &self.working_dir,
+                    &config_gen::ConfigOptions::new()
+                        .with_proxy_port(self.effective_proxy_port())
+                        .with_session_id(uuid::Uuid::new_v4().to_string())
+                        .with_api_style(self.agent_type.preferred_api_style())
+                        .with_gate_permissions(false),
+                )
+                .context("generate isolated OpenCode config for native TUI parity")?;
+                *self.opencode_config_path.lock().unwrap() = Some(config_path);
+            }
+            let cmd = self.build_agent_command_string()?;
+            return Ok(format!("OPENCODE_DISABLE_DEFAULT_PLUGINS=true {cmd}"));
+        }
+        self.build_agent_command_string()
+    }
+
+    /// Return `true` when `screen` (captured from a real terminal or `vt100`
+    /// buffer) shows a mounted, ready interactive composer for `self.agent_type`.
+    pub fn is_composer_ready_on_screen(&self, screen: &str) -> bool {
+        let lower = screen.to_ascii_lowercase();
+        match self.agent_type {
+            AgentType::Codex => Self::codex_composer_ready_for_model(screen, self.codex_model()),
+            AgentType::ClaudeCode => {
+                Self::claude_composer_ready_for_model(screen, self.claude_model())
+            }
+            AgentType::Gemini => Self::gemini_composer_ready_on_screen(screen),
+            AgentType::Qwen => Self::qwen_composer_ready_on_screen(screen),
+            AgentType::AntiGravity => {
+                Self::antigravity_composer_ready_on_screen(screen)
+                    || (screen.contains("Antigravity CLI")
+                        && screen.contains('>')
+                        && !lower.contains("signing in"))
+            }
+            AgentType::Copilot => {
+                if let Some(version) = self.copilot_version() {
+                    Self::copilot_composer_ready_in_output(screen, &version)
+                } else {
+                    screen.contains("Copilot")
+                        && (screen.contains("Describe a task to get started.")
+                            || screen.contains('❯'))
+                        && !lower.contains("confirm folder trust")
+                }
+            }
+            AgentType::Goose => Self::goose_composer_ready_on_screen(screen),
+            AgentType::Zcode => Self::zcode_composer_ready_on_screen(screen),
+            AgentType::Amp => {
+                lower.contains("for shortcuts") || screen.contains('›') || screen.contains('▌')
+            }
+            AgentType::Cursor => {
+                !lower.contains("do you trust")
+                    && !lower.contains("trust this workspace")
+                    && (screen.contains("Plan, search, build anything")
+                        || (screen.contains("Cursor Agent") && screen.contains('→'))
+                        || Self::composer_or_prompt_area(&lower))
+            }
+            AgentType::Grok => {
+                !screen.trim().is_empty()
+                    && (screen.contains('❯')
+                        || screen.contains('›')
+                        || screen.contains('>')
+                        || lower.contains("type your message")
+                        || lower.contains("ask anything"))
+            }
+            AgentType::OpenCode => {
+                !screen.trim().is_empty()
+                    && (lower.contains("ask anything")
+                        || lower.contains("opencode")
+                        || lower.contains("ctrl+p")
+                        || screen.contains('┃')
+                        || screen.contains('❯'))
+            }
+            AgentType::MinimaxCode => Self::minimax_code_composer_ready_on_screen(screen),
+            AgentType::MockAgent => false,
+        }
+    }
+
     /// M14 human path: send `prompt`, wait for the agent to render + PARK its
     /// native-TUI question, then deliver `answer` (option label) as a HUMAN answer
     /// through the recorder's `deliver_answer` seam, and collect events until the
@@ -8424,7 +8556,10 @@ impl NativeTuiHarness {
         if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
             self.wait_for_native_composer_until(deadline).await?;
             self.send_ink_prompt(prompt).await?;
-        } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+        } else if matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::MinimaxCode
+        ) {
             self.wait_for_native_composer_until(deadline).await?;
             self.send_screen_gated_prompt_until(prompt, deadline).await?;
         } else {
@@ -8931,6 +9066,33 @@ async fn send_recorder_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt MiniMax Code receives while its "Starting server..." spinner
+    /// runs becomes a two-line "Long draft" that is never sent, and a bare
+    /// `>`/`›` (the banner, a typed draft) is no proof of a mounted composer.
+    /// Only the empty-prompt placeholder with the spinner gone counts.
+    #[test]
+    fn minimax_code_composer_ready_only_after_server_start() {
+        let starting = "\u{2827} Starting server...\n\u{203a} Ask Mcode to do anything\n";
+        let ready = "Start \u{b7} @ file or Plugin \u{b7} / autocomplete\n\
+                     \u{203a} Ask Mcode to do anything\n~ \u{2502} Full access\n";
+        let typed = "Prompt \u{b7} Enter send\n\u{203a} Add authentication to the API\n";
+        let banner_only = "\u{256d}\u{2500} v0.7.9 \u{2500} \u{25cf} Ready \u{2500}\u{256e}\n>";
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            starting
+        ));
+        assert!(NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            ready
+        ));
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            typed
+        ));
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            banner_only
+        ));
+        assert!(uses_recorder_screen_gate(AgentType::MinimaxCode));
+    }
+
     #[test]
     fn claude_onboarding_seed_carries_caller_supplied_release_version() {
         let log =

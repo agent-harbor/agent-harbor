@@ -40,13 +40,26 @@ DESCRIPTION
   (one bundle per subsystem). The packer backend (repomix or equivalent) is an
   implementation detail; the named bundle is the contract.
 
+  Patterns are relative to the repository of Configuration.md § "Repository
+  discovery": `--repo` when given, otherwise the nearest version-control root
+  at or above the working directory, never the working directory itself. A
+  `--repo` that does not exist is reported as "repository not found". A
+  bundle whose `include` or `primer` pattern matches no file is refused, as
+  Spec-Writing.md requires: the command exits non-zero naming every such
+  pattern, per bundle, and writes nothing. A glob NAME is all-or-nothing:
+  every selected bundle is checked before any is packed, so one bad bundle
+  leaves no output for the others. `ah ask --attach-bundle` and
+  `ah research --attach-bundle` pack exactly as `ah bundle --stdout` does,
+  with the same repository and the same refusal.
+
 ARGUMENTS
   NAME                  Bundle name defined under [bundles.<name>] in config
 
 OPTIONS
   --list                List configured bundles (name, include globs, size) and exit
   --out <FILE>          Write the packed bundle to FILE
-  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir)
+  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir,
+                        <repo>/.ah/bundles/)
   --stdout              Emit the packed bundle to stdout instead of a file
   --format <FMT>        Output style: markdown (default) | xml (overrides config)
   --max-tokens <N>      Single-submission budget (overrides config); warn + split above

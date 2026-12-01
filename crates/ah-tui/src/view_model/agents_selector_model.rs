@@ -1894,6 +1894,7 @@ impl ViewModel {
             };
 
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
+                .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())
@@ -11320,7 +11321,7 @@ impl ViewModel {
                                 self.needs_redraw = true;
                             }
                         }
-                        SettingsTab::Extras => {
+                        SettingsTab::Extensions => {
                             if field_index < settings_dialog.extras.row_count() {
                                 settings_dialog.extras.selected_row = field_index;
                                 self.needs_redraw = true;

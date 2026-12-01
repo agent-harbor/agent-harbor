@@ -1,5 +1,7 @@
 # Configuration Keys Inventory
 
+<!-- cspell:words openpgp -->
+
 This document contains a comprehensive inventory of all configuration keys mentioned across Agent Harbor specifications, organized by subsystem/crate based on Repository-Layout.md.
 
 ## Inventory Methodology
@@ -158,7 +160,7 @@ path unavailable (the default, unchanged behavior).
 
 Configuration keys (under the `[manager]` section):
 
-- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`continue`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
   - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
   - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
@@ -279,7 +281,7 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Primary Crates**: `ah-config-types`, `ah-execution-profiles`, `ah-cli`, `ah-rest-server`
 
-- `execution-profiles.<name>.*` — a shared [execution profile](Execution-Profiles.md): `workspace`, `snapshot-preference`, `projects`, `repositories`, `repository-source`, `workspace-path`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `starting-point`, `working-copy-mode`, `agent`, `model`, `agents`, `task-executor`, `extras`, `auto-answer`, `workspace-template`, `capabilities`, `credential-refs`, `tools.*`, `network`, `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `runtime`, `executor.*`, `budget`, `max-runtime`, `delivery`, `sub-sessions`, `description`. Merged field by field across layers (including the `execution-profiles` database fragment): `repositories`, `capabilities`, `credential-refs` and the `tools` lists are **grants**, intersected across every contributing layer and never unioned; `network`, `budget`, `max-runtime` and the permission flags narrow; executor requirements accumulate. No `concurrency` key.
+- `execution-profiles.<name>.*` — a shared [execution profile](Execution-Profiles.md): `workspace`, `snapshot-preference`, `projects`, `repositories`, `repository-source`, `workspace-path`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `starting-point`, `working-copy-mode`, `agent`, `model`, `agents`, `task-executor`, `extensions` (formerly `extras`, still read with an `ah config` warning), `auto-answer`, `workspace-template`, `capabilities`, `credential-refs`, `tools.*`, `network`, `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `runtime`, `executor.*`, `budget`, `max-runtime`, `delivery`, `sub-sessions`, `description`. Merged field by field across layers (including the `execution-profiles` database fragment): `repositories`, `capabilities`, `credential-refs` and the `tools` lists are **grants**, intersected across every contributing layer and never unioned; `network`, `budget`, `max-runtime` and the permission flags narrow; executor requirements accumulate. No `concurrency` key.
   - **CLI**: `ah execution-profile preview|publish|revision`.
   - **Default**: none.
   - **Sources**: Configuration.md ("`[execution-profiles.<name>]` Sections"), Execution-Profiles.md ("Profile schema", "Merge and narrowing rules")
@@ -474,13 +476,27 @@ Configuration keys (re-read on every scheduler tick):
 ### 6b-cloud. Cloud-Session Registry (ah-config-types, ah-cli crates)
 
 **Primary Crate**: `ah-config-types` (`cloud::CloudConfig`); read by `ah-cli`'s
-`cloud::registry` (`configured_registry_server`)
+`cloud::registry` (`configured_registry_server`, `configured_cloud_section`) and `cloud::watch`
 
 - `cloud.registry-server` (string, default empty) - The `[servers.<name>]` whose cloud-session
   registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
   User configuration only; a catalog name, never a URL
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Registry (CLD-AREQ1)"
+- `cloud.events.silent-after` (duration, default `30m`) - How long a running cloud session may show
+  no new event before `ah cloud watch` publishes `cloud.silent`. User configuration only
+- `cloud.events.coordinator-command` (array of strings, default `ai --record-event …` when `ai` is
+  on `PATH`; `[]` is off) - The coordinator sink: run once per watcher event with no shell, the
+  event JSON on stdin. User configuration only
+- `cloud.events.attention-log` (string path, default none) - The fleet-attention sink: an
+  `events.log` the watcher appends routed events to. User configuration only
+- `cloud.events.limit-follow-up` (boolean, default `true`) - Whether a `waiting-limit` session gets
+  the follow-up message once its reset time passed
+- `cloud.approval.rules` (array of tables `{repo, tools, commands, auto}`, default none) - The
+  repository policy of `ah cloud approve` and of the watcher's automatic answers. User
+  configuration only
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Design: events and waiting states (CLD-M4)"
 
 **Subsystem Config Type**: `CloudConfig`
 
@@ -686,7 +702,7 @@ off (logged with the key) and the rest of the daemon runs.
 shared machine-wide reader `host_section`); applied to
 `ah_rest_server::badge_periodic_merge::DetectorSettings` by `with_badges_settings`, which the REST
 server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
-(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approval pending)
+(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approved 2026-11-26 by operator, relayed by fm-mgr)
 
 Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user
@@ -704,6 +720,62 @@ start` it turns only the detector off (logged with the key).
 
 **Subsystem Config Type**: `BadgesConfig` → `BadgesSettings` → `DetectorSettings`
 (`ServerConfig::badge_merge_detector`)
+
+### 6i. VCS activity metrics (ah-config-types, ah-vcs-activity, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`VcsActivityMetricsConfig`, its `validate`,
+`resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
+`ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
+(`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
+`vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approved 2026-11-29 by operator, relayed by fm-mgr)
+
+Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
+proposal; the daemon and `ah server start` read the section only from the system, managed and user
+files):
+
+- `vcs-activity-metrics.enabled` (bool, default `false`) - Count at all, the local report included
+- `vcs-activity-metrics.include-repos` (array of globs, default `["**"]`) - Repositories counted
+- `vcs-activity-metrics.exclude-repos` (array of globs, default `[]`) - Repositories never counted
+- `vcs-activity-metrics.max-commits-per-pass` (integer 1 to 100000, default `2000`) - Commits a pass
+  reads
+- `vcs-activity-metrics.min-pass-interval` (duration, default `5m`, at least `10s`) - Least time
+  between passes
+- `vcs-activity-metrics.export` (array of `otlp`, default `[]`; `prometheus` refused until VAM-M5)
+  - Surfaces the series go to (VAM-M2)
+- `vcs-activity-metrics.refresh-interval` (duration, default `60s`, at least `5s`, below `5m`) -
+  Re-recording interval of unchanged exported series (VAM-M2)
+- `vcs-activity-metrics.max-series` (integer at least 1, default `20000`) - Per-author series
+  exported (VAM-M2)
+- `vcs-activity-metrics.unresolved-authors` (`email` | `other` | `drop`, default `email`) - Label of
+  an author no registry entry names (VAM-M2)
+- `vcs-activity-metrics.include-authors` (array of globs, default `["*"]`) - Author labels exported
+  (VAM-M2)
+- `vcs-activity-metrics.exclude-authors` (array of globs, default `[]`) - Author labels never
+  exported (VAM-M2)
+- `vcs-activity-metrics.authors.<key>` (table of `display-name`, `emails`, `openpgp-keys`,
+  `ssh-keys`, `forge-accounts`; default none) - Authors of the registry's configuration source,
+  normalized and checked by `VcsActivityAuthorConfig` (`ConfiguredAuthor`); one templated key
+  `vcs-activity-metrics.authors.*`; layers merge author by author (VAM-M3)
+- `vcs-activity-metrics.forge-import` (bool, default `false`) - The forge import of accounts, public
+  signing keys and the token's verified emails (VAM-M4)
+- `vcs-activity-metrics.forge-import-max-requests` (integer 1 to 5000, default `100`) - Requests one
+  import run sends each forge (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-api-url`, `vcs-activity-metrics.forge-import-gitlab-api-url`
+  (URL, `https://` or loopback `http://`, default the forge's API) - Where each forge's requests and
+  token go (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-token-env`, `-github-token-file`,
+  `vcs-activity-metrics.forge-import-gitlab-token-env`, `-gitlab-token-file` (variable name, or
+  absolute or `~/` path; default none) - Each forge's token reference (`TokenReference`), at most one
+  of the pair, the pair replaced whole by a higher layer (VAM-M4)
+  - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
+    VCS-Activity-Metrics.md § "Configuration"
+
+A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
+start` it turns only the consumer off (logged with the key). A multi-tenant server refuses
+`enabled = true` and `forge-import = true`.
+
+**Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
+`EngineSettings` (`ServerConfig::vcs_activity_metrics`)
 
 ### Fleet Configuration
 

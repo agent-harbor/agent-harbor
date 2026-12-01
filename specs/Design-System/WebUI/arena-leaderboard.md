@@ -96,7 +96,11 @@ Users: power users comparing models blind, and anyone reading the rankings.
   "A is better" and "B is better" are the two primary choices, visually equal
   and placed under their own pane's centre or as a symmetric group; Tie and
   Both bad secondary (SET-20). Keyboard shortcuts 1 / 2 / 3 / 4 shown as key
-  caps in the buttons' tooltips. 36 px tall.
+  caps in the buttons' tooltips. 36 px tall. When a side fails, times out or
+  the battle is cancelled, the vote row does not appear: that side's pane
+  shows the reason in `--status-error` in place of its answer, and the row
+  under the panes offers New battle and, unless cancelled, Retry
+  ([ArenaMode.md → When an answer does not complete](../../ArenaMode.md#when-an-answer-does-not-complete)).
 - **ARENA-8 Reveal.** After the vote, each pane header shows the model name
   (a model mark + friendly name, the same avatar-like mark the feed uses), the
   provider, and the ELO delta with sign and arrow (▲ +12 green, ▼ −12 red, –
@@ -277,14 +281,15 @@ Story work needed (capture-tooling agent):
 
 - (Done 2026-11-24: the routes and the stories render `ArenaPageView` and
   `LeaderboardPageView` over their page ViewModels, in the app frame.)
-- Add `pages-arena--streaming-partial` (one pane done, the other writing),
-  `pages-arena--long-answers` (both answers > 1 viewport, code blocks),
-  `pages-leaderboard--sorted-by-win-rate`, `pages-leaderboard--loading`,
-  `pages-leaderboard--error`, `pages-leaderboard--research-leaderboard`.
-- `common-modelsdropdown--arena-mode` must render the dropdown open; if it
-  renders only the trigger, "needs a popup-open story"
-  (`common-modelsdropdown--arena-mode-open`, play clicks the trigger), also
-  in the `popups` group.
+- (Done 2026-11-26: `pages-arena--streaming-partial` and
+  `pages-arena--long-answers`, battle states of the page ViewModel;
+  `common-modelsdropdown--arena-mode` opens the list in its play, in the
+  `popups` group.)
+- `pages-leaderboard--loading` and `--error`: the leaderboard page has no
+  loading or error state yet (its ViewModel shows the last data, or none),
+  so a stand-in option has nothing to show; they wait on those states.
+- `pages-leaderboard--sorted-by-win-rate` and `--research-leaderboard`: the
+  table has no sort control and the categories no Research tab yet.
 
 ### `secondary-pages`
 

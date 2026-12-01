@@ -398,7 +398,13 @@ import { LOCAL_CAPABILITIES } from './capabilities';
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
 
-/** The events with two prevented halts appended (the halts the proxy absorbed). */
+/**
+ * The events with two prevented halts appended (the halts the proxy absorbed),
+ * each followed by the host's publication of the running count — the shape a
+ * real session's stream has (`specs/Prevented-Halts-Metric.md` PHM-AREQ1).
+ * The chip reads the publications; the source events are there so the stand-in
+ * timeline shows what was prevented.
+ */
 function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionEvent[] {
   return [
     ...events,
@@ -409,11 +415,21 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
       ts: '2026-01-26T10:24:10Z',
     } as unknown as SessionEvent,
     {
+      type: 'prevented_halts',
+      count: 1,
+      timestamp: Date.parse('2026-01-26T10:24:10Z'),
+    } as unknown as SessionEvent,
+    {
       type: 'proxy_credential_rotated',
       sessionId,
       upstreamRequestId: 'req-rotate-1',
       accountRotatedTo: 'acct-2',
       ts: '2026-01-26T10:24:20Z',
+    } as unknown as SessionEvent,
+    {
+      type: 'prevented_halts',
+      count: 2,
+      timestamp: Date.parse('2026-01-26T10:24:20Z'),
     } as unknown as SessionEvent,
   ];
 }
@@ -491,7 +507,10 @@ export function defaultTaskDetailsFixture(
     // The centre's three views serve a recorded run (WTA-AREQ13): its wire
     // events (GUI), its terminal (TUI, replayed over the live socket while the
     // session runs) and its LLM traffic (LLM). No hand-written events.
-    events: recordedEventsWithFileEdits(recording),
+    // The host's prevented-halts publications ride the same stream, as they do
+    // in a real session: the header chip reads them (PHM-AREQ1), it does not
+    // count the source events.
+    events: withPreventedHalts(recordedEventsWithFileEdits(recording), sessionId),
     ptyFrames: recording.ptyFrames,
     keyframes: recording.keyframes,
     terminalLines: recordedTerminalLines(recording),

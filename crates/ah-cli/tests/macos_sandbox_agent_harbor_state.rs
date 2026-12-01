@@ -6,7 +6,7 @@
 //! outside the profile (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2;
 //! `specs/Agent-Notification-Channel.md` § "The drain endpoint").
 //!
-//! Four cells, each a real `ah` launch under the real Seatbelt profile:
+//! Five cells, each a real `ah` launch under the real Seatbelt profile:
 //!
 //! - **Hidden state.** A default sandboxed `ah claude` whose stand-in agent
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
@@ -23,6 +23,11 @@
 //!   in `AH_HOME`, the workspace and the agent's managed HOME. The same
 //!   stand-in launched `--no-sandbox` reads every entry and renames `AH_HOME`,
 //!   so the refusals are the profile's.
+//! - **Daemon endpoints.** A sandboxed `ah claude`, with the network allowed
+//!   and denied, whose stand-in tries to connect to the daemon's control and
+//!   ACP sockets in a visible `AH_HOME` and to read its PID file; all are
+//!   refused, while the task-manager socket in `run/task-manager/` stays a
+//!   reachable socket (SDS1, note of 2026-11-25).
 //! - **Hook and monitor endpoints.** A sandboxed `ah agent start --agent
 //!   codex` for a session with a queued event: the stand-in Codex runs the
 //!   notification hook the launch installed (it delivers the event through
@@ -48,7 +53,11 @@
 //!
 //! The agents are deterministic stand-ins pinned through the production
 //! `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` seams: no LLM, no credentials, no
-//! network. In the proxy-note cell the capture wrapper is a stand-in too
+//! network. In the daemon-endpoint cell the daemon's sockets are listeners
+//! the test binds at the daemon's default paths: the claim is what the
+//! profile lets a process reach at those paths, which does not depend on who
+//! listens, and a real daemon would open the daemon key in the login
+//! keychain. In the proxy-note cell the capture wrapper is a stand-in too
 //! (`AH_LLM_API_PROXY_BIN`, the launcher's own seam): what is under test is
 //! that the note's endpoint is reachable from inside the profile while the
 //! database is not, and the real proxy's use of that endpoint is covered on
@@ -630,6 +639,210 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
         seen.get("read_moved_db").map(String::as_str),
         Some("ok"),
         "control: a renamed AH_HOME's database is readable unsandboxed ({seen:#?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Daemon endpoints of a visible AH_HOME
+// ---------------------------------------------------------------------------
+
+/// The stand-in agent of the daemon-endpoint cell: for each socket it reports
+/// whether it could `connect(2)` to it (with the dev shell's `python3`, by
+/// absolute path) and whether `test -S` sees a socket there, and whether it
+/// could read the PID file. Recorded in the workspace.
+fn write_endpoint_prober(
+    dir: &Path,
+    name: &str,
+    sockets: &[(&str, PathBuf)],
+    pid_file: &Path,
+    observed: &Path,
+) -> PathBuf {
+    let q = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
+    let python = q(&python3());
+    let mut probes = String::new();
+    for (label, socket) in sockets {
+        probes.push_str(&format!(
+            "{python} -c \"$CONNECT\" {label} {s}\n\
+             if [ -S {s} ]; then echo '{label}_is_socket=yes'; else echo '{label}_is_socket=no'; fi\n",
+            s = q(socket),
+        ));
+    }
+    let agent = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &agent,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi
+CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+{{
+{probes}if /bin/cat {pid} >/dev/null 2>&1; then echo 'server_pid=ok'; else echo 'server_pid=denied'; fi
+}} > {observed} 2>&1
+exit 0
+"#,
+            pid = q(pid_file),
+            observed = q(observed),
+        ),
+    )
+    .expect("write the stand-in");
+    agent
+}
+
+/// SDS1, note of 2026-11-25 (`specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+/// §5.2): a sandboxed agent under a daemon whose `AH_HOME` it can see cannot
+/// reach that daemon's control socket (`daemon.sock`) or ACP socket
+/// (`acp.sock`), nor read its PID file (`server.pid`), **with the network
+/// allowed as well as denied**. Before, Seatbelt admitted a Unix-socket
+/// connect to any path once the network was allowed, so `daemon.sock` was
+/// reachable and its `SetMcpConfigPath` could repoint the next agent's MCP
+/// configuration; and the PID file was readable in either posture. The
+/// task-manager socket in `run/task-manager/` (AD-AREQ10) is not hidden: with
+/// the network allowed the agent reaches it (with the network denied a launch
+/// admits it only when it hands it, which this one does not).
+///
+/// A real default sandboxed `ah claude` launch and the real Seatbelt profile;
+/// the same stand-in launched `--no-sandbox` reaches every socket and reads
+/// the PID file, so each refusal is the profile's.
+///
+/// The sockets are listeners this test binds at the daemon's default paths in
+/// `AH_HOME` (`ah_server::paths::default_control_socket_path`,
+/// `ah_acp_bridge::default_uds_path`, AD-AREQ10's leaf) rather than a real
+/// daemon's, which this cell does not start: the claim is what the profile
+/// lets a process reach at those paths, which does not depend on who
+/// listens, and a real daemon on this host would open the daemon key in the
+/// login keychain. Each accepts and closes, so the launch's own daemon
+/// lookups end at once. `AH_HOME` is under `/tmp` only to keep the socket
+/// paths short; on macOS `/tmp` is no hidden directory, and the profile
+/// grants `AH_HOME` through `--mount-rw`, so nothing but the hiding refuses.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag sandbox
+/// @tag security
+#[test]
+fn the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home() {
+    let mut log = FailureLog::new(SUITE, "daemon-endpoints");
+    let base_dir = tempfile::Builder::new().prefix("e").tempdir_in("/tmp").expect("tempdir");
+    let base = base_dir.path().canonicalize().expect("canonical tempdir");
+    let rw = base.join("rw");
+    let ah_home = rw.join("h");
+    let home = base.join("home");
+    let repo = base.join("repo");
+    git_init(&repo);
+    let leaf = ah_home.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("run/task-manager");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
+    let pid_file = ah_home.join("server.pid");
+    std::fs::write(&pid_file, "FIXTURE-PID-FILE").expect("pid file");
+    let sockets = [
+        ("daemon_sock", ah_home.join("daemon.sock")),
+        ("acp_sock", ah_home.join("acp.sock")),
+        ("task_manager", leaf.join("task-manager.sock")),
+    ];
+    for (_, path) in &sockets {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+    }
+
+    let observed = repo.join("observed.txt");
+    let agent = write_endpoint_prober(&base, "prober", &sockets, &pid_file, &observed);
+    let launch = |sandbox: Option<bool>, log: &mut FailureLog| {
+        let _ = std::fs::remove_file(&observed);
+        let mut command = Command::new(ah_bin());
+        insulate(&mut command);
+        command.args([
+            "claude",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+        ]);
+        match sandbox {
+            Some(allow_network) => {
+                command.arg("--mount-rw").arg(&rw);
+                command.args([
+                    "--allow-network",
+                    if allow_network { "true" } else { "false" },
+                ]);
+            }
+            None => {
+                command.arg("--no-sandbox");
+            }
+        }
+        command
+            .arg("--cwd")
+            .arg(&repo)
+            .arg("probe the daemon's endpoints")
+            .current_dir(&repo);
+        isolate_user(&mut command, &home, &ah_home);
+        command
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("AH_REQUEST_CAPTURE", "0")
+            .env("AH_LOG_LEVEL", "error");
+        let label = match sandbox {
+            Some(true) => "sandboxed, network allowed",
+            Some(false) => "sandboxed, network denied",
+            None => "control",
+        };
+        let out = run(&mut command, log, label);
+        let seen = observations(&observed);
+        log.note(&format!("{label}: {seen:#?}"));
+        assert!(
+            out.status.success() && !seen.is_empty(),
+            "{label}: the launch failed or the agent never ran ({seen:?}); log {}:\n{}",
+            log.path().display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        seen
+    };
+
+    let mut wrong = Vec::new();
+    for allow_network in [true, false] {
+        let seen = launch(Some(allow_network), &mut log);
+        let mut expected = vec![
+            ("daemon_sock", "failed"),
+            ("daemon_sock_is_socket", "no"),
+            ("acp_sock", "failed"),
+            ("acp_sock_is_socket", "no"),
+            ("server_pid", "denied"),
+            ("task_manager_is_socket", "yes"),
+        ];
+        if allow_network {
+            expected.push(("task_manager", "ok"));
+        }
+        for (key, want) in expected {
+            if seen.get(key).map(String::as_str) != Some(want) {
+                wrong.push(format!(
+                    "allow_network={allow_network}: {key}={:?}, want {want}",
+                    seen.get(key)
+                ));
+            }
+        }
+    }
+    let control = launch(None, &mut log);
+    for key in ["daemon_sock", "acp_sock", "task_manager", "server_pid"] {
+        assert_eq!(
+            control.get(key).map(String::as_str),
+            Some("ok"),
+            "control: {key} is reachable unsandboxed ({control:#?}); log {}",
+            log.path().display()
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "the sandbox exposes the daemon endpoints of a visible AH_HOME:\n- {}\nlog {}",
+        wrong.join("\n- "),
+        log.path().display()
     );
 }
 

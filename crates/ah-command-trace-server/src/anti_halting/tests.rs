@@ -655,7 +655,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     for _ in 0..3 {
         monitor.record_api_call();
     }
-    monitor.update_workspace_progress(0, 0, None);
+    monitor.update_workspace_progress(0, 0, 0);
     let deliberating = monitor.time_since_meaningful_change();
     assert!(
         deliberating >= STALL,
@@ -664,7 +664,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     assert!(monitor.check_stall_detection().is_some());
 
     // A file written is.
-    monitor.update_workspace_progress(1, 0, None);
+    monitor.update_workspace_progress(1, 0, 0);
     let after_a_write = monitor.time_since_meaningful_change();
     assert!(
         after_a_write < deliberating && after_a_write < STALL,
@@ -672,16 +672,19 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     );
     assert!(monitor.check_stall_detection().is_none());
 
-    // And so is a new command, while running the same one again is not.
+    // And so is a new command, while a count that did not grow is not: the
+    // caller counts only the runs that were not a repeat of the one before
+    // (`ah_agents`' live monitor), so the same command again leaves it as
+    // it was.
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_a_command = monitor.time_since_meaningful_change();
     assert!(
         after_a_command < STALL,
         "a command the agent had not run is progress: {after_a_command:?}"
     );
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_the_same_command = monitor.time_since_meaningful_change();
     assert!(
         after_the_same_command >= STALL,
@@ -2818,20 +2821,17 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         survivors.is_empty(),
         "session end terminates it: {survivors:?} {log}"
     );
+    // Read from the process table, not through a `ps` subprocess: a `ps` that
+    // cannot be run is no evidence of death, and this assertion would then
+    // hold without checking anything (`ah_test_process_tree::state`).
     let gone = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let alive = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .reliable_output()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let s = s.trim();
-                    !(s.is_empty() || s.starts_with('Z'))
-                })
-                .unwrap_or(false);
-            if !alive || Instant::now() >= deadline {
-                break !alive;
+            if ah_test_process_tree::pid_terminated(pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

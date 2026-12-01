@@ -49,6 +49,16 @@
   {"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Created test.txt successfully."}}
   #+end_example
 
+** 2026-11-28, on arch
+
+   On agent-harbor branch =status-bar-m9g= the three tests
+   (=integration_test_codex_git_isolation=, =_in_place=, =_sandbox=) do not
+   fail but time out at nextest's 240 s limit on every run, at =236c47c72b=
+   and with M9g parts 3-5 applied alike (run alone with
+   =just test-rust-package-focused ah-cli --lib -E 'test(=task::tests::integration_test_codex_in_place)'=).
+   Whether the hang is this issue's missing =python3= or another cause is not
+   yet known.
+
 * Suggested direction
 
   Decide where =python3= comes from for agent-driven tests (the test's

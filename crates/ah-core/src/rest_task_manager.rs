@@ -650,6 +650,17 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // The session host's published prevented-halts count
+        // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1), forwarded 1:1. This
+        // projection never counts anything: the number the daemon (or the live
+        // recorder hosting the session) computed with
+        // `ah_analytics::SessionPreventedHalts` is handed on unchanged, so the
+        // status row's "N halts prevented" indicator shows the one computation
+        // and the TUI holds no counting rule of its own.
+        ah_rest_api_contract::SessionEvent::PreventedHalts(event) => SessionEvent::PreventedHalts {
+            count: event.count,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -1034,7 +1045,7 @@ pub fn create_task_request_for_launch(
         delivery: None,
         output,
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: vec![],
@@ -1053,6 +1064,7 @@ pub fn create_task_request_for_launch(
         )),
         sub_session_launch: None,
         priority: None,
+        origin_front_end: params.origin_front_end().cloned(),
         allowed_tools: None,
     }
 }

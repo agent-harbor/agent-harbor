@@ -636,6 +636,22 @@ fn explicit_codex_home() -> Option<PathBuf> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+/// The Codex configuration directories whose hook trust a launch with
+/// `config` carries onto the `CODEX_HOME` it runs Codex with
+/// ([`crate::codex_hook_trust::relocated_hook_states`]): the caller's
+/// exported `CODEX_HOME`, the launch home's `.codex` when that is the
+/// caller's own home, and the real user's `~/.codex` (whose `config.toml` an
+/// isolated session home copies). Shared by the native Codex adapter and the
+/// ACP adapter's `codex-acp` bridge, which prepare the same homes.
+pub(crate) fn user_hook_trust_origins(config: &AgentLaunchConfig) -> Vec<PathBuf> {
+    let mut origins: Vec<PathBuf> = explicit_codex_home().into_iter().collect();
+    if !config.uses_isolated_home() {
+        origins.push(config.home_dir.join(".codex"));
+    }
+    origins.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
+    origins
+}
+
 /// The `CODEX_HOME` a host-home launch runs with: one named in the launch's
 /// own environment (`ah agent start` names the projection home of a selected
 /// stored account there), else the caller's explicit one, else
@@ -1549,7 +1565,7 @@ impl CodexAgent {
         // Escape a value for use inside a TOML basic string (`"..."`).
         // Backslashes and double-quotes must be escaped or the parser interprets
         // `\a`, `\d`, `\t`, ... as escape sequences and rejects the config with
-        // `missing escaped value`. Mirrors the helper in `extras_translate.rs`.
+        // `missing escaped value`. Mirrors the helper in `extensions_translate.rs`.
         fn toml_escape_basic(value: &str) -> String {
             value.replace('\\', "\\\\").replace('"', "\\\"")
         }
@@ -1585,7 +1601,7 @@ impl CodexAgent {
                     // Values are written as TOML basic strings (`"..."`), so every
                     // backslash and double-quote must be escaped. On Windows this is
                     // load-bearing: an unescaped path like
-                    // `D:\ah\dev\agent-harbor\target\debug\extras_fixture_mcp.exe`
+                    // `D:\ah\dev\agent-harbor\target\debug\extensions_fixture_mcp.exe`
                     // trips TOML's escape parser at `\a` / `\d` / `\t`, and Codex
                     // refuses to load the config with
                     // `missing escaped value, expected 'b', 'e', 'f', 'n', 'r', '\\', '"', ...`.
@@ -2085,14 +2101,10 @@ impl AgentExecutor for CodexAgent {
         // `CODEX_HOME` carries nothing: an entry already keyed by the home
         // Codex runs with is never re-keyed.
         let notification_hooks = codex_notification_hook_entries(&config);
-        let carried_trust = {
-            let mut origins: Vec<PathBuf> = explicit_codex_home().into_iter().collect();
-            if !using_custom_home {
-                origins.push(config.home_dir.join(".codex"));
-            }
-            origins.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
-            crate::codex_hook_trust::relocated_hook_states(&codex_home, &origins)
-        };
+        let carried_trust = crate::codex_hook_trust::relocated_hook_states(
+            &codex_home,
+            &user_hook_trust_origins(&config),
+        );
         let hook_overrides = crate::agent_compaction::launch::codex_launch_overrides(
             config.compaction.as_ref(),
             &notification_hooks,

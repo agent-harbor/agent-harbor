@@ -819,6 +819,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         })
         .await
@@ -2211,7 +2212,8 @@ async fn session_account_affinity_roundtrips_on_real_postgres() {
 #[tokio::test]
 async fn cloud_sessions_roundtrip_on_real_postgres() {
     use ah_domain_types::cloud_session::{
-        CloudSessionFilter, CloudSessionRecord, CloudSessionState,
+        CloudLandStatus, CloudLandStep, CloudSessionFilter, CloudSessionLand, CloudSessionRecord,
+        CloudSessionState,
     };
     use ah_local_db::CloudSessionStore;
 
@@ -2255,6 +2257,33 @@ async fn cloud_sessions_roundtrip_on_real_postgres() {
     let merged = store.merge(&org, &newer, 7).await.expect("merge newer");
     assert_eq!(merged.account, "work", "a launch fact is set once");
     assert_eq!(merged.branches, ["claude/x"]);
+
+    // The `lands` column (migration 20261126000200_cloud_session_lands)
+    // round-trips and is joined per key by the newer entry.
+    let landing = |at: i64, step: CloudLandStep| CloudSessionLand {
+        target_repo: "github.com/org/repo".to_string(),
+        target_branch: "agents".to_string(),
+        source: "branch:claude/x".to_string(),
+        step,
+        status: CloudLandStatus::Ok,
+        updated_at_ms: at,
+        ..CloudSessionLand::default()
+    };
+    let landed = CloudSessionRecord {
+        lands: vec![landing(20, CloudLandStep::Done)],
+        ..merged.clone()
+    };
+    store.merge(&org, &landed, 7).await.expect("merge lands");
+    let older = CloudSessionRecord {
+        lands: vec![landing(10, CloudLandStep::Fetch)],
+        ..merged.clone()
+    };
+    let merged = store.merge(&org, &older, 7).await.expect("merge older lands");
+    assert_eq!(merged.lands, [landing(20, CloudLandStep::Done)]);
+    assert_eq!(
+        store.get(&org, "session_pga").await.expect("get").expect("row").record,
+        merged
+    );
     assert_eq!(
         store.unshared(&org).await.expect("unshared"),
         vec![merged.clone()]

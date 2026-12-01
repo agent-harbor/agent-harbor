@@ -1880,7 +1880,7 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.312). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
 The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
@@ -2108,12 +2108,12 @@ own and returns at once (`HangAction::TriggerDiagnosis`); later checks relay the
 per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation steps and act on
 its verdict:
 
-- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`)
-  while `max_timeout_extensions` remain;
+- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`).
+  A progressing command is never concluded, however many extensions it has had (`AAH-AREQ3`):
+  once `max_timeout_extensions` are used, each later deadline runs the full ladder, and a
+  command the ladder finds progressing is extended again;
 - **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
-  conclusion (`HangAction::Kill`). Once the extensions are exhausted the engine is asked for
-  the full ladder regardless of progress, so a command that "progresses" forever is still
-  concluded, and its bundle says how many extensions it was granted;
+  conclusion (`HangAction::Kill`). The bundle says how many extensions the command was granted;
 - **process gone** — nothing is concluded (there is no stall; the command's end is on its
   way) and the deadline is re-armed for a full timeout;
 - **uninspectable** (another user's process, an unsupported platform, the engine thread
@@ -2273,13 +2273,11 @@ relays every trace notification to it, so no bridge shadows another.
   (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
   conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
   `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
-  REST executor hands each session's recorder its database and the session's organization in
-  those variables, replacing any operator override of them (with a warning). A server whose
-  database is not a SQLite file (PostgreSQL, or in memory) keeps no agent notification queue at
-  all — the queue is a SQLite store — so the executor tells the recorder
-  (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records conclusions but
-  publishes them nowhere, saying so once, rather than into a default database the session's
-  readers never open.
+  REST executor hands each session's recorder its queue and the session's organization in
+  those variables, replacing any operator override of them (with a warning). Every server
+  keeps its sessions' queues, whatever its own database
+  ([Agent-Notification-Channel.md § Whose queue a producer publishes to](Agent-Notification-Channel.md#whose-queue-a-producer-publishes-to)),
+  so a conclusion is never persisted without being published.
 - **Shim safety.** The shim is never injected into an image that cannot take it — neither by
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
@@ -2718,6 +2716,42 @@ retention_hours = 24
 max_total_size = "1GB"
 ```
 
+**Redirect log retention:**
+
+Until `output_dir`, `retention_hours` and `max_total_size` are honoured (M23; see "Not honoured
+yet" under the configuration reference), the guard writes each redirect log as
+`output-guard-<pid>-<millis>.log` in `/tmp`. `<pid>` is the process that wrote it, the log's
+_writer_: the `ah` process hosting the agent. Unbounded, these logs filled hosts' disks: a single
+live log reached 9.3 GB, and one host held 92 GB of logs whose writers were gone
+(`issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org`).
+On a host whose `/tmp` is a 32 GB tmpfs, the logs used its quota and failed an unrelated release
+build. Four rules bound them, so that the default `/tmp` stays safe on such a host
+(`ah_output_guard::retention`):
+
+1. **Each log is capped**, at 64 MiB by default (`max_redirect_file_bytes`). The log is written in
+   two halves: when the current half is full it moves to `<log>.1`, discarding the half before it,
+   and a new half starts with a marker line saying so. The log therefore always ends with the
+   command's latest output; the summary's head lines keep its start.
+2. **A writer's logs together stay within a budget**, 256 MiB by default
+   (`max_redirect_bytes_per_writer`). Before a writer starts a log, it removes its own oldest
+   finished logs until they and the new log fit. A log a command of the same writer is still
+   writing is never removed, nor is another writer's. A per-log cap alone does not bound a
+   long-lived session: one held 52 logs, 2.5 GB. With both bounds, `n` live sessions keep
+   at most `n` × 256 MiB, plus 64 MiB per writer that died in the last day.
+3. **A writer that exits normally removes its logs** (an exit handler: returning from `main` or
+   calling `exit`). A log must outlive its command, since the agent is told to read it, but
+   nothing reads it once its writer is gone.
+4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory. A
+   writer is dead when its pid no longer exists (`kill(pid, 0)` fails with `ESRCH`; another
+   user's live process answers `EPERM` and counts as live). Of each dead writer's logs, the sweep
+   keeps the newest, for diagnosing the death, until it is a day old by its last write, and
+   removes the others at once. Logs of live writers are never touched.
+
+A writer that aborts or is killed runs no exit handler, so its last log is what remains for
+diagnosis, within the cap. A dead writer whose pid was reused looks live until that process ends
+too. Where neither `kill(pid, 0)` nor `atexit` exists (Windows), only the cap and the budget
+apply.
+
 ### Agent Loop Detector
 
 Beyond OS-level hangs, agents can get stuck in **behavioral loops**: repeatedly trying the same failing approach, reading the same files, or running the same tests.
@@ -3098,7 +3132,21 @@ when, and only when, one of three **cumulative** counters changes
 - **output was produced** by a monitored command, in any quantity worth a
   line;
 - a **new command** was run. Running the _same_ command again is not
-  progress — that is the loop detector's business.
+  progress — that is the loop detector's business. A run is seen by either
+  of two sources: the command-trace shim's report of the command's shell,
+  or the agent's own command tool call in its native session file (Claude
+  Code's `Bash`, Codex's `exec_command`, Gemini CLI's `run_shell_command`,
+  …: `AgentActivity::CommandRun`). Each source decides "the same command"
+  against its own previous run, because the two spell one run differently
+  (the shell and its wrapper, the command string the agent wrote), and the
+  counter is the number of runs either source saw as new. The session file
+  is what makes this hold where the shim cannot see the agent's commands:
+  on macOS Claude Code's binary is signed with the hardened runtime, so
+  dyld never loads the shim into it, and a session whose every command was
+  invisible to the shim was told, while it ran a command a minute, that it
+  had run none. A command tool call is still a model turn as well, and is
+  counted as one; the loop detector counts the shim's reports alone, so one
+  run is never two repeats.
 
 What deliberately does **not** move it: model turns and file reads. Those are
 counted instead, and they are what the classification is made of —
@@ -3120,7 +3168,9 @@ looks exactly like one that is stuck — and the recorder has no turn-end
 signal to separate them. What the two rules leave is the case worth
 reporting: the agent is doing things and none of them changes anything. A
 new instruction from a human resets the baseline, which is the same signal
-from the other side.
+from the other side. The new baseline is taken at the counters as they stand,
+so what the session wrote, printed or ran before the instruction is not
+taken for progress after it.
 
 A concluded stall is published as one class-1 `thinking.stall`, with the
 same once-and-retracted contract and the same substrate-only summary as
@@ -3777,7 +3827,8 @@ silently accepted:
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
   redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
-  observes output;
+  observes output, and its redirect logs follow the fixed rules of § "Output Guard" → "Redirect
+  log retention";
 - `[anti_halting.diagnostics] freeze_before_capture`: a Linux cgroup v2 operation, Agent
   Notification Channel M13; it does not apply on macOS (logged at debug level there);
 - `[anti_halting.diagnostic_agent]`: no milestone implements the diagnostic agent yet

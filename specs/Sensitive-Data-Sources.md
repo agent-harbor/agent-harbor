@@ -42,7 +42,7 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Chat/session history store and REST endpoints                     | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                                                                                            |
 | Data-source configuration and grants                              | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                                                                  |
 | Composition with repository provider/account routing              | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                                                            |
-| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9                                                                                                                                |
+| Sandbox hiding of data-source stores                              | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores since SDS9; personal browser profiles on Linux only (SDS28)                                                                               |
 | Daemon authentication, session capability tokens                  | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                                                                                             |
 | Step-up, read budgets, masking, audit                             | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                                                                                                 |
 | Authenticated endpoints (database and RPC brokers)                | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10))                                                                         |
@@ -224,7 +224,10 @@ What exists today, stated plainly so the planned work is measured against it:
   and CLI databases, key files, `recordings/` and the credential `vault/`
   (since 2026-11-13 also the credential registry's `credentials/keys/` and
   `credentials/temp/`, and the remote-server API keys `keys/*.apikey` beside
-  the user configuration)
+  the user configuration; since 2026-11-25 on Linux and macOS also the
+  daemon's `daemon.sock`, `acp.sock` and `server.pid` in each state root,
+  and since 2026-11-27 the Background Process's `ah-background.sock` and
+  `ah-background.lock` beside them)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too
@@ -423,8 +426,8 @@ same store.
 ```toml
 [data-sources.llm-chat-history]
 agent-access = "granted"            # never | granted
-allowed-providers = ["anthropic", "custom:home-llm"]
-allowed-accounts = ["claude:personal"]
+allowed-providers = ["anthropic", "google", "custom:home-llm"]
+allowed-accounts = ["claude:personal", "google:corp"]
 human-access = "step-up"            # open | step-up | locked
 masking = true
 read-budget = { sessions-per-hour = 20, bytes-per-hour = "2MiB" }
@@ -484,12 +487,72 @@ A session `S` can read source `D` only when all three hold:
   A stored key authenticates as the user to a model provider or to an Agent
   Harbor server, outside the governed path; the daemon and the launcher read
   them outside the sandbox, and a session gets an account only by projection.
-  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
+  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry, and
+  since 2026-11-27 each state root whole),
   macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
   every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
   entries inside Agent Harbor's directories, not the directories, so the
-  daemon socket under `$AH_HOME` stays reachable, and a session's own
+  daemon socket under `$AH_HOME` stays reachable (until 2026-11-25, see the
+  note below), and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  _Note (2026-11-25):_ on Linux and macOS the set also names the daemon's
+  endpoints in every state root, `$AH_HOME` included: its control socket
+  (`daemon.sock`), its ACP socket (`acp.sock`) and its PID file
+  (`server.pid`). The reason above for leaving the root's socket reachable no
+  longer holds. A sandboxed workload is handed only the task-manager socket,
+  and an `AH_HOME` daemon binds that socket in its own
+  `$AH_HOME/run/task-manager/` leaf, which the launch carries
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10); the root still
+  holds the transition path `task-manager.sock` for older clients, which is
+  left visible on macOS. A workload that could connect to a visible
+  `daemon.sock` (an `AH_HOME` such as `~/.agent-harbor`, which no hidden
+  directory covers) could ask the daemon to repoint the MCP configuration of
+  every session it prepares next. On Linux the entries were covered like the
+  others above, so only while they existed when the sandbox started: a daemon
+  that started, or restarted, after that bound sockets the sandbox did not
+  cover. Since 2026-11-27 the Linux sandbox hides each state root itself
+  behind an empty tmpfs (the daemon's socket fallback directory
+  `~/.local/share/agentharbor` counts as one, and so does the launch's
+  daemon directory when it lies in a root; the launcher creates a missing
+  root first, unless another user owns its location or the location is not
+  writable) and carries across only what the launch hands the workload in it
+  (the `run/task-manager/` leaf, or the transition socket alone when that is
+  the socket the launch hands over; the agent's managed home;
+  `$AH_HOME/config.toml`), so it covers an endpoint whenever the daemon binds
+  it. Roots and carried paths are compared with symbolic links resolved. The
+  set also names the Background Process's `ah-background.sock` and
+  `ah-background.lock` beside `server.pid` since that date. `/`, a root the
+  launch grants itself, a root that is the user's `HOME` or contains it, an
+  `AH_HOME` that is the workload's `HOME`, a root the launcher skipped, and a
+  daemon directory outside every root keep the entry-by-entry hiding, so an
+  endpoint created in one of them after launch is visible. Also not covered:
+  an endpoint an override moves out of the state roots (`AH_SOCKET_DIR`,
+  `AH_DAEMON_CONTROL_SOCK`, `--control-sock`, `AH_DAEMON_PID_FILE`,
+  `AH_BACKGROUND_LAUNCHER_SOCK`, `AH_BACKGROUND_INSTANCE_LOCK`), the
+  `/tmp/io.agentharbor` socket fallback when the private `/tmp` is disabled
+  (`tmpfs_size = "0"`), a daemon directory inside a carried path (logged), a
+  root the host renames or removes during the session, and late scoped
+  directories in a carried `run/task-manager/`
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.2, §5.4.1). On macOS the
+  Seatbelt deny rules also refuse a Unix-socket connect to each hidden path,
+  with the network allowed too. Windows, whose control socket cannot attest
+  its peer, is unchanged. The control socket refuses the same requests to a
+  sandboxed peer on its own ([Halt-Discovery.md § "Investigation of silent
+  sessions"](Halt-Discovery.md#investigation-of-silent-sessions)), so either
+  half closes the path. Tests:
+  `test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root`,
+  `test_sandbox_hides_daemon_endpoints_bound_after_it_starts`,
+  `test_sandbox_hides_a_root_whose_transition_socket_it_carries`,
+  `test_sandbox_hides_state_roots_absent_at_launch`,
+  `test_sandbox_hides_a_symlinked_state_root_whole_and_carries_resolved_grants`
+  and `test_sandbox_keeps_a_daemon_directory_outside_the_state_roots_visible`
+  (sandbox-core, Linux),
+  `the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home`
+  (`crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs`, macOS) and
+  `test_a_sandboxed_launch_cannot_reach_the_endpoints_of_a_visible_ah_home_daemon`
+  (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`,
+  Linux, a real `AH_HOME` daemon).
   With the daemon database hidden, a session's notification readers (its
   hook, Active Proxy note, own monitor and TUI injection) reach its queue
   only through the drain endpoints the launcher binds outside the sandbox:
@@ -501,17 +564,18 @@ A session `S` can read source `D` only when all three hold:
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
   stores a history account names are hidden like a directory source the session
   is not granted ([as implemented](#history-adapters-as-implemented-sds9)).
-- On Linux, the person's web browser profile directories (Firefox's and its
-  forks' profiles, Chromium's, Chrome's, Brave's, Edge's, Vivaldi's and
-  Opera's user data directories, GNOME Web's and qutebrowser's, with their
-  Flatpak and Snap homes), each hidden whole: their cookie stores hold the
+- The person's web browser profile directories, on every platform (on Linux
+  Firefox's and its forks' profiles, Chromium's, Chrome's, Brave's, Edge's,
+  Vivaldi's and Opera's user data directories, GNOME Web's and qutebrowser's,
+  with their Flatpak and Snap homes; on macOS and Windows the same browsers'
+  profile and user data directories, and Safari's data on macOS), each hidden
+  whole: their cookie stores hold the
   signed-in WebUI's `ah_ui_session` cookie, which reads every session's
   history here, and the person's sessions with every other site. Browser
   caches and the browsers automation tools download (Playwright's
   `~/.cache/ms-playwright`) stay visible, so an agent can run a browser, just
   not on the person's own profile. _(Operator decision of 2026-11-19, relayed
-  by fm-mgr, recorded in Department SaaS Connectors M6; on Linux only, in the
-  same set, `crates/ah-domain-types/src/browser_stores.rs`, joined in
+  by fm-mgr, recorded in Department SaaS Connectors M6; in the same set, `crates/ah-domain-types/src/browser_stores.rs`, joined in
   `agent_harbor_sensitive_paths_on_host`; the list is in
   [Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md).
   Wording agent-proposed, needs the SDS owner's acknowledgement.)_
@@ -587,12 +651,12 @@ a read-only tree, the read methods in the same classifier
 accepts only these credentials, and answers `401` with problem type
 `data-auth-required` when none is present:
 
-| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                                                                                                                                                                                                                      |
-| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals)                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`. Under the same two headers it also decides connector proposals on a single-user server (operator decision Q); the Linux sandbox hides the browser profiles that keep a copy of it (above) |
-| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                                                                                                                                                                                                                |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals)                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`. Under the same two headers it also decides connector proposals on a single-user server (operator decision Q); the sandbox hides the browser profiles that keep a copy of it (above) |
+| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 An `AhSdkToken` is not a data credential: it names a task, not granted
 sources, and the SDK route allowlist already refuses data endpoints. A
@@ -794,9 +858,8 @@ SDS5 closes is content access by any caller that can only make HTTP requests:
 other local users, browser pages and DNS rebinding, and sandboxed agents. The
 one gap left among them is a signed-in WebUI's cookie reaching another
 loopback server the user's browser visits (above). A sandboxed agent cannot
-copy the cookie from the browser's own store on Linux, where the sandbox hides
-the browser profiles (the `sensitive-data` set above); the macOS and Windows
-sandboxes do not hide them yet.
+copy the cookie from the browser's own store, because the sandbox hides the
+browser profiles (the `sensitive-data` set above).
 
 ### Step-up
 
@@ -891,10 +954,10 @@ lower it, as for the other read-budget keys, and `policy_floor` enforces that.
 or `locked` still requires a grant and still prompts. The user chose that
 configuration (SDS-AREQ8), and the operator's decision concerns the default.
 
-**Unmasking is unchanged.** Revealing one masked value still needs a step-up
-and its own small budget ([§ Display is disclosure](#display-is-disclosure)).
-The operator's decision covers the navigation screen. Whether it should cover
-reveals too is in § Open questions.
+**Unmasking is unchanged.** Lifting masking still needs a step-up grant
+([§ Display is disclosure](#display-is-disclosure)). The operator's decision
+covers the navigation screen. Whether it should cover lifting masking too is in
+§ Open questions.
 
 **Audit.** Every first-party read records the kind `first-party-ui` on the
 policy decision log entry, with the same fields as other reads, so the audit
@@ -914,7 +977,7 @@ step-up was the control against same-user software.
   because the cookie is refused on same-site and cross-site requests. A
   REST credential and agent sessions keep their budgets and never step up. A
   third-party UI credential keeps the step-up. Masking and audit apply to
-  every kind. Per-item reveals keep their step-up.
+  every kind. Lifting masking keeps its step-up.
 - _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
   anything the app displays can be read from the screen. The first-party
   ceiling is what bounds a full extraction through the app, and it is slower
@@ -928,7 +991,7 @@ step-up was the control against same-user software.
 2. Scripted REST clients with an API key: the spec says they never step up, so
    a scripted loop meets `429` at its budget and there is no step-up point.
    Should a REST credential ever step up?
-3. Should per-item reveals keep the step-up, as proposed, or follow the
+3. Should lifting masking keep the step-up, as proposed, or follow the
    navigation decision?
 
 ### Masking
@@ -1785,8 +1848,13 @@ token, so an agent cannot approve its own request):
 `{"decision": {"action": "allow" | "allow-for-session" | "deny"}}`. An
 unanswered request is refused when the timeout passes (30 seconds, the
 Approval Bus's default; `ServerConfig::endpoint_approval_timeout`), and so is
-one whose surface cannot be reached. An approval for the session admits the
-same canonical operation again without asking.
+one whose surface cannot be reached. A session has at most one endpoint
+approval pending at a time, across all its connections and sources, as the
+Approval Bus asks one question at a time: a dynamic operation that arrives
+while another is pending is refused at once, audited, and not announced. A
+pending request waits without holding a daemon thread, so pending approvals
+cannot exhaust the daemon for other sessions. An approval for the session
+admits the same canonical operation again without asking.
 
 **Audit.** Every connection, every operation decision and every exchange's
 usage is a record of verb `data-source.endpoint` in the hash-chained policy
@@ -1834,11 +1902,6 @@ returned. It never holds a literal value, a result, or the credential.
   SHA-256 of the statement's canonical text, literals included, so a reader
   of the audit log who guesses a low-entropy literal can confirm the guess.
   The audit view is human-UI-only.
-- **Approval requests are not rate-limited.** Each pending request holds a
-  daemon worker thread until it is answered or times out, and a session can
-  open many connections; a session with `allow-dynamic` can flood the
-  approval surface for the length of the timeout
-  ([issue](../issues/2026-10-24-endpoint-approval-requests-are-not-bounded-per-session.org)).
 - **Same-user processes.** The broker refuses connections without the
   session's token, but a same-user process can read the token from the
   agent's environment, as it can read the vault's files and guess its
@@ -1922,13 +1985,18 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the
   daemon's masking as the filter whenever the read is masked (always for an
-  agent), so a masked secret can be neither matched nor quoted in a snippet,
-  and the masked count reaches the audit record. The filter covers every text
+  agent), so a masked secret can be neither matched (by a query or by the
+  `participant` and `partition` filters) nor quoted in a snippet, and the
+  masked count reaches the audit record. The filter covers every text
   field of the model, not only bodies and titles: ids (a message's, its
   author's, its reply parent and thread), reaction labels, attachment kinds,
   the partition, the platform and its conversation id; only the
   conversation's own id (the handle a reader passes back), the fixed
   vocabulary and the times are left as they are;
+- **a read that finds nothing is a read.** A `404` by id and a
+  `chat_recent_history` room lookup that finds nothing are audited as
+  `not-found` records with no content and charged one snippet, so guessing
+  ids or rooms costs budget and leaves a trail like any other read;
 - **sync cursors** are rows of `history_sync_cursors` (source, partition, a
   position sealed under the history key, completion, a count), one per source
   partition. `sync_adapter` drives a `HistoryAdapter` a page at a time and
@@ -2058,16 +2126,6 @@ as before.
   provider account, `SyncPage::account`, and such a page is keyed
   `id:<account id>`.)
 - **The WebUI and the GUI** still read `/api/v1/chat-history`.
-- **Filters see unmasked fields.** The `participant` and `partition` filters
-  are matched against the stored conversation before it is masked, so a
-  masked reader can confirm a guessed secret-shaped participant name one
-  query at a time
-  ([issue](../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org)).
-- **An empty read is free.** A `404` by id, and a `chat_recent_history` room
-  lookup that finds nothing (a decrypting scan of up to 2 000 conversations),
-  are neither charged nor audited, as on the chat-history tree; a search's
-  candidates are bounded in number, not in bytes
-  ([issue](../issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org)).
 - **Platforms.** The CLI, MCP and REST parts are platform-neutral and verified
   on Linux, the sandbox path through the real Linux sandbox; macOS and Windows
   have not run them.

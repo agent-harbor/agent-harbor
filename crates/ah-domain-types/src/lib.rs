@@ -39,6 +39,7 @@ pub mod executor_features;
 pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;
+pub mod history_index_features;
 pub mod history_key_storage;
 pub mod launch_account;
 pub mod login_surface;
@@ -66,6 +67,7 @@ pub mod session_account;
 pub mod session_event;
 pub mod session_execution_profile;
 pub mod session_handle;
+pub mod session_origin;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
@@ -84,12 +86,13 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AGY_UNLEASH_HOST,
-    REMOTE_PROXY_AMP_AUTH_HOST, REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS,
-    REMOTE_PROXY_CLAUDE_AUTH_HOST, REMOTE_PROXY_DASHSCOPE_HOSTS, REMOTE_PROXY_GITHUB_COPILOT_HOST,
-    REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_OPENROUTER_HOST, REMOTE_PROXY_SESSION_SCOPED_HOSTS,
-    remote_proxy_all_routed_hosts, remote_proxy_intercept_hosts, remote_proxy_optional_ca_hosts,
-    remote_proxy_provider_hosts, remote_proxy_relay_hosts, remote_proxy_second_ca_hosts,
+    ExtensionPieceSupport, ExtensionTranslationCapability, ModelInfo,
+    REMOTE_PROXY_AGY_UNLEASH_HOST, REMOTE_PROXY_AMP_AUTH_HOST, REMOTE_PROXY_AMP_HOST,
+    REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_CLAUDE_AUTH_HOST, REMOTE_PROXY_DASHSCOPE_HOSTS,
+    REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_OPENROUTER_HOST,
+    REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_all_routed_hosts, remote_proxy_intercept_hosts,
+    remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
+    remote_proxy_second_ca_hosts,
 };
 pub use auto_answer_timing::{AutoAnswerTiming, UnknownAutoAnswerTiming};
 pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
@@ -129,6 +132,10 @@ pub use session_event::{
 pub use session_execution_profile::{
     ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,
     SessionExecutionProfileChanged,
+};
+pub use session_origin::{
+    MAX_FRONT_END_ID_LEN, ORIGIN_FRONT_END_ENV, OriginFrontEnd, ParseOriginFrontEndError,
+    TUI_DESCRIPTOR_ID, WEBUI_DESCRIPTOR_ID, is_valid_front_end_id,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

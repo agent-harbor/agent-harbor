@@ -270,7 +270,7 @@ There used to be a third route: with nothing to keep, Codex was pinned to the
 OpenAI API origin with the non-secret `ah-mock-api-key` placeholder. That broke
 the rule above that a placeholder is never sent to a real provider: when the
 redirect was not a test's, the placeholder reached OpenAI, which answered 401
-(the first `ai --ah-lite` fleet matrix, 2026-10-24). Codex's own unattended
+(the first fleet matrix of host-home `ah <agent>` launches, 2026-10-24). Codex's own unattended
 guard did not stop it, because it treated any base URL as an endpoint of the
 caller's own. OpenAI's own origins (`api.openai.com`, `chatgpt.com`) named as
 a base URL are the real provider, so Codex refuses a known placeholder for
@@ -396,13 +396,15 @@ as it did before capture was on by default.
 The two platforms tell these cases apart differently. Linux reports where a
 signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
 signal marked as the supervisor's. It kills the child with the parent-death
-signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
-a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
-process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
-it came from the supervisor the launcher runs under, which the supervisor
-names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
-itself, and the agent does not inherit it. macOS has no parent-death signal,
-so a watchdog process forked from the launcher watches both the launcher and
+signal (`PR_SET_PDEATHSIG`). Darwin reports at most the sender's pid, and not
+even that for a signal that was pending, so on macOS a `SIGINT` is read as the
+terminal's Ctrl-C, which a child in the launcher's process group already
+received. A `SIGTERM` or `SIGHUP` is passed on unless
+the supervisor the launcher runs under wrote it down for that launcher before
+sending it to the whole tree, in the record it names in `AH_TREE_STOP_RECORD`
+([CLI/server.md § Signals and exit status](CLI/server.md#signals-and-exit-status)).
+Each launcher reads that variable for itself, and the agent does not inherit
+it. macOS has no parent-death signal, so a watchdog process forked from the launcher watches both the launcher and
 the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
 does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
@@ -730,27 +732,38 @@ bounded per session, and refused for third-party grants.
 ### Preflight token-budget gate and exactly-once egress accounting
 
 Before an inference request is forwarded upstream, the proxy runs a **preflight
-budget gate**:
+budget gate**. An inference request here is each generation the provider can
+bill: an HTTP inference request, and each generation a recognized long-lived
+transport carries (each `response.create` message on a Responses WebSocket), so
+a socket admitted once cannot start further generations unreserved. A WebSocket
+upgrade by itself reserves nothing.
 
 1. **Estimate** the maximum tokens the call can consume (prompt tokens already
    present plus the request's `max_tokens`/output cap).
 2. **Reserve** that maximum against the authoritative usage ledger (the
    `usage_ledger` in
-   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
-   keyed by the **proxy-minted logical-call id** — the same stable id the retry
-   lineage and the reconcile step (4) use — **not** by the client-supplied
-   idempotency key, which agents may omit. Keying on the logical-call id makes a
-   keyless retry reserve **once** (a client-key-only reservation would double-reserve
-   when the agent sends no key); the client idempotency key, when present, is recorded
-   alongside for cross-checking but is not the reservation key). If the reservation
-   would exceed the session/grant budget, the request is **blocked** with a typed
-   `budget_exceeded` error before any bytes egress.
+   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing)),
+   once per **attempt**, keyed by the **proxy-minted logical-call id** and the
+   attempt number — the retry lineage the reconcile step (4) uses — **not** by the
+   client-supplied idempotency key, which agents may omit. A logical call is one
+   request the agent sent: the proxy mints its id when the request arrives and keeps
+   it for every attempt the proxy itself makes of that request (a replay after a
+   `429` or a lost connection, a move to another account). A request the agent sends
+   again is a new logical call unless it carries the client idempotency key of an
+   open one; the proxy never infers a retry from an equal body, which would merge
+   two deliberate identical calls. Each attempt reserves on its own because the
+   provider may bill every attempt that reached it: an attempt refused before any
+   byte reached the provider releases its reservation, and one whose response was
+   lost stays reserved as `outcome_unknown` until its usage is known. If a
+   reservation would exceed the session/grant budget, the attempt is **blocked**
+   with a typed `budget_exceeded` error before any bytes egress.
 3. **Stream-enforce output caps** while relaying the response, aborting the upstream
    stream if the output exceeds the reserved cap.
-4. **Reconcile on completion:** replace the reservation with the provider's
-   authoritative usage from the response, keyed by `(logical-call id, provider
-request id, idempotency key)` so a retry or duplicate reconciles the same ledger
-   row exactly once rather than double-counting.
+4. **Reconcile on completion:** replace each attempt's reservation with that
+   attempt's authoritative usage from the provider, keyed by `(logical-call id,
+attempt, provider request id)`, so a repeated observation of one attempt
+   reconciles its ledger row exactly once, while two attempts the provider billed
+   are two charges of the same logical call.
 
 Persisting the provider request id, client idempotency key, and retry lineage on the
 `LlmRequest` (above) is what makes reconciliation exactly-once across retries and
@@ -1218,6 +1231,13 @@ Useful developer overrides:
 - `AH_REQUEST_CAPTURE_ORIGINS` supplies comma-separated `IP:PORT` connect
   origins when DNS auto-discovery is not sufficient.
 - `AH_LLM_API_PROXY_BIN` / `LLM_API_PROXY` select the `llm-api-proxy` binary.
+- `AH_LLM_API_PROXY_WORKER_THREADS` sets the proxy's runtime worker count (a
+  positive integer). `raw-tls-mitm-launch` runs two workers by default: it
+  serves one session, and a host runs one per session, so a worker per CPU in
+  each was mostly parked threads ([Auto-Daemonization.md § Work that runs once
+  per host](Auto-Daemonization.md#work-that-runs-once-per-host), R7). The
+  long-lived `proxy` and `serve-remote` keep a worker per CPU. The variable is
+  the fallback that restores more workers without a new build.
 - `AH_NODE_CONNECT_SHIM_PATH` selects the Node connect-redirection shim for
   agents that need host-level Node interception instead of native preload.
 
@@ -1426,7 +1446,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     answered revoked, expired or unknown, or the expiry passed) is written
     at once, before the refusal is answered, so a rejected token is never
     in the file a later start loads. A write that fails is logged at `warn`
-    and tried again with the next change. A crash can lose at most the
+    and tried again with the next change, except that a removal that cannot
+    be written deletes the file instead (an unlink needs no free space): a
+    later start then loads no last good answers rather than one the proxy
+    knows to be revoked, and the next write that succeeds recreates the
+    file from memory. A crash can lose at most the
     additions of the last 5 seconds; each lost token is asked about again
     at its next use, and is refused `503` only if the server is also
     unreachable then.
@@ -2370,7 +2394,7 @@ occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Ba
 and the account-limits store calibrates plan capacity from served usage
 ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
 Both need every request's usage live, in every proxy mode. In remote-proxy mode,
-the mode `ai` launches use, the device's relay is a CONNECT tunnel
+the mode the fleet's `ah <agent>` launches use, the device's relay is a CONNECT tunnel
 (`run_remote_relay_launch`) and the remote proxy that holds the plaintext captures
 nothing for the session, so no usage exists on the device; in local-MITM mode the
 recorder writes `LlmRequest` events to the `.ahr` but not to the live view or the
@@ -2569,7 +2593,12 @@ compaction delivers each record once, live.
   refused. A reader
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
-  again. A recorded remote-mode launch
+  again. A loss before the hub can see it gets the same marker: the proxy
+  numbers each capture session's records (`seq`, from 1, kept across a proxy
+  restart with the backlog), so a record dropped by the queue or the backlog, or
+  held by a hub that restarted, leaves a hole the reader sees as a missing
+  `seq`, and the reader marks its figures partial from that record on. A
+  recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
   next item says, and passes only `remote-proxy` records on: a direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
@@ -2586,23 +2615,42 @@ compaction delivers each record once, live.
   announces the capture session, and for a session it never serves. A stream
   it served ends when the hub restarts, or when a session with no row loses
   its binding. The recorder's feed reconnects after every refusal, failure or
-  end for as long as the recorder wants records, and never gives up:
-  - **Backoff.** The wait before the next attempt starts at 250 ms and
-    doubles with each attempt, up to 5 minutes. Each wait is drawn uniformly
-    from the upper half of the current step, so recorders refused together do
-    not retry together. A session refused for an hour costs the hub 20 to 35
-    requests from each recorder.
-  - **Reset on progress.** The wait returns to 250 ms only when a connection
-    delivers a record the feed had not received before. A connection that
-    opens and ends without a new record, such as the hub's replay of records
-    already received, does not reset it. The hub replays a session's records
-    on each connection, so a wait delays records and never loses them. A launch
-    whose capture session opens after the recorder started (the REST
-    executor's `ah agent start`) is connected within the current wait, at
-    most 5 minutes.
+  end for as long as the recorder wants records, and never gives up. A host
+  runs one feed per session, and every wait is drawn at random so that the
+  feeds of a host do not reach the hub together (`ah_rest_client::herd::StreamPacer`,
+  RA-M11 of the Single-Instance Work plan, after the 2026-11-27 hub restart
+  storms):
+  - **First connection.** The first connection waits up to 3 seconds. A
+    session's records still show almost at once, and a fleet that relaunches
+    every wrapper together connects over seconds rather than in one instant.
+  - **After a disconnect.** When a stream the hub had accepted ends (a hub
+    restart, a dropped connection), the wait is drawn uniformly over 0-30
+    seconds. A restart's reconnects then arrive spread over half a minute,
+    instead of all within a quarter second. A stream that keeps ending
+    without a new record waits the backoff's draw when that is longer, up to
+    a minute.
+  - **Backoff.** Each failure doubles a step that starts at 1 second, and the
+    wait is drawn uniformly from zero to it ("full jitter"). While the hub
+    fails the connection (a `5xx` or `429` answer, a timeout or a connection
+    error), the draw is at most 1 minute. It is never sooner than the hub's
+    `Retry-After` (seconds or an HTTP date), which is honoured up to 10
+    minutes; a longer one is logged and read as 10 minutes. While the hub
+    refuses the session (another `4xx`), the step grows to 5 minutes. A
+    session refused for an hour costs the hub about 30 requests from each
+    recorder.
+  - **Reset on progress.** The step returns to 1 second only when a
+    connection delivers a record the feed had not received before. A
+    connection that opens and ends without a new record, such as the hub's
+    replay of records already received, does not reset it. The hub replays a
+    session's records on each connection, so a wait delays records and never
+    loses them. A launch whose capture session opens after the recorder
+    started (the REST executor's `ah agent start`) is connected within the
+    current wait, at most 5 minutes.
   - **Logging.** The first refusal or failure is logged at info, with the
-    hub's answer (its HTTP status, or the connection error) and the wait
-    before the next attempt. Each failure that differs from the one before is
+    hub's answer (its HTTP status, or the connection error), whether the hub
+    is failing or refusing, and the wait before the next attempt. A stream
+    that delivered new records and ended is logged at info with its
+    reconnect wait, and one that ends again without news at debug. Each failure that differs from the one before is
     logged at info too, and the same failure again at debug. A new record
     starts this over, so the first failure after a working stream is logged
     at info.
@@ -2677,16 +2725,29 @@ rate history is kept in 1-minute buckets over the session's life, for the
   price table times the usage with every multiplier of
   [Pricing parity](#pricing-parity). A request without usage, or of a model
   the table does not price, is unpriced: counted apart, in no figure.
-- **Real cost** before the plan-cost estimate exists (M6): a request served
-  on an API key costs its API-equivalent cost
-  ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
+- **Real cost**: a request served on an API key costs its API-equivalent
+  cost ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
   which it was by its window headers: a response served on a subscription
   plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
   `x-codex-*`), one served on an API key does not, so a proxy's record
   without them is an API key's. A transcript record carries no headers and
-  cannot tell. A plan request and a transcript request have no real cost; the
-  real figure then uses their API-equivalent cost and is marked
-  approximate (`~$`, [Segments](Session-Viewer-Status-Bar.md#segments)).
+  cannot tell. A request served on a subscription plan costs its plan cost,
+  from its account's estimate for its model class and speed mode (operator
+  decision of 2026-11-23, M6b: `request_cost_with_plan` with the estimates of
+  the plan-worth listing, `SessionCost::from_ledger_with_plans`); the real
+  figure is then an estimate, marked `≈$`
+  ([Segments](Session-Viewer-Status-Bar.md#segments)). A plan request whose
+  series has no estimate (its account has no priced plan, or the listing has
+  no row for its model class or mode, as a Claude plan's fast mode before it
+  has observations) and a transcript
+  request have no real cost; the real figure then uses their API-equivalent
+  cost and is marked approximate (`~$`), which wins over `≈$`.
+- **Basis counts** (`SessionCost::by_basis`, the usage summary's
+  `cost.byBasis`): `apiKey`, `planEstimate` (a plan request with its plan
+  cost), `planWithoutEstimate` (a plan request without one) and `unknown` (a
+  transcript request). The hub's usage summary prices with the
+  organization's plan-worth listing as the viewer does, so the two agree for
+  the same records and the same listing.
 - **Never decreasing**: the total is the sum over the de-duplicated records,
   so a `/clear`, a crash, a restart or a `--resume` inside the session,
   a replayed feed and a retried request change nothing. One correction can

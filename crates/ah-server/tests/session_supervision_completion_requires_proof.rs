@@ -884,7 +884,7 @@ async fn test_session_supervision_completion_requires_proof() {
     open_session(&db, &tenant, unsupervised, None).await;
     let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
         recordings.clone(),
-        Some(db.pool().clone()),
+        Some(db.clone()),
         Duration::from_millis(10),
         Duration::from_secs(3600),
     );
@@ -973,7 +973,7 @@ async fn test_session_supervision_completion_requires_proof() {
     open_session(&db, &tenant, restarted_id, Some(&native_revision)).await;
     let before_restart = RecordingAggregator::with_recordings_index_and_graces_for_tests(
         recordings.clone(),
-        Some(db.pool().clone()),
+        Some(db.clone()),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
     );
@@ -990,7 +990,7 @@ async fn test_session_supervision_completion_requires_proof() {
     drop(before_restart);
     let after_restart = RecordingAggregator::with_recordings_index_and_graces_for_tests(
         recordings.clone(),
-        Some(db.pool().clone()),
+        Some(db.clone()),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
     );

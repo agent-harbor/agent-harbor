@@ -13,6 +13,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { screen, userEvent, within } from 'storybook/test';
 
 import { BillingPageView } from '../../pages/portal/BillingPageView';
 import { createBillingPageVM } from '../../pages/portal/billing-page-vm';
@@ -41,6 +42,7 @@ import {
   createStandInPortalPlatformServices,
 } from '../../stand-ins/portal-platform';
 import { PortalPageLayout } from '../portal-admin-layouts';
+import type { StandInPortalOptions } from '../../stand-ins/portal';
 
 /** The portal platform pages' stand-in services under the selected network profile. */
 const platform = () => standInServices(createStandInPortalPlatformServices());
@@ -70,6 +72,56 @@ export const ApiKeys: Story = {
       <PortalApiKeysPageView />
     </PortalPageLayout>
   ),
+};
+
+function apiKeysPage(portal: StandInPortalOptions = {}) {
+  return (
+    <PortalPageLayout activeNav="API Keys" portal={portal}>
+      <PortalApiKeysPageView />
+    </PortalPageLayout>
+  );
+}
+
+/** A tenant with no API keys yet: the empty state with its Create Key. */
+export const ApiKeysEmpty: Story = { render: () => apiKeysPage({ apiKeys: [] }) };
+
+/** The key list read in flight. */
+export const ApiKeysLoading: Story = { render: () => apiKeysPage({ listApiKeys: 'pending' }) };
+
+/** The key list could not be read. */
+export const ApiKeysError: Story = { render: () => apiKeysPage({ listApiKeys: 'fails' }) };
+
+/** Create Key pressed: the create dialog (description, expiry). */
+export const ApiKeysCreateModalOpen: Story = {
+  render: () => apiKeysPage(),
+  play: async () => {
+    await userEvent.click((await screen.findAllByRole('button', { name: 'Create Key' }))[0]!);
+    await screen.findByText('Create New API Key');
+  },
+};
+
+/** A key created: the one-time secret with its copy button. */
+export const ApiKeysKeyCreated: Story = {
+  render: () => apiKeysPage(),
+  play: async () => {
+    await userEvent.click((await screen.findAllByRole('button', { name: 'Create Key' }))[0]!);
+    await userEvent.type(await screen.findByPlaceholderText('e.g., Production API'), 'CI runner');
+    const dialog = (await screen.findByText('Create New API Key')).closest('[role="dialog"]');
+    const buttons = within((dialog as HTMLElement | null) ?? document.body).getAllByRole('button', {
+      name: 'Create Key',
+    });
+    await userEvent.click(buttons[buttons.length - 1]!);
+    await screen.findByText('API Key Created');
+  },
+};
+
+/** Revoke pressed on the first active key: the confirmation. */
+export const ApiKeysRevokeModalOpen: Story = {
+  render: () => apiKeysPage(),
+  play: async () => {
+    await userEvent.click((await screen.findAllByRole('button', { name: 'Revoke' }))[0]!);
+    await screen.findByText('Revoke API Key');
+  },
 };
 
 /** The API documentation. */
@@ -221,7 +273,7 @@ export const UsageCore: Story = {
   ),
 };
 
-/** The marketplace: the OSS framework, then the paid Extras for the organization. */
+/** The marketplace: the OSS framework, then the paid Extensions for the organization. */
 export const Marketplace: Story = {
   render: () => (
     <PortalPageLayout activeNav="Marketplace">

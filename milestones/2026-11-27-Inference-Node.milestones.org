@@ -1,0 +1,365 @@
+#+TITLE: Inference Node Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @voice-mgr
+  :next_steps: IN0 lands the approved specs; then IN1 and IN2 in parallel on a CPU-only build host
+  :last_updated: 2026-11-27
+  :current_milestone: IN0
+  :executive_summary: Hand-run LLM and voice services on GPU executors become the product's inference node: pinned engines and weights, model management, one manifest and health API, a GPU plan, CPU weights and a key, shipped as a NixOS module and Docker images built from shared recipes, and the workload that AgentHarborOS's privacy-preserving inference builds on.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Agent Harbor ships an inference node, and a first deployment's GPU executors run it in place of their hand-run LLM service and voice containers, with no consumer reconfigured.
+  :related_specs: [[file:../specs/Inference-Node.md][Inference-Node.md]] (IN-AREQs), [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]; platform specs/AgentHarborOS.milestones.org M8 (proposed)
+  :END:
+
+  The specs define the behaviour; this file only plans the work.
+
+** The operator's direction (2026-11-27), verbatim where quoted
+
+   1. "using docker to quickly set up an agent harbor hub, an agent harbor
+      proxy or an agent harbor inference node is a fine use case ... The
+      agent harbor inference node is something that doesn't exist today, but
+      we need to build one for the documented purposes of AgentHarborOS. I
+      think our inference stack on the GPU servers is the starting point."
+   2. Q1: "(b), but what discovery would discover can also be pre-configured
+      in configuration" (IN-AREQ4, IN-AREQ5).
+   3. Q2: "Composition, but we may also have features for managing model
+      downloads and the like" (IN-AREQ1, IN-AREQ3).
+   4. Q3: "Privacy-preserving inference is part of my vision for
+      AgentHarborOS. This should be added to the specs and it needs to be
+      tracked somewhere in the implementation milestones" (platform, M8,
+      proposed; IN10 here).
+   5. Q4: the images are built from the recipes that build AgentHarborOS;
+      one image versus several is decided from the measured overlap,
+      together with BPP (IN-AREQ10, IN3).
+   6. Question 2 (2026-11-27): Q5-Q8 (a) and Q10 (a) accepted; the spec text
+      approved as written. IN7 still needs a fallback LLM for =:8080=, or
+      the operator's OK for the minute: ask then.
+
+** Executor roles
+
+   _Approved 2026-11-30 by ZK (inference-node q19)._
+
+   The plan names executors by role. Which host plays each role, and the
+   values the deployment tuned (model files, aliases, context sizes, GPU
+   allowances, locks), are in the operator's dotfiles
+   (=docs/home-inference-hosts.md=).
+
+   | Role              | What it needs                                                       | Queue              | Changes                                       |
+   |-------------------+---------------------------------------------------------------------+--------------------+-----------------------------------------------|
+   | build host        | CPU only; builds and CPU tests                                      | IN0, IN1, IN2, IN3 | the agent-harbor branch                       |
+   | voice executor    | a GPU fit for serving the talker, and one shared by STT and TTS     | IN3 smoke, IN4-IN6 | announced windows; only through infra PRs     |
+   | LLM executor      | GPUs fit for serving the shared default LLM (two 24 GB cards today) | IN7, IN8, IN11     | announced windows; only through infra PRs     |
+
+** External steps, named in advance
+
+   - Infra pull requests to =live= for IN4, IN5 and IN7, merged as merge
+     commits when green; the deploys are announced to the operator first.
+   - IN7 needs a working fallback for =:8080= or the operator's
+     acceptance of about one minute without a local LLM.
+   - BPP's image conventions (registry, tags, signing) for IN3.
+   - infra#2492 (the talker from a pinned revision) lands before IN5.
+   - The platform text (AgentHarborOS privacy-preserving inference, M8, and the
+     commercial position that replaces "never resell inference") lands in the
+     platform repository through its own process (operator, 2026-11-27, Q9).
+
+* Milestones
+
+** IN0: The operator approves Inference-Node.md and the amendments
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] specs/Inference-Node.md, the Voice-Backend-System.md amendments and
+          this plan, approved by name (ZK, 2026-11-27, question 2)
+          and landed on =agents=.
+    - [ ] The Packaging.md input handed to BPP; the AgentHarborOS text handed
+          to the operator for the platform repository.
+
+*** Verification
+    - The specs and this plan are on =agents= with the approval recorded
+      (=specs/Inference-Node.md= Status line, Voice-Backend-System.md
+      § Self-Hosted Server Backends provenance); the platform text is on
+      platform =agents= (=9f7309f=).
+
+** IN1: The node runs the LLM, STT, TTS and talker from pinned engines, tested on CPU
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-inference-node=: supervisor, =/v1/node=, =/health=,
+          =/v1/node/load=, key check, GPU plan (IN-AREQ1, 4, 6, 7, 9).
+    - [ ] Model manager and catalog (IN-AREQ2, IN-AREQ3).
+    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history,
+          in one commit, in the window VUC names (agreed 2026-11-27, question 4
+          (a)): after =vuc-chunk= and then =vuc-integ= land, and infra#2492 is
+          merged and deployed. (VUC-D3 closed on 2026-11-27 with no integration
+          into =minicpm.py=; its study's results land in =vuc-integ=.) Only the service moves
+          (=server.py=, =minicpm.py=, =onset.py=, =gpu/=, its tests and README);
+          =talker/spike/= and =talker/integ/= stay. =latency/= reaches the
+          talker through one =TALKER_DIR= constant; =brief/= citations follow.
+          The commit's verification runs, each exiting 0:
+          =python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json=,
+          =python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json=,
+          and =PoC/voice-mode/talker/integ/tests=.
+          Until then the node runs the talker from =PoC/= (the =voice-talker=
+          program), and nothing edits its sources.
+    - [x] NixOS module with per-engine CPU weight and nice (IN-AREQ8):
+          =nix/nixos-modules/ah-inference-node.nix=, verified by
+          =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
+          engines' cgroup cpu.weight and nice as configured).
+    - [x] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
+          and Speaches (=API_KEY=) check it natively; the talker and
+          Kokoro-FastAPI have no key support, so the node fronts their ports
+          with a key-checking proxy (=src/front.rs=: the engine binds to
+          loopback on its port + 10000, the front checks the first request's
+          bearer key and then copies bytes both ways, WebSocket upgrades
+          included). Found by IN3's smoke run on 2026-11-29: the
+          =cpu= image's port 8080 answered without the key before the fix.
+
+*** Verification
+    - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,
+      Kokoro on CPU, the talker's protocol fixtures); the model-manager tests
+      against a local HTTP fixture source; a NixOS VM test for cgroup weights.
+
+** IN2: ah-voice reaches remote STT, TTS and talker servers by URL
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =openai-audio-http= ASR and TTS backends and a =realtime-ws=
+          dialogue backend, configured by URL, with manifest fields as
+          configuration and discovery filling the rest (IN-AREQ5).
+    - [ ] =llm-api-proxy= reads =/v1/node= when present (optional).
+
+*** Verification
+    - Tests against the node of IN1 and against a server with no discovery
+      endpoint; read-only requests with fixture audio to the voice executor's
+      current endpoints, with voice-mgr's agreement.
+
+** IN3: The images exist in the shared image design, and run on a spare GPU next to the live services
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN1
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] The =inference-node= image variants (=cpu=, =llm=, =voice=, =all=) through
+          BPP's =mkServerImage=, from the module's derivations (IN-AREQ10): the
+          runtime-only closure test, =maxLayers= 120 with cuBLAS, cuDNN and PyTorch
+          in their own layers, variant-suffixed tags, amd64 only for GPU variants.
+    - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
+          question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
+          the closure test is =inference-node-image-llm-closure-check=.
+    - [X] The NVIDIA licence check for =voice= and =all= (the cuDNN supplement per
+          file, PyTorch's =nvidia-*= wheels, notices and SBOM), approved by the
+          operator on 2026-11-29 (Q24 (a)); the closure test is
+          =voice-closure-check=.
+    - [ ] A smoke run on the voice executor's STT and TTS GPU, on spare ports
+          under its GPU lock, recording model-load time for IN4's and IN5's
+          windows.
+
+*** Verification
+    - The closure test refuses a build-time reference; the layer test shows
+      cuBLAS, cuDNN and PyTorch in their own layers; each documented one-liner
+      starts the =cpu= variant in CI and =/health= answers 200.
+    - The spare-GPU smoke run records model-load time and =/v1/node= for the
+      =voice= variant, with the live containers' =/health= unchanged.
+
+** IN4: The voice executor's STT and TTS run on the node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN3
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] Infra PR: the module on the voice executor, STT and TTS on the GPU
+          they use today, on today's ports (8771 and 8772). The old containers
+          stopped, not removed.
+    - [ ] Down: STT and TTS for the model-load time measured in IN3 (minutes).
+          Revert: stop the node's units, start the old STT and TTS containers,
+          revert the PR.
+
+*** Verification
+    - =/health= of the node reports STT and TTS ready with their model
+      digests; one STT and one TTS request with fixture audio match the
+      pre-cut-over answers; the recorded downtime is within IN3's load time.
+
+** IN5: The voice executor's talker runs on the node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN4
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] Infra PR: the talker on its own GPU, port 8770; replaces #2492's unit.
+    - [ ] Down: the talker for its load time. Revert: start the old talker
+          container, revert the PR.
+
+*** Verification
+    - The talker's =/health= (=sources=, =settings=) matches the pre-cut-over
+      values; one VUC latency bench run (first audio, stalls) is within its
+      recorded baseline.
+
+** IN6: The voice executor soaked for 48 hours, old containers retired
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN5
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] 48 hours of node service on the voice executor with no regression
+          against the recorded baselines.
+    - [ ] The unit that runs the hand-made containers, and the containers,
+          removed (infra PR).
+
+*** Verification
+    - One VUC latency bench (first audio, stalls) and one STT/TTS check,
+      compared with the recorded baselines; then the old containers' unit
+      and the containers are removed.
+
+** IN7: The LLM executor's :8080 runs on the node, once its users send the key
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN6
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    The operator chose on 2026-11-30 (Q43, question 17, option (a)): the
+    clients send the key first, then the cut-over, so IN-AREQ9 holds on :8080
+    too.
+    - [ ] The key: one per node (Q34 (a)), an agenix secret on the LLM
+          executor and dev-credentials copies on the client hosts.
+    - [ ] A read-only census of :8080's direct callers, from the deployment's
+          configs and =llm-api-proxy='s logs.
+    - [ ] =llm-api-proxy='s backend entry for the LLM executor sends the key
+          (an infra change by its owner, proposed by this milestone).
+    - [ ] Each direct caller moves to =llm-api-proxy= or reads the key; the
+          cut-over waits until all of them send it.
+    - [ ] Infra PR: the same GGUF (pinned by the sha256 of the file on disk),
+          alias, context, slots, batch sizes, K/V types and layer split as the
+          hand-run service, and the same llama.cpp build; the hand-run service
+          disabled on the LLM executor.
+    - [ ] Down: =:8080= for about one minute (62 s load). Revert: revert the PR.
+
+*** Verification
+    - =/props= shows the same model path, alias, context and slots as before;
+      the GGUF's sha256 equals the catalog's; =llm-api-proxy= lists the backend
+      healthy; a request without the key gets 401, and every caller in the
+      census gets 200; the recorded downtime is about one minute.
+
+** IN8: The LLM executor soaked for 48 hours, its hand-run LLM service retired
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN7
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] 48 hours of node service on the LLM executor with no regression.
+    - [ ] The hand-run LLM service's module removed from the LLM executor
+          (infra PR); it stays on any other host that still uses it, until
+          that service's owner moves it.
+
+*** Verification
+    - Decode tok/s and R4's bench match their baselines.
+
+** IN9: Nodes enroll with the hub and advertise their manifest
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] IN-AREQ11: enrollment under Executor-Enrollment's device identity;
+          the hub lists the node's capabilities; clients may resolve the node
+          through the hub.
+
+*** Verification
+    - A hub integration test: a node enrolls and its capabilities appear in
+      the hub's device listing (IN-AREQ11's "Observed by").
+
+** IN10: The node's engines and catalog are the AgentHarborOS inference workload
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: IN1
+   :blocked_by: AgentHarborOS M1 (attested image); reprobuild recipes for the engines (reprobuild-pm Reprobuild-LLM-Server-Packages M9)
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The engines and catalog built from reprobuild recipes, and a ReproOS
+          service profile that AgentHarborOS M8 composes. The attested tiers
+          are AgentHarborOS M8's, not this plan's.
+
+*** Verification
+    - The node's engines build from reprobuild recipes with the same store
+      paths the image uses; the ReproOS profile boots in the mock tier and
+      serves the =cpu= variant.
+
+** IN11: Prefix caching matches the hosted providers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN7
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] vLLM and SGLang packaged with uv2nix as =llm= engines behind the
+          node, with a 4-bit safetensors build of the default LLM pinned
+          in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
+          2026-11-29, Q29, text approved in question 14).
+    - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
+          the operator as for Q24, before any image with them is pushed
+          publicly: question 15; Q36 (b) approved by ZK, 2026-11-29 (the
+          toolchain is fetched on first start).
+    - [ ] The first-start toolchain fetch for public vLLM and SGLang images
+          (Q36 (b)): nvcc, CCCL, Triton's NVIDIA tools and MathDx fetched
+          from PyPI, hash-pinned, only after an explicit licence-acceptance
+          flag, and kept in the volume; a closure test proving the image
+          holds none of them, and a refusal test without the flag.
+    - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
+          sharing, hybrid checkpoint sharing) as prepared bundles under
+          =upstream-patches/llama.cpp-*/=, carried in the node's build.
+    - [ ] A measurement window on the LLM executor, under its GPU lock: all
+          three engines against IN-AREQ12's benchmark; each GPU class's
+          default recorded in Inference-Node.md with its numbers and hardware
+          class (GPU model, RAM).
+    - [ ] Tiered offload (GPU, host RAM, NVMe) within configurable budgets
+          (32 GiB RAM and 200 GiB disk proposed per node).
+    - [ ] Tenant namespaces derived by the node or proxy from the
+          authenticated identity, a private-inference mode with a namespace
+          per request, and explicit cache handles with a TTL.
+    - [ ] Cached-token usage in the OpenAI and Anthropic fields, through
+          =llm-api-proxy=.
+
+*** Verification
+    - IN-AREQ12's benchmark: a fan-out of forks from one prefix, an
+      evict-and-reload cycle through RAM and disk against the recompute
+      baseline, and the isolation test (a second tenant sees zero cached
+      tokens and no time-to-first-token gap).

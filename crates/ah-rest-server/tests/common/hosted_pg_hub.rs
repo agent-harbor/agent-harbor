@@ -36,7 +36,10 @@ use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
 use crate::manager_hub::{Auth, Hub};
 
-const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
+pub const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
+/// The deployment key the hosted server signs session capability tokens with:
+/// a test mints the token of a session it found with it.
+pub const SDK_TOKEN_KEY: [u8; 32] = [0x5d; 32];
 const WORKER_PASSWORD: &str = "ah_worker_test_pw";
 const GATEWAY_PASSWORD: &str = "ah_executor_gateway_test_pw";
 
@@ -155,6 +158,8 @@ pub struct HostedTenant {
     pub org_id: String,
     pub team_id: String,
     pub executor_id: String,
+    /// The tenant's one user, an owner of its organization.
+    pub user_id: String,
 }
 
 /// What stays alive while the hub serves, and releases the fixture's
@@ -164,12 +169,190 @@ struct Fixture {
     _ca: tempfile::TempDir,
     _workdir: tempfile::TempDir,
     _workspace: Option<tempfile::TempDir>,
-    _server: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Fixture {
+/// The deployment key the hosted server seals executor credential grants
+/// with: a test redeems a command's grant with it, as the gateway does.
+pub const EXECUTOR_CREDENTIAL_KEY: [u8; 32] = [0x6e; 32];
+
+/// One running replica of the production hosted server.
+struct Running {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    background: Vec<tokio::task::AbortHandle>,
+}
+
+impl Running {
+    /// Stop it the way production does, and its background workers (the
+    /// hosted job runners among them) with it.
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+        for background in self.background.drain(..) {
+            background.abort();
+        }
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
-        self._server.abort();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        for background in self.background.drain(..) {
+            background.abort();
+        }
+    }
+}
+
+/// Boot and serve the production hosted server with `config`; its origin.
+async fn serve(config: ServerConfig) -> (String, Running) {
+    let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
+        .await
+        .expect("hosted dependencies");
+    let (state, background) = dependencies.into_state_with_abort_handles();
+    let server = Box::pin(Server::with_state(config, state))
+        .await
+        .expect("the production hosted server starts");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    (
+        base,
+        Running {
+            shutdown: Some(shutdown),
+            handle: Some(handle),
+            background,
+        },
+    )
+}
+
+/// What a test reaches below the hub's HTTP surface: the database as its
+/// owner, the executors' gateway login (to claim a command and redeem its
+/// credentials as a connected executor does), and the server, to restart it.
+pub struct HostedControl {
+    /// The database's owner: reads every table, row security aside.
+    pub admin: AnyPool,
+    /// The executor gateway login.
+    pub gateway: AnyPool,
+    /// The gateway node the executors are connected through.
+    pub gateway_id: String,
+    /// The configuration the server runs with (a clone: its Manager slots
+    /// and installers are shared handles with the running server's).
+    pub config: ServerConfig,
+    running: Option<Running>,
+}
+
+impl HostedControl {
+    /// Stop the server and boot it again on the same database with the same
+    /// configuration, as a deployment restarts a replica; the new origin.
+    /// The configuration is a clone of the first boot's, so the Manager
+    /// installers that boot recorded in memory are this one's too (a real
+    /// restart starts with none).
+    pub async fn restart(&mut self) -> String {
+        if let Some(running) = self.running.take() {
+            Box::pin(running.stop()).await;
+        }
+        let (base, running) = Box::pin(serve(self.config.clone())).await;
+        self.running = Some(running);
+        base
+    }
+
+    /// The next durable command the server enqueued for `tenant`'s executor,
+    /// claimed as its gateway connection claims it, waiting up to `within`:
+    /// the command and the request it carries. `None` when none came.
+    pub async fn claim(
+        &self,
+        tenant: &HostedTenant,
+        within: std::time::Duration,
+    ) -> Option<(
+        ah_local_db::ClaimedCommand,
+        ah_executor_control_proto::PullRpcRequest,
+    )> {
+        let commands = ah_local_db::CommandStore::new(&self.gateway);
+        let connection = [ah_local_db::OwnedExecutor::in_org(
+            tenant.executor_id.clone(),
+            tenant.org_id.clone(),
+        )];
+        let until = tokio::time::Instant::now() + within;
+        let claimed = loop {
+            if let Some(command) = commands
+                .claim_next_for(&self.gateway_id, &connection, 60)
+                .await
+                .expect("the gateway login claims a hosted command")
+            {
+                break command;
+            }
+            if tokio::time::Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let envelope: serde_json::Value = serde_json::from_str(
+            claimed.payload.as_deref().expect("the command carries its pull-RPC envelope"),
+        )
+        .expect("decode the durable command envelope");
+        let request = serde_json::from_value(
+            envelope.get("request").cloned().expect("the envelope has a request"),
+        )
+        .expect("decode the executor-delivered request");
+        Some((claimed, request))
+    }
+
+    /// Redeem the credential reference of `request`, the request command
+    /// `command_id` carries, as `tenant`'s executor redeems it over its own connection
+    /// (`ah_cli::agent::access_point::redeem_executor_credentials`): the
+    /// credentials the grant releases, none when the command carries no
+    /// reference.
+    pub async fn redeem(
+        &self,
+        tenant: &HostedTenant,
+        command_id: &str,
+        request: &ah_executor_control_proto::PullRpcRequest,
+    ) -> Vec<ah_executor_control_proto::AgentCredentialEnv> {
+        let ah_executor_control_proto::PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_reference,
+            ..
+        } = request
+        else {
+            panic!("expected an agent launch: {request:?}");
+        };
+        assert!(
+            credential_env.is_empty(),
+            "a durable command must carry no credential value: {request:?}"
+        );
+        let Some(reference) = credential_reference else {
+            return Vec::new();
+        };
+        let key = ah_local_db::ExecutorCredentialKey::from_bytes(&EXECUTOR_CREDENTIAL_KEY)
+            .expect("the test's executor credential key");
+        let plaintext = ah_local_db::ExecutorCredentialGrantStore::new(&self.gateway)
+            .redeem(
+                &key,
+                &ah_local_db::GrantBinding {
+                    org_id: &tenant.org_id,
+                    executor_id: &tenant.executor_id,
+                    command_id,
+                },
+                reference,
+            )
+            .await
+            .expect("the command's own executor redeems its credential reference");
+        serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext)
+            .expect("a redeemed bundle decodes")
+            .credential_env
     }
 }
 
@@ -178,6 +361,16 @@ impl Drop for Fixture {
 /// `manager`, the server is configured with a Manager agent and where its
 /// sessions are made from, as a daemon configures one.
 pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
+    let (mut hub, tenants, control) = Box::pin(start_with_control(tenants, manager)).await;
+    hub.keep(Box::new(control));
+    (hub, tenants)
+}
+
+/// [`start`], with the [`HostedControl`] of the hub.
+pub async fn start_with_control(
+    tenants: usize,
+    manager: bool,
+) -> (Hub, Vec<HostedTenant>, HostedControl) {
     install_default_drivers();
     let admin_url = std::env::var("DATABASE_URL")
         .ok()
@@ -367,6 +560,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
             org_id,
             team_id,
             executor_id,
+            user_id,
         });
     }
     seed.close().await;
@@ -401,8 +595,10 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
-            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
-            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&SDK_TOKEN_KEY),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                &EXECUTOR_CREDENTIAL_KEY,
+            ),
             max_session_lifetime_secs: None,
             executor_svid_lifetime_secs: None,
         },
@@ -417,27 +613,22 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
             feed_state: workdir.path().join("manager-feed"),
         });
     }
-    let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
-        .await
-        .expect("hosted dependencies");
-    let (state, _background) = dependencies.into_state_with_abort_handles();
-    let server = Box::pin(Server::with_state(config, state))
-        .await
-        .expect("the production hosted server starts");
-    let bound = server.bind().await.expect("bind the production hosted server");
-    let base = format!("http://{}", bound.local_addr());
-    let handle = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let (base, running) = Box::pin(serve(config.clone())).await;
+    let feed_state = workspace.is_some().then(|| workdir.path().join("manager-feed"));
     let keep = Fixture {
         _fixture: fixture,
         _ca: ca,
         _workdir: workdir,
         _workspace: workspace,
-        _server: handle,
     };
-    (
-        Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]),
-        hosted,
-    )
+    let mut hub = Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]);
+    hub.feed_state = feed_state;
+    let control = HostedControl {
+        admin,
+        gateway,
+        gateway_id,
+        config,
+        running: Some(running),
+    };
+    (hub, hosted, control)
 }

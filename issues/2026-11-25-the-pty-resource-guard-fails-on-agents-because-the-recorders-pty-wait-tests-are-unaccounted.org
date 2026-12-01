@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-25
   :observed_in: nixos-ci-bare-002, Linux, debug build, a clean worktree of origin/agents 73309a2545, `just test-rust-package-focused cargo-test-catalog --test nextest_resource_config_tests`
   :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (COVERED_PTY_SOURCES, UNCONSTRAINED_PTY_SOURCES); crates/ah-recorder/src/pty_wait.rs (its unit tests, added by c1d9f1cd0e and 7d1dda666f)
@@ -54,3 +54,12 @@
 
   - =issues/2026-11-20-macos-pty-wait-restarts-its-timeout-on-eintr.md=
     (another defect of the same file, not this one)
+
+* Resolution
+
+  Fixed 2026-11-25 (IDLE5): =crates/ah-recorder/src/pty_wait.rs= is listed
+  in =UNCONSTRAINED_PTY_SOURCES= with its marker census (one =openpty(=) and
+  the reason it needs no resource control: its tests open a pair in process;
+  the children some spawn (=sleep=, =sh -c 'sleep 0.3'=, =true=) get no
+  terminal and are only watched for their exit, and its signals go to a
+  thread of the test process.

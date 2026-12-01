@@ -1,0 +1,108 @@
+#+TITLE: No AMPA host process manager exists or is planned, so nothing keeps a third-party adapter to one tenant or off the none sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ a667d8cb1e
+  :area: specs/Agent-Messaging-and-Presence-Adapters.md, crates/ah-ampa-manifest, milestones/AMPA-v1.1.milestones.org
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the communication-channels cluster, batch d057), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Agent-Messaging-and-Presence-Adapters.md=, at =a667d8cb1e=, before
+  the change that accompanies this record:
+
+  - § 10.2 "Credential mediation": the host "Decrypts the credential under
+    the tenant DEK" and "Returns the plaintext in the Response", for "the
+    install or installs the host bound to this session".
+  - § 10.3 "Sandboxing options": "v1 hosts MUST implement at least =none=;
+    they SHOULD implement =seccomp= or =landlock=; they MAY implement
+    =wasmtime=." =none= is "Acceptable for first-party in-tree adapters",
+    and nothing refused it for any other adapter.
+  - § 10.4 "Per-tenant isolation": "The host MAY require per-install adapter
+    processes ... The manifest's =per_install_session: true= requests this;
+    operators MAY override."
+  - § 8.4 and § 9.2 allow one process to multiplex many installs ("multi-tenant
+    adapter processes that handle many installs concurrently").
+
+  So a third-party adapter serving installs of two tenants held both
+  tenants' plaintext credentials in one process, under no sandbox, and only
+  protocol scoping separated them.
+
+  The code has no host side to enforce anything. =credential/fetch_install=
+  is not implemented anywhere, and =per_install_session= appears only as a
+  parsed manifest field and in test fixtures. No milestone plans the host's
+  adapter spawning, credential mediation or isolation:
+  =milestones/AMPA-v1.1.milestones.org= covers the manifest parser (E.1),
+  placement (E.2), the =inbound/human_attention= kind (E.3) and the UI
+  adapter SDK (E.4).
+
+* Expected
+
+  =specs/Agent-Messaging-and-Presence-Adapters.md= (changed with this
+  record): § 10.4, an adapter process that is not a first-party in-tree
+  adapter serves the installs of one tenant only, whatever the manifest's
+  =process_lifecycle= or the operator's policy says; § 10.3, a host refuses
+  to start such an adapter under =none=. Per-install processes within one
+  tenant stay optional.
+
+* Evidence
+
+  Demonstrated by a search over the code and plans at agent-harbor
+  =a667d8cb1e= (branch =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -l -E "fetch_install|per_install_session|credential/fetch" -- crates
+  crates/ah-ampa-manifest/src/lib.rs
+  crates/ah-ampa-manifest/tests/fixtures/mastodon_ui_v1_1.json
+  crates/ah-ampa-manifest/tests/fixtures/slack_v1.json
+  crates/ah-ampa-manifest/tests/parse_manifests.rs
+  crates/ah-ampa-placement/src/lib.rs
+  crates/ah-ampa-placement/tests/placement_service.rs
+  crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  crates/ah-rest-server/tests/install_placement_info.rs
+  $ git grep -n -l -E "fetch_install|per_install_session" -- milestones
+  (exit 1)
+  $ git grep -n "pub per_install_session" -- crates/ah-ampa-manifest/src/lib.rs
+  crates/ah-ampa-manifest/src/lib.rs:625:    pub per_install_session: bool,
+  #+end_example
+
+  Every hit outside =ah-ampa-manifest/src/lib.rs= is a JSON manifest in a
+  test or fixture (=ah-ampa-placement/src/lib.rs:543= is inside its test
+  module). No hit implements =credential/fetch_install= or spawns an adapter.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim as written, kind =design=, severity medium:
+  the path is not in use, because no third-party adapter ecosystem and no
+  host credential mediation exist yet.
+
+  Searched =issues/= at =a667d8cb1e= (live records, and the names of the 544
+  records deleted from it) for =AMPA=, =adapter=, =fetch_install=,
+  =per_install= and =sandbox=. Related, not the same:
+  =2026-11-30-the-linear-webhook-handler-dedups-deliveries-by-the-bodys-webhookid-so-later-events-from-one-subscription-are-acknowledged-and-never-dispatched.org=.
+
+* Suggested direction
+
+  Plan the AMPA host's adapter supervisor as a milestone of its own (spawn,
+  session binding, =credential/fetch_install=, sandbox selection), with the
+  one-tenant bound and the =none= refusal as its admission checks, before
+  any adapter that is not first-party in-tree can be installed.
+
+* Related
+
+  - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] § 8.4, § 9.2, § 10.2–10.4.
+  - [[file:../milestones/AMPA-v1.1.milestones.org][AMPA-v1.1.milestones.org]].
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=: the obligation has no code
+  and no plan. The test owed with the host is attack-shaped: a host asked
+  to bind installs of tenants A and B to one third-party adapter process
+  refuses the second binding, and a third-party manifest declaring
+  =sandbox: none= is refused at start; the control is a first-party in-tree
+  adapter, which is accepted in both cases. No test was written: there is
+  no host to test.

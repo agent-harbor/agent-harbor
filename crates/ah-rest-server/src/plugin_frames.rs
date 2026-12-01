@@ -1283,6 +1283,78 @@ pub async fn post_plugin_close(
     StatusCode::ACCEPTED.into_response()
 }
 
+/// A session viewer's request to run a contributed widget's `intent` action
+/// (protocol 1.5, `specs/Intents.md` § A status row widget's `intent`
+/// action).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetIntentRequest {
+    /// The widget's slot, `<plugin-id>:<slot-id>`: its plugin is the origin.
+    pub contribution_id: String,
+    /// The viewer that showed the widget.
+    pub viewer: String,
+    /// The intent URL.
+    pub url: String,
+    /// The tenant, for a deployment that names it in the body.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+/// `POST /api/v1/plugin/intent` — a click on a contributed widget's `intent`
+/// action: the intents layer decides `url` with the widget's plugin's
+/// Extension as the origin (`crate::plugin_intents`) and answers with the
+/// `intent/result` params (`200`). `404` when the framework is off; `403` for
+/// a foreign tenant; `400` for a request naming no plugin or viewer.
+pub async fn post_plugin_intent(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
+    Json(mut request): Json<WidgetIntentRequest>,
+) -> Response {
+    if !plugin_frames_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let tenant = match viewer_route_tenant(
+        tenant_ctx.as_ref().map(|e| &e.0),
+        &headers,
+        &query,
+        request.tenant.take(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    };
+    let plugin = request
+        .contribution_id
+        .split_once(':')
+        .map(|(plugin, _)| plugin)
+        .filter(|plugin| !plugin.is_empty());
+    let viewer_ok = (1..=64).contains(&request.viewer.len())
+        && request
+            .viewer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let (Some(plugin), true) = (plugin, viewer_ok) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let params = serde_json::json!({
+        "requestId": format!("{}:{}", request.viewer, request.contribution_id),
+        "plugin": plugin,
+        "url": request.url,
+        "viewer": request.viewer,
+    });
+    match crate::plugin_intent_grants::decide_with_grants(
+        crate::plugin_tenancy::current_plugin_db(),
+        Some("tenant"),
+        Some(&tenant),
+        &params,
+    )
+    .await
+    {
+        crate::plugin_intents::IntentLine::Answer { result, .. } => Json(*result).into_response(),
+        crate::plugin_intents::IntentLine::Drop => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
 /// The plugin frame routes, mounted under `/api/v1` by the main router.
 pub fn routes<S>() -> Router<S>
 where
@@ -1297,6 +1369,7 @@ where
         .route("/plugin/resize", post(post_plugin_resize))
         .route("/plugin/open", post(post_plugin_open))
         .route("/plugin/close", post(post_plugin_close))
+        .route("/plugin/intent", post(post_plugin_intent))
 }
 
 #[cfg(test)]
