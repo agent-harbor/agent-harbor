@@ -27,8 +27,16 @@ import {
   type FeedbackAttachment,
   type FeedbackOption,
 } from './feedback-attachments';
+import type { FeedbackQuestion } from '@agent-harbor/rest-client';
+import {
+  EMPTY_SELECTION,
+  answersOf,
+  resolveRelatedOptions,
+  type RelatedSelection,
+} from '@agent-harbor/webui-shared/viewmodel/related-options';
 import { FeedbackFormFrame } from './FeedbackFormFrame';
 import { FeedbackFullScreen } from './FeedbackFullScreen';
+import { RelatedOptionsForm } from './RelatedOptionsForm';
 
 interface FeedbackResponseProps {
   feedbackId: string;
@@ -37,6 +45,8 @@ interface FeedbackResponseProps {
   /** The question: the full-screen viewer's title (the open row shows it). */
   question: string;
   options?: FeedbackOption[];
+  /** A related-options request's questions (specs/Agent-Feedback.md § "Related options"). */
+  questions?: FeedbackQuestion[];
   attachments?: FeedbackAttachment[];
   context?: unknown;
   contentUrl?: string;
@@ -313,6 +323,23 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
     }
   };
 
+  // A related-options request: its questions drawn as one decision, answered
+  // with the chosen labels per header. The server refused a request whose
+  // questions do not resolve, so a failure here is shown, never guessed past.
+  const related = createMemo(() =>
+    props.questions?.length ? resolveRelatedOptions(props.questions) : undefined,
+  );
+  const [relatedSelection, setRelatedSelection] = createSignal<RelatedSelection>(EMPTY_SELECTION);
+  const relatedReady = () => {
+    const result = related();
+    return result?.ok ? result.related : undefined;
+  };
+  const handleRelatedSubmit = () => {
+    const resolved = relatedReady();
+    if (resolved && relatedSelection().chosen.length > 0)
+      respond(answersOf(resolved, relatedSelection()));
+  };
+
   // The form's own buttons, in the sticky action row: every type but the
   // agent's form (which has its own) and a request that cannot be shown.
   const hostActions = () =>
@@ -423,8 +450,32 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           )}
         </Show>
 
+        {/* Related options: up to four questions drawn as one decision. */}
+        <Show when={feedbackType() === 'options' && related()}>
+          {result => (
+            <Show
+              when={result().ok && relatedReady()}
+              fallback={
+                <p class="mt-2 text-sm text-status-error" role="alert">
+                  These questions cannot be shown:{' '}
+                  {(result() as { ok: false; error: string }).error}
+                </p>
+              }
+            >
+              {resolved => (
+                <RelatedOptionsForm
+                  feedbackId={props.feedbackId}
+                  related={resolved()}
+                  selection={relatedSelection()}
+                  onChange={setRelatedSelection}
+                />
+              )}
+            </Show>
+          )}
+        </Show>
+
         {/* Options: Radio buttons */}
-        <Show when={feedbackType() === 'options' && props.options}>
+        <Show when={feedbackType() === 'options' && !related() && props.options}>
           <div class="mt-2">
             {/* A variant comparison: the candidates side by side, full screen. */}
             <Show when={candidates().length >= 2}>
@@ -503,12 +554,25 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               Approve
             </button>
           </Show>
-          <Show when={feedbackType() === 'options'}>
+          <Show when={feedbackType() === 'options' && !related()}>
             <button
               type="button"
               class="btn btn-primary"
               onClick={handleOptionSelect}
               disabled={!selectedOption()}
+              data-testid="feedback-response-submit"
+            >
+              Submit
+            </button>
+          </Show>
+          {/* Submit stays available while a choice was just cleared: the
+              server checks the answer anyway. */}
+          <Show when={feedbackType() === 'options' && related()}>
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={handleRelatedSubmit}
+              disabled={!relatedReady() || relatedSelection().chosen.length === 0}
               data-testid="feedback-response-submit"
             >
               Submit

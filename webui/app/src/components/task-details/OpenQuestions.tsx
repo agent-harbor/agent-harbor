@@ -138,6 +138,7 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
                     feedbackType={item().type}
                     question={item().question}
                     {...(item().options != null ? { options: item().options! } : {})}
+                    {...(item().questions != null ? { questions: item().questions! } : {})}
                     {...(item().attachments != null ? { attachments: item().attachments! } : {})}
                     {...(item().context != null ? { context: item().context } : {})}
                     {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}

@@ -397,3 +397,99 @@ export function passedOnQuestionExample(
     links: { self: '', respond: '' },
   };
 }
+
+/**
+ * Related options (specs/Agent-Feedback.md § "Related options"): one
+ * `options` request asking several questions whose options require choices in
+ * other questions. `tree` is a two-question tree with a follow-up question one
+ * level deeper; `matrix` is two questions in which every option of the second
+ * requires options of the first, so they are drawn as a grid with the cells
+ * that cannot be chosen greyed out.
+ */
+export function relatedOptionsExample(
+  kind: 'tree' | 'matrix',
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem {
+  const common = {
+    taskId,
+    sessionId,
+    type: 'options' as const,
+    status: 'pending' as const,
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+  if (kind === 'tree') {
+    return {
+      ...common,
+      id: 'fb-related-tree',
+      question: 'Where does the retry budget apply?',
+      questions: [
+        {
+          header: 'Scope',
+          question: 'Where does the retry budget apply?',
+          options: [
+            {
+              label: 'Per run',
+              description: 'No spec change; each run carries its own budget in its RunSpec.',
+            },
+            {
+              label: 'Fleet-wide',
+              description: 'Adds an FM-AREQ; the hub keeps one budget for every run.',
+            },
+          ],
+        },
+        {
+          header: 'Store',
+          question: 'Where is the budget kept?',
+          options: [
+            {
+              label: 'In the RunSpec',
+              description: 'Travels with the run; nothing new on the hub.',
+              requires: 'Scope: Per run',
+            },
+            {
+              label: 'On the hub',
+              description: 'One table on the hub; runs read it at start.',
+              requires: 'Scope: Fleet-wide',
+            },
+          ],
+        },
+        {
+          header: 'Reset',
+          question: 'When does the hub budget reset?',
+          options: [
+            { label: 'Daily', requires: 'Store: On the hub' },
+            { label: 'Never', requires: 'Store: On the hub' },
+          ],
+        },
+      ],
+    };
+  }
+  return {
+    ...common,
+    id: 'fb-related-matrix',
+    question: 'Which database and which deployment?',
+    questions: [
+      {
+        header: 'Database',
+        question: 'Which database stores the sessions?',
+        options: [
+          { label: 'SQLite', description: 'One file; no server to run.' },
+          { label: 'Postgres', description: 'A server; shared by every hub.' },
+          { label: 'Redis', description: 'In memory; a flush signs everyone out.' },
+        ],
+      },
+      {
+        header: 'Deploy',
+        question: 'Where does it run?',
+        options: [
+          { label: 'On the laptop', requires: ['Database: SQLite', 'Database: Redis'] },
+          { label: 'On the hub', requires: ['Database: Postgres', 'Database: Redis'] },
+          { label: 'Managed cloud', requires: 'Database: Postgres' },
+        ],
+      },
+    ],
+  };
+}

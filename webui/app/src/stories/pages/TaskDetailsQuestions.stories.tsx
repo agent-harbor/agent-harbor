@@ -17,6 +17,7 @@ import {
   manyFeedbackRequests,
   passedOnQuestionExample,
   reframedQuestionExamples,
+  relatedOptionsExample,
   richQuestionExamples,
 } from '../fixtures/feedback';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
@@ -350,4 +351,75 @@ export const ManagerComposing: Story = {
       { managerComposing: { [original!.id]: STAND_IN_MANAGER_SESSION } },
     );
   },
+};
+
+// ── Related options (specs/Agent-Feedback.md § "Related options"; feedback.md § 9) ──
+
+/** The page with one related-options request open. */
+function relatedPage(kind: 'tree' | 'matrix') {
+  const base = defaultTaskDetailsFixture();
+  const question = relatedOptionsExample(kind, base.session.id);
+  return page({ ...base, feedback: [question] }, { openFeedbackId: question.id });
+}
+
+/**
+ * A two-question tree with a follow-up: **Store** appears once **Scope** is
+ * answered; with *Per run* chosen, *On the hub* looks unavailable with its
+ * reason and a **Choose Scope: Fleet-wide** link, which makes that choice;
+ * choosing *On the hub* then reveals **Reset**, one level deeper.
+ */
+export const RelatedOptionsTree: Story = {
+  render: () => relatedPage('tree'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Per run' }));
+    const hub = await canvas.findByRole('radio', { name: 'On the hub' });
+    await expect(hub.getAttribute('aria-disabled')).toBe('true');
+    await expect(canvas.queryByRole('group', { name: /Reset/ })).toBeNull();
+    await userEvent.click(await canvas.findByRole('button', { name: 'Choose Scope: Fleet-wide' }));
+    await expect(hub.getAttribute('aria-disabled')).toBeNull();
+    await userEvent.click(hub);
+    await expect(await canvas.findByRole('group', { name: /Reset/ })).toBeVisible();
+  },
+};
+
+/**
+ * Two questions in which every option of the second requires options of the
+ * first, drawn as a grid: each cell one choice of both ("SQLite × On the
+ * laptop"), the cells that cannot be chosen greyed out, and the arrow keys
+ * skipping them. The grid is drawn only where it fits the form, which needs
+ * a real layout, so its behaviour is asserted by the component tests
+ * (`RelatedOptionsForm.test.tsx`) rather than by a play function.
+ */
+export const RelatedOptionsMatrix: Story = {
+  render: () => relatedPage('matrix'),
+};
+
+/**
+ * A choice cleared by an earlier change: *In the RunSpec* needed *Scope: Per
+ * run*, so choosing *Fleet-wide* cleared it, and **Store** says "Cleared:
+ * needs Scope: Per run" with **Undo** until the next change.
+ */
+export const RelatedOptionsClearedUndo: Story = {
+  render: () => relatedPage('tree'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Per run' }));
+    await userEvent.click(await canvas.findByRole('radio', { name: 'In the RunSpec' }));
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Fleet-wide' }));
+    await expect(await canvas.findByTestId('related-cleared')).toHaveTextContent(
+      'Cleared: needs Scope: Per run',
+    );
+    await expect(await canvas.findByTestId('related-undo')).toBeVisible();
+  },
+};
+
+/**
+ * The matrix's two questions at phone width (390 px): below 600 px the grid
+ * is never drawn, and the two questions are asked in order.
+ */
+export const RelatedOptionsPhoneWidth: Story = {
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' } },
+  render: () => relatedPage('matrix'),
 };
