@@ -213,16 +213,17 @@ def main():
         b.setdefault("tts_model", args.tts_model)
         b.setdefault("voice", args.voice)
         key_env = b.get("api_key_env")
-        headers = {}
         if key_env:
             key = os.environ.get(key_env)
             if not key:
                 print(f"\n## {b['name']}: SKIPPED ({key_env} is not set)")
                 continue
-            headers["Authorization"] = f"Bearer {key}"
+            stt_headers = tts_headers = {"Authorization": f"Bearer {key}"}
         else:
             # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
-            headers = auth_headers(b.get("stt_url") or b["tts_url"])
+            # One per URL: STT and TTS may be on different nodes, each with its own key.
+            stt_headers = auth_headers(b["stt_url"]) if b.get("stt_url") else {}
+            tts_headers = auth_headers(b["tts_url"]) if b.get("tts_url") else {}
         print(f"\n## {b['name']}  STT {b.get('stt_url')} ({b['stt_model']})  TTS {b.get('tts_url')} "
               f"({b['tts_model']}, {b['voice']})")
         rtt = tcp_rtt(b.get("stt_url") or b["tts_url"])
@@ -234,8 +235,8 @@ def main():
         with httpx.Client(timeout=httpx.Timeout(120, connect=5)) as client:
             for run in range(args.repeat):
                 label = "warm-up" if run == 0 and args.repeat > 1 else f"run {run}"
-                stt = bench_stt(client, b, cases, headers) if b.get("stt_url") else []
-                tts = bench_tts(client, b, headers, out) if b.get("tts_url") else []
+                stt = bench_stt(client, b, cases, stt_headers) if b.get("stt_url") else []
+                tts = bench_tts(client, b, tts_headers, out) if b.get("tts_url") else []
                 res["runs"].append(dict(stt=stt, tts=tts))
                 print(f"-- {label}")
                 for row in stt:
