@@ -1,0 +1,39 @@
+#+TITLE: On macOS a stackable-hooks library takes another stackable-hooks library's dispatcher for the real function
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents 89fd6433c2, read from the source (independent review of specs/Stackable-Hooks-Coordination-ABI.md, rq-ahsbx); not yet reproduced
+  :area: crates/stackable-hooks/src/dyld_insert_libraries.rs (resolve_past_copies ~575-600, resolve_original, resolve_by_scanning)
+  :END:
+
+* Observed
+
+  ~resolve_past_copies~ follows the ~__interpose~ chain back only through
+  copies of the same install name; its comment says "Another library built
+  on stackable-hooks ends the walk, as the real function would". dyld binds
+  a later image's replacee to the earlier interposer, so when two different
+  stackable-hooks libraries hook one function (the command-trace shim and the
+  AgentHarborFS interpose shim; or a foreign monitor implementing the
+  registry), the later one's "real" function is the earlier one's
+  dispatcher. The scan used for a lone copy can stop at another image's
+  interposer too (the code's own comment). The resolved address is stored in
+  the shared registry's ~real~, which every participant then calls.
+
+* Expected
+
+  The registry design (DESIGN.md "Dispatch Flow") runs every library's hooks
+  once and then the real system function. Calling another participant's
+  dispatcher as "real" runs the chain a second time for every call (that
+  dispatcher's own re-entry guard is down), and which address ~real~ holds
+  depends on which participant resolved first.
+  specs/Stackable-Hooks-Coordination-ABI.md (Proposed) § 4 "macOS" requires
+  the walk to continue past every participant.
+
+* Test
+
+  Conformance check C4 on macOS arm64: two participants of different
+  identities, each hook counting calls; expected one hook run per participant
+  and one real call per call, in both load orders. Until it runs, whether
+  today's two Agent Harbor shims double-run on macOS is unconfirmed.
