@@ -33,6 +33,7 @@ export const STORY_URGENT_RING: Ring = {
   firstQuestion: 'Stop it, or let it run?',
   ringEndsAt: '2026-11-27T12:00:45Z',
   engineReady: true,
+  openingReady: true,
 };
 
 /** A call request, as the hub lists it. */
@@ -46,6 +47,7 @@ export const STORY_CALL_REQUEST_RING: Ring = {
   firstQuestion: 'Retry once more, or hold the branch until the test is fixed?',
   ringEndsAt: '2026-11-27T12:00:50Z',
   engineReady: true,
+  openingReady: false,
 };
 
 export const STORY_SURFACE: Surface = { id: 'story-tab', label: 'Firefox on Linux' };

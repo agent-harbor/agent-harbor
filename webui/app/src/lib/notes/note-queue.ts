@@ -49,6 +49,9 @@ export interface NoteStore {
 /** The route that receives a note. */
 export const NOTES_ROUTE = '/api/v1/voice/notes';
 
+/** The Background Sync tag the page registers and the worker answers (`background-upload.ts`). */
+export const NOTES_SYNC_TAG = 'ah-notes-upload';
+
 const DB_NAME = 'ah-voice-notes';
 const STORE_NAME = 'pending';
 
@@ -84,16 +87,34 @@ export function createIndexedDbNoteStore(
   };
   const tx = async (mode: IDBTransactionMode) =>
     (await db()).transaction(STORE_NAME, mode).objectStore(STORE_NAME);
+  /**
+   * Run a write and resolve once its transaction has committed, not merely
+   * once the request succeeded: only then is the note durable
+   * (https://www.w3.org/TR/IndexedDB/#transaction-lifetime). A failed write
+   * (a full quota, a storage error) rejects.
+   */
+  const write = async (op: (store: IDBObjectStore) => IDBRequest) => {
+    const store = await tx('readwrite');
+    const committed = new Promise<void>((resolve, reject) => {
+      store.transaction.oncomplete = () => resolve();
+      store.transaction.onerror = () =>
+        reject(store.transaction.error ?? new Error('IndexedDB write failed'));
+      store.transaction.onabort = () =>
+        reject(store.transaction.error ?? new Error('IndexedDB write aborted'));
+    });
+    op(store);
+    await committed;
+  };
   return {
     async put(note) {
-      await request((await tx('readwrite')).put(note));
+      await write(store => store.put(note));
     },
     async list() {
       const all = (await request((await tx('readonly')).getAll())) as PendingNote[];
       return all.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
     },
     async remove(id) {
-      await request((await tx('readwrite')).delete(id));
+      await write(store => store.delete(id));
     },
   };
 }
@@ -168,6 +189,24 @@ export async function uploadPendingNotes(
       });
       (outcome.refused ? summary.refused : summary.retained).push(note.id);
     }
+  }
+  return summary;
+}
+
+/**
+ * The service worker's pass on a Background Sync: upload the queue, and reject
+ * while any note is kept for a retry, which makes the browser fire the sync
+ * again later (https://wicg.github.io/background-sync/spec/#fire-a-sync-event).
+ * A refused note does not reject: the same request would be refused again; it
+ * stays queued and marked, and the next launch or upload pass tries it.
+ */
+export async function uploadForBackgroundSync(
+  store: NoteStore,
+  options: UploadOptions = {},
+): Promise<UploadSummary> {
+  const summary = await uploadPendingNotes(store, options);
+  if (summary.retained.length > 0) {
+    throw new Error(`${summary.retained.length} note(s) kept on the phone for a retry`);
   }
   return summary;
 }

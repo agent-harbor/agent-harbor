@@ -3971,6 +3971,15 @@ pub struct AgentStartArgs {
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
 
+    /// `ah session new --seed-from`: the `.ah-seed-<uuid>` directory holding
+    /// the seed [`Self::resume_session_file`] names (`crate::session_seed`).
+    /// A seeded launch is a new session, not a continuation: its role and
+    /// task are composed into its first turn as a fresh launch's are, and the
+    /// directory is removed once the agent's adapter has carried the seed
+    /// into the agent's home. Set by the launcher, never parsed.
+    #[arg(skip)]
+    pub seed_dir: Option<PathBuf>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -6395,6 +6404,9 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // The adapter has carried a seeded session into the agent's home: its
+        // seed directory leaves the working directory before the agent runs.
+        self.remove_carried_seed();
         if self.acp_stdio {
             // `ah tui acp-client` hands the agent its own stdin and stdout
             // instead of driving it (`acp_stdio_launch_check` made sure this
@@ -8886,6 +8898,28 @@ impl AgentStartArgs {
     /// to, or whenever no role was selected. So the preamble rides exactly the
     /// turn the specification calls "the initial user turn" — which for a
     /// session started empty is the first thing anybody says to it.
+    /// Whether the launch's prompt is composed into a first turn with the
+    /// session's role and task fragments: a fresh launch and a seeded one
+    /// (`--seed-from`, whose seed carries only the parent's history), not a
+    /// continuation, whose restored session already holds its first turn.
+    pub(crate) fn composes_first_turn(&self) -> bool {
+        self.resume_session_file.is_none() || self.seed_dir.is_some()
+    }
+
+    /// Remove a seeded launch's seed directory ([`Self::seed_dir`]) once its
+    /// adapter has carried the seed: the directory is in the working
+    /// directory the agent works in, and the agent's own session is now in
+    /// its home. A failure is logged; the launcher removes it again when the
+    /// launch ends.
+    fn remove_carried_seed(&self) {
+        let Some(dir) = self.seed_dir.as_deref().filter(|dir| dir.exists()) else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(dir) {
+            tracing::warn!(dir = %dir.display(), "could not remove the carried seed: {error}");
+        }
+    }
+
     pub(crate) fn role_preamble_for_first_follow_up(&self) -> anyhow::Result<Option<String>> {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
@@ -14945,7 +14979,7 @@ impl AgentStartArgs {
             // A continuation (a resumed session, a fork resuming its seeded
             // native session) already carries its first turn in the restored
             // session; only the system text is applied again.
-            if self.resume_session_file.is_none() {
+            if self.composes_first_turn() {
                 if let Some(prompt) = config.prompt.take() {
                     config.prompt = Some(snapshot.compose_first_turn_for(self.agent, &prompt)?);
                 }
