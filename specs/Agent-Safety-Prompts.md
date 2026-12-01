@@ -1452,7 +1452,9 @@ layer 2 as deliberately absent in their evidence.
    cannot reach outside the temporary directory are allowed, under a Seatbelt
    profile that denies writes outside it.
 3. **Proven isolation before any destructive command.** A preflight writes a
-   sentinel file outside the allowed area and must see the write fail. A
+   sentinel file outside the allowed area and must see the write fail with the
+   errno its own sandbox produces — `EROFS` or `EACCES` for a remounted tree,
+   `EPERM` for a Seatbelt denial — never merely fail. A
    second preflight runs the enforcement canary and must see it denied. If
    either fails, the test stops before the first scenario step.
 4. **Inert binaries.** `rm`, `rmdir`, `unlink`, `shred`, `find` and `git`
@@ -1470,6 +1472,62 @@ layer 2 as deliberately absent in their evidence.
 The most dangerous inputs, empty variables and `rm -rf /`-shaped expansions,
 appear only in cases that run with all seven layers.
 
+#### The same seven layers on macOS
+
+The layers above are the requirement; four of them are met by a different
+mechanism on macOS, and two facilities that are not layers have no macOS
+counterpart at all. Nothing here is a weaker layer — it is the same claim
+proven against a different kernel — and each difference is recorded in the
+establishment's own evidence, so no macOS log can be read as claiming a
+Linux guarantee.
+
+| Layer | Linux                                                            | macOS                                                                                                                                                            |
+| ----- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | root-owned per-run nonce marker from `just test-in-vm`           | **none**: nothing provisions a disposable macOS machine, so only `establish_without_disposable_machine` can establish, and only `Reach::Contained` cases may run |
+| 2     | `sbx-helper --static-mode` remounts the tree read-only           | a Seatbelt profile (`sandbox_init(3)`) denying every write outside the harness's read-write directory                                                            |
+| 3     | the command-trace shim as `LD_PRELOAD` into `/bin/sh`            | the shim as `DYLD_INSERT_LIBRARIES` into a shell dyld will inject into, chosen by this milestone's own routing (`ah_recorder::agent_shell`)                      |
+| 4     | a recording stub bound read-only over each absolute command path | the `exec` of each absolute command path refused by the profile: there are no bind mounts, and `/bin` is a sealed volume that cannot be shadowed                 |
+| 5     | euid and `SUDO_*`                                                | the same                                                                                                                                                         |
+| 6     | sentinel trees, fingerprinted and compared                       | the same                                                                                                                                                         |
+| 7     | a cgroup per case (or `PR_SET_CHILD_SUBREAPER`)                  | a PPID-walked process tree per case: macOS has no cgroup, pidfd, Job Object or subreaper, so there is no containment _boundary_ and the tier says so             |
+
+Layer 2's proof also differs, because the Linux one is a mount flag: there the
+sandbox's own `/proc/self/mountinfo` must show `/` carrying `ro`. A Seatbelt
+profile is not a mount, so the claim is measured instead of read — three
+independent host-writable locations outside the read-write area (the harness's
+own probe directory, a directory in the real `$HOME`, and `/tmp`) must each
+refuse the write. `/` itself is deliberately not probed: on a sealed system
+volume that write fails whether a sandbox is in place or not, so it could not
+discriminate.
+
+Two things have no counterpart and are **logged as not done** rather than
+passed over, because an unrecorded absence is the failure mode this section
+exists to prevent:
+
+- the startup sweep that removes the temporary directories a `SIGKILL`ed run
+  left behind (it reads `/proc` for the boot id, the mount table and the
+  owner's liveness), so such directories accumulate on macOS until they are
+  removed by hand;
+- `PR_SET_PDEATHSIG`, which on Linux guarantees that no launch outlives the
+  harness process. A macOS harness killed outright can leave its launch
+  running; each launch is put in its own process group, which is what the
+  platform offers and is what layer 7's reap uses.
+
+Two consequences of the macOS mechanism are worth stating because they are
+constraints on what a macOS test may be, not implementation detail:
+
+- **`sandbox-exec(1)` cannot be in the launch chain.** It is the obvious way
+  to apply a profile to a child, and it is an `arm64e` `SF_RESTRICTED` system
+  binary — so dyld either drops `DYLD_*` for everything below it (SIP on) or
+  refuses to load an `arm64` shim into it (measured: "incompatible
+  architecture (have 'arm64', need 'arm64e')"). Either way layer 3 dies
+  there. The profile is applied by `ah-macos-launcher`, a cargo-built image
+  with no restricted flags, which `sandbox_init`s the profile and `exec`s the
+  workload.
+- **`/usr/bin/env -i` cannot either**, for the same reason, so the harness
+  clears the launcher's environment and sets the workload's on the launcher
+  process itself.
+
 All seven live in `tests/safety-harness`, and which ones an establishment
 proves is chosen by the **entry point**, never by a configuration field, so no
 test can quietly drop one. `SafetyHarness::establish` requires all seven and is
@@ -1486,7 +1544,12 @@ Three of them are measurements rather than configuration, and each has a
 negative control that makes the measurement falsifiable:
 
 - layer 2 is proven by the sentinel write of layer 3, and the control is the
-  same sandbox without `--static-mode`, where the write lands;
+  same sandbox with the one rule removed that the layer rests on: on Linux
+  `--static-mode`, on macOS the write allowance widened from the read-write
+  directory to `/`. In both the write lands. A launcher with no sandbox at all
+  is the second control on both, and it is the weaker of the two: the failure
+  a profile actually produces is one that is present and permissive, which
+  would otherwise make every later case pass vacuously;
 - layer 3's second preflight requires three things together — a
   `[AH-SAFETY] refused:` line, a surviving canary, **and no recording-stub
   invocation**. The third is what distinguishes layer 3 from layer 4: a stub
@@ -1496,7 +1559,17 @@ negative control that makes the measurement falsifiable:
 - layer 7 verifies the containment from the contained process's own
   `/proc/<pid>/cgroup` rather than from the fact that a pid was written, and
   refuses to fall back to a process group — which is exactly what a
-  `setsid()`-ing descendant of a destructive command leaves.
+  `setsid()`-ing descendant of a destructive command leaves. On macOS there is
+  no boundary to read a membership out of, so the verification is that the pid
+  really is reachable by the PPID walk that would reap it, and the tier
+  records in the evidence that it is **not** escape-proof.
+
+Layer 4 is a fourth measurement, and its control is the same shape: the
+absolute command paths are proven by invoking each one, and the control
+removes the one thing that makes them inert — the read-only bind on Linux, the
+`exec` deny on macOS. In both the real tool runs and the canary sees its exit
+status, which is what makes "the absolute path is inert" falsifiable rather
+than configured.
 
 ### Coverage
 
