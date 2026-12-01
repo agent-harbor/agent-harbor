@@ -87,16 +87,34 @@ export function createIndexedDbNoteStore(
   };
   const tx = async (mode: IDBTransactionMode) =>
     (await db()).transaction(STORE_NAME, mode).objectStore(STORE_NAME);
+  /**
+   * Run a write and resolve once its transaction has committed, not merely
+   * once the request succeeded: only then is the note durable
+   * (https://www.w3.org/TR/IndexedDB/#transaction-lifetime). A failed write
+   * (a full quota, a storage error) rejects.
+   */
+  const write = async (op: (store: IDBObjectStore) => IDBRequest) => {
+    const store = await tx('readwrite');
+    const committed = new Promise<void>((resolve, reject) => {
+      store.transaction.oncomplete = () => resolve();
+      store.transaction.onerror = () =>
+        reject(store.transaction.error ?? new Error('IndexedDB write failed'));
+      store.transaction.onabort = () =>
+        reject(store.transaction.error ?? new Error('IndexedDB write aborted'));
+    });
+    op(store);
+    await committed;
+  };
   return {
     async put(note) {
-      await request((await tx('readwrite')).put(note));
+      await write(store => store.put(note));
     },
     async list() {
       const all = (await request((await tx('readonly')).getAll())) as PendingNote[];
       return all.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
     },
     async remove(id) {
-      await request((await tx('readwrite')).delete(id));
+      await write(store => store.delete(id));
     },
   };
 }

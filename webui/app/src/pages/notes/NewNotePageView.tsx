@@ -59,6 +59,21 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
           Noted
         </p>
       </Show>
+      <Show when={vm.saveError()}>
+        {reason => (
+          <p class="text-sm text-red-600" role="alert" data-testid="new-note-unsaved">
+            The note was not saved on this phone ({reason()}). It is kept while this page stays open
+            and uploads when the network returns.
+          </p>
+        )}
+      </Show>
+      <Show when={vm.waitingWarning()}>
+        {warning => (
+          <p class="text-sm text-secondary" data-testid="new-note-waiting">
+            {warning()}
+          </p>
+        )}
+      </Show>
       <Show when={vm.error()}>
         {message => (
           <p class="text-sm text-red-600" role="alert" data-testid="new-note-error">
