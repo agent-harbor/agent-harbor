@@ -127,6 +127,14 @@ _(Note: in the shipped capability table [M16], `passkey` is withheld from `keepS
 until per-provider non-attested soft-passkey acceptance is confirmed in the M15 live suite;
 `claude` offers `[email]` and `chatgpt`/`cursor`/`grok` offer `[totp]`.)_
 
+The matrix says what a provider supports. A deployment offers hard factors only when it
+also passes the threat model's gate before hard credentials
+([Credential-Threat-Model.md §3](Credential-Threat-Model.md#3-controls-the-product-provides-or-must-provide), control 9): the server
+checks its own configuration for each control that gate names, and while any is missing it
+serves `keepSignedIn` as `{ "available": false, "methods": [] }` with a `notice` naming the
+missing control, and refuses enrollment of a hard factor (§1.5) and transfer of one
+(Part 2) with the same reason.
+
 ### 1.3 The Consent UX
 
 Serves: CRED-AREQ3, CRED-AREQ4.

@@ -113,7 +113,7 @@ and risk notes.
 ```typescript
 interface TaskDraft {
   requirements: string[]; // one item per thing asked for, in the user's words
-  constraints: string[];
+  constraints: string[]; // each limit on how it is done (what must not happen, what it must stay compatible with, budgets, deadlines, fixed choices), in the user's words
   repository: string | null; // one of the workspace's
   branch: string | null; // as named; may be new
   agents: string[]; // workspace names
@@ -122,7 +122,8 @@ interface TaskDraft {
 }
 ```
 
-A field the user did not speak to is empty or null; it is never filled in.
+A field the user did not speak to is empty or null; it is never filled in. _(What `constraints`
+holds: Proposed.)_
 
 _Approved 2026-11-26 by Zahary Karadjov (S-1, G12; relayed by voice-mgr)._
 

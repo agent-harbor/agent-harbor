@@ -12,7 +12,7 @@ The Semantic Index is the foundational knowledge retrieval layer for Agent Harbo
 
 ## Goals
 
-- Provide a single query interface that combines keyword (BM25) and semantic (vector) search with reciprocal rank fusion.
+- Provide a single query interface that combines keyword (BM25) and semantic (vector) search with score fusion.
 - Index all project knowledge: specs, `.milestones.org` files, code comments, dependency documentation from [Local-Docs](../milestones/Local-Docs.milestones.org).
 - Support incremental updates: watch for file changes and re-index only affected documents.
 - Remain pluggable: alternative backends (Qdrant, pgvector, Chroma) can replace the default without changing callers.
@@ -82,6 +82,36 @@ Margin (natural_language, recall@10): 0.25
 
 A vector or hybrid configuration must exceed the baseline's natural-language recall@10 by at least the margin (an absolute fraction of the queries of that class), and must not fall below the baseline in any other cell. The margin is about five of the natural-language queries, which is more than the difference one rephrased query makes. `sie1_keyword_baseline_is_recorded` fails when a fresh run differs from this table, which happens when a spec change moves a ranking: record the new run with `just eval-semantic-index`.
 
+#### Vector and hybrid results
+
+The same evaluation with the vectors of a local model, over the same index (recall@5 / recall@10, as a fraction of the class's queries). Measured 2026-11-29 on the repository's specs; indexing embedded every chunk on two ONNX Runtime threads.
+
+| Configuration                             | natural_language | identifier  | exact_phrase | Indexing |
+| ----------------------------------------- | ---------------- | ----------- | ------------ | -------- |
+| Keyword-only baseline                     | 0.43 / 0.48      | 1.00 / 1.00 | 1.00 / 1.00  | —        |
+| all-MiniLM-L6-v2, vectors only            | 0.33 / 0.48      | 0.00 / 0.12 | 0.69 / 0.69  | 13 min   |
+| all-MiniLM-L6-v2, rank fusion 0.4 / 0.6   | 0.52 / 0.67      | 0.12 / 0.12 | 0.85 / 0.85  | 13 min   |
+| all-MiniLM-L6-v2, rank fusion 0.5 / 0.5   | 0.52 / 0.62      | 0.81 / 0.94 | 0.92 / 0.92  | 13 min   |
+| all-MiniLM-L6-v2, rank fusion 0.8 / 0.2   | 0.48 / 0.52      | 0.81 / 1.00 | 0.92 / 1.00  | 13 min   |
+| all-MiniLM-L6-v2, score fusion 0.5 / 0.5  | 0.52 / 0.57      | 1.00 / 1.00 | 1.00 / 1.00  | 13 min   |
+| bge-small-en-v1.5, vectors only           | 0.43 / 0.52      | 0.12 / 0.25 | 0.69 / 0.69  | 63 min   |
+| bge-small-en-v1.5, score fusion 0.5 / 0.5 | 0.57 / 0.57      | 1.00 / 1.00 | 1.00 / 1.00  | 63 min   |
+| bge-small-en-v1.5, rank fusion 0.5 / 0.5  | 0.57 / 0.62      | 0.88 / 1.00 | 0.92 / 1.00  | 63 min   |
+
+Score fusion with equal weights is the default because it is the only configuration measured that keeps every class at or above the baseline; rank fusion with more weight on vectors finds more natural-language targets and loses identifiers to chunks that merely cite them. The default local model stays all-MiniLM-L6-v2: bge-small-en-v1.5 does no better here at almost five times the indexing time.
+
+The target of SI-AREQ5 (natural-language recall@10 of 0.48 + 0.25 = 0.73, no other class below the baseline) asks that a vector or hybrid configuration beat the baseline, not that the offline default does. It is met through the OpenAI-compatible provider by the self-hosted model of [SIE4](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org), which records its result. The offline default's own result, below the target, is recorded next. Rows are produced by `just eval-semantic-index --mode hybrid --fusion convex|rrf --weights <bm25>,<vector>`.
+
+#### Offline default result
+
+The local model all-MiniLM-L6-v2 with the default fusion (score fusion, 0.5 / 0.5), in hybrid mode, over the documents and query set of the baseline. Its natural-language recall@10 is 0.57, below the target of 0.73; every other class is at the baseline. `sie3_local_default_result_is_recorded` fails when a fresh run differs from this table: record the new run with `just eval-semantic-index --mode hybrid`.
+
+| Query class      | Queries | Recall@5     | Recall@10    |
+| ---------------- | ------- | ------------ | ------------ |
+| natural_language | 21      | 11/21 (0.52) | 12/21 (0.57) |
+| identifier       | 16      | 16/16 (1.00) | 16/16 (1.00) |
+| exact_phrase     | 13      | 13/13 (1.00) | 13/13 (1.00) |
+
 ### SI-AREQ6: Document text goes only to endpoints a trusted configuration names
 
 **Outcome.** The embedding endpoint is set only by a trusted configuration layer, and a repository's own configuration cannot redirect its documents to another endpoint. The call is authenticated like other model access of the workspace.
@@ -112,12 +142,16 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
 
 - [evaluation.rs](../crates/ah-semantic-index/src/evaluation.rs): the set, the scoring, the report and the reader of the baseline above.
 - [chunking.rs](../crates/ah-semantic-index/src/chunking.rs): headings, sections and anchors, which the scoring shares with the index.
+- [embedding.rs](../crates/ah-semantic-index/src/embedding.rs): the local and OpenAI-compatible providers, and the endpoint's validation.
+- [settings.rs](../crates/ah-semantic-index/src/settings.rs) and [semantic_index.rs](../crates/ah-config-types/src/semantic_index.rs): the `[semantic-index]` section, its trusted-scope rules and the settings they produce.
 - [evaluate.rs](../crates/ah-semantic-index/examples/evaluate.rs), run as `just eval-semantic-index [--misses] [--ranks]`: prints the report of the current checkout, and optionally the queries not found or every query's rank.
 
 ### Key Integration Tests
 
 - [sie1_evaluation.rs](../crates/ah-semantic-index/tests/sie1_evaluation.rs): recall per class over a fixture repository with known answers (mirror link included), the soundness of the committed set, and the equality of the recorded baseline with a fresh keyword-only run.
 - [sie2_chunking.rs](../crates/ah-semantic-index/tests/sie2_chunking.rs): a term defined deep in a long spec finds its section, a mirrored document appears once, an index built before chunking is chunked when opened, and re-indexing replaces a document's chunks.
+- [sie3_embeddings.rs](../crates/ah-semantic-index/tests/sie3_embeddings.rs): hybrid search through an endpoint with its key, the keyword-only notice when the endpoint refuses connections, a repository's endpoint refused with nothing sent to it, a change of model re-embedding every chunk and comparing only vectors of the new model, the evaluation of SI-AREQ5 through the endpoint provider over this repository's specs, and (run explicitly) the recorded result of the offline default.
+- [semantic_index_floor.rs](../crates/ah-config-types/tests/semantic_index_floor.rs): the trusted-scope rule through the real configuration loader.
 
 ## Architecture
 
@@ -135,8 +169,8 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
              └───────────┬───────────────────┘
                          │
                 ┌────────▼─────────┐
-                │  Reciprocal Rank │
-                │  Fusion (RRF)    │
+                │  Convex score    │
+                │  fusion          │
                 └────────┬─────────┘
                          │
                 ┌────────▼─────────┐
@@ -216,7 +250,8 @@ CREATE TABLE documents (
   content_hash TEXT NOT NULL,   -- SHA-256 for change detection
   last_modified TEXT NOT NULL,
   tags     TEXT,                -- JSON array
-  indexed_at TEXT NOT NULL
+  indexed_at TEXT NOT NULL,
+  chunking TEXT                 -- the chunk-size and chunk-overlap it was cut with (JSON)
 );
 
 -- What is ranked: the heading-aware chunks of each document (see Chunking)
@@ -229,6 +264,9 @@ CREATE TABLE chunks (
   heading_path TEXT,              -- JSON array
   content      TEXT NOT NULL,
   embedding    BLOB,              -- the chunk's vector, when a provider is attached
+  embedding_model TEXT,           -- the provider's model id that made it
+  embedding_dim   INTEGER,        -- and its dimension
+  embedding_error TEXT,           -- why the provider refused this chunk, when it did
   UNIQUE (doc_id, ordinal)
 );
 
@@ -246,30 +284,38 @@ CREATE TABLE vocabulary (
 );
 ```
 
-The schema version is SQLite's `user_version` (2). An index of an earlier version, which held whole documents in `docs_fts`, is chunked from the content `documents` stores when it is opened, so it is never searched empty; an index of a later version is refused with an instruction to rebuild it.
+The schema version is SQLite's `user_version` (3). An index of version 0 or 1, which held whole documents in `docs_fts`, is chunked from the content `documents` stores when it is opened, so it is never searched empty. Version 3 adds each vector's model and dimension and each document's chunking; a vector stored before it has no model, so it is never compared, and the next reindex replaces it. An index of a later version is refused with an instruction to rebuild it.
 
 ### Query Flow
 
 1. **BM25 leg**: Execute an FTS5 `MATCH` query over chunks and retrieve the top chunks with `bm25()` scores. The query's words are alternatives, each quoted so that FTS5 syntax in the text is literal: a section rarely contains every word of a question, and BM25's inverse document frequency gives common words little weight. The heading path is weighted four times the other columns, so the section whose heading names the terms ranks above sections that only cite them.
-2. **Vector leg**: Embed the query text and rank the chunks' vectors by cosine similarity.
-3. **Fusion**: Apply Reciprocal Rank Fusion (RRF) with k=60 to merge both ranked lists.
+2. **Vector leg**: Embed the query text and rank by cosine similarity the chunks' vectors of the provider's model and dimension; vectors of another model are in another space and are never compared.
+3. **Fusion**: Merge the two lists by a convex combination of their scores: each leg's scores are min-max normalised over its candidates, a chunk absent from a leg scores 0 there, and a chunk's fused score is `bm25-weight` × its keyword score + `vector-weight` × its vector score ([Bruch, Gai and Ingber, An Analysis of Fusion Functions for Hybrid Retrieval](https://arxiv.org/abs/2210.11934)). Unlike reciprocal rank fusion, which uses ranks only, it keeps the lead of a keyword hit far ahead of the rest: on the evaluation set, rank fusion buried identifiers under chunks that merely cite them (Retrieval Evaluation).
 4. **Snippet extraction**: For each fused result, extract the best-matching text window (±150 chars around the highest-scoring BM25 match).
 5. **Return**: Sorted `RankedResult[]` with scores, snippets, metadata and the section of each, one result per section at the rank of its best chunk. Each leg retrieves four chunks per requested result, so that windows of one section collapsing into one result still leave enough distinct sections.
 
 ### Configuration
 
+Serves: [SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-AREQ2](#si-areq2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-AREQ6](#si-areq6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
+
 ```toml
-[semantic_index]
-backend = "sqlite"               # "sqlite" | "qdrant" | "pgvector" | "chroma"
-db_path = ".ah/semantic-index.db"  # per-repository; workspace searches fan out to all repos
-embedding_model = "all-MiniLM-L6-v2"  # local sentence-transformers model
-embedding_dim = 384
-bm25_weight = 0.4                # weight in RRF fusion
-vector_weight = 0.6
-max_results = 20
-chunk_size = 512                 # words per chunk (see Chunking)
-chunk_overlap = 64               # words repeated between windows of a section
+[semantic-index]
+backend = "sqlite"                    # the only backend implemented
+db-path = ".ah/semantic-index.db"     # per-repository; workspace searches fan out to all repos
+embedding-provider = "local"          # "local" | "openai-compatible" | "none"
+embedding-model = "all-MiniLM-L6-v2"  # the local model, or the model an endpoint is asked for
+# embedding-dim = 1024                # the endpoint model's dimension (required with an endpoint)
+# embedding-endpoint = "https://gpu-server.example/v1"   # trusted scopes only
+# embedding-api-key-env = "EMBEDDINGS_TOKEN"              # trusted scopes only
+# embedding-api-key-file = "~/.config/agent-harbor/embeddings.key"  # trusted scopes only
+bm25-weight = 0.5                     # weight of keyword ranking in hybrid fusion
+vector-weight = 0.5                   # weight of vector ranking
+max-results = 10                      # results of `ah search` without --limit
+chunk-size = 512                      # words per chunk (see Chunking)
+chunk-overlap = 64                    # words repeated between windows of a section
 ```
+
+The section follows the naming of every other section ([Configuration.md § `[semantic-index]`](Configuration.md#semantic-index-section)). `embedding-endpoint`, `embedding-api-key-env` and `embedding-api-key-file` are honoured only from trusted scopes (user, system, managed or the command line): a repository's own `.agents/config.toml` cannot send its documents, or the user's key, to a server of its choosing, and a value it sets is ignored and reported. Every other key is an ordinary preference a repository may set. `ah search` resolves the section from its repository's layers; the daemon, which serves every repository, from the host's own layers.
 
 ### Chunking
 
@@ -285,10 +331,15 @@ Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
 
 The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at. Directories are read in name order, so the listing does not depend on the filesystem.
 
-## Embedding Model Abstraction
+## Embedding Providers
+
+Serves: [SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-AREQ2](#si-areq2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-AREQ6](#si-areq6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
 
 ```typescript
 interface EmbeddingProvider {
+  /** The model whose vector space this provider's vectors are in, stored with each vector. */
+  model_id(): string; // "local:<model code>", "openai-compatible:<model>"
+
   /** Embed a single text string. */
   embed(text: string): Promise<Float32Array>;
 
@@ -300,15 +351,27 @@ interface EmbeddingProvider {
 }
 ```
 
-### Built-in Providers
+| `embedding-provider` | What embeds                                                                                          | Network                     |
+| -------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------- |
+| `local` (default)    | An ONNX model run in-process by fastembed; `all-MiniLM-L6-v2` (384 dimensions) unless configured     | Once, to download the model |
+| `openai-compatible`  | `POST <embedding-endpoint>/embeddings`, the OpenAI embeddings API that vLLM and `llama-server` serve | Every indexing and query    |
+| `none`               | Nothing: keyword search only                                                                         | None                        |
 
-| Provider        | Model                  | Dimension | Latency   | Notes                             |
-| --------------- | ---------------------- | --------- | --------- | --------------------------------- |
-| Local (default) | all-MiniLM-L6-v2       | 384       | ~5ms/doc  | Runs via ONNX Runtime, no network |
-| OpenAI          | text-embedding-3-small | 1536      | ~50ms/doc | Requires API key                  |
-| Voyage          | voyage-code-2          | 1024      | ~40ms/doc | Optimized for code                |
+The local model's files are downloaded once into `<user cache>/agent-harbor/embedding-models`, never into the repository. The download uses Hugging Face's hub client, which honours `HF_ENDPOINT`: on a host whose `HF_ENDPOINT` names a mirror that does not serve the model, the download fails and searches report the provider failure (infra#2542). The endpoint must be an `https://` URL, or `http://` to a loopback address, with no user name, password, query or fragment; its bearer token comes from `embedding-api-key-file` or else `embedding-api-key-env`, the order of `[[llm-provider]]` keys, and a configured key that cannot be read is an error rather than an anonymous request. Every response is checked against `embedding-dim`.
 
-The local provider is the default because it requires no API keys, works offline, and is fast enough for project-scale corpora (typically <10K documents).
+**Long inputs.** The local model truncates a chunk to the model's maximum sequence length (512 tokens for all-MiniLM-L6-v2) by its own tokenizer, so a longer chunk's vector represents its beginning. Agent Harbor does not truncate for an endpoint, whose tokenizer it does not have: an endpoint that refuses an input (HTTP 400, 413 or 422) has that one chunk refused. A refused batch is retried one chunk at a time, so the other chunks get their vectors, and the refused chunk keeps the reason. The vector coverage counts refused chunks, `ah search reindex` prints how many and why, and `ah search` repeats it, so no chunk is left without a vector silently. Choosing a `chunk-size` that fits the model, or a server that truncates, avoids them.
+
+**Vectors per model.** Each chunk's vector is stored with the model id and dimension that produced it. A provider that fails altogether while a document is indexed leaves that document's chunks without vectors; they are still found by keywords, and the next reindex embeds them or reports why it cannot. `ah search reindex` embeds every chunk that has no vector of the configured model: those, and after a change of model, every chunk (see Incremental Updates).
+
+**Keyword-only operation.** A query that asked for vector ranking and ranked by keywords alone reports why, and `ah search` prints it on stderr as `keyword-only: <reason>`:
+
+| Reason          | When                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| no provider     | `embedding-provider = "none"`, or a provider that cannot be configured (the message says which key, including an endpoint a repository set) |
+| provider failed | The local model would not load, or the endpoint refused or failed the request                                                               |
+| no vectors      | No chunk has a vector of the configured model yet; the message names `ah search reindex`                                                    |
+
+When only part of the index has vectors of the model, `ah search` says how many, since the others are found by keywords only. A query that asked for keywords (`--mode keyword`) reports nothing. The daemon's semantic search responses carry the same reason (`keyword_only`) and the coverage (`vectors`). The daemon builds the provider for each query in the helper that reads the index.
 
 ## Incremental Updates
 
@@ -317,7 +380,9 @@ The index stays fresh through a file-watcher + content-hash strategy:
 1. **File watcher**: A background process (or on-demand scan) monitors indexed directories for changes using filesystem notifications or polling.
 2. **Content hash**: Each indexed document stores a SHA-256 hash of its content. On re-scan, only documents with changed hashes are re-indexed.
 3. **Deletion detection**: Documents whose source files no longer exist are removed from the index.
-4. **Batch re-index**: On first run or after `semantic-index rebuild`, all documents are indexed from scratch.
+4. **Chunking**: A document whose stored chunking differs from the configured `chunk-size` and `chunk-overlap` is re-chunked, as if its content had changed.
+5. **Vectors**: After the scan, every chunk without a vector of the configured model is embedded, in batches that are stored as they finish; after a change of model that is every chunk, and the chunks themselves are kept.
+6. **Batch re-index**: `ah search reindex` performs steps 2 to 5 on demand; on first run, or with `--rebuild`, all documents are indexed from scratch.
 
 ### Watched Paths
 
@@ -329,8 +394,10 @@ By default, the index watches:
 
 Additional paths can be configured:
 
+Watching is planned; the keys below are not accepted yet (the section refuses unknown keys).
+
 ```toml
-[semantic_index.watch]
+[semantic-index.watch]
 paths = ["specs/", "docs/", ".ah/"]
 ignore = ["node_modules/", "target/", ".git/"]
 poll_interval_secs = 30
@@ -370,13 +437,13 @@ The `SemanticIndex` trait enables swapping the storage backend without changing 
 | pgvector         | PostgreSQL-based deployments | Leverages existing Postgres, good at scale    |
 | Chroma           | Python-heavy workflows       | Easy Python integration, less Rust-friendly   |
 
-Backend selection is a configuration change:
+Backend selection is planned as a configuration change (today only `sqlite` is accepted, and any other `backend` is refused):
 
 ```toml
-[semantic_index]
+[semantic-index]
 backend = "qdrant"
 
-[semantic_index.qdrant]
+[semantic-index.qdrant]
 url = "http://localhost:6333"
 collection = "agent-harbor-docs"
 ```
@@ -391,7 +458,7 @@ A general-purpose hybrid search library with **no Agent Harbor dependencies**. T
 
 | Responsibility              | Details                                                               |
 | --------------------------- | --------------------------------------------------------------------- |
-| Hybrid BM25 + vector search | SQLite FTS5 for keywords, sqlite-vec for vectors, RRF fusion          |
+| Hybrid BM25 + vector search | SQLite FTS5 for keywords, vectors per chunk, convex score fusion      |
 | `SearchIndex` trait         | Abstract trait: `index_document()`, `query()`, `remove()`, `update()` |
 | `EmbeddingProvider` trait   | Abstract embedding: local ONNX (all-MiniLM-L6-v2), OpenAI, Voyage     |
 | SQLite backend              | Default `SqliteSearchIndex` implementation                            |

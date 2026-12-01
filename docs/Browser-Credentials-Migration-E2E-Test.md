@@ -39,7 +39,8 @@ Rust reader -> Rust writer -> real browser engine -> HTTP verification.
      every cookie variant (session, persistent, HttpOnly, SameSite, domain
      vs host-only, path-scoped, special characters).
    - `GET /check-cookies` -- returns a JSON object listing all cookies the
-     browser sent in the request.
+     browser sent in the request; `GET /subpath/check` does the same under
+     `/subpath`.
    - `GET /health` -- readiness probe.
 
 2. **Profile Population Script** (`test-harness/populate-profile.ts`)
@@ -51,7 +52,8 @@ Rust reader -> Rust writer -> real browser engine -> HTTP verification.
 3. **Profile Verifier** (`test-harness/verify-profile.ts`)
    - CLI script: `--browser chromium --profile <path> --url <server>`
    - Launches a Playwright persistent context with the target profile.
-   - Navigates to `/check-cookies` and reads the JSON response.
+   - Navigates to `/check-cookies` and to `/subpath/check`, and reads both
+     JSON responses.
    - Prints the result to stdout for the Rust test to parse.
 
 4. **Rust Integration Tests** (`tests/e2e_migration.rs`)
@@ -112,7 +114,8 @@ For each `(source_browser, target_browser)` pair:
 9. Write cookies to target profile
 10. Run verify-profile.ts --browser chromium --profile <target_dir> --url http://localhost:<port>
 11. Parse JSON output from verify script
-12. Assert: all expected cookies received by server
+12. Assert: every root-path cookie received at /check-cookies; path_scoped
+    received at /subpath/check and absent from /check-cookies
 13. Cleanup temp dirs and stop server
 ```
 

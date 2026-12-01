@@ -291,13 +291,20 @@ async fn webpush_payload_decrypts_and_vapid_verifies() {
     assert!(plain.len() <= 3072, "payload ceiling");
     let payload: Value = serde_json::from_slice(&plain).expect("payload is JSON");
     assert_eq!(payload["v"], 1);
-    assert_eq!(payload["kind"], "notify");
+    // The kinds the PWA's service worker reads (Phone-PWA.md § Push): a
+    // notification that is not an UrgentCall is a `notification`.
+    assert_eq!(payload["kind"], "notification");
     assert_eq!(payload["id"], id);
     assert_eq!(payload["tag"], id);
     assert_eq!(payload["title"], "Build broke on agents");
     assert_eq!(payload["urgency"], "medium");
     assert_eq!(payload["url"], format!("/?notification={id}"));
-    assert_eq!(payload["actions"][0]["id"], "open");
+    // Actions in the Notifications API's shape, `{action, title}`, whatever
+    // key the publisher used for the action's name.
+    assert_eq!(
+        payload["actions"],
+        json!([{ "action": "open", "title": "Open" }])
+    );
     assert!(payload["delivery_id"].is_string());
 
     // A High notification: high urgency and a short TTL.

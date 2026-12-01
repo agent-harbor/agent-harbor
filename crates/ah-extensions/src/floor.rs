@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Post-merge resolution of the effective Extra set, and the monotonic policy
-//! floor for security-critical Extra grants (EX3).
+//! Post-merge resolution of the effective Extension set, and the monotonic policy
+//! floor for security-critical Extension grants (EX3).
 //!
 //! Two resolution steps live here, mirroring the `manager.auto-answer` pattern
 //! (a precedence-participating `[extensions] default`, then a post-merge override):
@@ -12,22 +12,22 @@
 //!    monotonic policy floor. Because configuration arrays are replaced
 //!    wholesale on merge (`config-core`), the naïve merged array would let a
 //!    repo scope silently replace the user list — including *granting itself* a
-//!    privileged Extra. The floor closes that gap: a lower-trust scope
+//!    privileged Extension. The floor closes that gap: a lower-trust scope
 //!    (`Repo`/`RepoUser`) may **remove/narrow freely**, but may only **add a
-//!    privileged Extra** the trusted floor (`System`/`User`, plus the
+//!    privileged Extension** the trusted floor (`System`/`User`, plus the
 //!    user-invoked `Env`/`CliConfig`/`Flags`) already permits; a privileged
 //!    addition outside the floor is **clamped** (dropped) with a diagnostic.
 //!
 //! 2. [`resolve_extras`] applies the per-task launch overrides `--with` /
 //!    `--without` **after** the layers merge: `effective = (layered_default ∪
-//!    with) \ without`, order-preserving and de-duplicated by Extra name. These
+//!    with) \ without`, order-preserving and de-duplicated by Extension name. These
 //!    flags come from the invoking user (trusted), so they are not clamped.
 //!
-//! The privilege classification (what makes an Extra security-critical) lives in
-//! [`crate::Extra::is_privileged`]; this module consumes it through an injected
-//! classifier so it need not itself load Extras.
+//! The privilege classification (what makes an Extension security-critical) lives in
+//! [`crate::Extension::is_privileged`]; this module consumes it through an injected
+//! classifier so it need not itself load Extensions.
 //!
-//! Shared by the `ah extras` CLI, the launch path, and the REST server so the
+//! Shared by the `ah extensions` CLI, the launch path, and the REST server so the
 //! security-critical floor has one definition.
 //!
 //! See `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
@@ -38,7 +38,7 @@ use std::collections::HashSet;
 
 use config_core::Scope;
 
-use crate::ExtraRef;
+use crate::ExtensionRef;
 
 /// The key whose per-scope contributions the floor composes: the
 /// `[extensions] default` array. The retired `extras.default` spelling is not
@@ -46,21 +46,21 @@ use crate::ExtraRef;
 /// and it cannot shadow the canonical key's history.
 pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
 
-/// The name identity of an Extra reference, used for set membership so that a
-/// bare `name` and a pinned `name@version` are the same Extra for union, dedup,
+/// The name identity of an Extension reference, used for set membership so that a
+/// bare `name` and a pinned `name@version` are the same Extension for union, dedup,
 /// and `--without` removal. Falls back to the trimmed raw string when the
 /// reference does not parse (so a malformed ref is still comparable).
 ///
-/// Shared with the `ah extras add/remove` array-aware config write so
+/// Shared with the `ah extensions add/remove` array-aware config write so
 /// dedup-by-name is one definition.
 pub fn ref_identity(reference: &str) -> String {
-    match reference.parse::<ExtraRef>() {
+    match reference.parse::<ExtensionRef>() {
         Ok(parsed) => parsed.name,
         Err(_) => reference.trim().to_string(),
     }
 }
 
-/// Whether the layer at a scope is trusted for the security-critical Extra
+/// Whether the layer at a scope is trusted for the security-critical Extension
 /// grant dimension.
 ///
 /// # This used to be a deny-list, and TPWI M17 made it an allow-list
@@ -82,9 +82,9 @@ pub fn ref_identity(reference: &str) -> String {
 /// (`ah_config_types::policy_floor`), so the two cannot disagree about which
 /// scopes are untrusted.
 ///
-/// The Extras floor deliberately trusts the invoking user's own input
+/// The Extensions floor deliberately trusts the invoking user's own input
 /// (`Env`/`CliConfig`/`Flags`): a `--with` flag is an explicit instruction from
-/// the person running the command. That is right for Extras and **wrong** for a
+/// the person running the command. That is right for Extensions and **wrong** for a
 /// third-party grant, which is why the tier is three-valued and the grant floor
 /// consults [`ConfigScopeTier::may_relax_without_grant`] rather than this
 /// predicate.
@@ -104,18 +104,18 @@ fn is_trusted_layer(resolution: &config_core::provenance::Provenance, scope: Sco
 }
 
 /// A diagnostic emitted when the monotonic policy floor clamps (drops) a
-/// privileged Extra that a lower-trust scope tried to add outside the floor.
+/// privileged Extension that a lower-trust scope tried to add outside the floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraClampDiagnostic {
-    /// The Extra reference that was clamped (as declared).
+pub struct ExtensionClampDiagnostic {
+    /// The Extension reference that was clamped (as declared).
     pub extra: String,
     /// The untrusted scope that introduced the clamped grant.
     pub scope: Scope,
-    /// Human-readable reason, naming scope + Extra + why it was withheld.
+    /// Human-readable reason, naming scope + Extension + why it was withheld.
     pub reason: String,
 }
 
-impl std::fmt::Display for ExtraClampDiagnostic {
+impl std::fmt::Display for ExtensionClampDiagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.reason)
     }
@@ -124,11 +124,11 @@ impl std::fmt::Display for ExtraClampDiagnostic {
 /// The result of composing the layered `[extensions] default` under the floor.
 #[derive(Clone, Debug, Default)]
 pub struct LayeredDefault {
-    /// The effective layered default Extra references after the floor clamp,
+    /// The effective layered default Extension references after the floor clamp,
     /// order-preserving and de-duplicated by name.
     pub effective: Vec<String>,
     /// Diagnostics for privileged grants that were clamped.
-    pub clamped: Vec<ExtraClampDiagnostic>,
+    pub clamped: Vec<ExtensionClampDiagnostic>,
 }
 
 /// Compose the per-scope `[extensions] default` contributions into the effective
@@ -140,21 +140,21 @@ pub struct LayeredDefault {
 /// `Resolved.provenance.changes["extensions.default"]` (see
 /// [`layered_default_contributions`]).
 ///
-/// `is_privileged` classifies an Extra *by name* as security-critical
-/// (privileged) or not; `None` means "unknown Extra" and is treated
-/// conservatively as **privileged** (fail-closed: an unresolvable Extra a repo
+/// `is_privileged` classifies an Extension *by name* as security-critical
+/// (privileged) or not; `None` means "unknown Extension" and is treated
+/// conservatively as **privileged** (fail-closed: an unresolvable Extension a repo
 /// tries to add is not silently granted).
 ///
 /// Policy:
 ///
 /// - **Requested set** = the highest-precedence scope's list, taken wholesale
 ///   (standard array-replacement precedence). This is what lets a lower-trust
-///   scope *remove/narrow* freely: a repo list that omits a user Extra removes
+///   scope *remove/narrow* freely: a repo list that omits a user Extension removes
 ///   it, and removals always win.
-/// - **Floor** = the set of Extra names that any *trusted* scope
-///   ([`is_trusted_layer`]) listed. A privileged Extra is permitted only
+/// - **Floor** = the set of Extension names that any *trusted* scope
+///   ([`is_trusted_layer`]) listed. A privileged Extension is permitted only
 ///   if it is in this set (a trusted scope granted it).
-/// - **Clamp** = for each Extra in the requested set introduced by an
+/// - **Clamp** = for each Extension in the requested set introduced by an
 ///   *untrusted* scope, drop it (with a diagnostic) when it is privileged and
 ///   not permitted by the floor. Non-privileged (repo-appropriate) additions
 ///   are kept.
@@ -179,7 +179,7 @@ where
 /// The difference is the workspace file, whose tier belongs to the revision
 /// loaded rather than to its scope. The plain form judges every scope at its
 /// base tier — for the workspace file, untrusted — so it is right for
-/// hand-assembled contributions and fail-safe, but it would clamp an Extra an
+/// hand-assembled contributions and fail-safe, but it would clamp an Extension an
 /// enrolled workspace file granted. Production callers holding a resolution use
 /// this one.
 pub fn compose_layered_default_with_floor_in<F>(
@@ -196,7 +196,7 @@ where
     };
     let winner_scope = *winner_scope;
 
-    // Names any trusted scope granted — the floor of permitted privileged Extras.
+    // Names any trusted scope granted — the floor of permitted privileged Extensions.
     let mut permitted: HashSet<String> = HashSet::new();
     for (scope, list) in per_scope {
         if is_trusted_layer(resolution, *scope) {
@@ -208,7 +208,7 @@ where
 
     let mut effective: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut clamped: Vec<ExtraClampDiagnostic> = Vec::new();
+    let mut clamped: Vec<ExtensionClampDiagnostic> = Vec::new();
 
     for reference in winner_list {
         let identity = ref_identity(reference);
@@ -224,17 +224,17 @@ where
             continue;
         }
 
-        // `None` (unknown Extra) is treated as privileged — fail closed.
+        // `None` (unknown Extension) is treated as privileged — fail closed.
         let privileged = is_privileged(reference).unwrap_or(true);
         if privileged {
-            clamped.push(ExtraClampDiagnostic {
+            clamped.push(ExtensionClampDiagnostic {
                 extra: reference.clone(),
                 scope: winner_scope,
                 reason: format!(
-                    "extensions.default: {scope} scope may not grant privileged Extra '{reference}' \
+                    "extensions.default: {scope} scope may not grant privileged Extension '{reference}' \
                      — it is not permitted by the user/org policy floor (monotonic floor: a \
                      lower-trust scope may remove/narrow freely but may only add privileged \
-                     Extras within the floor); the grant is clamped",
+                     Extensions within the floor); the grant is clamped",
                     scope = format_scope(winner_scope),
                 ),
             });
@@ -297,7 +297,7 @@ pub fn clamp_untrusted_enablement_keys<F>(
     per_scope: &[(Scope, Vec<String>)],
     resolution: &config_core::provenance::Provenance,
     mut is_privileged: F,
-) -> Vec<ExtraClampDiagnostic>
+) -> Vec<ExtensionClampDiagnostic>
 where
     F: FnMut(&str) -> Option<bool>,
 {
@@ -324,7 +324,7 @@ where
         if granted_by_trusted || !is_privileged(&name).unwrap_or(true) {
             continue;
         }
-        clamped.push(ExtraClampDiagnostic {
+        clamped.push(ExtensionClampDiagnostic {
             extra: name.clone(),
             scope: winner,
             reason: format!(
@@ -339,7 +339,7 @@ where
     clamped
 }
 
-/// Convert a JSON array value into a list of Extra reference strings, ignoring
+/// Convert a JSON array value into a list of Extension reference strings, ignoring
 /// non-string entries.
 fn json_array_to_refs(value: &serde_json::Value) -> Vec<String> {
     value
@@ -348,12 +348,12 @@ fn json_array_to_refs(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Resolve the effective Extra set from the layered default and the per-task
+/// Resolve the effective Extension set from the layered default and the per-task
 /// launch overrides, applied **after** the config layers merge.
 ///
 /// `effective = (layered_default ∪ with) \ without`, order-preserving and
-/// de-duplicated by Extra name (a bare `name` and a pinned `name@version` are
-/// the same Extra; `--without <name>` removes it regardless of version).
+/// de-duplicated by Extension name (a bare `name` and a pinned `name@version` are
+/// the same Extension; `--without <name>` removes it regardless of version).
 /// `--with` entries are appended after the layered default in declared order.
 ///
 /// Mirrors the `manager.auto-answer` resolution: the config layers merge first
@@ -456,7 +456,7 @@ mod tests {
     /// from the predicate.
     #[test]
     fn t_every_scope_variant_has_the_expected_extras_floor_trust() {
-        // (scope, trusted for the Extras floor) — one row per variant.
+        // (scope, trusted for the Extensions floor) — one row per variant.
         let expected: &[(Scope, bool)] = &[
             // Shipped with Agent Harbor; resolved from trusted layers only.
             (Scope::BuiltIn, true),
@@ -483,7 +483,7 @@ mod tests {
             assert_eq!(
                 is_trusted_layer(&config_core::provenance::Provenance::default(), *scope),
                 *trusted,
-                "{scope:?} has the wrong Extras-floor trust"
+                "{scope:?} has the wrong Extensions-floor trust"
             );
         }
         // Exactly three scopes are untrusted at their base tier, and they are the
@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn floor_keeps_trusted_grants_and_repo_appropriate_additions() {
-        // User (trusted) grants a privileged Extra; repo adds a non-privileged
+        // User (trusted) grants a privileged Extension; repo adds a non-privileged
         // one and re-lists the privileged one → both kept.
         let per_scope = vec![
             (Scope::User, v(&["figma-wireframing"])),
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn floor_clamps_privileged_repo_grant_outside_floor() {
-        // Repo tries to grant a privileged Extra the floor never permitted.
+        // Repo tries to grant a privileged Extension the floor never permitted.
         let per_scope = vec![
             (Scope::User, v(&["figma-wireframing"])),
             (Scope::Repo, v(&["figma-wireframing", "sneaky-cred"])),
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn floor_unknown_extra_from_repo_is_failed_closed() {
-        // An unknown Extra (classifier returns None) added by a repo is treated
+        // An unknown Extension (classifier returns None) added by a repo is treated
         // as privileged and clamped.
         let per_scope = vec![(Scope::Repo, v(&["mystery"]))];
         let out = compose_layered_default_with_floor(&per_scope, |_| None);

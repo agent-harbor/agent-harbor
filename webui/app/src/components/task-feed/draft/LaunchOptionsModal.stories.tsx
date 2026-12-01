@@ -10,17 +10,17 @@ import { expect, userEvent, within } from 'storybook/test';
 import {
   LaunchOptionsModal,
   type LaunchOptions,
-  type LaunchExtraOption,
+  type LaunchExtensionOption,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import { SchedulingVM } from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
 import { createFixtureLaunch } from '../../../stand-ins/home-launch';
 
 /**
- * Session-affecting Extras offered as per-task toggles (EX13/EX17). Includes a
- * default-enabled Extra, a default-off Extra with a schema-driven option field,
+ * Session-affecting Extensions offered as per-task toggles (EX13/EX17). Includes a
+ * default-enabled Extension, a default-off Extension with a schema-driven option field,
  * and a `[[ui_plugins]]`-only workspace surface the dialog must filter out.
  */
-const OFFERED_EXTRAS: LaunchExtraOption[] = [
+const OFFERED_EXTRAS: LaunchExtensionOption[] = [
   {
     name: 'spec-review',
     title: 'Spec Review',
@@ -84,12 +84,12 @@ export const Default: Story = {
 };
 
 /**
- * The per-task Extras toggle section populated (EX13/EX17). Session-affecting
- * Extras are offered as toggles; the default-off `figma-wireframing` reveals its
+ * The per-task Extensions toggle section populated (EX13/EX17). Session-affecting
+ * Extensions are offered as toggles; the default-off `figma-wireframing` reveals its
  * schema-driven option fields (a text `window` + an enum `fidelity`) once enabled,
  * while the `[[ui_plugins]]`-only `dashboard-panel` is filtered out.
  */
-export const WithExtras: Story = {
+export const WithExtensions: Story = {
   args: {
     isOpen: true,
     onClose: () => console.log('Close'),

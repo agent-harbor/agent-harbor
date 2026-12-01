@@ -1,0 +1,79 @@
+#+TITLE: ah bundle resolves its include and primer patterns against the current directory and ignores --repo
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: installed =ah 0.6.17-dev (channel release)=; source read at agent-harbor =origin/agents 1a8cdf0b50= (=crates/ah-cli/src/bundle.rs=)
+  :area: =ah bundle=: =crates/ah-cli/src/bundle.rs= (=BundleArgs::run=); [[file:../specs/Configuration.md][Configuration.md]] § "Repository discovery"
+  :related: [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]
+  :END:
+
+  Found while packing a documentation repository into a review bundle.
+  Measured, not inferred: the command was run and its output is below.
+
+* Observed
+
+  =ah --repo <path> bundle <name>= reads the bundles from =<path>/.agents/=
+  (or from a =--config= file) but expands every =include= and =primer= pattern
+  against the process's current directory. From any directory that is not the
+  repository, no file matches. The command writes an 87-byte bundle holding
+  only the two section comments, prints =Bundle written to ...=, and exits 0.
+  Run from inside the repository, the same configuration packs 251744 bytes
+  from 12 files.
+
+* Expected
+
+  [[file:../specs/Configuration.md][Configuration.md]] § "Repository discovery": "`<repo>` is the repository of
+  Repository discovery: `--repo` when given, otherwise the nearest
+  version-control root above the working directory." The repository the
+  bundle's configuration comes from is the repository its patterns are
+  relative to. The bundle's own help text says repository-scope configuration
+  is read "only when `ah` runs with `--repo <path>`", which implies a bundle
+  declared there is packed from that repository.
+
+  =ah bundle --repo <path>= packs the files of =<path>=. When no =--repo= is
+  given, the nearest version-control root above the working directory is used,
+  not the working directory itself, as every other repository-scoped command
+  does.
+
+* Evidence
+
+  Measured, not inferred: both commands were run, on 2026-11-25, with a
+  throwaway =--config= so that no repository file was touched. In the source,
+  =BundleArgs::run= takes =repo_root= from =std::env::current_dir()=
+  (=crates/ah-cli/src/bundle.rs:102=) and passes it to =pack_bundle=; the
+  effective =--repo= is never consulted.
+
+  #+begin_example
+  $ cat probe.toml
+  [bundles.<bundle>]
+  primer = ["<overview>.md", "<glossary>.md"]   # 5 files in the measured run
+  include = ["<doc-1>.md", "<doc-2>.md"]        # 7 files in the measured run
+
+  $ cd ~ && ah --repo <repo> --config probe.toml bundle <bundle> --out-dir out
+  Bundle written to .../out/<bundle>.md      # exit 0
+  $ wc -c out/<bundle>.md
+  87
+  $ cat out/<bundle>.md
+  <!-- <bundle> — primer -->
+
+  <!-- <bundle> -->
+
+  $ cd <repo> && ah --config probe.toml bundle <bundle> --out from-cwd.md
+  Bundle written to .../from-cwd.md
+  $ wc -c from-cwd.md
+  251744                                                       # 12 files, all present
+  #+end_example
+
+* Suggested direction
+
+  Resolve patterns against the repository of "Repository discovery", the same
+  one the configuration is read from. The regression test packs a bundle with
+  =--repo <fixture repository>= from an unrelated working directory and asserts
+  that the packed file contains the fixture's files.
+
+* Related
+
+  - [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]: the second half of the same failure, which turns this into a silent empty bundle
+

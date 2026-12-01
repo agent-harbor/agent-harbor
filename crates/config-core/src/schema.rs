@@ -276,6 +276,14 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
     pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
 
+    /// `[semantic-index]`: the Semantic Index and its embedding provider
+    /// (`specs/Semantic-Index.md` § Configuration). `embedding-endpoint` and
+    /// the `embedding-api-key-*` references are security-critical; see
+    /// `ah_config_types::semantic_index`.
+    #[serde(default, rename = "semantic-index")]
+    #[schemars(with = "ah_config_types::semantic_index::SemanticIndexConfig")]
+    pub semantic_index: Option<ah_config_types::semantic_index::SemanticIndexConfig>,
+
     /// `[repository-fetcher]`: the repository state fetcher of the daemon
     /// (`specs/Repository-State-Fetcher.md` § "Configuration"). Every key is
     /// security-critical (`TrustedScopesOnly`), and the daemon reads the

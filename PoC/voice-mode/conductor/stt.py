@@ -16,6 +16,8 @@ import wave
 
 import numpy as np
 
+from node_auth import NodeAuth
+
 RATE = 16000
 LOCAL_MODELS = {
     "small": "mlx-community/whisper-small-mlx",
@@ -56,8 +58,12 @@ def transcriptions_url(url):
 
 
 class HttpSTT:
-    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS):
+    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS,
+                 node_auth: NodeAuth | None = None):
+        """`node_auth`: the inference node's key (node_auth.py), sent when `url` is on the
+        node; None reads it from the dev-credentials set."""
         self.url = transcriptions_url(url)
+        self.node_auth = node_auth if node_auth is not None else NodeAuth.from_credentials()
         self.model = model or os.environ.get("STT_MODEL", "whisper-1")
         self.api_key = api_key or os.environ.get("STT_API_KEY")
         if self.api_key is None and "api.openai.com" in url:
@@ -94,8 +100,10 @@ class HttpSTT:
         if prompt:
             form.add_field("prompt", prompt)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers.update(self.node_auth.headers(self.url))
         async with self.session().post(self.url, data=form, headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=60)) as r:
+            self.node_auth.check(r.status, self.url)
             if r.status != 200:
                 raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
             body = await r.json(content_type=None)

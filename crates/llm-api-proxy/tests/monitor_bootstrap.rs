@@ -1065,8 +1065,8 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
         "claude-code 2.1.139 is below the verified range"
     );
     assert!(
-        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.313", None).is_none(),
-        "claude-code 2.1.313 is above the verified range"
+        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.333", None).is_none(),
+        "claude-code 2.1.333 is above the verified range"
     );
     assert!(
         launcher_spec(dir.path(), AgentType::Codex, "0.162.1", None).is_none(),
@@ -1087,7 +1087,7 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
             "the requesting agent reports a version outside the range",
             Some(verified()),
             first_turn(true, main_loop_tools(Some(monitor_tool(true)))),
-            claude_user_agent("2.1.313"),
+            claude_user_agent("2.1.333"),
         ),
         (
             "the request does not declare the stream-watching tool",

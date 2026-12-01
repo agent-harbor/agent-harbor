@@ -1,0 +1,67 @@
+#+TITLE: Task Details rebuilds a completed session's activity from labels and three recent events instead of the event history
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: webui/app/src/pages/task-details/task-details-page-vm.ts, webui/app/src/lib/session-timeline-events.ts
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  On reload of a completed session, the Task Details timeline is hydrated from
+  timeline moments, which carry only a label, filtered to status,
+  orchestration, log, tool_use and tool_result, plus recent_events capped at
+  3; no SSE stream opens for a terminal session (liveFocusedSessionId).
+  Thoughts, edits, reads, user input, plans, errors and sub-agent activity of
+  a completed session are not shown. Nothing under webui/ or js-libs/ calls
+  the paginated history endpoint GET /api/v1/sessions/{id}/events/history,
+  which the server implements (get_session_events_history, reconstructed from
+  AHR recordings for historic sessions).
+
+* Expected
+
+  specs/REST-Service/API.md § Paginated Event History: on page load Task
+  Details calls GET /events/history?limit=50, scrolls back with
+  before=<oldest_timestamp>, and follows live events over SSE; historic
+  sessions are reconstructed from their recordings.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding corrected to a divergence: the
+  history path exists on the server and in the spec; the WebUI does not use
+  it. No spec change was needed. The observation itself is reported in
+  docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md F6 and section 6 item
+  9.
+
+  #+begin_example
+  $ git grep -n 'events/history' 1a3df2db91e3 -- webui js-libs | wc -l
+  0
+  $ git grep -n -e 'recent_events' -e 'liveFocusedSessionId' 1a3df2db91e3 -- webui/app/src/pages/task-details/task-details-page-vm.ts | head -4
+  1a3df2db91e3:webui/app/src/pages/task-details/task-details-page-vm.ts:917:  const liveFocusedSessionId = createMemo(() => {
+  1a3df2db91e3:webui/app/src/pages/task-details/task-details-page-vm.ts:934:    const sessionId = liveFocusedSessionId();
+  1a3df2db91e3:webui/app/src/pages/task-details/task-details-page-vm.ts:1043:      const sessionId = liveFocusedSessionId();
+  1a3df2db91e3:webui/app/src/pages/task-details/task-details-page-vm.ts:1059:      if (isServer || !active() || !liveFocusedSessionId()) return;
+  #+end_example
+
+* Related
+
+  - issues/2026-11-27-a-sessions-event-stream-numbers-and-resumes-its-events-
+    differently-on-the-daemon-than-on-a-fresh-server.org (event identity
+    across history and SSE).
+  - issues/2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-
+    millisecond-event-in-the-history.org.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix is a Task Details page-VM test with a mock API: a completed session
+  whose history holds a thought, a file edit and a user input → after load,
+  the activity contains all three and the VM requested /events/history;
+  control: a running session still opens SSE. A Playwright reload test against
+  the mock server would cover the same end to end.

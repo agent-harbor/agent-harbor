@@ -75,10 +75,40 @@ use crate::state::AppState;
 /// which the readers copy.
 pub const FOLD_VERSION: i64 = 3;
 
-/// How many recordings are decoded at once, on the blocking pool, where the
-/// session event streams and the history loads decode too. Their rows are
-/// written by the fold writer, outside this limit.
+/// The oldest fold version whose rows are current under this one: a fold
+/// resumes from such a row and the backfill leaves it as it is, and the row
+/// is written at [`FOLD_VERSION`] when its recording next changes. Raise it
+/// to [`FOLD_VERSION`] only when a bump changes what the blocks already
+/// folded mean; a bump that changes only what a row keeps leaves it.
+/// Version 2 differs from 3 only by the wait its fold state kept, which a
+/// version 3 fold ignores ([`FoldState`] reads a version 2 state as it is).
+/// Before this, the 2 -> 3 bump folded every recording again from its first
+/// block: each live session's at its first append after the start, two at a
+/// time and unpaced, and every other one by the backfill. On 25.3
+/// (2026-11-30, about 29,500 recordings under a two-core quota) those
+/// decodes took the hub's whole CPU.
+pub const FOLD_COMPATIBLE_FROM: i64 = 2;
+
+/// Whether a row of `fold_version` is current ([`FOLD_COMPATIBLE_FROM`]).
+fn fold_current(fold_version: i64) -> bool {
+    (FOLD_COMPATIBLE_FROM..=FOLD_VERSION).contains(&fold_version)
+}
+
+/// How many recordings are decoded at once, at most, on the blocking pool,
+/// where the session event streams and the history loads decode too. Their
+/// rows are written by the fold writer, outside this limit.
 pub const FOLDS_AT_ONCE: usize = 2;
+
+/// How many recordings are decoded at once on a host whose runtime may use
+/// `parallelism` CPUs (`available_parallelism`, which honours a CPU quota):
+/// one where there are two or fewer, so the decodes never take every CPU
+/// the async workers have, else [`FOLDS_AT_ONCE`].
+fn folds_at_once(parallelism: Option<usize>) -> usize {
+    match parallelism {
+        Some(cpus) if cpus <= 2 => 1,
+        _ => FOLDS_AT_ONCE,
+    }
+}
 
 /// How often the backfill compares every recording with its row.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -131,6 +161,10 @@ pub struct RecordingSummaryMaintainer {
     /// change arrived since that fold started.
     folding: Mutex<HashMap<String, bool>>,
     folds: tokio::sync::Semaphore,
+    /// The sessions the backfill asked to fold, which alone may fold a
+    /// recording again from its start over a row of a version that is not
+    /// current ([`fold_current`]). Taken by the session's next fold.
+    refold_allowed: Mutex<HashSet<String>>,
     /// Held across a fold's check for the deletion marker and its row write,
     /// and across [`forget`]'s removal of a row: a fold that read the
     /// recording before its session was deleted cannot write the row back
@@ -519,7 +553,10 @@ impl RecordingSummaryMaintainer {
             recordings_dir,
             runtime,
             folding: Mutex::new(HashMap::new()),
-            folds: tokio::sync::Semaphore::new(FOLDS_AT_ONCE),
+            folds: tokio::sync::Semaphore::new(folds_at_once(
+                std::thread::available_parallelism().ok().map(usize::from),
+            )),
+            refold_allowed: Mutex::new(HashSet::new()),
             row_writes: tokio::sync::Mutex::new(()),
             truncations: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -834,7 +871,25 @@ impl RecordingSummaryMaintainer {
     /// What the recording of `session_id` makes of its stored row. Reads the
     /// recording without its events lock.
     async fn read_fold(&self, session_id: &str) -> anyhow::Result<(Folded, Option<UsageLedgerAt>)> {
+        let refold_allowed = self
+            .refold_allowed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
         let stored = RecordingSummaries::get(&self.pool, session_id).await?;
+        // A row of a version that is not current is kept, and listed as it
+        // is, until the backfill folds its recording again, paced: an append
+        // never folds a whole recording again (25.3, [`FOLD_COMPATIBLE_FROM`]).
+        if let Some(row) = stored.as_ref().filter(|row| !fold_current(row.fold_version)) {
+            if !refold_allowed {
+                debug!(
+                    session_id = %session_id,
+                    fold_version = row.fold_version,
+                    "a row of an older fold version is kept until the backfill folds it again"
+                );
+                return Ok((Folded::Unchanged, None));
+            }
+        }
         let mut ledger = stored.as_ref().and_then(|row| {
             self.usage_ledgers.lock().unwrap_or_else(|poison| poison.into_inner()).take(
                 session_id,
@@ -1301,7 +1356,7 @@ impl RecordingSummaryMaintainer {
                 (None, true) => true,
                 (Some(_), true) | (None, false) => false,
                 (Some(position), false) => {
-                    position.fold_version == FOLD_VERSION
+                    fold_current(position.fold_version)
                         && Some(&position.file_identity) == recording.identity.as_ref()
                         && position.recording_len == recording.len
                         && position.recording_modified_ms == recording.modified_ms
@@ -1337,6 +1392,10 @@ impl RecordingSummaryMaintainer {
                     .unwrap_or_else(|poison| poison.into_inner())
                     .push((session_id.clone(), running));
             }
+            self.refold_allowed
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.clone());
             self.fold_and_wait(&session_id).await;
             pace.rest_after(started.elapsed()).await;
             if (folded + 1) % BACKFILL_BATCH == 0 {
@@ -1565,6 +1624,31 @@ struct FoldState {
     failed_in_latest_execution: bool,
 }
 
+/// How many blocks the folds decoded, per recording (tests).
+#[cfg(test)]
+static FOLDED_BLOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn count_folded_block(path: &Path) {
+    *FOLDED_BLOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry(path.to_path_buf())
+        .or_default() += 1;
+}
+
+/// How many blocks of the recording at `path` the folds decoded so far (tests).
+#[cfg(test)]
+fn folded_blocks(path: &Path) -> usize {
+    FOLDED_BLOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// [`fold_recording_with_usage`] with no usage fold to resume (tests).
 #[cfg(all(test, unix))]
 fn fold_recording(
@@ -1620,7 +1704,9 @@ fn fold_recording_with_usage(
     // The usage fold the row holds, kept as it is when this fold has none to
     // advance: the list shows it as the last one known.
     let stored_usage_fold = stored.as_ref().and_then(|row| row.usage_fold.clone());
-    let stored = stored.filter(|row| row.fold_version == FOLD_VERSION);
+    // A row of an older current version is folded on from its position and
+    // written at this version ([`FOLD_COMPATIBLE_FROM`]).
+    let stored = stored.filter(|row| fold_current(row.fold_version));
     let table = crate::budget::price_table().ok();
     let UsageInput {
         ledger: resumed_usage,
@@ -1697,6 +1783,8 @@ fn fold_recording_with_usage(
         }
         TailBlock::Block(block_events) => {
             placed = true;
+            #[cfg(test)]
+            count_folded_block(&path);
             if let (Some(state), Some(table)) = (usage_state.as_mut(), table) {
                 window_changed |= fold_usage_records(&block_events, state, table);
             }
@@ -2317,6 +2405,16 @@ mod tests {
     #[test]
     fn the_stored_fold_state_shape_is_pinned_to_the_fold_version() {
         assert_eq!(FOLD_VERSION, 3, "bump together with the literal below");
+        // A bump states which older rows stay current: FOLD_COMPATIBLE_FROM
+        // stays when the bump changes only what a row keeps, and becomes the
+        // new FOLD_VERSION when it changes what the blocks folded mean (then
+        // the backfill folds every recording again, paced; an append never
+        // does).
+        assert_eq!(
+            (FOLD_VERSION, FOLD_COMPATIBLE_FROM),
+            (3, 2),
+            "a fold version bump states its compatible-from"
+        );
         let row = row_of("sess", &Fold::default(), &position(), 0);
         let state: serde_json::Value = serde_json::from_str(&row.fold_state).unwrap();
         let mut keys: Vec<_> = state.as_object().unwrap().keys().map(String::as_str).collect();
@@ -3209,6 +3307,157 @@ mod tests {
             "a rewritten recording is read again from its start"
         );
     }
+    /// 25.3 (2026-11-30): FOLD_VERSION 2 -> 3 made every row stale, and each
+    /// live session's first append folded its whole recording again. A
+    /// version 2 row is current instead: unchanged, it is kept without a
+    /// block decoded; after an append, only the appended block is decoded,
+    /// and the row, written at this version, is the one a fold from the
+    /// start makes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_row_of_the_previous_fold_version_resumes_from_its_position() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        record(&registry, "sess", 3);
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let Folded::Row(current, _) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        // A version 2 row: its fold state also kept the wait.
+        let mut old = *current;
+        old.fold_version = 2;
+        let mut state: serde_json::Value = serde_json::from_str(&old.fold_state).unwrap();
+        state["wait"] = serde_json::json!({ "needs_input": false });
+        old.fold_state = state.to_string();
+
+        let before = folded_blocks(&path);
+        assert!(
+            matches!(
+                fold_recording(tmp.path(), "sess", Some(old.clone()), NO_WAIT_ROW),
+                Folded::Unchanged
+            ),
+            "an unchanged version 2 row is current"
+        );
+        assert_eq!(folded_blocks(&path), before, "nothing decoded");
+
+        record(&registry, "sess", 2);
+        let before = folded_blocks(&path);
+        let Folded::Row(resumed, _) = fold_recording(tmp.path(), "sess", Some(old), NO_WAIT_ROW)
+        else {
+            panic!("a row");
+        };
+        assert_eq!(resumed.fold_version, FOLD_VERSION);
+        // `record` writes each event as a block of its own.
+        assert_eq!(
+            folded_blocks(&path) - before,
+            2,
+            "only the two appended blocks are decoded"
+        );
+        let before = folded_blocks(&path);
+        let Folded::Row(full, _) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        assert_eq!(
+            folded_blocks(&path) - before,
+            5,
+            "a fold from the start decodes all five"
+        );
+        // The usage fold is compared by the usage tests; this fold resumes
+        // none (no ledger), as a fold from the start makes one.
+        let without_usage = |row: Box<RecordingSummaryRecord>| RecordingSummaryRecord {
+            usage_fold: None,
+            usage_window: None,
+            ..*row
+        };
+        assert_eq!(
+            without_usage(resumed),
+            without_usage(full),
+            "the row a fold from the start makes"
+        );
+    }
+
+    /// The backfill compares rows by the same rule: an unchanged version 2
+    /// row is current, so the backfill folds nothing (25.3's backfill queued
+    /// all of its 29,500 rows).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_backfill_leaves_an_unchanged_row_of_a_current_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        sqlx::query("UPDATE recording_summaries SET fold_version = 2 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row a version 2 row");
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let before = folded_blocks(&path);
+        maintainer.backfill().await.expect("backfill");
+        assert!(
+            maintainer.backfill_folds.lock().unwrap().is_empty(),
+            "nothing in to_fold"
+        );
+        assert_eq!(folded_blocks(&path), before, "nothing decoded");
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(row.fold_version, 2, "the row is kept as it is");
+    }
+
+    /// The guard for a later bump that changes what folded blocks mean: an
+    /// append over a row of a version no fold resumes from decodes nothing,
+    /// and the row is still listed as it is; the backfill then folds the
+    /// recording again from its start, paced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_never_folds_a_recording_again_from_its_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        sqlx::query("UPDATE recording_summaries SET fold_version = 1 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row's version one no fold resumes from");
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+
+        let before = folded_blocks(&path);
+        record(&registry, "sess", 1);
+        maintainer.settle().await;
+        assert_eq!(
+            folded_blocks(&path),
+            before,
+            "the append's fold decodes nothing"
+        );
+        let kept = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(kept.fold_version, 1, "the row is kept");
+        assert_eq!(kept.agent_event_count, 3);
+        assert!(listed_summary_of(&kept).is_some(), "and listed as it is");
+
+        maintainer.backfill().await.expect("backfill");
+        let refolded =
+            RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(refolded.fold_version, FOLD_VERSION);
+        assert_eq!(refolded.agent_event_count, 4, "folded from the start");
+        // `record` writes each event as a block of its own.
+        assert_eq!(
+            folded_blocks(&path) - before,
+            4,
+            "every block, by the backfill"
+        );
+    }
+
+    /// Under a quota of two CPUs or fewer (which `available_parallelism`
+    /// honours), one recording is decoded at a time.
+    #[test]
+    fn folds_are_one_at_a_time_on_two_cpus_or_fewer() {
+        assert_eq!(folds_at_once(Some(1)), 1);
+        assert_eq!(folds_at_once(Some(2)), 1);
+        assert_eq!(folds_at_once(Some(4)), FOLDS_AT_ONCE);
+        assert_eq!(folds_at_once(None), FOLDS_AT_ONCE);
+    }
+
     /// A row written with 16-byte windows resumes after an append without a
     /// fold from the start, and the next row it writes has the wide windows.
     #[tokio::test]

@@ -1,0 +1,107 @@
+#+TITLE: The activity feed's specs still require a Ctrl+F / =/= timeline search whose overlay the feed's own spec deleted, and no search replaces it
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ c20527c5ac
+  :area: specs/Design-System/WebUI/activity-feed.md, specs/Design-System/WebUI/activity-feed-gui.md, specs/Design-System/WebUI/modals-and-popups.md, webui/app/src/components/task-details/ActivityFeed.tsx
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the specs/Design-System cluster, batch d045), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Design-System/WebUI/activity-feed-gui.md= FST-B-56 ("No "chat", no
+  prototypes") deletes the overlay:
+
+  #+begin_quote
+  the timeline's card view (`ActivityTimeline`, `ActivityRows`, `HeroCard`,
+  the per-type cards the feed no longer draws, the timeline search overlay,
+  `AgentActivity`) are deleted.
+  #+end_quote
+
+  Two other specs still require it:
+
+  - =specs/Design-System/WebUI/activity-feed.md= FEED-78: "Ctrl+F / `/`
+    opens timeline search (`task-details-timelinesearchoverlay--*`), matches
+    are highlighted with a token, Escape closes. The status bar lists these
+    (TDP-AREQ21)." Its § 9 review catalogue still lists the stories
+    =task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}=.
+  - =specs/Design-System/WebUI/modals-and-popups.md= POP-33 "Timeline
+    search" (=TimelineSearchOverlay=, in the feed), and POP-34, which
+    retired conversation search because "the timeline search (POP-33) and
+    the top bar's search completion (#10) replace it".
+
+  No section of either feed spec describes a search of the new feed. The
+  code has no overlay and no Ctrl+F or =/= handler in the feed (Evidence).
+  So in-session search, which POP-34 relies on to replace the retired
+  conversation search, exists in no spec that is in force and in no code.
+
+* Expected
+
+  The three specs agree on whether the task page's activity feed has an
+  in-session search, and if it does, one of them specifies it for the
+  feed that exists (the feed's rows are a virtual list, FST-B-55, so a
+  search must match events that are not in the DOM). Which answer is
+  right is the operator's (* Decision needed). Proposed: the feed keeps a
+  search (Ctrl+F / =/=) over all of the session's events, specified in
+  activity-feed-gui.md, with FEED-78 and POP-33 pointing to it.
+
+* Evidence
+
+  Demonstrated by a search of the specs and the code at =origin/agents=
+  =c20527c5ac= on 2026-11-30. An independent reader upheld the finding
+  (verdict =holds=, severity medium, kind =stale=) and found POP-33/POP-34,
+  which the review had not cited.
+
+  #+begin_example
+  $ git grep -n 'the timeline search overlay\|Ctrl+F / `/` opens timeline\|POP-33 Timeline search\|replace it;' origin/agents -- specs/Design-System/WebUI/
+  origin/agents:specs/Design-System/WebUI/activity-feed-gui.md:997:  draws, the timeline search overlay, `AgentActivity`) are deleted.
+  origin/agents:specs/Design-System/WebUI/activity-feed.md:592:  expands, `.` or Shift+F10 opens the row menu, Ctrl+F / `/` opens timeline
+  origin/agents:specs/Design-System/WebUI/modals-and-popups.md:292:- **POP-33 Timeline search** (`TimelineSearchOverlay`, in the feed): a
+  origin/agents:specs/Design-System/WebUI/modals-and-popups.md:300:  search (POP-33) and the top bar's search completion (#10) replace it;
+  $ git grep -c 'TimelineSearchOverlay' origin/agents -- 'webui/*.tsx' 'webui/*.ts'; echo "exit=$?"
+  exit=1
+  $ git grep -n -i "searchState\|ctrl+f\|key === 'f'\|key === '/'" origin/agents -- webui/shared/src/components/activity-feed webui/app/src/components/task-details
+  (no output)
+  #+end_example
+
+  =webui/shared/src/viewmodel/activity-timeline-vm.ts= still carries a
+  =TimelineSearchState= and =searchState=; no view reads it.
+
+* Related
+
+  - [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55 (the virtual list), FST-B-56.
+  - [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] TDP-AREQ20 (the top bar's search completion, which searches across sessions, not within one).
+
+* Confirmation
+
+  Confirmed by the search above, which a program can repeat: it fails while
+  FST-B-56 deletes the overlay and FEED-78 or POP-33 requires it, and passes
+  under either resolution. No code test is owed until the decision below:
+  if the search is kept, its fix owes a vitest test that Ctrl+F in the
+  feed of a long session finds an event outside the rendered window; if it
+  is dropped, the fix is a document edit.
+
+* Decision needed
+
+  Does the task page's activity feed keep an in-session search?
+
+  - *Keep it* (proposed). Supported by FEED-78, POP-33 and POP-34, which
+    retired conversation search on the ground that timeline search replaces
+    it. Changes: a search contract over all events (collapsed groups and
+    hidden verbosity levels included) in activity-feed-gui.md, FEED-78 and
+    POP-33 pointing to it, new stories in place of the deleted ones, and the
+    code (a milestone).
+  - *Drop it.* Supported by FST-B-56, the later text, which deleted the
+    overlay with the old timeline and named no replacement. Changes: remove
+    the search from FEED-78 and the status-bar shortcut list, retire POP-33,
+    and say in POP-34 that the top bar's search completion is the only
+    search; the browser's own find then sees only the rendered window.
+
+  The project's order of authority does not settle it: FST-B-56 is later,
+  but it is a cleanup of prototypes, and activity-feed-gui.md, Appendix A
+  included, records no operator decision about search; FEED-78 and POP-34
+  are not marked superseded.

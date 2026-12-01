@@ -1,0 +1,4 @@
+# Operator waiver, 2026-11-28 (chat): "We don't need to turn off Gemini's memory. I'll clean up later if necessary."
+# Written by the manager at that instruction; the operator did not type this file. See decisions.md D17.
+memory-setting: on (operator-waived)
+date: 2026-11-28

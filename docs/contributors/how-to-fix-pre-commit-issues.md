@@ -547,10 +547,12 @@ every passing pre-push lint and decides what the retry lints:
    is not the tip that was merged.
 3. **Anything else: the whole workspace**, as before: a first push, a
    conflict resolved by hand, a pushed commit that is not `HEAD` or a working
-   tree that differs from `HEAD` (the hook lints the working tree; an
-   assume-unchanged or skip-worktree index entry counts as differing), a push
-   that creates the branch (prek passes no remote tip), and a run outside
-   `git push`. CI (`GITHUB_ACTIONS` set; the dev shell exports `CI=1` on every
+   tree that differs from `HEAD` (an assume-unchanged or skip-worktree index
+   entry counts as differing), a push that creates the branch (prek passes no
+   remote tip), and a run outside `git push`. What is linted is always the
+   pushed commit: when the checkout is not that commit, the hook lints a
+   temporary worktree of it, with its submodules at the commits it pins, and
+   never the checkout's files. CI (`GITHUB_ACTIONS` set; the dev shell exports `CI=1` on every
    host) neither reads nor writes the cache.
 
 Every push shows what was decided. prek shows a hook's output only when the

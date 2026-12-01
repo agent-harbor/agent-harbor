@@ -100,6 +100,17 @@ the in-VM service inside the existing `ExecuteAgentRequest` envelope
 `session_id` field, falling back to `vm-{vm_id}-{ulid}` when unset for
 older clients).
 
+### Recording opt-out
+
+`--no-record` means the same inside a VM as on the host
+([CLI/direct-launchers.md](CLI/direct-launchers.md)): no recording. The CLI
+carries the opt-out in the `vm-sessions/launch` request, and the host carries
+it in the `ExecuteAgentRequest` envelope. For such a launch the in-VM service
+spawns the agent without the `PassthroughRecorder`, writes no AHR file, builds
+no `AhrUploader`, and the host appends nothing to the session's recording.
+The agent's stdout, stderr and exit code still reach the CLI. A guest that
+cannot honour the opt-out refuses the launch rather than record it.
+
 ### CLI rendering
 
 `ah codex --sandbox vm` after SC8:

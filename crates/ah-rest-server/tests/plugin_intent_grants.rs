@@ -27,7 +27,7 @@ use ah_extensions::install::{FileFragmentStore, FragmentStore, InstallRequest};
 use ah_extensions::update_policy::{CheckStatus, HardCheck};
 use ah_extensions::{
     InstallError, PartGrant, PublisherIdentity, Registry, RegrantRequest, RepositoryNarrowing,
-    RuntimeSupport, TrustedGrants, TrustedScope, install_verified_extra, load_extra,
+    RuntimeSupport, TrustedGrants, TrustedScope, install_verified_extension, load_extension,
     regrant_installed,
 };
 use ah_plugin_protocol::messages::{INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE};
@@ -87,7 +87,9 @@ fn install(
     let source = extension(root, reach);
     let registry = Registry::new(root.join("registry"));
     let publisher = PublisherIdentity::from_seed("acme", [5; 32]);
-    registry.publish(&load_extra(&source).unwrap(), &source, &publisher).unwrap();
+    registry
+        .publish(&load_extension(&source).unwrap(), &source, &publisher)
+        .unwrap();
     let artifact = registry.verify("ci", "1.0.0").unwrap();
     let mut owner = TrustedGrants::empty(TrustedScope::org_owner_record());
     let mut runtime = RuntimeSupport::none();
@@ -103,7 +105,7 @@ fn install(
     let store_root = root.join("store");
     let checks: BTreeMap<_, _> =
         HardCheck::ALL.into_iter().map(|check| (check, CheckStatus::Passed)).collect();
-    install_verified_extra(InstallRequest {
+    install_verified_extension(InstallRequest {
         artifact: &artifact,
         store_root: &store_root,
         fragment: &fragment,

@@ -1,3 +1,5 @@
+<!-- cspell:ignore throught -->
+
 # Inbox Prioritization
 
 > **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
@@ -589,7 +591,23 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
-  Async feedback requests are not collected yet.
+  ☐ An async feedback request is an item of kind `async_feedback` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): every `pending` feedback request
+  whose task the caller may list. Its agent keeps working, so it gets no cache-warmth
+  boost. Its id is `<sessionId>@<createdAt ms>` under the item-identity rules of FM25 S1b,
+  and `requestId` names the request. It leaves the inbox when the request is `answered`,
+  `expired` or `withdrawn`. It reaches the Manager by the path a blocking question takes
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)),
+  with the `feedback` category of `auto-answer` and `auto-draft` deciding the mode. The
+  operator's words (2026-11-27): "Once the request enters the system, it still goes throught
+  the typical manager review and reframing as the standard blocking questions that the
+  harnesses support. If the feedback requests ends up reaching the operator, the
+  difference in the operator UI is that it is now pointless to display the agent session
+  as it's likely moved on to other things." Every feedback request names its session
+  (operator, 2026-11-27;
+  [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  ☐ An item the Manager owns while its reframed question is open is not listed; the
+  reframed question takes its place, with its priority and entry time
+  ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
 - **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
@@ -787,9 +805,9 @@ They all read the selector's order and move a shared **cursor**:
 - A **cursor** is server state per user: the item it is on and the items it visited.
   Next in inbox beside the WebUI bell (and Alt+[ back), in the session TUI's status line
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
-  and `ah inbox next` use the user's default cursor per client device, so the
-  terminal and the browser on one machine walk the inbox together; a tool that keeps
-  its own place names its own cursor.
+  and `ah inbox next` use the user's `default` cursor, one walk shared by all of the
+  user's devices and front-ends ([REST-Service/API.md → Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13));
+  a tool that keeps its own place names its own cursor.
 - A manager follows the items of its own campaign with
   `ah inbox watch --launched-by @<self>`, and is woken by
   `session.awaiting_input` on its notification channel
@@ -833,7 +851,7 @@ needs reminding.
 ☐ Once a manager has prepared a draft
 ([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)),
 the item's question card shows it pre-selected or pre-filled with its rationale,
-confidence and drafter, and a **Send draft** button. The explanation line gains
+confidence, and a **Send draft** button. The explanation line gains
 "draft ready". A draft does not change the item's place in the order.
 
 ## WebUI Changes
@@ -1086,8 +1104,7 @@ test and its harness.
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a
   familiar one none; a WebUI test that the summary leads only unfamiliar items.
-- **Drafts.** A Manager golden-snapshot test of the Draft answer prompt for both
-  drafters; a REST and WebUI test that a draft appears on the item, Send draft
+- **Drafts.** A Manager golden-snapshot test of the Draft answer prompt; a REST and WebUI test that a draft appears on the item, Send draft
   delivers it through `Session::deliver`, and a draft arriving after the operator
   answered is discarded; a timer test that `time-to-answer` is held while the
   item is on screen.

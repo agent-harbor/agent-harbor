@@ -24,7 +24,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   getLiveStore: vi.fn(),
-  getExtraDefaults: vi.fn(),
+  getExtensionDefaults: vi.fn(),
   semanticSearch: vi.fn(),
 }));
 
@@ -38,7 +38,7 @@ vi.mock('~/lib/api', async () => {
     ...actual,
     apiClient: {
       ...actual.apiClient,
-      getExtraDefaults: mocks.getExtraDefaults,
+      getExtensionDefaults: mocks.getExtensionDefaults,
       semanticSearch: mocks.semanticSearch,
     },
   };
@@ -223,7 +223,7 @@ describe('DraftContext repository selection propagation', () => {
   beforeEach(() => {
     mockStore = createMockStore();
     mocks.getLiveStore.mockResolvedValue(mockStore.store);
-    mocks.getExtraDefaults.mockResolvedValue({ effective: [] });
+    mocks.getExtensionDefaults.mockResolvedValue({ effective: [] });
     mocks.semanticSearch.mockResolvedValue({ results: [] });
   });
 

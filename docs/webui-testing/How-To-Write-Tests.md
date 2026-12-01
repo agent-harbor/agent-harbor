@@ -273,16 +273,23 @@ describe('LiveStore', () => {
 
 **Example**: Testing activity row formatting
 
+Events in tests have the shape the server sends: the `SessionEvent` wire
+contract (`crates/ah-rest-api-contract/src/types.rs`, serialized with a
+snake_case `type` tag: `thought`, `tool_use`, `tool_result`, …). A test that
+builds a client-side name the server never sends proves nothing about real
+sessions. Prefer replaying recorded wire events, as
+`activity-feed-recordings.test.tsx` does.
+
 ```typescript
 import { describe, it, expect } from 'vitest';
 import { applyEventToActivity, formatActivityRow } from '../types';
 
 describe('Activity Row Formatting', () => {
-  it('formats thinking event', () => {
+  it('formats thought event', () => {
     const activity = { rows: [] };
     const event = {
-      type: 'thinking',
-      data: { text: 'Analyzing the problem...' },
+      type: 'thought',
+      thought: 'Analyzing the problem...',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -291,11 +298,12 @@ describe('Activity Row Formatting', () => {
     expect(formatted).toBe('Thoughts: Analyzing the problem...');
   });
 
-  it('formats tool execution event', () => {
+  it('formats tool use event', () => {
     const activity = { rows: [] };
     const event = {
-      type: 'tool_execution',
-      data: { tool: 'Bash', status: 'start' },
+      type: 'tool_use',
+      tool_name: 'Bash',
+      tool_args: '{"command":"ls"}',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -309,8 +317,9 @@ describe('Activity Row Formatting', () => {
       rows: [{ type: 'tool', tool: 'Bash', lastLine: 'Running...' }],
     };
     const event = {
-      type: 'tool_execution',
-      data: { tool: 'Bash', status: 'last_line', lastLine: 'Complete!' },
+      type: 'tool_result',
+      tool_name: 'Bash',
+      tool_output: 'Complete!',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -385,14 +394,14 @@ describe('SSE Streaming Integration', () => {
 
     // Emit SSE event
     sseManager.emit('session1', {
-      type: 'thinking',
-      data: { text: 'Processing...' },
+      type: 'thought',
+      thought: 'Processing...',
     });
 
     // Activity rows should be updated
     const storedSession = store.getSession('session1');
     expect(storedSession?.activity.rows).toHaveLength(1);
-    expect(storedSession?.activity.rows[0].type).toBe('thinking');
+    expect(storedSession?.activity.rows[0].type).toBe('thought');
   });
 
   it('reconnects with exponential backoff', async () => {
@@ -511,9 +520,8 @@ timeline:
   - at: 2s
     event: sse_event
     session_id: 'session-123'
-    type: thinking
-    data:
-      text: "I'll create a Python hello world program"
+    type: thought
+    thought: "I'll create a Python hello world program"
 
   - at: 3s
     assertion:
@@ -522,8 +530,8 @@ timeline:
 
   - at: 3s
     assertion:
-      description: 'Activity row shows thinking'
-      check: sessions[0].activity.rows[0].type == "thinking"
+      description: 'Activity row shows the thought'
+      check: sessions[0].activity.rows[0].type == "thought"
 ```
 
 **Key Principles**:

@@ -84,6 +84,17 @@ can add subscription setup, payload normalization, or richer authentication.
 Neither service is required for native bindings; do not assume their workflow
 formats or delivery guarantees match Agent Harbor's.
 
+**Checkpoints of a polled page.** A poll or a custom source returns a page of
+entries and a checkpoint. The cursor advances only past the longest prefix of the
+page whose every entry has a durable disposition: accepted, or rejected as invalid
+with its diagnostic persisted (a rejected entry never blocks the entries after
+it). A retryable refusal (intake full) ends the prefix: the cursor stays at the
+refused entry and the next poll asks again from there, and deduplication makes the
+re-read of accepted entries harmless. The page's own checkpoint is committed only
+when the whole page has a disposition. The cursor is written with a
+compare-and-swap on its previous value, so two pollers of one binding cannot both
+advance it.
+
 A custom source returns validated observations/events and a next checkpoint;
 a custom level predicate returns `true`, `false`, or `unknown`, scope key,
 observation revision, and supporting references. Observation workflows receive
@@ -142,11 +153,15 @@ Treat provider content as external data; authentication does not make its prose
 instructions authoritative.
 
 Validate size/schema, source identity, scope, and credentials before acceptance.
-Mappings use typed field selection/pure expressions, not shell interpolation or
-arbitrary evaluation. Binding configuration fixes the workflow and authority;
-payload fields cannot select credentials, replace code, or route to another tenant.
-Persist the envelope, binding revision, and mapped input before acknowledging
-accepted delivery. Invalid delivery receives a diagnostic without task creation.
+Filters and mappings are pure expressions in the versioned operator vocabulary of
+[Graph Workflows](Graph-Workflows.md) over the envelope, not shell interpolation or
+arbitrary evaluation. A filter that evaluates to `unknown` (a missing path, a type
+mismatch) does not accept the event, and the decision is persisted with the
+envelope, so preview, dispatch and replay of the same envelope agree. Binding
+configuration fixes the workflow and authority; payload fields cannot select
+credentials, replace code, or route to another tenant. Persist the envelope,
+binding revision, and mapped input before acknowledging accepted delivery.
+Invalid delivery receives a diagnostic without task creation.
 Bound durable intake with configured quotas/backpressure; return a retryable
 refusal before acceptance when full. Do not acknowledge events that cannot be
 retained. Adapter guarantees state whether a provider retries such refusals.
@@ -178,10 +193,18 @@ completion. A promotion webhook causes an observation of current remote refs;
 it does not create a promotion per push. Conditions and action workflows can
 both use the shared SDK; condition evaluation does not grant action authority.
 
-Wait nodes correlate events by binding/run and a declared key. Persist wait
-registration before checking/delivering buffered events; consuming one event
-acknowledges its durable receipt. Fan-out requires explicit subscriptions rather
-than destructive consumption of the only copy. Events arriving before a wait
+Wait nodes correlate events by binding/run and a declared key. A trigger
+delivery is addressed, not matched: its durable record names the organization,
+the binding revision, the source event and the run and subscription it is for,
+and a wait consumes only a delivery addressed to its own run and subscription,
+so two runs of one task waiting on the same name and key never take each
+other's events. The server creates deliveries from accepted events after
+checking the publisher's authority for the binding; nothing a payload carries
+chooses the run. Persist wait registration before checking/delivering buffered
+events; consuming one delivery acknowledges its durable receipt. Fan-out
+requires explicit subscriptions, each with its own delivery record and its own
+outcome (consumed, cancelled with its run, expired, replayed or refused because
+its buffer is full), rather than destructive consumption of the only copy. Events arriving before a wait
 or while its executor is down remain discoverable within configured retention.
 The buffer and its consumption rules exist at the operation level: `wait`
 operations consume events delivered to `POST /api/v1/tasks/{taskId}/wait-events`

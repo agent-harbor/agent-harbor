@@ -128,16 +128,21 @@
 *** Deliverables
     - [ ] Preflight budget gate: estimate the call's maximum tokens (prompt
       tokens present + request output cap) and reserve that maximum against the
-      authoritative =usage_ledger=, keyed by the request idempotency key so a
-      retry reserves once.
+      authoritative =usage_ledger= once per attempt, keyed by the proxy-minted
+      logical-call id and the attempt number (spec § Preflight token-budget
+      gate, step 2); an attempt whose response was lost stays reserved as
+      =outcome_unknown= until its usage is known.
+    - [ ] Gate each generation a recognized long-lived transport carries (each
+      =response.create= message on a Responses WebSocket), not only the HTTP
+      request or the WebSocket upgrade (spec § Preflight token-budget gate).
     - [ ] Block a request whose reservation would exceed the session/grant budget
       with a typed =budget_exceeded= error before any bytes egress.
     - [ ] Stream-enforce output caps while relaying, aborting the upstream stream
       if output exceeds the reserved cap.
     - [ ] Reconcile on completion: replace the reservation with the provider's
-      authoritative usage keyed by =(logical-call id, provider request id,
-      idempotency key)= so a retry/duplicate reconciles the same ledger row
-      exactly once.
+      authoritative usage per attempt, keyed by =(logical-call id, attempt,
+      provider request id)=: a repeated observation of one attempt reconciles
+      once, two billed attempts are two charges.
     - [ ] Persist the provider request id, client idempotency key, and retry
       lineage on the =LlmRequest= for crash-recovery-safe exactly-once
       reconciliation; mandatory and fail-closed for a =third_party_no_store=
@@ -151,7 +156,7 @@
       description: A reservation exceeding the session/grant budget blocks the request with budget_exceeded before bytes leave.
       status: pending
     - test_name: test_retry_reconciles_once_same_ledger_row
-      description: A retried request sharing the logical-call id and idempotency key reconciles the same ledger row rather than double-counting.
+      description: A repeated usage observation of one attempt reconciles its ledger row once; a proxy replay after a lost response, where the provider billed both attempts, records two charges under one logical-call id, and the lost attempt stays outcome_unknown until its usage arrives.
       status: pending
     - test_name: test_output_cap_aborts_overrun_stream
       description: A response stream exceeding the reserved output cap is aborted upstream.
