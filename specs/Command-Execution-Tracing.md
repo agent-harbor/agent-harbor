@@ -331,6 +331,79 @@ A process can be given two copies of the shim: two files of one build (cargo's `
 - **macOS: exactly one copy is active.** dyld chains the interposers of one function in load order: every image's calls reach the copy loaded last, and each copy's own calls reach another copy (a copy is not interposed by itself). With both copies running hooks, a hook's own libc call — the spawn hook's probe of an `arm64e` target, a `posix_spawn` — ran the other copy's hooks, which called back into the first, until the stack overflowed (`SIGSEGV`). Each copy therefore decides at load, from the images dyld loaded, whether it is alone, the **active** copy (the last loaded copy of the same library, identified by the file name of its install name, `LC_ID_DYLIB`) or **inactive**. An inactive copy registers no hooks and no propagation entry, its dispatchers pass every call straight to the real function, and the shim does not initialise in it (no recorder connection, no self-report, no preload hiding). The active copy finds the real function by following the copies' `__interpose` tuples (each later copy's replacee is the previous copy's dispatcher). A process with two copies is therefore traced and reported exactly as with one; children still inherit both entries of `DYLD_INSERT_LIBRARIES` (the caller's value is kept as given, above), and the same copy is active in them. Two different libraries built on stackable-hooks (the command-trace shim and the AgentHarborFS interpose shim) are not copies of each other and both stay active. A copy loaded later with `dlopen` finds the copy already active (each copy keeps its decision in a section of its own, `__DATA,__stk_copy_role`, which the others read) and is inactive beside it, so the process is still traced once. A copy deciding while another is loaded cannot leave both active: a copy that would run its hooks beside others first claims each earlier copy that is still undecided as inactive, and each copy sets its own role only if no claim got there first, both with compare-and-swap on that copy's one cell, so exactly one wins and no copy waits for another (which, under dyld's loader lock, could deadlock). In that race the copy loaded later can win: the launch copy then passes calls through, and only the calls dyld routes to the later copy are traced. The race needs a thread that loads a copy with `dlopen` before the launch copy has decided in its constructor, a thread started by an earlier initializer: code of the process's own running before `main`, which the trust argument below already covers. A copy built before the role section cannot be seen as active or claimed, and a current copy loaded beside it with `dlopen` is elected by load order as before (`crates/stackable-hooks/DESIGN.md`, macOS, "Several copies"). The election trusts the images in the process: a library inserted after the shim under the shim's install name, exporting the registry, makes the real shim inactive. That gives a process nothing it lacks already — such a library is code of its own running before `main`, which can make its system calls directly — and is weaker than the documented ways out of an exec check (a shell started with a scrubbed environment, a program that makes its own system calls; `specs/Agent-Safety-Prompts.md`, "Coverage gaps the implementation must close or document"), so command tracing stays observability and the exec-time veto defence in depth behind the sandbox, as before.
 - **Linux** keeps both copies' hooks: ELF interposition binds every copy's calls, a hook's own libc calls included, to the first copy's dispatcher, so one reentrancy guard sees them all; the real function is found past every copy (`DESIGN.md`, Linux). Each hook then runs once per copy (a command is reported twice), which the launcher rule above avoids for the launches Agent Harbor makes unless an explicit setting names a second file.
 
+### Build-tool monitors beside the shim `[status:proposed]`
+
+> Proposed 2026-12-01, following the operator's decision of the same day on
+> coordinating Agent Harbor's shim with a build tool's filesystem monitor.
+> Not yet approved.
+
+A build tool can preload its own filesystem monitor into the commands it
+runs, to record what each command reads and writes. reprobuild's monitor is
+one such tool. The command-trace shim is then loaded beside the monitor in
+every traced process. The two coordinate in two ways:
+
+- **Shared hooks.** Both hook through one registry
+  ([Stackable-Hooks-Coordination-ABI.md](Stackable-Hooks-Coordination-ABI.md),
+  proposed).
+- **A blessed endpoint.** The monitor still observes what the shim does from
+  inside its own hooks (that document, § 3). This includes connecting to the
+  command-trace server and reading its configuration variables. The monitor
+  must therefore be told which daemon connection and which libraries belong
+  to Agent Harbor, so it can attribute those operations to them instead of
+  counting them as the command's own inputs or entropy.
+
+**The variable.** Every launcher that gives a process the command-trace shim
+also gives it:
+
+```
+REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;client=<absolute path of each library Agent Harbor preloads>[;client=…]
+```
+
+- **One endpoint:** the command-trace socket the same launch sets as
+  `AH_CMDTRACE_SOCKET`.
+- **The clients:** one `client` entry for each library Agent Harbor puts in
+  `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` for that launch. This means the
+  shim, and the AgentHarborFS interpose shim where a branch is bound. The
+  paths are the files as preloaded, made absolute.
+- **What Agent Harbor guarantees:** no path in the value contains `;` or
+  `=`, and there are no patterns. A launch whose paths would break this does
+  not set the variable, and logs why. It never sets a malformed value.
+- **The monitor's side:** the grammar's other rules, and the checks the
+  monitor makes at connect time, are the monitor's own specification.
+  Examples are refusing an unknown key or a second endpoint, and checking the
+  socket's owner and the peer's credentials.
+
+**One function builds the value.** It is
+`ah_command_trace_proto::monitor_blessing::value(endpoint, clients)`. It is
+called wherever the shim's environment is assembled, so the value is never
+spelled by hand. Those places are:
+
+- the recorder's PTY spawn;
+- the command-trace bridge of the ACP agents;
+- the REST executor;
+- the in-VM local services;
+- `ah tui record`;
+- the sandbox launcher.
+
+**Propagation.** The variable propagates like the shim.
+
+- It is a session variable (`ah_core::session_shim_environment`), so a daemon
+  started from a session does not inherit it.
+- The shim declares it **overridable** in `latched_env` (§ 8). A child whose
+  caller removed or emptied it gets the value back, as it gets the shim back.
+- A caller's own non-empty value stands. A monitor that does not trust it is
+  free to refuse it.
+
+**Tests:**
+
+- `monitor_blessing::tests::value_names_the_endpoint_and_every_client`;
+- `…::tests::a_path_with_a_separator_sets_no_value`;
+- `crates/ah-command-trace-e2e-tests/tests/monitor_blessing.rs`: a traced
+  `sh -c 'env -i sh -c "printenv REPRO_MONITOR_BLESSED_DAEMON"'` prints the
+  launch's value, on Linux and macOS;
+- `session_shim_environment` tests: a daemon spawned from a session does not
+  carry the variable.
+
 ## Goals
 
 - Capture every process that participates in a traced session, including shell pipelines, interpreters, and short-lived binaries.
