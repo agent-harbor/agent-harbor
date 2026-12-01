@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The Settings page's View: the tab row and each tab's panel (general and
- * the theme chooser, voice, keyboard, agents, active agents, extras and their
+ * the theme chooser, voice, keyboard, agents, active agents, Extensions and their
  * per-scope defaults, telemetry, the badge), drawn from its ViewModel. Every
  * read and write goes through the ViewModel's services
  * (`pages/settings/services.ts`): the live API in the route, the stand-ins
@@ -17,10 +17,11 @@ import {
   createResource,
   createSignal,
   For,
+  type JSX,
   onCleanup,
+  onMount,
   Show,
   useContext,
-  type JSX,
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
@@ -69,6 +70,8 @@ import type {
 } from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
+import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNotifications';
+import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
 import type { SettingsServices } from './services';
 
@@ -260,6 +263,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           <Show when={activeTab() === 'voice'}>
             <VoiceSettings />
           </Show>
+          <Show when={activeTab() === 'notifications'}>
+            <NotificationsSettings />
+          </Show>
           <Show when={activeTab() === 'keyboard'}>
             <KeyboardSettings />
           </Show>
@@ -269,7 +275,7 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           <Show when={activeTab() === 'active'}>
             <ActiveAgentsSettings />
           </Show>
-          <Show when={activeTab() === 'extras'}>
+          <Show when={activeTab() === 'extensions'}>
             <div class="space-y-10">
               <ExtensionsSettings />
               <ExtensionsDefaultEditors />
@@ -293,6 +299,16 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
       </div>
     </SettingsServicesContext.Provider>
   );
+}
+
+/**
+ * The Notifications tab (specs/Phone-PWA.md § Push): this device's Web Push,
+ * loaded when the tab opens. Permission is asked only from its Turn on button.
+ */
+function NotificationsSettings() {
+  const vm = createThisDeviceVM(services().push);
+  onMount(() => void vm.load());
+  return <ThisDeviceNotifications vm={vm} />;
 }
 
 function VoiceSettings() {
@@ -1150,13 +1166,15 @@ function ActiveAgentsSettings() {
  */
 function ExtensionsSettings() {
   const svc = services();
-  const [extras, { refetch }] = createResource<ExtensionsListResponse>(() => svc.api.listExtras());
+  const [extensions, { refetch }] = createResource<ExtensionsListResponse>(() =>
+    svc.api.listExtensions(),
+  );
   const [newExtra, setNewExtra] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
   /** The list, or nothing while the read failed (a failed resource throws when read). */
-  const list = () => (extras.error ? undefined : extras());
+  const list = () => (extensions.error ? undefined : extensions());
   const installedSet = createMemo(() => new Set(list()?.installed ?? []));
   const clampedSet = createMemo(() => new Set(list()?.clamped ?? []));
 
@@ -1229,20 +1247,22 @@ function ExtensionsSettings() {
       </form>
 
       <Show
-        when={!extras.loading}
+        when={!extensions.loading}
         fallback={<p class="text-sm text-secondary">Loading Extensions…</p>}
       >
         <Show
-          when={!extras.error}
+          when={!extensions.error}
           fallback={
             <div
               role="alert"
               class="flex items-center gap-3 text-sm text-status-error-text"
-              data-testid="extras-list-error"
+              data-testid="extensions-list-error"
             >
               <span>
                 The Extensions could not be read:{' '}
-                {extras.error instanceof Error ? extras.error.message : String(extras.error)}
+                {extensions.error instanceof Error
+                  ? extensions.error.message
+                  : String(extensions.error)}
               </span>
               <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
                 Retry
@@ -1377,7 +1397,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
   };
 
   return (
-    <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
+    <div class="max-w-2xl space-y-6" data-testid="extensions-default-editors">
       <div>
         <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">

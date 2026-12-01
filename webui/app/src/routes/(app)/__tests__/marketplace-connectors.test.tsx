@@ -49,7 +49,7 @@ const COOKIE_REFUSAL =
   "the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live and the request comes from the WebUI's own page (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in again with `ah webui --open`, or decide with `ah proposals approve|reject`";
 
 const browseMarketplace = vi.hoisted(() => vi.fn());
-const listExtras = vi.hoisted(() => vi.fn());
+const listExtensions = vi.hoisted(() => vi.fn());
 const listSaasConnectors = vi.hoisted(() => vi.fn());
 const listDepartmentPresets = vi.hoisted(() => vi.fn());
 const listConnectorProposals = vi.hoisted(() => vi.fn());
@@ -60,7 +60,7 @@ const rejectConnectorProposal = vi.hoisted(() => vi.fn());
 vi.mock('~/lib/api', () => ({
   apiClient: {
     browseMarketplace,
-    listExtras,
+    listExtensions,
     listSaasConnectors,
     listDepartmentPresets,
     listConnectorProposals,
@@ -88,8 +88,8 @@ async function openConnectorsTab() {
 
 describe('renders department connectors catalog and write-gated proposal approval cards', () => {
   beforeEach(() => {
-    browseMarketplace.mockResolvedValue({ registry: '', extras: [] });
-    listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    browseMarketplace.mockResolvedValue({ registry: '', extensions: [] });
+    listExtensions.mockResolvedValue({ default: [], installed: [], clamped: [] });
     listSaasConnectors.mockResolvedValue(CONNECTORS);
     listDepartmentPresets.mockResolvedValue(PRESETS);
     getExtensionCredentialStatus.mockImplementation(async (name: string) => {
@@ -111,13 +111,13 @@ describe('renders department connectors catalog and write-gated proposal approva
 
   it('keeps the Extensions tab first and loads the connector catalog only when its tab opens', async () => {
     renderMarketplace();
-    const extras = screen.getByRole('tab', { name: 'Extensions' });
-    expect(extras.getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe(extras.id);
+    const extensions = screen.getByRole('tab', { name: 'Extensions' });
+    expect(extensions.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe(extensions.id);
     expect(listSaasConnectors).not.toHaveBeenCalled();
 
     // Arrow keys move between the tabs (WAI-ARIA tabs pattern).
-    fireEvent.keyDown(extras, { key: 'ArrowRight' });
+    fireEvent.keyDown(extensions, { key: 'ArrowRight' });
     const connectors = screen.getByRole('tab', { name: 'Department Connectors' });
     expect(connectors.getAttribute('aria-selected')).toBe('true');
     expect(document.activeElement).toBe(connectors);

@@ -41,6 +41,18 @@ struct Args {
     #[arg(long, default_value_t = false)]
     harden_process: bool,
 
+    /// Apply this SBPL profile verbatim, instead of building one from the
+    /// allow/deny options. See `LauncherConfig::profile`.
+    ///
+    /// The profile itself rather than a path to it: a caller that owns the
+    /// whole profile has it in hand already, and a file would be one more
+    /// thing to create, find and remove — and one more thing that could have
+    /// been replaced between being written and being read. `sandbox_init`
+    /// rejects a malformed profile, so a mangled value is a refusal to launch
+    /// rather than a launch with less of a sandbox.
+    #[arg(long)]
+    profile: Option<String>,
+
     /// Command to exec (first is program)
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -61,6 +73,10 @@ fn main() -> Result<()> {
         config = config.workdir(workdir);
     }
     config = config.allow_network(args.allow_network).harden_process(args.harden_process);
+
+    if let Some(profile) = args.profile {
+        config = config.profile(profile);
+    }
 
     config = args.allow_read.into_iter().fold(config, |c, p| c.allow_read(p));
     config = args.allow_write.into_iter().fold(config, |c, p| c.allow_write(p));

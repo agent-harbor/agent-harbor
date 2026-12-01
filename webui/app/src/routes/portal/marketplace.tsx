@@ -38,7 +38,7 @@ export default function MarketplaceRoute() {
   const { user } = usePlatform();
   const vm = createPortalMarketplacePageVM(
     {
-      extras: useMarketplaceServices().extras,
+      extensions: useMarketplaceServices().extensions,
       marketplace: usePortalPlatformServices().marketplace,
     },
     { orgId: () => user()?.orgId ?? '' },

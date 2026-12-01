@@ -77,7 +77,7 @@ function makeProps(overrides: Partial<DraftCardViewProps>): DraftCardViewProps {
     onSubmit: () => {},
     onRemove: () => {},
     validationErrors: [],
-    launchExtras: [],
+    launchExtensions: [],
     onApplyLaunchOptions: () => {},
     specSuggestions: {
       items: [],
@@ -117,7 +117,7 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
     };
 
     render(() => (
-      <DraftTaskCardView {...makeProps({ launchExtras: OFFERED, onApplyLaunchOptions })} />
+      <DraftTaskCardView {...makeProps({ launchExtensions: OFFERED, onApplyLaunchOptions })} />
     ));
 
     // Open the launch dialog from the draft card's Options control (the consumer
@@ -153,7 +153,9 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
       });
     };
 
-    render(() => <DraftTaskCardView {...makeProps({ launchExtras: [], onApplyLaunchOptions })} />);
+    render(() => (
+      <DraftTaskCardView {...makeProps({ launchExtensions: [], onApplyLaunchOptions })} />
+    ));
 
     fireEvent.click(screen.getByLabelText('Launch options'));
     fireEvent.click(screen.getByTestId('launch-options-apply'));

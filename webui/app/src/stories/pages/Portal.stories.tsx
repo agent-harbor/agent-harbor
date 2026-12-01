@@ -280,7 +280,7 @@ export const Marketplace: Story = {
       <PortalMarketplacePageView
         vm={createPortalMarketplacePageVM(
           standInServices({
-            extras: createStandInMarketplaceApi(),
+            extensions: createStandInMarketplaceApi(),
             marketplace: platform().marketplace,
           }),
           { orgId: () => STAND_IN_ORG_ID },
