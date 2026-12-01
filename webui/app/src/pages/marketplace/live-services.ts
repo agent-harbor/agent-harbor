@@ -10,5 +10,5 @@ import { apiClient } from '../../lib/api';
 import type { MarketplaceServices } from './services';
 
 export function createLiveMarketplaceServices(): MarketplaceServices {
-  return { extras: apiClient, connectors: liveDepartmentConnectorsServices };
+  return { extensions: apiClient, connectors: liveDepartmentConnectorsServices };
 }

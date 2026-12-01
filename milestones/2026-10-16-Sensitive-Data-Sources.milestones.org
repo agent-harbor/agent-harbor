@@ -2904,3 +2904,108 @@ send the source's content anywhere over a shell or HTTP.
 - test_name: accept_open_egress_admits_the_grant_and_is_audited
   description: The refused launch above with =accept-open-egress = true= starts, and the data-access audit records the grant with the flag.
   status: pending
+
+** SDS30: Drop the blind indices; gated at-rest conversion and key escrow
+:PROPERTIES:
+:status: in_progress
+:depends_on: SDS3
+:complexity: large
+:executor: nixos-ci-bare-002:sds-blind-drop@fsa-mgr
+:END:
+
+Implements SDS-AREQ13, SDS-AREQ14 and SDS-AREQ15
+([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+§ Authoritative Requirements; design in § "Dropping the blind indices
+(SDS30)" and § "Converting an existing database is a gated step"). Operator
+decisions of 2026-12-01, relayed by agent-upgrades. Since pin 25.3
+=history.sqlite= and =daemon.sqlite= are both page-encrypted with SQLCipher, so
+the blind indices protect nothing the page encryption does not; they are heavy
+and complicate the session import that Hub-Synced Session Search depends on.
+Pin 25.3 also converted the fleet hub's 42 GB =daemon.sqlite= at its first
+start with no switch, no backup and no escrow (53 minutes down, no rollback).
+
+Order (fsa-mgr, 2026-12-01): the gated conversion lands first, ahead of the
+blind-index removal; agent-upgrades holds the dotfiles pin bump, and the m3
+and eli-pc keying switches wait, until it is on =agents=. SDS30's blind-index
+removal lands before the backend queries of HSS2, HSS3, HSS4 and HSS8
+([[file:2026-11-23-Hub-Synced-Session-Search.milestones.org][Hub-Synced Session Search]]),
+which use only =SessionIndexStore= and =ChatSessionStore= on
+=Fts5HistoryStore=. The FTS5 segment index (=crates/ah-local-db/src/history/fts_*.rs=)
+and FSA8's import code are changed only after asking fsa-mgr.
+
+*** Deliverables
+
+- [ ] No implicit at-rest conversion (SDS-AREQ14): =Database::open_daemon_database=
+  and =Database::open_sqlite_path_keyed= never convert an existing plaintext
+  file, on any platform; the daemon start opens it plaintext and does not load
+  the key for it. New files may be created encrypted.
+- [ ] The gated conversion (SDS-AREQ14): =ah server encrypt-database --db-path
+  --backup --key-escrow=, over =ah_local_db::daemon_db_conversion::convert_database=.
+  It runs only with the database unused, writes the backup under the
+  exclusive lock and verifies it (=integrity_check=, row counts per table)
+  before it changes anything, checks the encrypted copy's row counts before
+  the rename, and logs each phase and the bytes written while it runs.
+- [ ] Key escrow checked (SDS-AREQ15): the conversion refuses an escrow that
+  is missing, inside the database's directory, or holding another key. The
+  infra side (agenix secret for the hub's =daemon-db.key=, the hub module
+  installing it) is agent-upgrades' deploy lane, not this milestone.
+- [ ] Workstation key escrow (SDS-AREQ15, operator decision 2026-12-01):
+  =ah server export-key --age <recipients> --out <file>= writes the daemon
+  key age-encrypted plus its fingerprint, and =encrypt-database
+  --key-escrow-declared <file>= accepts that secret once it is committed and
+  published in its repository.
+- [ ] Remove =build_session_blind_index=, the HMAC blind-index tables
+  (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
+  ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
+  migration that drops them (SQLite; PostgreSQL: see the open question).
+- [ ] Search served from FTS5 inside the encrypted databases: the segment
+  index, option (b) (=words= + =full-trigrams=) by default; the chat-history
+  candidate rule no longer checks blind-index tokens.
+- [ ] =ah chat-history search= moved onto the FTS5 store only.
+- [ ] The import path simplified: an imported or indexed session writes its
+  payload and segments only, no blind tokens.
+- [ ] The supported query operators written into the spec for HSS (phrases,
+  prefixes, substrings through trigrams, no regular expressions, typo
+  tolerance only as suggestions with =vocabulary-trigrams=). Done in the spec
+  2026-12-01.
+
+*** Open questions
+
+- PostgreSQL (decided 2026-12-01, fsa-mgr relaying the operator): out of
+  SDS30's scope. The PostgreSQL blind index (=chat_blind_index= in the
+  PostgreSQL schema) is dropped only with FSA12's per-tenant PostgreSQL
+  search design over =pg_trgm=; SDS30 depends on FSA12 for that part and
+  removes the SQLite side only.
+- Escrow for an OS-keystore key: decided 2026-12-01 (operator, relayed by
+  fsa-mgr): an agenix secret in infra, as for the hub; see the deliverable
+  below.
+
+*** Verification
+
+- test_name: a_daemon_start_never_converts_an_existing_plaintext_database
+  file: crates/ah-local-db/tests/sds3_daemon_db_keying.rs
+  description: =open_daemon_database= with the key on an existing plaintext database returns =LeftPlaintext=, leaves the file plaintext and serves its rows; an explicitly keyed open of it fails with =PlaintextNotConverted= and leaves the file byte-identical. Control: a new file is created encrypted.
+  status: pending
+- test_name: the_gated_conversion_refuses_without_a_valid_escrow_or_a_new_backup_path
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: The conversion refuses a missing escrow, an escrow inside the database's directory, an escrow holding another key, an existing backup path and a database another process holds open; each time the database is byte-identical afterwards and no backup is left.
+  status: pending
+- test_name: the_gated_conversion_writes_a_verified_backup_then_encrypts
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: With a matching escrow outside the directory, the conversion writes a plaintext backup that passes =integrity_check= and holds every row, then the database is encrypted under the key, holds no plaintext, opens keyed and reads every row; progress reports name each phase in order.
+  status: pending
+- test_name: the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it
+  file: crates/ah-cli/tests/sds3_daemon_db_keying.rs
+  description: =ah server start= with keying on leaves a plaintext =daemon.sqlite= plaintext and serves; =ah server encrypt-database= with the daemon stopped converts it, after which a start serves it keyed.
+  status: pending
+- test_name: a_declared_escrow_is_accepted_only_when_committed_published_and_of_this_key
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: A declared escrow (an age file and its fingerprint) is refused when its fingerprint is another key's, when it is untracked, modified, or committed but on no remote-tracking branch, and when it lies inside the database's directory; committed and pushed to a fixture remote, the conversion runs.
+  status: pending
+- test_name: export_key_writes_an_age_secret_that_decrypts_to_the_key
+  file: crates/ah-cli/tests/sds30_export_key.rs
+  description: ah server export-key encrypts the daemon key to an X25519 and an ssh-ed25519 recipient; each identity decrypts it to the 32 key bytes; the fingerprint file matches; the key appears in neither file nor the output; existing outputs are refused.
+  status: pending
+- test_name: dropped_blind_index_tables_are_gone_after_migration
+  description: A database migrated from one with the blind-index tables holds none of them, and searches through CLI, REST, MCP and =ah chat-history search= answer from FTS5.
+  status: pending

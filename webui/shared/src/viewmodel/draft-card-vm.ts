@@ -421,7 +421,7 @@ export interface DraftCardViewProps {
    * offered Extension is available, which degrades to the modal simply not rendering
    * the Extensions section.
    */
-  launchExtras: LaunchExtensionOption[];
+  launchExtensions: LaunchExtensionOption[];
 
   /**
    * The fleet targets the launch dialog offers (Self-Hosted-Fleet M14);
@@ -443,7 +443,7 @@ export interface DraftCardViewProps {
 
   /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
-   * carry the structured per-task `extras` request the consumer threads onto the
+   * carry the structured per-task `extensions` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
    */
   onApplyLaunchOptions: (options: LaunchOptions) => void;
@@ -555,7 +555,7 @@ export interface DraftCardVMConfig {
    * Optional — defaults to an empty list (the modal simply omits the Extensions
    * section) so a caller that does not surface Extensions keeps working unchanged.
    */
-  launchExtras?: LaunchExtensionOption[];
+  launchExtensions?: LaunchExtensionOption[];
 
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet?: LaunchFleetSource;
@@ -802,8 +802,8 @@ export class DraftCardVM {
   // -- Launch options (EX13/EX17 per-task Extensions) --
 
   /** Session-affecting Extensions offered as per-task toggles in the launch dialog. */
-  get launchExtras(): LaunchExtensionOption[] {
-    return this.config.launchExtras ?? [];
+  get launchExtensions(): LaunchExtensionOption[] {
+    return this.config.launchExtensions ?? [];
   }
 
   /** The fleet targets the launch dialog offers, if any. */
@@ -872,7 +872,7 @@ export class DraftCardVM {
       onSubmit: this.onSubmit,
       onRemove: this.onRemove,
       validationErrors: this.validationErrors,
-      launchExtras: this.launchExtras,
+      launchExtensions: this.launchExtensions,
       ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
       ...(this.launchAccounts !== undefined ? { launchAccounts: this.launchAccounts } : {}),
       ...(this.launchScheduling !== undefined ? { launchScheduling: this.launchScheduling } : {}),
@@ -927,7 +927,7 @@ export interface DraftCardVMFactoryOptions {
   onRemove: () => void;
 
   /** Session-affecting Extensions offered as per-task toggles in the launch dialog. */
-  launchExtras?: LaunchExtensionOption[];
+  launchExtensions?: LaunchExtensionOption[];
 
   /** Called when the launch dialog is applied (carries the per-task Extensions). */
   onApplyLaunchOptions?: (options: LaunchOptions) => void;
@@ -1005,7 +1005,9 @@ export function createDraftCardVMFromState(
     onAgentSelectionsChange: options.onAgentSelectionsChange,
     onSubmit: options.onSubmit,
     onRemove: options.onRemove,
-    ...(options.launchExtras !== undefined ? { launchExtras: options.launchExtras } : {}),
+    ...(options.launchExtensions !== undefined
+      ? { launchExtensions: options.launchExtensions }
+      : {}),
     ...(options.onApplyLaunchOptions !== undefined
       ? { onApplyLaunchOptions: options.onApplyLaunchOptions }
       : {}),

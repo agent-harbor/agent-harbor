@@ -70,8 +70,8 @@ export const ActiveAgents: Story = { render: () => page('active') };
  */
 export const Extensions: Story = {
   render: () =>
-    page('extras', {
-      extras: {
+    page('extensions', {
+      extensions: {
         default: ['spec-review', 'figma-wireframing'],
         installed: ['spec-review', 'repo-guard', 'figma-wireframing'],
         clamped: ['figma-wireframing'],
@@ -81,7 +81,8 @@ export const Extensions: Story = {
 
 /** The Extensions tab when the hub cannot list the Extensions. */
 export const ExtensionsError: Story = {
-  render: () => page('extras', { extrasError: { status: 503, detail: 'The hub is restarting.' } }),
+  render: () =>
+    page('extensions', { extensionsError: { status: 503, detail: 'The hub is restarting.' } }),
 };
 
 /** The Telemetry tab: a configured export, every process reporting, nothing dropped. */

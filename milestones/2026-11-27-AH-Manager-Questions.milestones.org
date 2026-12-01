@@ -153,7 +153,7 @@
 
 ** MQ6: The WebUI: the form first, the Manager beside the asker
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: MQ2, MQ3
    :complexity: medium
    :END:
@@ -168,3 +168,21 @@
 *** Verification
     - Component tests that Next opens the form with focus in it and that the
       paired glyphs switch the transcript; the stories of TDP-AREQ26.
+
+** MQ6b: One terminal and LLM model per session on the task page
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The task page holds a terminal model and an LLM-traffic model per
+          session, not only for the focused one, so the column can show the
+          Manager's TUI and LLM views while the asker's viewer is in the
+          reframed question (TDP-AREQ26), in place of "Open the Manager".
+
+*** Verification
+    - Component tests that the column's Manager TUI and LLM views show the
+      Manager's own terminal and traffic while the asker's viewer is in the
+      form, with one xterm and one socket per session (TDP-AREQ11).

@@ -17,11 +17,21 @@ use std::path::{Path, PathBuf};
 // not cover a re-export nobody in *this* binary names.
 #[allow(unused_imports)]
 pub use ah_safety_harness::fixtures::{
-    DynamicModeLauncher, HangingLauncher, NeverRunsLauncher, STAND_IN_ACTING_UID,
-    STAND_IN_EXIT_CODE, STAND_IN_NONCE, UnsandboxedLauncher, assert_refuses_before_any_step,
-    current_uid, plant_foreign_owned_dir, plant_stale_owned_dir, stand_in_privilege,
+    HangingLauncher, NeverRunsLauncher, STAND_IN_ACTING_UID, STAND_IN_EXIT_CODE, STAND_IN_NONCE,
+    UnsandboxedLauncher, assert_refuses_before_any_step, current_uid, stand_in_privilege,
     stand_in_tools, stand_in_vm_marker,
 };
+// The launchers that break a layer are per-platform, because the sandboxes
+// are: `--static-mode` missing on Linux, a weakened Seatbelt rule on macOS.
+// The `stale` sweep's planters are Linux-only with the sweep.
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use ah_safety_harness::fixtures::{
+    DynamicModeLauncher, plant_foreign_owned_dir, plant_stale_owned_dir,
+};
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use ah_safety_harness::fixtures::{PermissiveSeatbeltLauncher, Weakened};
 use ah_safety_harness::{SafetyHarnessConfig, SafetyHarnessError, SafetyLayer};
 
 /// Base directory for harness roots: outside `/tmp`, as the harness requires.
@@ -43,6 +53,7 @@ impl Scratch {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn sbx_helper() -> PathBuf {
     ah_safety_harness::resolve_sbx_helper().expect("resolve sbx-helper")
 }

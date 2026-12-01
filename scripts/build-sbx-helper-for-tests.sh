@@ -30,42 +30,7 @@
 
 set -euo pipefail
 
-# Nextest runs setup scripts with the workspace root as the working directory;
-# be explicit so the script also works when invoked by hand.
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$root"
-
-log_dir="$root/target/test-logs"
-mkdir -p "$log_dir"
-log="$log_dir/build-sbx-helper-$$.log"
-
-# `--message-format=json` puts one artifact record per line on stdout and the
-# rendered diagnostics on stderr. The record's `executable` field is the exact
-# path of the built binary, which beats re-deriving it from CARGO_TARGET_DIR
-# and the profile directory name.
-status=0
-cargo build -p sbx-helper --bin sbx-helper \
-  --message-format=json-render-diagnostics >"$log.json" 2>"$log" || status=$?
-if [[ $status -ne 0 ]]; then
-  echo "ERROR: cargo build -p sbx-helper failed (exit $status)." >&2
-  echo "       build log: $log ($(wc -c <"$log") bytes)" >&2
-  exit "$status"
-fi
-
-# Build-script artifacts carry an `executable` too (`.../build-script-build`),
-# so select by file name rather than by position in the stream.
-helper=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "$log.json" |
-  grep -E '/sbx-helper$' | tail -n 1)
-if [[ -z "$helper" || ! -x "$helper" ]]; then
-  echo "ERROR: cargo build -p sbx-helper reported no executable artifact." >&2
-  echo "       cargo JSON: $log.json ($(wc -c <"$log.json") bytes)" >&2
-  exit 1
-fi
-rm -f "$log" "$log.json"
-
-if [[ -n "${NEXTEST_ENV:-}" ]]; then
-  echo "AH_SBX_HELPER_BIN=$helper" >>"$NEXTEST_ENV"
-else
-  # Invoked by hand: print the assignment so a caller can export it.
-  echo "AH_SBX_HELPER_BIN=$helper"
-fi
+# The body is shared with the macOS counterpart; only these three words
+# differ. See `scripts/build-package-bin-for-tests.sh`.
+exec bash "$(dirname -- "${BASH_SOURCE[0]}")/build-package-bin-for-tests.sh" \
+  sbx-helper sbx-helper AH_SBX_HELPER_BIN

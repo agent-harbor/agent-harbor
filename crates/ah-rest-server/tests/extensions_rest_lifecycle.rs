@@ -253,10 +253,10 @@ async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(catalog.extras.len(), 1);
-    assert_eq!(catalog.extras[0].name, "rest-fixture");
-    assert!(catalog.extras[0].privileged && catalog.extras[0].affects_sessions);
-    assert_eq!(catalog.extras[0].ui_plugins, ["ui-panel"]);
+    assert_eq!(catalog.extensions.len(), 1);
+    assert_eq!(catalog.extensions[0].name, "rest-fixture");
+    assert!(catalog.extensions[0].privileged && catalog.extensions[0].affects_sessions);
+    assert_eq!(catalog.extensions[0].ui_plugins, ["ui-panel"]);
     // The old browse path answers the same for the deployed website, the one
     // client the alias is kept for.
     let aliased: MarketplaceBrowseResponse = send_json(
@@ -268,6 +268,13 @@ async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
     )
     .await;
     assert_eq!(aliased, catalog);
+    // The deployed website reads the catalog under its old field name, so the
+    // server sends it under both until that website is redeployed
+    // (REST-Service/API.md § Marketplace).
+    assert_eq!(
+        catalog.extras, catalog.extensions,
+        "the old field mirrors the new one"
+    );
     // Every other old route is gone.
     let gone = client.get(api("/extras")).send().await.unwrap().status();
     assert_eq!(
@@ -276,11 +283,11 @@ async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
         "no alias is kept for /api/v1/extras"
     );
     assert_eq!(
-        catalog.extras[0].active_proxy_plugins[0].manifest,
+        catalog.extensions[0].active_proxy_plugins[0].manifest,
         active_manifest
     );
     assert_eq!(
-        catalog.extras[0].active_proxy_plugins[0].state,
+        catalog.extensions[0].active_proxy_plugins[0].state,
         ah_extensions::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
     );
 
@@ -340,9 +347,9 @@ async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert_eq!(info.skills, vec!["skills/rest-fixture.md"]);
     assert_eq!(
         info.active_proxy_plugins,
-        catalog.extras[0].active_proxy_plugins
+        catalog.extensions[0].active_proxy_plugins
     );
-    assert_eq!(info.ui_plugins, catalog.extras[0].ui_plugins);
+    assert_eq!(info.ui_plugins, catalog.extensions[0].ui_plugins);
     let verified = ah_extensions::Registry::new(&registry)
         .verify("rest-fixture", "1.0.0")
         .expect("real signed registry verification");
