@@ -3634,7 +3634,19 @@ L, innermost first:
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
    alone: L takes the stricter of that entry's effect and the effect L would
    have without it (the walk continued above it, then APR-AREQ7's rules 2 to
-   5);
+   5). When the effects tie, L takes the limits and the cancel window of the
+   entry the walk continued to, not those of the entry that did not admit
+   it; when that walk ends in rules 2 to 5, which carry no limits, the
+   entry step 2 found supplies them;
+   _(The tie sentence, and the rule below for a webhook dispatch, are
+   agent-proposed 2026-12-01, approval pending: the slice 7 review found
+   that "stricter" did not say whose limits a tie keeps, and that a
+   connector's own entry decided a dispatch nobody admitted.)_
+   A **webhook dispatch** has its connector capability as L, so the entry
+   keyed by L is also the connector's set entry. For the dispatch that entry
+   is treated as step 2 finds it: unless its `admitted` lists L, step 3
+   applies, so a connector version that adds a webhook does not run it under
+   an entry written before the webhook existed;
 4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
    shorthands, `*`, the preset and `approval`. When L refines another member
    (below), APR-AREQ7's refinement rule applies as well, since L then has no
@@ -4542,7 +4554,8 @@ adds:
 - **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
   `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
   `level` (`top`, `connector` or `tool`), the set it is a member of
-  (`member_of`) and, for a set, its `members`. With `?workspace=`
+  (`memberOf`) and, for a set, its `members`. _(Spelling amended
+  2026-12-01 to the contract's camelCase, agent-proposed, approval pending.)_ With `?workspace=`
   its effective effect is given per tier, with `enforcement` (`credential` or
   `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
   the members it has not admitted.
