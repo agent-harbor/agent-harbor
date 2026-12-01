@@ -29,6 +29,8 @@ class Applied(unittest.TestCase):
         wrapped = "text\n\nApplied: 2026-11-30 none: campaign decision (D1) lands\non agents; no spec owns it\n"
         self.assertTrue(p.applied_recorded(wrapped, entry))
         self.assertFalse(p.applied_recorded("text only", entry))
+        escaped = "Applied: 2026-11-30 none: campaign decision \\*D1\\* lands on agents; no spec owns it"
+        self.assertTrue(p.applied_recorded(escaped, "Applied: 2026-11-30 none: campaign decision *D1* lands on agents; no spec owns it"))
 
 
 class Restart(unittest.TestCase):

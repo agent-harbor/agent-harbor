@@ -93,9 +93,10 @@ def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
 
 
 def applied_recorded(text: str, entry: str) -> bool:
-    """Is this `Applied:` entry already in the question file? Compared with whitespace collapsed: the repository's
-    markdown formatter re-wraps long lines, so an exact match would append the same entry every cycle."""
-    squash = lambda t: re.sub(r"\s+", " ", t).strip()  # noqa: E731
+    """Is this `Applied:` entry already in the question file? Compared on letters and digits only: the repository's
+    markdown formatter re-wraps long lines and escapes characters (`*` becomes `\\*`), so any comparison that keeps
+    punctuation or whitespace would append the same entry every cycle."""
+    squash = lambda t: re.sub(r"[^A-Za-z0-9]+", "", t)  # noqa: E731
     return squash(entry) in squash(text)
 
 
