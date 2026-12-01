@@ -35,7 +35,8 @@ the record alone.
 
 ## 1. Before the first issue
 
-Answer these once, and write the answers at the top of the ledger.
+Answer these once, and write the answers at the top of the ledger. If the ledger already has
+entries when you start, resume from them: do not take again an issue it records as finished.
 
 1. **Can you read and write what the pass needs?** Obtain every repository the selected issues
    name, all of them at the very start, and push one claim to the tracker as the test of
@@ -60,6 +61,9 @@ Group what you take by owning repository, so that one build serves several confi
 
 1. **Re-read its status at the head of the tracker** immediately before you take it. Another
    session may have claimed it since you listed it.
+   If it carries a claim whose session has ended, or your ledger records it as dispatched,
+   look at what the claim's pointer names first: a test an earlier confirmer committed there
+   and did not record is given to the confirmer to finish, not written again.
 2. **Claim it** the way the project's filing guide spells a claim, with the date. Push the
    claim at once.
 3. **Dispatch** `workflows/issue-hunting/confirm.md` to the confirmer named above, with the
