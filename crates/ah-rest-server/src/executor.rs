@@ -1841,7 +1841,9 @@ fn append_branch_resume_launch(
 
 /// The launcher arguments that resume `config`'s session: the seeded session
 /// file (`--resume-session-file`), which the launcher carries into the home and
-/// working directory it runs the agent with before the agent starts, then a
+/// working directory it runs the agent with before the agent starts, and the
+/// lost execution a relaunch continues (`--resume-recover-cwd`,
+/// [`ah_core::AgentLaunchConfig::recover_from_cwd`]), then a
 /// `--` and the agent-native resume arguments
 /// ([`ah_core::AgentLaunchConfig::resume_args`], rendered from the recovery
 /// capability registry) and the configuration's extra arguments. No `--cwd`:
@@ -1860,6 +1862,13 @@ pub fn resumed_agent_cli_args(
             launcher.push("--resume-session-file".to_string());
             launcher.push(session_file.to_string_lossy().into_owned());
         }
+    }
+    // A relaunch names the execution it continues, whose own transcript the
+    // launcher resumes when the recorded history is behind it, including when
+    // the history held nothing to seed a resume with (`resume_mode` false).
+    if let Some(lost_cwd) = &config.recover_from_cwd {
+        launcher.push("--resume-recover-cwd".to_string());
+        launcher.push(lost_cwd.to_string_lossy().into_owned());
     }
     launcher.push("--".to_string());
     launcher.extend(native);
