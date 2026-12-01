@@ -40,3 +40,5 @@ Write `resolutions.json` here: a JSON list of `{"cluster", "title", "state", "re
 step 1. Write `report.md`: per question, the decision, the commits, the gap record, what did not land and why. Follow
 the rules of the confirmation brief (heavy-build lock, kill by PID, no `rm` in combined commands, no online reviews).
 If you cannot continue, write `BLOCKED: <reason>` in `report.md`.
+
+**CodeTracer marketing and website specs (operator, 2026-12-01, Q-1058; Offering-Map, Website-IA, Home-Copy, Rollout-Roadmap, pricing).** The codetracer.com site is already implemented and its online version was vetted more than these specs. Do not reset the specs to match the site (it is still a work in progress) and do not resolve a difference silently either way: compare with the live site, lean toward it (the outcome is expected to be closer to the site as it is today), and record each difference in your report and in the record or question you write. The operator's words are in `questions/answers-for-sessions.md` under the standing section at its top, once the broker has committed it.

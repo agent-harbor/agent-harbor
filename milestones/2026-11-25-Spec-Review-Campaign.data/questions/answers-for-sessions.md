@@ -1,3 +1,7 @@
+<!-- cspell:ignore SAVEPOINT deepreview -->
+
+<!-- cspell:words omnibox -->
+
 <!-- cspell:ignore desribed -->
 
 <!-- cspell:words capchas granual -->
@@ -7,6 +11,15 @@
 # Answers for sessions
 
 Entries a confirmation session can act on, written by the question broker. The manager launches follow-up sessions from this file.
+
+## Standing rules (apply to every follow-up session)
+
+- **The live codetracer.com site outranks the marketing and website specs** (operator, 2026-12-01, Q-1058:
+  "Add offering, but you have to be careful with these specs because the codetracer.com web-site is already implemented and the online version was vetted more than the specs that you are reviewing and fixing now. This should be recorded somewhere. I don't want to reset the specs to match what have been implemented, because it's still a work in progress. I guess we'll end up taking the best of all worlds (but still more likely to be closer to the web-site as it's implemented right now on codetracer.com)"). The live site is more vetted than codetracer-pm's marketing and website specs (`Marketing/Offering-Map.md`,
+  `Website-IA.md`, `Marketing/Home-Copy.md`, `Rollout-Roadmap.md`, the pricing specs). A session that edits those
+  specs compares the text with the live site and leans toward the site; it does not reset the specs to the
+  implementation, which is still a work in progress. Every difference it finds is recorded (in the spec's open
+  questions or an issue), not silently resolved in either direction.
 
 ## Handed over (for the manager to relay to the owning campaign; not asked)
 
@@ -1225,3 +1238,294 @@ read` and the chrome title `No known input required`." For `control-center-error
 
   Sources: re048/new:3, d061/Q3
   Origin: spec-review-run-deferred
+
+### Q-1055 — Add `panel` to the gate (2026-12-01)
+
+- Decision: the P3 layout gate also judges the `panel` size, the size these panels dock at.
+- Applies to: Inbox entry `re048/new:5` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1055.md`:
+  - **Recommendation.** (a): `panel` is the size these panels dock at. Drafted wording for §11.8:
+    "The layout gate judges every P3 story at `panel`, `laptop` and `sidebar`
+    (`ctf_layout_judge.sizesOf`)."
+
+### Q-975 (partial) — a missing source is loaded from disk only when its content hash matches (2026-12-01)
+
+- Decided (operator: "Content checksums, but what do you mean that source-level recorders cannot bundle sources? I think they do bundle them"): at capture, the recorder records a content hash (xxh3-128) per source path, as MCR's
+  `filemap.bin` already does. When a source is missing from the container, a local file at its path is loaded only
+  when its hash matches the recorded one, and it is never written into the container. This closes the case of a
+  recipient's own unrelated file (for example `~/.ssh/id_rsa`) being pulled into a foreign trace.
+- **Still open (do not act on it):** whether source-level recorders bundle their sources; the operator thinks they do,
+  and a fork is checking. Q-975 stays open for it.
+- Applies to: codetracer-specs `spec/Testing/UI-CTFS-Schema6-Source-Materialization.md` § Required behavior (the
+  import reads a local file only on a hash match, never copies it into the payload), the Schema-6 `paths.dat` (it gains
+  a per-path content hash), `MCR-Portable-Trace-Format.md:89` (the existing `content_hash` it follows), inbox d050 Q1.
+- Drafted wording (§ Required behavior, replacing the materialization sentence):
+
+  > A trace records a content hash (xxh3-128) for every source path at capture. When the container lacks a source,
+  > the viewer may read the file at its original path, and uses it only when its hash equals the recorded one; it
+  > never writes that file into the trace payload. A source with no match is shown as unavailable.
+
+### Q-1052 — every host scrolls the control center tab like the web (2026-12-01)
+
+- Decision: the GPUI window and the terminal control-center tab scroll and draw the whole launch form, as the web
+  (Electron) tab does, for the near-identical UX across surfaces the operator expects. The fold to a summary line,
+  the held overview and the layout judge's two accepted differences for them are retired.
+- Applies to: codetracer-pm `design/agent-harbor-front-end/brief.md:1636-1669` (the one-column fold) and `:946`
+  (terminal lists already scroll), `p2c-omnibox-and-control-center-study.md` D75 (`:109`) and D84 (reversed; its
+  notes 297 and 302), the layout judge's allowances, the GPUI control center (a scroll container) and the TUI tab
+  (a scrolling region), inbox re048 new:2 and d061 Q2.
+- Drafted wording (`brief.md`, replacing the fold rule at lines 1636-1638):
+
+  > The control center tab scrolls on every host. In one column the launch form is drawn in full under the launch
+  > column, and the waiting list and the initiatives follow it below; the tab scrolls to reach them, by keys and
+  > mouse wheel in the terminal, as its other lists do. No host folds the form to a summary line.
+
+### Q-1054 — a session's branch decides its grouping (2026-12-01)
+
+- Decision (the operator's words): "A session always works in a particular workspace and a particular branch. The
+  session's branch decides. We've moved the sidebar UI to showing "Active branches" for precisely this reason."
+- Applies to: codetracer-pm `design/agent-harbor-front-end/brief.md` § "The sessions as tabs, initiatives and
+  initiative progress (CTF-P2)", `captures/CTF-P1c/review-5b/findings.md` D1, `initiatives_vm.nim`. They follow
+  agent-harbor WHOME-AREQ2 and `specs/Design-System/WebUI/left-sidebar.md` (LSB-6, LSB-23): the sidebar groups
+  sessions under Active Branches (workspace plus branch), and the Initiatives membership rule (`planId` against
+  `sessionIds`) is retired. The codetracer-pm front-end design has not followed the 2026-11-19 Agent Harbor change
+  (9194c5e773); the session brings it in line.
+
+### Q-975 — content checksums guard loading missing sources (2026-12-01)
+
+- Decision: a hash per source path is recorded at capture; replay loads a missing source from a local file only when
+  its content matches; nothing loaded for replay is written into the container. Completion before upload is governed
+  by codetracer-pm `spec/CLI/ct-mcr/export.md` (with `record.md` and `MCR-Portable-Trace-Format.md`).
+- Applies to: codetracer-pm `spec/Testing/UI-CTFS-Schema6-Source-Materialization.md` § Required behavior (its
+  "materialize those actual bytes into the trace payload" sentence is wrong under this decision and is replaced),
+  schema-6 recorders (add the per-source hash), and `spec/CLI/ct/record.md:556`, whose source-level row lags the
+  recorders (JS copies every recorded source into `files/`, Ruby copies the entry program; see Q-975.md).
+- Drafted wording (§ Required behavior):
+
+  > A source the trace does not carry is read from its original path only when the file's content hash equals the
+  > hash the recorder stored for that path; otherwise it is shown as unavailable. A source read this way serves the
+  > replay only and is never written into the trace container.
+
+### Q-989 — imports insert row by row; refused rows are skipped and counted (2026-12-01)
+
+- Decision: the recommended option, after the operator's example and overhead questions. One transaction per import;
+  rows inserted one by one; each refused row skipped and counted, so a failed child row never holds back its parent
+  table's rows; foreign keys checked immediately; the original database kept in quarantine.
+- Applies to: `questions/inbox/d057.md` Q3 (specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Evidence for the session: SQLite backs out only the failing statement under ABORT
+  (<https://www.sqlite.org/lang_conflict.html>); a deferred foreign-key violation fails the whole transaction at COMMIT
+  (<https://www.sqlite.org/foreignkeys.html#fk_deferred>); measured on m4, row-by-row costs the same as a batch insert
+  (0.09 s per 100,000 rows) while a SAVEPOINT per row costs 2.6× (`Q-989.md`).
+- Drafted wording (after the "Parents first" bullet, replacing option 2's draft):
+
+  > **Per-row import.** An import runs in one transaction and inserts each table's rows one by one, parents first. A
+  > row the target refuses (a constraint, a type, a missing parent) is skipped and counted in the import report by
+  > table and reason; it never rolls back other rows. Foreign keys are checked as each row is inserted, never
+  > deferred to COMMIT. The source database is kept unchanged in quarantine.
+
+### Q-1057 — a typed sudo password is cleared when sent (2026-12-01)
+
+- Decision: a typed sudo password is held only until the action it was typed for has been sent, then cleared.
+- Applies to: Inbox entry `re048/new:7` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q7`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1057.md`:
+  - **Recommendation.** (a). Drafted D18 wording: "A sudo password is held only until the action
+    that carries it is sent, and is cleared then, and when the page is left, reset or disposed; a
+    failed action asks for it again. It is never recorded, logged or kept after that."
+
+### Q-1058 — DeepReview becomes offering C8, following codetracer.com (2026-12-01)
+
+- Decision (operator, verbatim in `Q-1058.md` and in § Standing rules): DeepReview is added as offering C8 with its
+  page, pricing, gates and rollout phase. Its wording follows how codetracer.com presents DeepReview today where the
+  site covers it; where the live site and the specs differ, the difference is recorded (§ Standing rules).
+- Applies to: codetracer-pm `Marketing/Offering-Map.md` §3 (C1-C7 gain C8), `Website-IA.md` (its page),
+  `Rollout-Roadmap.md` (its phase), the pricing spec, `Marketing/Home-Copy.md` (the bullet stays, aligned with the
+  site), the record
+  `issues/2026-11-30-the-home-page-sells-deepreview-while-the-offering-map-site-map-and-rollout-name-no-deepreview-offering.md`,
+  inbox re048 new:8 and d061 Q8. The session first reads codetracer.com's DeepReview text and records how it differs
+  from the specs. The rejected draft ("DeepReview _(coming)_") is not applied.
+- **Correction, 2026-12-01 (batch 29):** the operator added "Deep Review is a CodeTracer feature btw, now Agent Harbor's feature". DeepReview is a **CodeTracer** offering, not an Agent
+  Harbor one: C8 in CodeTracer's offering map, page and rollout (all in codetracer-pm, as listed above), following
+  codetracer.com's presentation. The reading of "now" as "not" is the broker's interpretation, which fits the
+  CodeTracer offering map and codetracer.com, pending the operator's confirmation. Nothing about DeepReview goes into
+  Agent Harbor's specs or site.
+
+### Q-1060 — a budget pause releases automatically once no cap blocks (2026-12-01)
+
+- Decision: option (c), not the recommendation. The server re-evaluates `paused_by_budget` sessions when a window
+  rolls over or the policy changes, and resumes each session that no current cap blocks; no approval is needed. An
+  approval (a top-up) is still how a session resumes while a cap does block it.
+- Applies to: Inbox entry `re049/new:1` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d063/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The Spend-Circuit-Breakers milestone (M5) gets the re-evaluation and the event; its verification
+  entry: "a session paused by a daily cap resumes by itself after the UTC day rolls over, and no override row exists".
+- Drafted wording (replaces the round D2 paragraph of `specs/Spend-Circuit-Breakers.md`):
+
+  > A `paused_by_budget` session resumes by itself once no cap blocks it. The server re-evaluates every paused
+  > session's current caps, in the window instances of now, when a window it was paused by rolls over and when the
+  > policy changes; a session that no cap blocks has its budget hold cleared with a `budget_constraint_expired`
+  > record and no override row, and resumes. While a cap still blocks, a message, a Manager decision and a plain
+  > `POST /sessions/{id}/resume` are refused with `409 session_paused_by_budget`, and only an approval resumes it.
+
+  and round C step 2 drops its fallback: "When the policy no longer caps the window in the tripped unit, the session
+  is released automatically, as above."
+
+### Q-1062 — Hosted runs the SSR build (2026-12-01)
+
+- Decision: the hosted Admin Console runs the server-rendered (SSR) build, so it works without JavaScript, with progressive enhancement.
+- Applies to: Inbox entry `re049/new:3` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1062.md`:
+
+  **Drafted wording (option 1).** Topology § 2 row 5: "**WebUI** | The logged-in product UI, server-rendered with progressive enhancement (the SolidStart server build). It renders every route's initial data and handles the no-JavaScript `POST` fallbacks and step-up challenge pages of `Enterprise-Admin-Console.md` § 8.4, and proxies `/api/v1/*` to the access-point. Two delivery options — pick one, see § 4 + § 6." § 4 Option A: "the access-point runs the WebUI server build as a sidecar unit"; Option B: "Cloudflare Pages with Functions (the SolidStart `cloudflare-pages` preset)". § 1: "The marketing site is a static deployment on Cloudflare Pages; the WebUI runs on Pages Functions or beside the access-point."
+
+### Q-1063 — Admission caps (2026-12-01)
+
+- Decision: paid tiers get admission caps that admit no new metered compute or tokens once reached; per Q-987, the caps can be set per organization and per user.
+- Applies to: Inbox entry `re049/new:4` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1063.md`:
+
+  **Drafted wording (option 1).** Pager C bullet: "**Budget caps that stop new spend:** per-team and per-campaign caps admit no new metered compute or tokens once reached; a turn already running finishes, so spend can pass a cap by at most the work in flight. Seats and snapshot storage are billed as usual. Executors auto-stop after 30 idle minutes; every rate is on one published price book — the bill is reconstructible from the usage ledger, line by line." `Platform-Commercial.md`, new subsection under the metering section: "Customer spend caps (paid tiers): an `owner` or `billing_admin` sets a cap per organization, team or campaign and billing period over the compute and token meters. Admission reserves against every enclosing cap before a turn or an executor start (the Free-tier reserve-before-consume rule); a reservation that would exceed any cap is refused with `402 spend_cap_reached`. Admitted work finishes. Seat fees and storage are not capped."
+
+### Q-1064 — Per tenant on first use (2026-12-01)
+
+- Decision: the org-switch token epoch is kept per tenant, created on first use; the identity-level fast-reject stays as the guard against stale sessions.
+- Applies to: Inbox entry `re049/new:5` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1064.md`:
+
+  **Drafted wording (option 1)**, replacing the cache sentence of § 1.2: "For a human token the `token_epoch` passed in is the per-`(tenant, principal)` epoch of the session's binding for the resolved tenant. The session-validity cache holds one binding per `(principal_id, session_id, tenant_id)`: it is created the first time the session acts in that tenant, from the then-current `principal_entitlement.access_epoch`, and only for a session that passed the identity-level fast-reject; it is never rewritten. A bump of that tenant's epoch therefore fails the session there until it refreshes, while its bindings in other tenants stand." Plus an ECP M2 test: "a member of A and B switches to B, is removed from B, and is denied in B while still allowed in A; a session minted before a removal from B never binds B".
+
+### Q-1065 — every resource has an explicit owner: a team or the creator's personal profile (2026-12-01)
+
+- Decision (operator: "I think we want a model that's similar to Github. You always pick where resources go, but you can place them in your personal profile"): like GitHub's organization and personal accounts, every session, workspace, repository
+  and draft has an owner chosen at creation, either a team or the creator's personal profile. There is no team-less
+  organization resource, so the three readings of `team_id IS NULL` collapse into one model. A personal-profile
+  resource is visible to its owner, plus the operator access the platform's support rules allow; today's rule that
+  organization operators reach it is kept, **for the session to confirm** against the support rules.
+- Applies to: agent-harbor `specs/Organizations-and-Teams.md` § "Resource scoping and dashboards" (the
+  `OR team_id IS NULL` predicate), § "Identity and Active Team" (the operators-only rule), § "Membership and Access"
+  (the personal-workspace reading of the viewer gate), `specs/REST-Service/API.md` § Drafts, `specs/Fleet-Monitoring.md`,
+  the direct-route code (`with_org_level_access`), the creation paths (each asks where the resource goes), and
+  Inbox entry `re049/new:6` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.. Q-214 (an imported session's team, handed over to the Fleet-Session-Archive plan) is decided by the same
+  model: an imported session is placed in a team or the importer's personal profile.
+- **Migration:** existing rows with `team_id IS NULL` move to their creator's personal profile (`owner_user_id`);
+  a row with no recorded creator is listed for an organization owner to place.
+- Drafted wording (`Organizations-and-Teams.md` § "Resource scoping and dashboards", replacing the predicate
+  paragraph; the other two sections point to it):
+
+  > **Ownership.** Every resource is owned either by a team or by one member's personal profile, chosen when it is
+  > created; a creation that names neither is refused. A team-owned resource is reached through team membership, as
+  > described above. A personal-profile resource is visible to its owner only, and to organization operators under
+  > the support rules (§ Identity and Active Team); other members reach it only through
+  > a share. Lists filter on `owner_team_id = ? OR owner_user_id = ?` for the caller's active team and the caller.
+
+### Q-1066 — SP honours remitted terms (2026-12-01)
+
+- Decision: at a Partner's exit, Schelling Point honours the terms resold customers have already paid (remitted) for, until their migration or at the latest the Day-90 sunset, with the cost set off against the exiting Partner.
+- Applies to: Inbox entry `re049/new:7` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d064/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1066.md`:
+
+  **Drafted wording (option 1)**, new paragraph in program § 11 and PA § 14.7(d): "Resold customers. When a Resold customer migrates, and at the latest at the Day-90 sunset, billing for the AH portion moves to Schelling Point. AH entitlements whose wholesale price Partner has remitted continue to the end of their paid term without further charge and then renew at Schelling Point's standalone price; wholesale amounts Partner has not remitted remain due and are set off against Partner's final Commission Statement. Partner's administrative access to a migrated customer's organization ends at migration; the organization, its members and its data are kept. Referred customers are billed by Schelling Point throughout and are not affected."
+
+### Q-1067 — Tab manifest on reload (2026-12-01)
+
+- Decision: a page reload sends a manifest of the open tabs, so a reload with several tabs restores all of them.
+- Applies to: Inbox entry `re049/new:8` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d065/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1067.md`:
+
+  **Drafted wording for (b)** (D2, replacing the _page reloads_ and _what a reload is sent_ bullets):
+
+  > - _The page reloads._ A page keeps its tab manifest (each tab's session id and recording, in tab
+  >   order) in `sessionStorage` and presents it in the handshake with its new document id. The
+  >   server resumes every listed session that is still the client's and releases the client's
+  >   sessions the manifest does not list. A handshake with no manifest is treated as a manifest of
+  >   the first tab.
+  > - _What a reload is sent._ Each resumed tab's selection and last position. A tab's messages are
+  >   kept for its next socket while its session is kept.
+
+### Q-1068 — Fail input-only; raise budgets (2026-12-01)
+
+- Decision: a workflow run stuck on an input-only blocker fails instead of waiting forever, and its budgets can be raised to let it continue.
+- Applies to: Inbox entry `re049/new:9` (`questions/inbox/re049-new.md`), and the batch entries it reconciles: `d066/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1068.md`:
+
+  **Drafted wording for (a)**, to replace the last sentence of the GW4 bullet in § Lowering and durable execution and to add one sentence to § Workflow runs:
+
+  > An unknown test, `until`, item list, carried value, deadline, correlation or input never selects the false branch. While any operand can still change (a deadline or correlation still to arrive, an operation not yet settled), it blocks (`condition_unknown`). When every operand is the run's input or a settled result, it never can, and the run settles `failed` with that `condition_unknown` as its error, keeping its operations' receipts.
+  >
+  > `POST /{runId}/budget` (`If-Match` its ETag; `{manager, supervisor}`) raises a frozen run's `maxDurationSeconds` or `maxCostTokens`, within every ancestor's budget, and the run resumes. A run that is `blocked` is otherwise left by `cancel`.
+
+  **Gap record once answered:** a GW milestone deliverable (GW4 follow-up or GW11) and a run-layer test in `crates/ah-rest-server/src/workflow_run_tests.rs`. The test runs a definition whose router tests an absent optional input field after an operation node has succeeded. Under (a) it expects `failed`; today it gets `blocked`. The control is the same definition with the field present.
+
+### Q-1069 — Billing doesn't count (2026-12-01)
+
+- Decision: Schelling Point's checkout and invoicing alone do not count as AH Infrastructure, so hosted billing does not by itself put a SKU in the 20% tier.
+- Applies to: Inbox entry `re050/new:1` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1069.md`:
+  - **Drafted wording (a).** Program § 3, Managed-Infrastructure row: "The Bundled Offering relies,
+    in whole or in part, on AH Infrastructure that serves the end customer (e.g., the hosted control
+    plane, Managed Executors). Schelling Point's checkout, invoicing and collection under the
+    Referred sub-model (§7.1) do not count. Schedule B §2 is the operative test." Schedule B § 2
+    and PA § 3.2 drop "hosted billing" and gain the same sentence about commerce-only services; PA
+    § 3.2 points to Schedule B § 2 instead of restating the test.
+
+### Q-1070 — Declare included quantity (2026-12-01)
+
+- Decision: a metered capability inside a flat-priced bundle declares its included quantity, and overage is charged at no less than the Schedule A rate, so the floor stays checkable.
+- Applies to: Inbox entry `re050/new:2` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1070.md`:
+  - **Drafted wording (a)**, after the "same unit and service period" sentence of program § 6.2 and
+    PA § 5.2: "A Bundled Offering that includes a usage-metered AH Capability states the quantity
+    included in its price, and bills usage beyond it at no less than the Schedule A rate. For the
+    floor, `StandalonePrice_AH(c)` of such a Capability is its Schedule A price for the included
+    quantity."
+
+### Q-1071 — the floor follows the current Schedule A, after advance notice to Partners (2026-12-01)
+
+- Decision (operator: "I think we must enforce the rule that a partner cannot undercut SPL, but sufficient notices should be given to the partners for this type of changes"): the absolute pricing floor (Q-992) is enforced against the Schedule A in force; a
+  Schedule A price change takes effect for Partners only after an advance notice period, so a Partner can reprice
+  its bundles before the new floor binds. **The period is the drafter's proposal: 60 days.**
+- **Open, not decided (for the spec owner):** whether an end customer's already-committed fixed term keeps the price
+  it was sold at. The operator did not address it; the session must not decide it, and records it as an open
+  question in program § 6.3.
+- Applies to: Inbox entry `re050/new:3` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording (program § 6.3 and PA § 5.3, replacing the recommendation's draft):
+
+  > Schelling Point gives Partners written notice of a Schedule A price change at least 60 days before it takes
+  > effect. From its effective date the pricing floor (§ 5.2, absolute) is checked against the changed Schedule A,
+  > for new orders and renewals alike; a Partner reprices its bundles within the notice period. _Open: whether a
+  > fixed-term commitment ordered before the effective date keeps its price until the end of its term._
+
+### Q-1072 — each content item's training regime follows the SKU that served it (2026-12-01)
+
+- Decision: option 2, not the recommendation. Every operation records the SKU it ran under, and that SKU's training
+  regime governs the content it produced, so a workspace served by several SKUs carries content under different
+  regimes. A white-labeled customer's opt-out reaches Schelling Point through the Partner, which relays it.
+- Applies to: Inbox entry `re050/new:4` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. Needs per-operation SKU attribution in the data pipeline (a gap record or milestone).
+- Drafted wording (program § 13.4 first bullet and Schedule L § 4.1):
+
+  > Each operation records the SKU it ran under, and the training regime of that SKU governs the content the
+  > operation handled. A workspace served by several SKUs therefore holds content under several regimes; no SKU's
+  > regime extends to content another SKU handled. An end customer's opt-out applies to every SKU serving the
+  > workspace. A White-Labeled Offering's end customer opts out through the Partner, which relays the opt-out to
+  > Schelling Point within the period Schedule L sets.
+
+### Q-1074 — Keep additive; note residual (2026-12-01)
+
+- Decision: the store keeps the `prefix_references` change additive and does not bump `user_version`; the residual (an older build's GC may reap prefixes held only through `prefix_references`) is stated, and the bump is folded into the next incompatible schema change.
+- Applies to: Inbox entry `re050/new:6` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1074.md`:
+
+  **Recommendation.** (a) now, with (b) folded into the next incompatible schema change rather than spent on this one; the window closes as old binaries age out. Drafted wording for §"Schema changes", after the **Additive** item: "A table that adds liveness (it makes a prefix live that the older collector would collect) is additive only for reading. Until every build that may collect the store reads it, an older collector can reap what it protects; the next incompatible change bumps the version so that this window closes."
+
+### Q-1075 — One rule for every restore (2026-12-01)
+
+- Decision: a record with undeclared products is never restored, whatever the storage mode; peer publishing does not waive the S7 completeness gate for in-place restores.
+- Applies to: Inbox entry `re050/new:7` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1075.md`:
+
+  **Recommendation.** (a): restoration is where an incomplete tree appears, and the storage mode is not evidence of completeness. Drafted wording to replace the rider's second sentence: "The S7 completeness gate applies to every restore, whatever stored the payloads: a record whose action left undeclared products is reused in place only while its outputs are present, and is never restored." Incremental-Invalidation Step 3.3's open bullet then points here.
+
+### Q-1076 — Public-only, like Nix (2026-12-01)
+
+- Decision: the system shared store is public-only, as Nix's store is: private realizations go to the per-user store, and queries are scoped to the caller.
+- Applies to: Inbox entry `re050/new:8` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1076.md`:
+
+  **Recommendation.** (a): it keeps the store's sharing model simple and matches the 0755/0644 modes already specified. Drafted wording, a new first paragraph of §"ACL And Permission Model": "A system shared store holds only artifacts that every user of the host may read. A realization whose inputs any user may not read (a private source, a credentialed fetch) is refused by the system daemon and realized in the caller's per-user store. `QueryRoots` and `Status` return the caller's own rows, and every user's only to a member of the store's administrators group."

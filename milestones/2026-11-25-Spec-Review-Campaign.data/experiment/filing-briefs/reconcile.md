@@ -13,7 +13,10 @@ recorded.
 For each finding, read its report, its entry in `checks.json`, and (when the report names a spec commit) verify the
 commit exists and touches the cited document: `git -C <repo mirror> log --all -1 --format=%H <sha>` on the
 partial mirrors under `~/spec-review-mirrors` if present, else `gh api`. Then record one state, using
-the contract below. Do not guess: a finding whose outcome you cannot establish is `checked`
+the contract below. A finding about a design that mirrors or consumes another repository's specification (a front-end design in one repo,
+the product spec in agent-harbor): before recording `awaiting-decision`, check the other repository's newest spec (for
+agent-harbor, `origin/agents`); if that spec already settles the point, the design follows it, so record the finding as
+`edit-pending` (the design document is to be brought in line), not as a question for the operator. Do not guess: a finding whose outcome you cannot establish is `checked`
 (left as it is) with the reason in `ref`.
 
 - `resolved`: the finding does not hold, is `already specified`, is a duplicate, was moved to the ledger below the bar, or its spec
@@ -32,3 +35,5 @@ Write `resolutions.json` in this directory: a JSON list of `{"cluster", "title",
 `candidates.json`, `cluster` and `title` copied exactly. Also write `report.md`: the counts per state, and the findings
 you left `checked` with why. Do not edit anything else. No attribution trailers; path-limited commits do not apply
 (you commit nothing). Kill processes by PID, never `pkill`. If you cannot continue, write `BLOCKED: <reason>` in `report.md`.
+
+**CodeTracer marketing and website specs (operator, 2026-12-01, Q-1058; Offering-Map, Website-IA, Home-Copy, Rollout-Roadmap, pricing).** The codetracer.com site is already implemented and its online version was vetted more than these specs. Do not reset the specs to match the site (it is still a work in progress) and do not resolve a difference silently either way: compare with the live site, lean toward it (the outcome is expected to be closer to the site as it is today), and record each difference in your report and in the record or question you write. The operator's words are in `questions/answers-for-sessions.md` under the standing section at its top, once the broker has committed it.

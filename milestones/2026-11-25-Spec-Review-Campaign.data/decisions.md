@@ -236,3 +236,28 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-985, Q-985a: a rename naming the same object transfers automatically ("moved"); `moved from <old path>` and a kept `@id` trigger the resource type's efficient move operation instead of destroy-then-create, across the DSL.
 - 2026-12-01 — Q-1051: the composer shows no launch receipt line; launching opens tabs, and a multi-agent launch opens one composite tab with each session as a sub-tab.
 - 2026-12-01 — Q-1053: with a fleet server unreadable, the empty-inbox statement names the unread server.
+- 2026-12-01 — Q-1055: the P3 layout gate also judges the `panel` size.
+- 2026-12-01 — Q-975 (partial; the question stays open on bundling): a content hash per source path is recorded at capture, and a missing source is loaded from disk only on a hash match, never written into the container.
+- 2026-12-01 — Q-1052: the GPUI window and the terminal control-center tab scroll and draw the whole launch form like the web; the fold, the held overview and the D75/D84 layout-judge allowances are retired.
+- 2026-12-01 — Q-1054: a session belongs to the branch it works on (its workspace and branch decide), not to `planId` or `sessionIds`; the codetracer-pm Agent Harbor front-end design follows WHOME-AREQ2 (Active Branches) instead of Initiatives.
+- 2026-12-01 — Q-975: a missing trace source is loaded from disk only when its content matches a hash recorded at capture, and replay never writes it into the container; completion before upload stays with `ct-mcr/export.md`.
+- 2026-12-01 — Q-989: an import inserts row by row in one transaction; refused rows are skipped and counted, foreign keys checked immediately, the original kept in quarantine.
+- 2026-12-01 — Q-1057: a typed sudo password is cleared once the action it was typed for is sent.
+- 2026-12-01 — Q-1058: DeepReview becomes offering C8, worded after codetracer.com where the site covers it.
+- 2026-12-01 — Standing rule (operator, Q-1058): the live codetracer.com site is more vetted than the marketing and website specs; sessions editing them compare with the live site and lean toward it, without resetting the specs to the implementation, and record every difference.
+- 2026-12-01 — Q-1058 correction: DeepReview is a CodeTracer offering (C8 in CodeTracer's offering map), not an Agent Harbor one (operator: "Deep Review is a CodeTracer feature btw, now Agent Harbor's feature"; "now" read as "not", pending confirmation).
+- 2026-12-01 — Q-1060: a session paused at a budget cap resumes by itself once no cap blocks it; no approval needed.
+- 2026-12-01 — Q-1062: the hosted Admin Console runs the SSR build and works without JavaScript.
+- 2026-12-01 — Q-1063: paid tiers get admission caps on new metered spend, settable per organization and per user.
+- 2026-12-01 — Q-1064: the org-switch token epoch is kept per tenant, created on first use.
+- 2026-12-01 — Q-1065: every resource has an explicit owner chosen at creation, a team or the creator's personal profile, like GitHub; no team-less organization resources; existing no-team rows migrate to their creator's personal profile.
+- 2026-12-01 — Q-1066: at a Partner's exit, Schelling Point honours the resold customers' remitted terms.
+- 2026-12-01 — Q-1067: a reload sends a tab manifest so every open tab is restored.
+- 2026-12-01 — Q-1068: a workflow run stuck on an input-only blocker fails; its budgets can be raised.
+- 2026-12-01 — Q-1069: hosted billing alone does not put a SKU in the 20% tier.
+- 2026-12-01 — Q-1070: a metered capability in a flat bundle declares its included quantity; overage at no less than Schedule A.
+- 2026-12-01 — Q-1071: the no-undercut floor is enforced against the current Schedule A, after an advance notice period to Partners (period proposed by the drafter); whether committed terms keep their price stays open for the spec owner.
+- 2026-12-01 — Q-1072: each content item's training regime follows the SKU that served it (per-item attribution); the Partner relays a white-labeled customer's opt-out.
+- 2026-12-01 — Q-1074: the `prefix_references` change stays additive (no `user_version` bump now); the residual is stated and the bump folded into the next incompatible schema change.
+- 2026-12-01 — Q-1075: a record with undeclared products is never restored, for every restore; peer publishing waives nothing.
+- 2026-12-01 — Q-1076: the system shared store is public-only, like Nix's; private realizations go to the per-user store.

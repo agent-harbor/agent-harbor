@@ -187,6 +187,7 @@ pub async fn list_session_handoffs(
         open_only: false,
         kind: Some(NotificationKindMatcher::AnyOf(HANDOFF_KINDS.to_vec())),
         limit: Some(MAX_LIST_SCAN_ROWS.max(limit)),
+        any_session_of_reference: false,
     };
     let rows = store.list_notifications(org_id, &handoff_recipient(org_id), &filters).await?;
     Ok(rows
@@ -215,6 +216,7 @@ pub async fn open_session_handoffs(
         open_only: true,
         kind: Some(NotificationKindMatcher::AnyOf(HANDOFF_KINDS.to_vec())),
         limit: Some(MAX_LIST_SCAN_ROWS),
+        any_session_of_reference: false,
     };
     let rows = store.list_notifications(org_id, &handoff_recipient(org_id), &filters).await?;
     Ok(rows
@@ -300,6 +302,7 @@ pub async fn check_session_handoff_quota(
         open_only: false,
         kind: Some(NotificationKindMatcher::AnyOf(HANDOFF_KINDS.to_vec())),
         limit: Some(MAX_LIST_SCAN_ROWS),
+        any_session_of_reference: false,
     };
     let recent = store
         .list_notifications(org_id, &handoff_recipient(org_id), &filters)
