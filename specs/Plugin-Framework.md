@@ -1048,6 +1048,15 @@ the plugin is told what each viewer shows and may send each its own content.
   viewer id, session id (at most 256 bytes) or contribution id is not of the
   shape above, or whose `view` is not one of the three.
 
+**Granted intents.** A granted popup or account switch of the viewer's own
+session is sent back to that viewer on its own stream
+(`specs/Intents.md` § Where the layer runs, the `viewed` path), as a
+`plugin.viewer.intent` SSE event whose data is
+`{"viewer": <id>, "intent": <ViewerIntent>}`. Like a viewer-addressed
+`slot/upsert`, it reaches that viewer's stream alone. It is sent only to a
+viewer with an open widget in the tenant; otherwise the requester's
+`intent/result` is `unavailable`.
+
 ### Panel placement hint (`span`)
 
 ✓ Implemented 2026-11-12 (specified 2026-11-11, operator decision; serves
