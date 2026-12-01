@@ -609,9 +609,17 @@ launch proceeds unleased: a sandbox without RunQuota runs exactly as before
     `memory.max` and `pids.max`.
   - **Without an endpoint,** the layout is unchanged: one `sbx-<uuid>/` that
     holds the workload and every limit.
-  - **Verification.** This layout is to be verified by experiment before it
-    is implemented. If RunQuota's placement does not behave this way inside a
-    cgroup namespace, that is a RunQuota defect, fixed there.
+  - **Verification.** Verified by experiment on 2026-12-01, on Linux 6.18
+    with a delegated user scope. The setup matched this section: a cgroup
+    namespace rooted at `sbx/`, a read-only cgroupfs except `runquota/`, the
+    workload stripped of every capability, `job/` `cpu.max` = one CPU, and
+    RunQuota's client given `RUNQUOTA_CGROUP_ROOT` and
+    `RUNQUOTA_AGENT_SESSION_SCOPE=job`. Results:
+    - writing `job/cpu.max` from inside failed with `EROFS`;
+    - four busy processes with no lease ran at 1.00 CPU;
+    - steps leased at widths 2, 4 and 6 were placed in
+      `runquota/group-<session>/cap-*` with `cpu.max` = the grant, and ran at
+      1.97, 3.98 and 5.95 CPUs.
 
 ---
 
