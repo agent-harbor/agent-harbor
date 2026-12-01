@@ -381,7 +381,15 @@ pkgs.testers.runNixOSTest {
     with subtest("the restore stopped at the point in time"):
         notes = hub.succeed("${common.hubPsql "SELECT note FROM ledger ORDER BY id"}").split()
         assert notes == ["before-target"], notes
-        assert pg(restored, "SHOW recovery_target_time", db="postgres") == "", "recovery_target_time outlived the restore"
+        # The recovery settings pgBackRest wrote are gone from every
+        # configuration file, so neither the next start nor this node
+        # rejoining as a standby stops at the old target. (SHOW still
+        # reports the value the server started with: recovery_target_* take
+        # effect only at server start.)
+        leftover = pg(restored,
+                      "SELECT count(*) FROM pg_file_settings WHERE name LIKE 'recovery_target%'",
+                      db="postgres")
+        assert leftover == "0", f"recovery_target settings outlived the restore: {leftover}"
         hub.succeed("${common.hubPsql "INSERT INTO ledger (note) VALUES ('after-restore')"}")
   '';
 }
