@@ -426,7 +426,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
   it('shows the turns as a chat and sends the next message to that conversation', async () => {
     const { api } = setup({ conversationId: 'conv-areq-ledger' });
     const chat = await screen.findByTestId('home-chat');
-    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() => expect(chat.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1));
     const before = (await api.getConversation('conv-areq-ledger')).turns.length;
     fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Approve it' } });
     fireEvent.click(screen.getByTestId('submit-button'));
@@ -438,7 +438,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     // The server's turn replaces the pending one: the text is shown once.
     await waitFor(() =>
       expect(
-        [...chat.querySelectorAll('[data-role="operator"]')].filter(e =>
+        [...chat.querySelectorAll('[data-feed-row][data-author="self"]')].filter(e =>
           e.textContent?.includes('Approve it'),
         ),
       ).toHaveLength(1),
@@ -507,18 +507,18 @@ describe('robustness (review of increment 1)', () => {
     const { vm } = setup({ conversationId: 'conv-areq-ledger' });
     const tree = await screen.findByTestId('left-sidebar');
     const chat = screen.getByTestId('home-chat');
-    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() => expect(chat.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1));
     await waitFor(() =>
       expect(
         tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]'),
       ).toBeTruthy(),
     );
     const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
-    const turn = chat.querySelector('[data-turn="1"]');
+    const turn = chat.querySelector('[data-feed-row][data-row-id="event:0"]');
     expect(row && turn).toBeTruthy();
     await vm.refresh();
     expect(tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')).toBe(row);
-    expect(chat.querySelector('[data-turn="1"]')).toBe(turn);
+    expect(chat.querySelector('[data-feed-row][data-row-id="event:0"]')).toBe(turn);
   });
 
   it('a failed send removes its pending turn and gives the text back', async () => {
@@ -527,11 +527,14 @@ describe('robustness (review of increment 1)', () => {
       api: { postTurn: () => Promise.reject(new Error('POST failed: 500')) },
     });
     const chat = await screen.findByTestId('home-chat');
-    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() => expect(chat.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1));
     fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Lost?' } });
     fireEvent.click(screen.getByTestId('submit-button'));
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'POST failed: 500');
-    expect(chat.textContent).not.toContain('Lost?');
+    // No row of the feed says it (its polite announcer may still have read it out).
+    expect(
+      [...chat.querySelectorAll('[data-feed-row]')].some(row => row.textContent?.includes('Lost?')),
+    ).toBe(false);
     expect(screen.queryByTestId('home-awaiting-reply')).toBeNull();
     await waitFor(() =>
       expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('Lost?'),
@@ -596,7 +599,7 @@ describe('robustness (review of increment 1)', () => {
       api: { postTurn: () => new Promise((_, reject) => (fail = reject)) },
     });
     const chat = await screen.findByTestId('home-chat');
-    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() => expect(chat.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1));
     fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'For A' } });
     fireEvent.click(screen.getByTestId('submit-button'));
     setConversationId('conv-release-0617');
@@ -634,14 +637,22 @@ describe('the shared shell (WHOME-AREQ7)', () => {
     expect(await vm.searchCompletions('   ')).toEqual([]);
   });
 
-  it("draws the turns as the feed's rows and the input flush along the bottom", async () => {
+  it('draws the turns with the agent activity feed and the input flush along the bottom', async () => {
     setup({ conversationId: 'conv-areq-ledger' });
+    const chat = await screen.findByTestId('home-chat');
     await waitFor(() =>
-      expect(screen.getAllByTestId('chat-conversation-turn').length).toBeGreaterThan(0),
+      expect(chat.querySelectorAll('[data-activity-feed] [data-feed-row]').length).toBeGreaterThan(
+        1,
+      ),
     );
-    for (const turn of screen.getAllByTestId('chat-conversation-turn')) {
-      expect(turn.querySelector('[data-testid="activity-card"]')).toBeTruthy();
-    }
+    // The operator's turns are the feed's own bubbles, the Manager's its agent prose.
+    expect(chat.querySelector('[data-feed-row][data-author="self"]')).toBeTruthy();
+    expect(chat.querySelector('[data-feed-row][data-author="agent"]')).toBeTruthy();
+    // The fork that served a Manager turn is a chip under it, linking to the fork.
+    const fork = chat.querySelector(
+      '[data-feed-row][data-author="agent"] [data-testid="app-link-chip"]',
+    );
+    expect(fork?.getAttribute('href')).toMatch(/^\/tasks\//);
     expect(screen.getByTestId('home-instructions-host').className).toContain('border-t');
     // The top bar keeps the task page's top edge (the activity strip's room).
     expect(screen.getByTestId('home-top-bar-edge').getAttribute('data-placement')).toBe('top');

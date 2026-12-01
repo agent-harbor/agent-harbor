@@ -156,10 +156,18 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
 
 - Opened from the shortcut, it is ready to record; one tap starts and one tap stops (a second
   design, hold-to-record, is a setting). It shows the elapsed time and a level meter.
-- On stop it shows "Noted" and vibrates briefly where the platform allows. Nothing is read back.
+- On stop it shows "Noted" and vibrates briefly where the platform allows, once the note is
+  uploaded or its write to the queue below has committed. Nothing is read back.
 - The audio is uploaded at once. Offline, it waits in the browser's storage (IndexedDB) and is
   uploaded by the service worker or the next launch; the phone deletes its copy when the hub
   acknowledges it. A note is never lost by closing the app.
+- The browser may evict that storage under pressure unless the origin's storage is persistent.
+  Before it queues its first note the PWA asks for persistence (`navigator.storage.persist()`).
+  While persistence is not granted, the capture page shows the number of notes waiting and says
+  they may be lost if the phone runs low on storage.
+- A note whose write to the queue fails (a full quota, a storage error) is not "Noted": the page
+  says it was not saved and keeps the audio in memory, uploading it when the network returns,
+  until the page is closed.
 - The microphone opens only while recording, on the user's tap.
 
 ## Sign-In

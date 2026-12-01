@@ -27,10 +27,6 @@ export interface FeedSource {
 export const FEED_SPACINGS = ['tight', 'comfortable', 'relaxed'] as const;
 export type FeedSpacing = (typeof FEED_SPACINGS)[number];
 
-/** The time / avatar treatments (FST-B-36/37/38); `t1` is the product's. */
-export const TIME_VARIANTS = ['t1', 't2', 't3', 't4'] as const;
-export type TimeVariant = (typeof TIME_VARIANTS)[number];
-
 export interface ActivityFeedViewProps {
   /** `toFeedItems(source.events, verbosity)`: the rows, a tree. */
   items: FeedItem[];
@@ -45,8 +41,6 @@ export interface ActivityFeedViewProps {
   onOpenExchange?: ((exchangeId: string) => void) | undefined;
   /** The GUI style (FST-B-25); undefined = Compact. */
   guiStyle?: GuiStyle | undefined;
-  /** FST-B-36/37: how times and avatars sit; undefined = `t1`. */
-  timeVariant?: TimeVariant | undefined;
   /** FST-B-52: the current GUI style's spacing; undefined = `comfortable`. */
   spacing?: FeedSpacing | undefined;
   /**

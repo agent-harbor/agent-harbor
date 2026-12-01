@@ -233,8 +233,11 @@ session the verdict starts, or in the counter row when the verdict is `not`.
 
 One utterance may be heard by several microphones, for example in rooms that share open air. The
 hub treats hits of the same trigger from different endpoints within **1.5 s** of each other as one
-candidate. It verifies the excerpt with the highest spotter score, with signal level as the
-tie-break, and tells the other endpoints to drop theirs.
+candidate. It decides 1.5 s after the first of them reaches it, not 1.5 s after the hit: an endpoint
+reports a hit only once its VAD has closed the segment, so the same utterance can reach the hub from
+another room after the first endpoint's window would have ended. It verifies the excerpt with the
+highest spotter score, with signal level as the tie-break, and tells the other endpoints to drop
+theirs. _Found by VA-P3's arbitration test; approved 2026-11-30 by ZK (voice-apps q9)._
 
 The output endpoint is chosen separately: the app's declared output endpoint if it is online,
 otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or
@@ -637,7 +640,12 @@ Every talker segment passes a product-owned **output gate** before TTS: a local 
 per-language deny-lists covering violence, fear, adult themes, insults toward the child,
 requests for personal information (address, school, family names, photos), secrets from
 parents, going somewhere, touching or climbing anything, contacting anyone, and buying anything.
-A blocked segment is replaced by a neutral line in the app's own terms and counted. Sentences are
+A blocked segment is replaced by a neutral line in the app's own terms and counted. The gate
+**fails closed**: only a segment it allows reaches TTS. A segment it cannot judge (the classifier
+is not running, times out, returns no valid verdict, or has no model for the session's language,
+or that language has no deny-list) is withheld like a blocked one, and counted separately from
+content blocks. The neutral lines are fixed text the gate does not judge. A session whose language
+the gate does not cover does not start, as item b says of a missing backend. Sentences are
 short and the vocabulary fits the age.
 
 e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).

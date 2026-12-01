@@ -35,7 +35,7 @@ then `generate-install-script` bundles `--without-windows`. See
 │                         ▼                                                   │
 │   ┌─────────────────────────────────────────────────────────────────────┐   │
 │   │                    Cloudflare Pages                                 │   │
-│   │                 (install-agent-harbor-com)                            │   │
+│   │                 (agent-harbor-install)                                │   │
 │   │                         │                                           │   │
 │   │                         ▼                                           │   │
 │   │                  bundled install.sh                                 │   │
@@ -200,9 +200,11 @@ upgrade it.
 curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
 
-## Step 4 — Set Up Automated Deployment (Optional)
+## Step 4 — Enable Automated Deployment
 
-For automatic updates when the install script changes, configure CI/CD deployment.
+`release.yml` job `generate-install-script` deploys the bundle on each release, and `nix-ci.yml`
+job `build-install-script` deploys branch previews (see § Overview). Both deploy with the token and
+the account ID below; there is no other deployment job to add.
 
 ### Create Cloudflare API Token
 
@@ -222,68 +224,6 @@ Add these secrets to your repository:
 | ----------------------- | -------------------------- |
 | `CLOUDFLARE_API_TOKEN`  | API token from above       |
 | `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
-
-### Add Workflow Job
-
-Add this job to `.github/workflows/release.yml`:
-
-```yaml
-deploy-install-script:
-  name: Deploy install script to Cloudflare Pages
-  runs-on: ubuntu-latest
-  needs: [verify-linux-packages] # Only deploy after packages are verified
-
-  steps:
-    - uses: actions/checkout@v5
-
-    - name: Prepare deployment
-      run: |
-        mkdir -p deploy
-        scripts/bundle-install-script.sh deploy-install-script
-        cp deploy-install-script/install.sh deploy/index.html
-        cat > deploy/_headers << 'EOF'
-        /*
-          Content-Type: text/plain; charset=utf-8
-          X-Content-Type-Options: nosniff
-        EOF
-
-    - name: Deploy to Cloudflare Pages
-      uses: cloudflare/pages-action@v1
-      with:
-        apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        projectName: agent-harbor-install
-        directory: deploy
-```
-
-## Alternative: Cloudflare R2 Hosting
-
-If you prefer to use R2 (consistent with package repositories), you can host
-the install script there instead of Pages.
-
-### Create R2 Bucket
-
-1. Go to **R2** > **Create bucket**
-2. Name: `agent-harbor-install`
-3. Enable public access in Settings
-4. Add custom domain: `install.agent-harbor.com`
-
-### Upload Script
-
-```bash
-# Configure rclone (if not already done)
-export CLOUDFLARE_ACCOUNT_ID="your-account-id"
-export R2_ACCESS_KEY_ID="your-access-key"
-export R2_SECRET_ACCESS_KEY="your-secret-key"
-
-# Upload with correct content-type
-scripts/bundle-install-script.sh deploy-install-script
-rclone copyto deploy-install-script/install.sh r2:install-agent-harbor-com/index.html \
-  --header-upload "Content-Type: text/plain; charset=utf-8"
-```
-
-> **Note:** R2 doesn't support `_headers` files, so you need to set headers
-> via the API or use Cloudflare Transform Rules.
 
 ## Updating the Install Script
 

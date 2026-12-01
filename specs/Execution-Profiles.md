@@ -54,7 +54,7 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
 | `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
 | `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
-| `task-executor`, `extras`                                                | REST `taskExecutor`, `extras` objects                                                                               | replace                         |
+| `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
 | `auto-answer`                                                            | REST `manager.autoAnswer` categories                                                                                | replace                         |
 | `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
 | `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
@@ -139,7 +139,7 @@ notification routing). An unknown name is an `unknown-capability` error.
 | `messages.read`, `messages.send`          | chat and email messages (Slack, Email, Matrix, Zulip, WhatsApp, Telegram) |
 | `attention.request`                       | request human attention through notification routing                      |
 
-The prefixes do not collide with the Extra capability names (`project.`,
+The prefixes do not collide with the Extension capability names (`project.`,
 `network.`, `secret.`, …) or the project materializer's (`network.fetch`, …).
 
 ### Inline-field normalization
@@ -153,7 +153,7 @@ resolved contract and the input gives the original parameters.
   profile takes `budget`, `repo`, `runtime`, `workspace`, `workspace_path`,
   `working_copy_mode`, `sandbox` (its `profile` becomes `sandbox-profile`),
   `secretShielding`, `sudo`, `agents`, `delivery` (unset is the
-  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extras`,
+  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extensions`,
   `sub_session_launch` (without `supervisor`), `fleet` (`requiredHosts`, which
   `ah task --executor` sends, becomes `executor.required-hosts`), `requires`
   and `fromSnapshot`. The caller keeps `prompt`, `org_id`, `project_id`,
@@ -202,6 +202,18 @@ published revision and the bindings pinned to it are unchanged until the
 draft is published and a binding is moved to it, which appends binding
 revision n+1 for the writer that read n (a stale writer is refused). A stored
 revision is verified against its content address when it is read.
+
+The `extensions` field was `extras` before the Extensions rebrand. A
+configuration file's `execution-profiles.<name>.extras` is read as
+`extensions`, and `ah config` warns of it, naming the file and the key, as it
+does for a role's retired key ([Configuration](Configuration.md)). A
+published revision is never rewritten, because its id is the hash of its
+document and bindings refer to it: a revision stored with `extras` is still
+read, as `extensions`, and verified under its original id, and every revision
+published now is written with `extensions` only. Republishing such a profile
+therefore makes a new revision. Rewriting the old revisions is left to a
+revision format change, if one is ever made
+(`issues/2026-11-28-rewrite-the-extras-key-of-published-execution-profile-revisions-at-a-format-bump.org`).
 
 ### Pure preview
 

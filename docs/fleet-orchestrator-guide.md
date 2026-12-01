@@ -431,10 +431,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("./results".into()),
     ).await?;
 
-    if test_result.is_success() {
-        println!("All tests passed!");
+    if !test_result.is_success() {
+        return Err("tests failed on at least one VM".into());
     }
-
+    println!("All tests passed!");
     Ok(())
 }
 ```

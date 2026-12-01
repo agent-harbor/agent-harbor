@@ -15,7 +15,7 @@
 //!
 //! The registry is closed: a manifest that provides an unregistered slot is
 //! rejected at install-time validation
-//! ([`crate::schema::ExtraManifest::validate`]), and the final enablement
+//! ([`crate::schema::ExtensionManifest::validate`]), and the final enablement
 //! resolution step ([`crate::enablement::check_final_step`]) enforces
 //! cardinality and contracts.
 

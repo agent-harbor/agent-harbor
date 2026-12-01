@@ -287,6 +287,9 @@ pub enum SessionViewerMouseAction {
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
     ContributedWidget(usize),
+    /// Click on a `tools` chip (SVSB-AREQ13): open the workspace tool, or
+    /// focus the one already open, as its key does (TWT-AREQ2).
+    OpenWorkspaceTool(crate::workspace_tools::WorkspaceTool),
 }
 
 /// What the live recorder's leader shows in place of the native status row

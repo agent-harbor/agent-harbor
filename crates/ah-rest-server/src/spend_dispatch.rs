@@ -286,6 +286,11 @@ pub(crate) struct ScopeCaps {
     /// the grace before the idle agent process of a session paused by budget
     /// is retired (`crate::budget_pause::retire_paused_processes`).
     pub(crate) paused_process_retire_after_secs: u64,
+    /// `[spend] breaker_escalation_after_secs` as the layers resolve it: how
+    /// long a trip page of a workspace breaker waits for an acknowledgement
+    /// before the next reachable person of the chain is paged
+    /// (`crate::workspace_breaker_escalation::escalate_unacknowledged_pages`).
+    pub(crate) breaker_escalation_after_secs: u64,
 }
 
 /// The `per_branch` caps of each scope, with the thresholds they run under.
@@ -597,11 +602,17 @@ pub(crate) async fn scope_caps(
             ah_org_context::spend_policy::DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS,
             |resolved| resolved.value,
         );
+    let breaker_escalation_after_secs =
+        resolved.numeric.get("breaker_escalation_after_secs").map_or(
+            ah_org_context::spend_policy::DEFAULT_BREAKER_ESCALATION_AFTER_SECS,
+            |resolved| resolved.value,
+        );
     Ok(ScopeCaps {
         limits,
         branch,
         policy,
         paused_process_retire_after_secs,
+        breaker_escalation_after_secs,
     })
 }
 

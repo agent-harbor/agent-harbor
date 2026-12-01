@@ -3,7 +3,7 @@
 
 //! The packaged `docusign-pandadoc-legal` policy enforced on the real
 //! connector (milestone M6): the production Connector Tool Gateway proxy
-//! (`ah_cli::extras::gateway::run_proxy`, with the policy loaded the way
+//! (`ah_cli::extensions::gateway::run_proxy`, with the policy loaded the way
 //! `ah extensions connector-gateway` loads it, from the built-in Extension)
 //! in front of the built `ah-mcp-connector` binary started with the
 //! manifest's own arguments (`docusign-pandadoc --mode read-only`). A read
@@ -45,10 +45,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{
+use ah_cli::extensions::gateway::{
     HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
 };
-use ah_cli::extras::gateway_policy::PolicySource;
+use ah_cli::extensions::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use ah_rest_server::ServerConfig;

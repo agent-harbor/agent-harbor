@@ -326,8 +326,10 @@ and the Desktop App's onboarding wizard
   1. `?theme=<id>` in the URL: for that page only, never saved, and the
      page does not sync while it is there (stories, captures, a shared
      link).
-  2. A change this device made that the account has not received yet (the
-     pending mark, THM-8d): the device's copy, which is sent first.
+  2. A change this device made under the signed-in account that the
+     account has not received yet (the pending mark, THM-8d): the device's
+     copy, which is sent first. A mark made under another account is
+     dropped unsent.
   3. The account's value, when the hub answers with a value this client
      knows. It wins over the device's copy, so signing in (which loads the
      app) or opening another surface shows the theme chosen elsewhere.
@@ -345,7 +347,9 @@ and the Desktop App's onboarding wizard
   counts as failed for that sync.
 - **THM-8d Writes.** Every choice, in any `ThemeList` (menu, Settings,
   onboarding), applies at once, saves the device's copy, marks it pending
-  (`ah.ui.theme.pending`) and writes the account's value. The answer
+  (`ah.ui.theme.pending`, naming the account the choice was made under: the
+  hub and the signed-in user's id, or the hub alone where it has no users)
+  and writes the account's value. The answer
   decides the mark: a success clears it; "no account preferences here" (HTTP
   401, 403, 404, 405 or 501: not signed in, or a hub without the endpoint)
   clears it too and the page stops calling the endpoint until it is loaded
@@ -373,7 +377,8 @@ and the Desktop App's onboarding wizard
   noticing which device holds what). `system` (THM-8g) covers the common
   reason for one, and `?theme=` covers a single page.
 - **THM-8i Signing out.** The device keeps its copy; nothing is cleared.
-  The next account to sign in on the device wins (THM-8b, 3).
+  The next account to sign in on the device wins (THM-8b, 3): a pending
+  mark made under the previous account is never sent to it (THM-8b, 2).
 - **THM-8j The TUI.** The TUI has its own palette
   ([TUI-Color-Theme.md](../TUI-Color-Theme.md): the Catppuccin Mocha
   default, `high-contrast`, and a TOML override file named by

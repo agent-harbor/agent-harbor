@@ -832,7 +832,7 @@ impl fmt::Display for ConnectorPolicyError {
 impl std::error::Error for ConnectorPolicyError {}
 
 /// The rule for an `allowed_egress_hosts` entry, which is **the same rule**
-/// `ExtraManifest::validate` applies (`specs/Department-SaaS-Connectors.md`
+/// `ExtensionManifest::validate` applies (`specs/Department-SaaS-Connectors.md`
 /// § "`allowed_egress_hosts` entries"): it is the one function
 /// `ah_domain_types::egress_host::validate_egress_host`, shared with the
 /// manifest validator so the two cannot drift. The broker re-applies it to

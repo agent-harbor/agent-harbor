@@ -379,6 +379,10 @@
       stay for non-plan reasons (OD-27).
     - [ ] No token, claim object or cookie in any log, row, metric, audit event
       or answer: the plan label only (S22).
+    - [ ] A substitutable session placed on an account that is =not_entitled= to
+      its requested model gets an assignment that names the substitute model,
+      and the local launcher starts the agent with it (Credentials-Management.md
+      § Need and state); an account entitled to no model of =likely= is excluded.
 
 *** Verification
     - test_name: test_entitlement_state_table_and_staleness
@@ -535,6 +539,11 @@
       cap at =max-hold-fraction=, infeasible windows reported with the unfunded
       amount, hold placement on the account with the latest weekly reset first
       (OD-14; consistent with MAS-AREQ7), no checkpoint for a rolling window.
+    - [ ] The depletion horizon with achievable relaxation (E12,
+      Credentials-Management.md § Depletion horizon and pace): =H^ach= from
+      =lambda_5 = C5 / W5=, =H^eff=, =attainable_deplete_at=,
+      =horizon_unreachable= and =cannot_deplete_before_reset= with
+      =max_depletable_fraction= (SEL-T-502, SEL-P-L13, SC-PH-03, SC-PH-04).
     - [ ] The planner owner is the hub (OD-18): the =reserve_plan= row set with
       =(owner, term, epoch)= lineage (MAS-INV14), applied in order, a delayed plan
       of a previous term ignored; an operator-named =planner-owner= only for a
@@ -652,6 +661,10 @@
       request beyond it handed back as deferred, never dropped.
     - [ ] The wait witness: every eta is finite and honoured; =queue-max-wait=
       (30 m first answer) and =max-total-deferral= (5 h 30 m, then override).
+    - [ ] A deferred scheduled run records when admission first deferred it, and
+      its =deferral_age_ms= and =max-total-deferral= count from that instant
+      across retries and restarts of the scheduler, the daemon and the proxy
+      (Credentials-Management.md § Five-hour admission, scheduled or automated).
     - [ ] Removed-account safety: no hold, row or reservation refers to a removed
       account (L17).
 

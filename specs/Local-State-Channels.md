@@ -358,8 +358,8 @@ through the AH server
 ([Platform-Login-and-Credential-Sync.md § Device Enrollment and Trust](Platform-Login-and-Credential-Sync.md#device-enrollment-and-trust),
 [§ Sync Protocol](Platform-Login-and-Credential-Sync.md#sync-protocol),
 [`ah credentials sync`](CLI/credentials.md#ah-credentials-sync--push--pull)),
-exactly as another machine would: the server orders writes per object and
-resolves concurrent writes from the signed freshness envelope. The sync
+exactly as another machine would: the server orders writes per object, and
+the client whose write lost resolves the conflict. The sync
 policy is per credential kind and applies unchanged between channels
 ([Credential-Automation.md § Credential Kinds and Multi-Executor Sync Strategy](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
 shareable kinds sync by default, while a rotating OAuth login

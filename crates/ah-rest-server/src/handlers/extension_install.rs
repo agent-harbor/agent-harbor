@@ -163,7 +163,7 @@ pub async fn install(
     Json(req): Json<ExtensionInstallRequest>,
 ) -> ServerResult<Json<ExtensionInstallResponse>> {
     require_org_admin(&principal)?;
-    let scope = super::extras::parse_scope(req.scope.as_deref())?;
+    let scope = super::extensions::parse_scope(req.scope.as_deref())?;
     let approvals = parse_approvals(req.approvals)?;
     let update_policy = req
         .update_policy
@@ -207,8 +207,8 @@ pub async fn install(
     )
     .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
 
-    let paths = super::extras::host_paths();
-    let policy = super::extras::host_trust_policy(&paths);
+    let paths = super::extensions::host_paths();
+    let policy = super::extensions::host_trust_policy(&paths);
     let added = ah_extensions::manage::add_extra(&paths, &outcome.extra, None, scope, &policy)
         .map_err(|error| ServerError::BadRequest(error.to_string()))?;
     // An Extension install changes the server's store, which every

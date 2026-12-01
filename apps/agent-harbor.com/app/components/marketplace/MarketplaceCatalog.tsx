@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Pure presentational renderer for the Marketplace browse catalog. Given the
- * already-fetched published-Extra summaries plus a search `query`, it renders
- * one card per matching Extra with a "declared capabilities" review panel
+ * already-fetched published-Extension summaries plus a search `query`, it renders
+ * one card per matching Extension with a "declared capabilities" review panel
  * surfacing the audit surface a reviewer inspects BEFORE install: the MCP hosts
- * the Extra reaches, the credentials it requires (with their capability scopes),
+ * the Extension reaches, the credentials it requires (with their capability scopes),
  * and the plugins it installs.
  *
  * This component is intentionally free of data-fetching and browser-only APIs so
@@ -16,17 +16,17 @@
  */
 
 import * as React from 'react';
-import type { MarketplaceExtraSummary } from './types';
+import type { MarketplaceExtensionSummary } from './types';
 
 export interface MarketplaceCatalogProps {
-  /** The published-Extra summaries fetched from the browse endpoint. */
-  extras: MarketplaceExtraSummary[];
+  /** The published-Extension summaries fetched from the browse endpoint. */
+  extras: MarketplaceExtensionSummary[];
   /** The active search term (matched against name + description). */
   query?: string;
 }
 
-/** Case-insensitive match of an Extra against a search term. */
-function matchesQuery(extra: MarketplaceExtraSummary, needle: string): boolean {
+/** Case-insensitive match of an Extension against a search term. */
+function matchesQuery(extra: MarketplaceExtensionSummary, needle: string): boolean {
   if (needle.length === 0) {
     return true;
   }
@@ -55,8 +55,8 @@ function Badge({
   );
 }
 
-/** The declared-capability / credential-scope review panel for one Extra. */
-function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
+/** The declared-capability / credential-scope review panel for one Extension. */
+function CapabilityReview({ extra }: { extra: MarketplaceExtensionSummary }) {
   const mcpServers = extra.mcpServers ?? [];
   const credentials = extra.credentials ?? [];
   const plugins = extra.plugins ?? [];
@@ -69,7 +69,7 @@ function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
 
       {!hasCapabilities && (
         <p className="text-sm text-gray-400" data-no-capabilities>
-          No MCP servers, credentials, or plugins — this Extra ships skills only.
+          No MCP servers, credentials, or plugins — this Extension ships skills only.
         </p>
       )}
 
@@ -150,8 +150,8 @@ function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
   );
 }
 
-/** One Extra card: identity + versions + publisher + capability review. */
-function ExtraCard({ extra }: { extra: MarketplaceExtraSummary }) {
+/** One Extension card: identity + versions + publisher + capability review. */
+function ExtensionCard({ extra }: { extra: MarketplaceExtensionSummary }) {
   const versions = extra.versions ?? [];
   return (
     <article
@@ -196,8 +196,8 @@ export default function MarketplaceCatalog({ extras, query = '' }: MarketplaceCa
     return (
       <p className="text-gray-400" data-empty-catalog>
         {extras.length === 0
-          ? 'No Extras are published in this registry yet.'
-          : `No Extras match “${query}”.`}
+          ? 'No Extensions are published in this registry yet.'
+          : `No Extensions match “${query}”.`}
       </p>
     );
   }
@@ -205,7 +205,7 @@ export default function MarketplaceCatalog({ extras, query = '' }: MarketplaceCa
   return (
     <div className="grid grid-cols-1 gap-4" data-catalog data-catalog-count={visible.length}>
       {visible.map(extra => (
-        <ExtraCard key={extra.name} extra={extra} />
+        <ExtensionCard key={extra.name} extra={extra} />
       ))}
     </div>
   );

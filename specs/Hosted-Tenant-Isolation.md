@@ -834,7 +834,11 @@ accessor can find them.
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
-own executors, never on the server. This follows from two specs:
+own executors, never on the server. A tenant's long-lived Manager ACP host is
+such a session: it runs on one of the tenant's executors, and the server only
+relays its ACP stdio
+([Manager-Agent.md § The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy),
+"Where"). This follows from two specs:
 
 - Hosted executor isolation is mandatory: "a fresh VM/microVM (or equivalently
   strong sandbox) per session", with per-session credentials delivered after
@@ -969,7 +973,7 @@ through the same function (`crate::session_prompt`), records it in
 unchanged. Assembly happens once, when the session is placed
 (`hosted_placement::place_session`), before its row exists: from the request
 that creates it — a task request's Extension selection, its per-role
-selections (`extras.roles.<role>`) included, is consumed there and kept
+selections (`extensions.roles.<role>`) included, is consumed there and kept
 nowhere in memory — at the configuration scope the session will have (its
 organization, team, workspace and repository), or from its parent's recorded
 snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
