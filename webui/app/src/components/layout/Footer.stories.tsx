@@ -38,7 +38,7 @@ import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
 const mockDraftValue = {
   error: () => null,
   drafts: () => [] as never[],
-  availableExtras: () => [],
+  availableExtensions: () => [],
   fleetServers: () => [],
   fleetServersError: () => undefined,
   fleetLaunches: () => [],

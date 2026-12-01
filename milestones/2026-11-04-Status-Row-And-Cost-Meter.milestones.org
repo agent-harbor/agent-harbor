@@ -96,7 +96,7 @@
 
    2026-11-27 (manager): M6c starts on nixos-ci-bare-003 in a fresh worktree from =origin/agents= with M6b merged, before M6b lands. Its prerequisite, =ah_llm_proxy_account_tokens_total=, is not on agents (EWS12's usage families count upstream exchanges with a model label, not the served requests per account), so M6c adds it first, then the regression of =utilization_ratio= movement on served tokens by kind across accounts and the prior's rescale. Heavy steps run one at a time on arch, under its lock.
 
-   2026-12-01 (manager): M9g stays in progress. Its parts so far landed as =a19f9e27a731= and =b2b6e6c83eb8=; =status-bar-m9g2= adds the "no extras surface is left" check (=crates/ah-extensions/tests/no_extras_surface.rs=, seen failing first), moves the website to =/api/v1/marketplace/extensions=, renames =ExtraSku= and =ExtraCta=, and has the browse response send its catalog as =extensions= and, until the website is redeployed, also as =extras=. The =/api/v1/marketplace/extras= alias and that field are temporary (deliverable 3). Deliverable 2's remaining identifiers (=listExtras=, the WebUI's =extras= tab and services) and the rebranding plan's M3–M6 items follow in later pieces.
+   2026-12-01 (manager): M9g's deliverables 1 and 2 are done and its verification passes; it stays in progress only for deliverable 3, removing the temporary =/api/v1/marketplace/extras= alias and the browse response's old =extras= field, which waits on the agent-harbor.com website being redeployed. Its parts landed as =a19f9e27a731=, =b2b6e6c83eb8= and =0c71efd6e45f= (=status-bar-m9g2=: the "no extras surface is left" check, seen failing first; the website on the new route; =ExtraSku= and =ExtraCta= renamed; the browse response sending both field names), and =status-bar-m9g3= renames the remaining WebUI and website identifiers and copy.
 
    2026-11-29 (manager): M9f and M9d are completed: status-bar-m9b landed on =agents= in the consolidated landing as =b19904bcb527= (18:34 UTC). M9d's end-to-end popup test went to M9e and is now M9h's. M9g is in progress on status-bar-m9g, merged with =agents= and pushed for the landing queue.
 
@@ -1192,7 +1192,7 @@
 
 *** Deliverables
     - [x] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
-    - [ ] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
+    - [x] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history. Done (2026-12-01): the last surfaces went with =status-bar-m9g2= (the website's browse call, =ExtraSku=, =ExtraCta=) and =status-bar-m9g3= (=listExtras=, the WebUI's =extras= tab ids, services, test ids and launch-options props, and the website's "Extras Marketplace" copy). Uses of the word left in the code mean something else (a notification's =payload.extras=, the migrations that read a retired =extras= key) or are local names (the TUI settings dialog's =extras= state); the platform repository's copy of the Marketplace view model keeps its names until =issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org= is done.
     - [ ] 3. The temporary aliases go once the website is redeployed. The agent-harbor.com website's source calls =GET /api/v1/marketplace/extensions= and reads the browse response's =extensions= field; until the build that does is deployed, the server keeps =/api/v1/marketplace/extras= as an alias and sends the browse response's catalog under both =extensions= and the old =extras= (manager, 2026-12-01; REST-Service/API.md § Extensions; =issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org=). Once it is deployed, the alias, the old field and their =ALLOWED= entry in the check are removed.
 
 *** Verification
@@ -1275,20 +1275,22 @@
 
    Governing text: Intents.md § Where the layer runs ("Dispatch", authoritative 2026-11-29); Plugin-Framework.md § Per-viewer slot content (protocol 1.4); Handling-AH-URL-Scheme.md § Intent delivery to session viewers.
 
+   Status (2026-12-01): in_progress. Landed: the viewed path (deliverable 1), as 6320f24a00f9 on agents. Its evidence: plugin_intent_grants 4/4 and ah-tui account_switch_picker 9/9, both on the merged base ce965cf7cf. Deliverable 2 (the any path) is built on the existing daemon channel (REST-Service/API.md, kind =viewerIntent=; Intents.md § Where the layer runs), and its unit tests pass. Open: the M9d end-to-end test (=plugin_intent_end_to_end=) runs the real host and the HTTP routes, including the grant revocation through =POST /extensions/{name}/grants/revoke=; its result is recorded in the verification items below.
+
 *** Deliverables
-    - [ ] 1. The viewed path. The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
+    - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
     - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
     - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
-      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension installed through the one install path (M9f)
+      file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
       status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
-      file: =crates/ah-rest-server= and =crates/ah-cli= tests with the real daemon and a real session viewer
+      file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
       status: pending
       vacuity_guard: The other session's viewer is asserted unchanged.
