@@ -36,6 +36,17 @@ decisions below are recorded there.
 - =ah search --sessions= takes free text, =--agent=, =--server=, =--format=.
   It has no query operators.
 
+** Ordering with SDS30 (fsa-mgr, operator decision 2026-12-01)
+SDS30 "Drop the blind indices; search from FTS5 inside the encrypted
+databases" (driver nixos-ci-bare-002:sds-blind-drop@fsa-mgr) lands before the
+backend work of HSS2, HSS3, HSS4 and HSS8. Those milestones query only the
+FTS5 store interfaces (=SessionIndexStore=, =ChatSessionStore= on
+=Fts5HistoryStore=), never the blind-index tables. The filter-language parser,
+the key catalogue and the WebUI box with its =?= menu do not touch storage and
+start in parallel. HSS drivers leave =build_session_blind_index=, the blind-index
+tables, the BM25 ranker, the encrypted FTS snapshot and =ah chat-history search=
+to SDS30, and merge =origin/agents= before starting backend work.
+
 ** Operator decisions (to be recorded in the governing spec as authoritative)
 1. Scope: OSS hub first, commercial tenants later. Per-tenant database and
    AgentHarborOS confidential-VM work stays under FSA12.
@@ -91,7 +102,11 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
 - [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
-  (=pg_trgm=-backed) where the language lacks them.
+  where the language lacks them and the search store supports them. The
+  store today is the FTS5 index inside the page-encrypted =history.sqlite=;
+  the supported operators are those SDS30 documents in
+  Encrypted-Chat-History-Database.md. PostgreSQL with =pg_trgm= is the hosted
+  platform's direction (FSA12), not today's hub.
 - [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
   compiled to WASM for completion, or a served key catalogue); the key
   catalogue also feeds the =?= menu so help and completion cannot drift.
