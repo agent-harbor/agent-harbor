@@ -3448,8 +3448,8 @@ Settings → **Calls**, a tab of its own
 ([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
 the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
 [Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
-Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation: who moves
-between items, when verdicts are reviewed, and when they are read back
+Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation, its three settings under
+one heading: who moves between items, when verdicts are reviewed, and when they are read back
 ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
 `[voice.inbox_mode]`); the activation mode; the TTS engine and voice
 ([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
@@ -3463,10 +3463,22 @@ It is turned on in Settings → Calls → **Large-screen mode** on that device, 
 page with `?display=large`. A surface in it declares `screen = "large"`
 ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
 
+- **The call alone.** Large-screen mode shows the call alone: no top bar, no sidebars and no
+  bottom band (the status bar, the running-items line and the call bar; TDP-AREQ21). Back from
+  the call leaves the mode, unless the device opened the page with `?display=large`.
+- **Rings and toasts.** A ring or a toast in large-screen mode is a banner across the top of the
+  safe area, in large-screen type. It never covers the decision or the verdict buttons, and it
+  never moves the focus: the remote reaches it with Up. POP-27's placement stays as it is in
+  every other mode.
+
 - **Type and contrast:**
   - body text at least 32 px and the decision at least 56 px, on a 1920 × 1080 CSS px viewport,
     scaled with the viewport;
-  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced));
+  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
+    text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
+    word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
+    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
+    pair;
   - no text over images, and no meaning carried by colour alone.
 - **Layout:**
   - one column of at most 40 characters per line;
@@ -3481,6 +3493,9 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   - **Change** opens the verdict's text with the on-screen keyboard and also accepts a spoken
     correction.
   - A confirm or a discard shows "Done", with **Undo**, for 10 s.
+  - "Done" and its Undo, the card's change after a spoken answer, and the ring banner follow
+    `ui.motion` and `ui.motionSpeed` ([Design System → Motion](Design-System/Design-System.md#motion)). With motion
+    off, the 10 s countdown is shown as text, not as a shrinking bar.
 - **The read-back.** The verdict is also read back on the call's audio
   ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back)). The first
   answer, spoken or pressed, wins, and the card follows it.
@@ -3493,8 +3508,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
 - **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
   browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
   browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
-  the verdict card with D-pad input only. It is built for an oldest supported engine that is a
-  build setting, not a fixed device.
+  the verdict card with D-pad input only. It is the same call and verdict components, built for
+  the oldest supported engine: a legacy build target of the WebUI's bundle, with its transforms
+  and polyfills, whose engine is a build setting, not a fixed device. It drops what that engine
+  cannot run: audio, live updates beyond polling, and motion. It is not a separately written
+  page.
 
 ### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
 
@@ -3506,10 +3524,18 @@ them, on hover, on a drag or on a double click.
 - **Focus.**
   - It moves in reading order: Tab and Shift+Tab, and the arrow keys between the controls of a
     group and across groups, to the nearest control in that direction.
-  - The focus is always visible: a ring at least 3 px wide, and 6 px in large-screen mode, with
-    at least 3:1 contrast ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
-    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)).
-  - Focus is never trapped, and the page always has a focused control.
+  - Spatial arrow-key movement applies when the focused control does not use the arrows
+    itself. In a text field, a slider, a select, or a composite widget (a radio group, a
+    listbox, a grid), the arrows keep their role, and Back, or Tab, leaves the control. In
+    large-screen mode and on the display-only page it is always on; on other pages it is
+    limited to the call panel, the call bar and the verdict review.
+  - The focus is always visible: the Design System's focus ring (`--border-active`, at least
+    3:1; [Design System → Focus States](Design-System/Design-System.md#focus-states)), whose width is a token: 3 px normally, 6 px
+    in large-screen mode ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
+    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)). A wider ring for the whole
+    WebUI, if wanted, changes the token, not the call surfaces.
+  - Focus is never trapped. In large-screen mode and on the display-only page, the page always
+    has a focused control.
 - **Keys:**
   - OK or Enter activates the focused control.
   - **Back** goes back one level: it closes an open editor, then the panel. The Back key is
@@ -3524,14 +3550,17 @@ them, on hover, on a drag or on a double click.
     (for example webOS; LG, Magic Remote).
 - **Where focus starts.**
   - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
-  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1).
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
+    key press that began before the focus moved, or within 500 ms of the move, does not
+    activate Answer.
 - **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
   it. Nothing appears only on hover. Where a platform hides the pointer on the first arrow key
   and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
   page keeps a focused control in either mode.
 
 _WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
-(call-surfaces q4); ux-home@agent-upgrades' agreement pending._
+(call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
+approved 2026-11-30 by ZK (call-surfaces q5)._
 
 ### Real-Time Behavior
 

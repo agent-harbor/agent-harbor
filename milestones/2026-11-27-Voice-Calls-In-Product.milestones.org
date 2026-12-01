@@ -115,7 +115,7 @@
 ** VCP-S3: The verdict flow and navigation on voice-only and large screens
    :PROPERTIES:
    :status: in_progress
-   :depends_on: the operator's approval of call-surfaces question 2 (approved 2026-11-30 by ZK, as question 4); ux-home@agent-upgrades' agreement for WebUI-PRD
+   :depends_on: the operator's approval of call-surfaces question 2 (approved 2026-11-30 by ZK, as question 4); ux-home@agent-upgrades' agreement for WebUI-PRD (agreed 2026-11-30; its changes approved by ZK, q5)
    :complexity: small
    :END:
 
@@ -127,7 +127,8 @@
 *** Deliverables
     - [X] The text of call-surfaces question 2, edited in place on =call-surfaces-specs= for the operator's review (2026-11-30): Voice-Read-Back § What Is Read Back; Voice-Channel § The Inbox Voice Mode (the review paragraph; The verdict, by surface; Moving between items; Surface capabilities) and § Configuration (=[voice.inbox_mode]=); WebUI-PRD WCALL-AREQ8–10; REST-Service/API.md (the surface's capabilities, the inbox-mode commands, the companion display, the surfaces)
     - [X] The approver recorded on each section (ZK, 2026-11-30)
-    - [ ] ux-home@agent-upgrades' agreement on WCALL-AREQ8–10, and the text landed
+    - [X] ux-home@agent-upgrades' agreement on WCALL-AREQ8–10, with its changes (approved 2026-11-30 by ZK, call-surfaces q5)
+    - [ ] The text landed; ux-home raises the focus-ring token to 3 px for the whole WebUI
 
 *** Verification
     - test_name: vcp_s3_spec_text_matches_approval
@@ -366,7 +367,8 @@
 *** Deliverables
     - [ ] WCALL-AREQ9's large-screen layout and verdict card; =?display=large=
     - [ ] Show on…, =POST /api/v1/voice/calls/{callId}/display=, and a call shown on a surface with no microphone while another carries its audio
-    - [ ] The display-only page for TV browsers too old for the WebUI's bundle, for an oldest engine set at build time
+    - [ ] The display-only page for TV browsers too old for the WebUI's bundle: the same call and verdict components at a legacy build target, whose engine is a build setting
+    - [ ] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner
 
 *** Verification
     - test_name: vcp_m1k_large_screen_layout
@@ -374,6 +376,9 @@
       status: pending
     - test_name: vcp_m1k_companion_display
       description: Playwright, two browser contexts: a call held on one and shown on the other; Confirm on the display takes effect once, and a shared surface outside a call cannot confirm
+      status: pending
+    - test_name: vcp_m1k_display_only_legacy_build
+      description: The display-only page built at its legacy target renders the call and the verdict card in a browser of that engine, with D-pad input only
       status: pending
 
 ** VCP-M1l: Keyboard and D-pad on every call surface
@@ -388,10 +393,10 @@
 
 *** Verification
     - test_name: vcp_m1l_keyboard_only
-      description: Playwright with keyboard input only, and a remote profile sending arrows, Enter and a Back key code only: every flow completes with no pointer event
+      description: Playwright with keyboard input only (Tab, the arrows, Enter and Escape), and a remote profile sending arrows, Enter and a Back key code only: every call surface's flow completes with no pointer event; the arrows keep their role in text fields and composite widgets; a key held when a ring takes the focus does not answer it
       status: pending
     - test_name: vcp_m1l_focus_styles
-      description: An axe check of the focus rings, at 3 px and at 6 px in large-screen mode
+      description: An axe check of the focus rings: the Design System's token, 3 px, and 6 px in large-screen mode
       status: pending
 
 ** VCP-M2: Call requests and briefs in the product (VUC-C5)
