@@ -137,6 +137,7 @@ pub struct HubMetrics {
     pub wait_state_lazy_total: Family<Counter>,
     pub wait_state_operator_wait_checks_total: Family<Counter>,
     pub wait_state_operator_wait_check_bytes_total: Family<Counter>,
+    pub wait_state_sweep_sessions: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -505,6 +506,14 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            wait_state_sweep_sessions: Family::new(
+                "ah_hub_wait_state_sweep_sessions",
+                "The wait-state backfill's sweep of the ended sessions without a current row \
+                 (0.6.18 HF-waitstate2), by state: checked so far, pending (0 once swept), and \
+                 replays_queued (checked, waiting for a replay).",
+                &["state"],
+                Gauge::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -630,6 +639,7 @@ impl HubMetrics {
             &self.wait_state_lazy_total,
             &self.wait_state_operator_wait_checks_total,
             &self.wait_state_operator_wait_check_bytes_total,
+            &self.wait_state_sweep_sessions,
             &BuildInfo,
         ]
     }
@@ -716,6 +726,9 @@ impl HubMetrics {
         self.session_event_cache_events.with(&[]);
         self.wait_state_lazy_queued.with(&[]);
         self.wait_state_operator_wait_check_bytes_total.with(&[]);
+        for state in ["checked", "pending", "replays_queued"] {
+            self.wait_state_sweep_sessions.with(&[state]);
+        }
     }
 }
 

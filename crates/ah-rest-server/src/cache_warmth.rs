@@ -138,7 +138,7 @@ fn cold_by_age(session: &Session, now: DateTime<Utc>) -> bool {
 
 /// Whether an open `session` (no `ended_at`) is cold by age at `now`
 /// (production 0.6.18 HF-cold-open): its last activity is the latest of its
-/// record's `updated_at`, its wait row's `updated_at` and its recording's
+/// record's `updated_at`, its wait's event times and its recording's
 /// modification time ([`SessionActivitySource`]), and it is cold when that is
 /// more than [`cold_after`] ago, whatever its status. Production held about
 /// 1,200 `interrupted` and `stopped` sessions with no `ended_at`, and a
@@ -605,9 +605,11 @@ pub trait SessionActivitySource: Send + Sync {
 }
 
 /// [`SessionActivitySource`] from this server's database: the session's wait
-/// row's `updated_at` (every wait-state transition writes it) and its
-/// recording's modification time (`recording_summaries`), one single-column
-/// read each on the read pool.
+/// row's event times (its state's start `state_since` and its wait's start
+/// `entered_at`, HF-cold-open2; not the row's `updated_at`, which is when it
+/// was written) and its recording's modification time
+/// (`recording_summaries.recording_modified_ms`, the file's), one small read
+/// each on the read pool.
 #[derive(Debug, Clone)]
 pub struct DatabaseSessionActivity {
     db: Arc<ah_local_db::Database>,
@@ -623,15 +625,23 @@ impl DatabaseSessionActivity {
 impl SessionActivitySource for DatabaseSessionActivity {
     async fn last_activity(&self, session_id: &str) -> Option<DateTime<Utc>> {
         let pool = self.db.read_pool();
-        let waited = match ah_local_db::SessionWaitStateStore::updated_at_of(pool, session_id).await
+        // The wait's own event times (HF-cold-open2), never the row's write
+        // time: a backfill or a lazy derive writes an idle session's row now.
+        let waited = match ah_local_db::SessionWaitStateStore::event_times_of(pool, session_id)
+            .await
         {
-            Ok(at) => at.and_then(|at| DateTime::parse_from_rfc3339(&at).ok()),
+            Ok(times) => times.and_then(|(state_since, entered_at)| {
+                let since = state_since.and_then(DateTime::<Utc>::from_timestamp_millis);
+                let entered = entered_at
+                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc));
+                since.max(entered)
+            }),
             Err(error) => {
-                debug!(%session_id, %error, "cache warmth: could not read the wait row's time");
+                debug!(%session_id, %error, "cache warmth: could not read the wait's times");
                 None
             }
-        }
-        .map(|at| at.with_timezone(&Utc));
+        };
         let recorded = match ah_local_db::RecordingSummaries::modified_ms_of(pool, session_id).await
         {
             Ok(ms) => ms.and_then(DateTime::<Utc>::from_timestamp_millis),

@@ -1825,6 +1825,56 @@ pub fn visit_indexed_session_events(
     Ok(count)
 }
 
+/// A recording's session events read one block at a time, in file order,
+/// each with its record's `event_idx` (production hotfix HF-sse-producer,
+/// 0.6.18): what [`visit_indexed_session_events`] visits, resumable between
+/// calls so a reader holds one block, never the recording.
+pub(crate) struct IndexedEventBlocks {
+    path: PathBuf,
+    reader: Option<AhrReader>,
+}
+
+impl IndexedEventBlocks {
+    /// Open `path`; a missing recording reads as empty.
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let reader =
+            if path.exists() {
+                Some(AhrReader::new(path).with_context(|| {
+                    format!("Failed to open events AHR file at {}", path.display())
+                })?)
+            } else {
+                None
+            };
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader,
+        })
+    }
+
+    /// The next block's session events, or `None` at the recording's end. A
+    /// block without session events reads as an empty `Vec`.
+    pub(crate) fn next_block(&mut self) -> Result<Option<Vec<(u32, SessionEvent)>>> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(None);
+        };
+        let Some(block_events) = reader.read_next_block().with_context(|| {
+            format!(
+                "Failed to read events from AHR file at {}",
+                self.path.display()
+            )
+        })?
+        else {
+            self.reader = None;
+            return Ok(None);
+        };
+        let mut events = Vec::new();
+        visit_block_session_events(&self.path, block_events, &mut |idx, event| {
+            events.push((idx, event))
+        });
+        Ok(Some(events))
+    }
+}
+
 /// Decode the [`SessionEvent`] records among one block's events, in order,
 /// passing each to `visit` with the record's `event_idx` (the number its
 /// writer gave it: an upload's producer sequence number, or the hub's own

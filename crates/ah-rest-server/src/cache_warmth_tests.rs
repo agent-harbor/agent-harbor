@@ -1154,15 +1154,27 @@ async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
     );
 }
 
-/// Backdate `session_id`'s wait row to `at` (a fixture row, its other
-/// columns minimal).
-async fn wait_row_at(db: &ah_local_db::Database, session_id: &str, at: DateTime<Utc>) {
+/// Give `session_id` a wait row WRITTEN at `written` (its `updated_at`: a
+/// backfill or a lazy derive writes it now), whose state started at
+/// `state_since` and whose wait started at `entered_at` (its event times;
+/// a fixture row, its other columns minimal).
+async fn wait_row(
+    db: &ah_local_db::Database,
+    session_id: &str,
+    written: DateTime<Utc>,
+    state_since: Option<DateTime<Utc>>,
+    entered_at: Option<DateTime<Utc>>,
+) {
+    let rfc3339 = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query(
-        "INSERT INTO session_wait_state (session_id, fold, fold_version, origin, updated_at) \
-         VALUES (?, '{}', 1, 'fixture', ?)",
+        "INSERT INTO session_wait_state \
+         (session_id, fold, fold_version, origin, state_since, entered_at, updated_at) \
+         VALUES (?, '{}', 1, 'fixture', ?, ?, ?)",
     )
     .bind(session_id)
-    .bind(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    .bind(state_since.map(|at| at.timestamp_millis()))
+    .bind(entered_at.map(rfc3339))
+    .bind(rfc3339(written))
     .execute(db.pool())
     .await
     .expect("a wait row");
@@ -1188,14 +1200,21 @@ async fn recording_row_at(db: &ah_local_db::Database, session_id: &str, at: Date
 /// production about 1,010 `interrupted` and 178 `stopped` rows, most long
 /// dead) idle for longer than [`cold_after`] (1 h) is installed cold, its
 /// history not read, whatever its status. Its last activity is the latest of
-/// its record's `updated_at`, its wait row's `updated_at` and its recording's
-/// modification time, read from the database
-/// ([`DatabaseSessionActivity`]). Each of those alone keeps a session active
-/// within the hour warm: it is still built from its history. A detail read
-/// of a stale open session reads no history either.
+/// its record's `updated_at`, its wait's event times (its state's start and
+/// its wait's start) and its recording's modification time, read from the
+/// database ([`DatabaseSessionActivity`]). Each of those alone keeps a session
+/// active within the hour warm: it is still built from its history. A detail
+/// read of a stale open session reads no history either.
 ///
-/// Revert check: [`open_cold_by_age`] always `false` (the ended-only rule):
-/// every open session is read, and the stale ones' assertions fail.
+/// HF-cold-open2: the wait row's WRITE time (`updated_at`) is not activity.
+/// On Build C the wait-state backfill and the lazy derive wrote idle
+/// sessions' rows at list time, so each looked active and was read whole
+/// (`cache_warmth` loads kept rising, ~60 per 5 min). The stale sessions
+/// here have rows written just now.
+///
+/// Revert checks: [`open_cold_by_age`] always `false` (the ended-only rule),
+/// or the wait's `updated_at` read as its activity (HF-cold-open as first
+/// built): the stale sessions are read, and their assertions fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_listing_open_sessions_idle_over_an_hour_reads_no_history() {
     use crate::handlers::sessions::history_loads_of;
@@ -1217,23 +1236,26 @@ async fn test_listing_open_sessions_idle_over_an_hour_reads_no_history() {
         session
     };
 
-    // Stale: every source over an hour old, or absent.
+    // Stale: every activity over an hour old, or absent. Two have wait rows
+    // a backfill derived just now (written now, HF-cold-open2).
     let stale_interrupted = open("hf-co-stale-interrupted", SessionStatus::Interrupted, ago(180));
-    wait_row_at(&db, &stale_interrupted.id, ago(120)).await;
+    wait_row(&db, &stale_interrupted.id, ago(0), None, None).await;
     recording_row_at(&db, &stale_interrupted.id, ago(90)).await;
     let stale_running = open("hf-co-stale-running", SessionStatus::Running, ago(180));
-    wait_row_at(&db, &stale_running.id, ago(75)).await;
+    wait_row(&db, &stale_running.id, ago(0), Some(ago(75)), Some(ago(80))).await;
     let stale_stopped = open("hf-co-stale-stopped", SessionStatus::Stopped, ago(180));
     // Active within the hour by one source each.
+    let fresh_state = open("hf-co-fresh-state", SessionStatus::Running, ago(180));
+    wait_row(&db, &fresh_state.id, ago(120), Some(ago(5)), None).await;
     let fresh_wait = open("hf-co-fresh-wait", SessionStatus::Running, ago(180));
-    wait_row_at(&db, &fresh_wait.id, ago(5)).await;
+    wait_row(&db, &fresh_wait.id, ago(120), Some(ago(200)), Some(ago(5))).await;
     let fresh_recording = open("hf-co-fresh-recording", SessionStatus::Interrupted, ago(180));
-    wait_row_at(&db, &fresh_recording.id, ago(120)).await;
+    wait_row(&db, &fresh_recording.id, ago(0), None, None).await;
     recording_row_at(&db, &fresh_recording.id, ago(5)).await;
     let fresh_record = open("hf-co-fresh-record", SessionStatus::Running, ago(10));
 
     let stale = [stale_interrupted, stale_running, stale_stopped];
-    let fresh = [fresh_wait, fresh_recording, fresh_record];
+    let fresh = [fresh_state, fresh_wait, fresh_recording, fresh_record];
     let mut listed: Vec<Session> = stale.iter().chain(fresh.iter()).cloned().collect();
     let cold_before = tracker.cold_installs();
 
@@ -1272,7 +1294,7 @@ async fn test_listing_open_sessions_idle_over_an_hour_reads_no_history() {
     // A detail read of a stale open session the tracker has not seen reads
     // no history either.
     let detail = open("hf-co-stale-detail", SessionStatus::Interrupted, ago(180));
-    wait_row_at(&db, &detail.id, ago(100)).await;
+    wait_row(&db, &detail.id, ago(0), Some(ago(100)), None).await;
     let read = std::sync::atomic::AtomicBool::new(false);
     let _ = tracker
         .session_warmth(&detail, || async {

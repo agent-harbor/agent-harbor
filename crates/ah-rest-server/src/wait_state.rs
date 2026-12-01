@@ -2296,6 +2296,19 @@ fn statuses_at_start(class: AtStart) -> Vec<String> {
 /// How many old ended sessions one page of the operator-wait sweep reads.
 const SWEEP_PAGE: i64 = 64;
 
+/// The most ended sessions the sweep checks in one pass (0.6.18
+/// HF-waitstate2). The checks run outside the pass's replay batch, so the
+/// replays of the live and recently ended sessions never starve them.
+pub const SWEEP_CHECKS_PER_PASS: usize = 64;
+
+/// The most sessions the sweep holds for a replay; it stops advancing while
+/// the list is full, so none is skipped.
+const EAGER_REPLAYS_MAX: usize = 1024;
+
+/// The replay slots of a pass kept for the lazy queue when it holds work, so
+/// a read is served even while the other tiers always have work.
+pub const LAZY_MIN_SLOTS: usize = 2;
+
 /// The read rate the operator-wait checks keep to, in bytes per second of
 /// `session_events` rows read (estimated, [`Backfill::row_bytes`]): a
 /// background trickle beside the hub's own reads (0.6.18 HF-waitstate). The
@@ -2324,6 +2337,13 @@ pub struct Backfill {
     swept: bool,
     /// The bytes one event row read costs, estimated once.
     row_bytes: Option<u64>,
+    /// Sessions the sweep checked and found need a replay (a possible wait),
+    /// replayed right after the live ones (0.6.18 HF-waitstate2).
+    eager_replays: std::collections::VecDeque<String>,
+    /// The ended sessions without a current row when the sweep began, and
+    /// how many it has checked: the sweep's progress gauge.
+    sweep_total: Option<u64>,
+    sweep_checked: u64,
 }
 
 impl Backfill {
@@ -2340,6 +2360,9 @@ impl Backfill {
             sweep_after: None,
             swept: false,
             row_bytes: None,
+            eager_replays: std::collections::VecDeque::new(),
+            sweep_total: None,
+            sweep_checked: 0,
         }
     }
 }
@@ -2451,29 +2474,193 @@ fn take_into(
     }
 }
 
-/// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], in this order
-/// (0.6.18 HF-waitstate):
+/// [`take_into`], up to `cap` sessions in all.
+fn take_up_to(
+    batch: &mut Vec<(String, &'static str)>,
+    ids: Vec<String>,
+    skipped: &std::collections::HashSet<String>,
+    caller: &'static str,
+    cap: usize,
+) {
+    for id in ids {
+        if batch.len() >= cap {
+            return;
+        }
+        take_into(batch, vec![id], skipped, caller);
+    }
+}
+
+/// The sweep's progress gauge (`ah_hub_wait_state_sweep_sessions`).
+fn publish_sweep(backfill: &Backfill) {
+    let metrics = ah_hub_metrics::hub();
+    let checked = backfill.sweep_checked;
+    let pending = if backfill.swept {
+        0
+    } else {
+        backfill.sweep_total.unwrap_or(0).saturating_sub(checked)
+    };
+    metrics.wait_state_sweep_sessions.with(&["checked"]).set(checked as f64);
+    metrics.wait_state_sweep_sessions.with(&["pending"]).set(pending as f64);
+    metrics
+        .wait_state_sweep_sessions
+        .with(&["replays_queued"])
+        .set(backfill.eager_replays.len() as f64);
+}
+
+/// Up to [`SWEEP_CHECKS_PER_PASS`] ended sessions without a current row,
+/// newest first from where the sweep is, each decided without a replay where
+/// it can be (0.6.18 HF-waitstate2):
+///
+/// - `cancelled`/`reclaimed`: its row from its status;
+/// - `completed`/`failed`/`finished`: the operator-wait check
+///   ([`operator_wait_verdict`]); its row from its status when the check
+///   proves no wait;
+/// - `stopped`/`interrupted`: any of its waits outlives the status, so only
+///   a complete version 2 summary's fold, projected with the status, can
+///   prove none.
+///
+/// Every other session goes to the sweep's replay list. The checks read at
+/// most [`OPERATOR_WAIT_CHECK_BYTES_PER_SEC`] (estimated).
+async fn sweep_checks(
+    pool: &sqlx::AnyPool,
+    source: &HistorySource,
+    backfill: &mut Backfill,
+    pace: &crate::background_pace::Pace,
+    pass: &mut BackfillPass,
+) -> anyhow::Result<()> {
+    let ended = [
+        AtStart::StatusOnly,
+        AtStart::Dormant,
+        AtStart::IfOperatorWait,
+    ]
+    .into_iter()
+    .flat_map(statuses_at_start)
+    .collect::<Vec<_>>();
+    // Not the sessions that ended within the prompt cache's lifetime: those
+    // are replayed whole (the pass's third tier).
+    let since = (chrono::Utc::now() - crate::cache_warmth::cold_after())
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    if backfill.sweep_total.is_none() {
+        let total = SessionWaitStateStore::count_missing_or_stale_in_statuses(
+            pool,
+            &ended,
+            &since,
+            WAIT_FOLD_VERSION,
+        )
+        .await?;
+        backfill.sweep_total = Some(u64::try_from(total).unwrap_or(0));
+    }
+    let page = SessionWaitStateStore::missing_or_stale_ended_before_after(
+        pool,
+        &ended,
+        Some(&since),
+        backfill.sweep_after.as_ref().map(|(at, id)| (at.as_str(), id.as_str())),
+        i64::try_from(SWEEP_CHECKS_PER_PASS).unwrap_or(SWEEP_PAGE),
+        WAIT_FOLD_VERSION,
+    )
+    .await?;
+    if page.len() < SWEEP_CHECKS_PER_PASS {
+        backfill.swept = true;
+    }
+    let row_bytes = match backfill.row_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = SessionWaitStateStore::event_row_bytes_estimate(pool)
+                .await?
+                .unwrap_or(DEFAULT_ROW_BYTES);
+            backfill.row_bytes = Some(bytes);
+            bytes
+        }
+    };
+    let metrics = ah_hub_metrics::hub();
+    for (id, started_at) in page {
+        if backfill.eager_replays.len() >= EAGER_REPLAYS_MAX {
+            // Not advanced: the rest of the page is checked once replays
+            // free the list.
+            backfill.swept = false;
+            break;
+        }
+        if backfill.skipped.contains(&id) || backfill.eager_replays.contains(&id) {
+            backfill.sweep_after = Some((started_at, id));
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let mut rows = 0;
+        // A dismissal ends every wait: its row from its status, unchecked.
+        let mut decided = rebuild_from_status(pool, &id, crate::inbox::dismisses).await?;
+        if decided.is_none() {
+            let (verdict, read) = operator_wait_verdict(pool, source, &id).await?;
+            rows = read;
+            metrics.wait_state_operator_wait_checks_total.with(&[verdict.label()]).inc();
+            decided = match &verdict {
+                CheckVerdict::Clear => {
+                    rebuild_from_status(pool, &id, |status| {
+                        at_start(status) == AtStart::IfOperatorWait
+                    })
+                    .await?
+                }
+                CheckVerdict::Summary(fold) => {
+                    rebuild_from_status(pool, &id, |status| {
+                        matches!(at_start(status), AtStart::IfOperatorWait | AtStart::Dormant)
+                            && fold.waiting_in(Some(status)).is_none()
+                    })
+                    .await?
+                }
+                CheckVerdict::Wait | CheckVerdict::Unknown => None,
+            };
+        }
+        match decided {
+            Some(rebuilt) => {
+                if commit_rebuilt(pool, &rebuilt).await? {
+                    pass.from_status += 1;
+                }
+            }
+            None => backfill.eager_replays.push_back(id.clone()),
+        }
+        let read_bytes = rows.saturating_mul(row_bytes);
+        metrics.wait_state_operator_wait_check_bytes_total.with(&[]).add(read_bytes);
+        pace.rest_after(started.elapsed()).await;
+        let budget = std::time::Duration::from_secs_f64(
+            read_bytes as f64 / OPERATOR_WAIT_CHECK_BYTES_PER_SEC as f64,
+        );
+        if let Some(rest) = budget.checked_sub(started.elapsed()) {
+            tokio::time::sleep(rest).await;
+        }
+        pass.rested += 1;
+        pass.checked += 1;
+        backfill.sweep_checked += 1;
+        backfill.sweep_after = Some((started_at, id));
+    }
+    Ok(())
+}
+
+/// One pass of the backfill (0.6.18 HF-waitstate, HF-waitstate2).
+///
+/// First the sweep's checks, outside the replay batch: up to
+/// [`SWEEP_CHECKS_PER_PASS`] ended sessions without a current row are each
+/// decided without a replay where they can be ([`sweep_checks`]), and the
+/// rest go to the sweep's replay list. Before HF-waitstate2 the checks only
+/// ran when the batch had a free slot, and on production the live and
+/// recently ended sessions always filled it: the sweep never checked a
+/// session, so an old unanswered question never reached the inbox.
+///
+/// Then up to [`BACKFILL_BATCH`] replays of sessions with no row, a
+/// `partial` one or one of an older [`WAIT_FOLD_VERSION`], in this order,
+/// with [`LAZY_MIN_SLOTS`] of them kept for the lazy queue when it holds
+/// work:
 ///
 /// 1. the active sessions (their rows are the ones the inbox and the cards
 ///    need);
-/// 2. the sessions that ended within the prompt cache's lifetime
+/// 2. the sweep's replay list: ended sessions that may still wait;
+/// 3. the sessions that ended within the prompt cache's lifetime
 ///    ([`crate::cache_warmth::cold_after`], 1 h), every `partial` row, and the
 ///    recording-only sessions whose recording changed within it;
-/// 3. the sessions a read found without a current row (the [`LazyQueue`]),
+/// 4. the sessions a read found without a current row (the [`LazyQueue`]),
 ///    oldest read first, each replayed only if its row is still not current
-///    (`wait_state_lazy`);
-/// 4. the older ended sessions: the `cancelled` and `reclaimed` ones from
-///    their status alone (no replay); the `stopped` and `interrupted` ones,
-///    replayed; and the `completed`, `failed` and `finished` ones, each
-///    checked once for a stored question, permission gate, login or approval
-///    ([`SessionWaitStateStore::operator_wait_check`]): replayed when it holds
-///    one, else its row comes from its status alone (not waiting), so the
-///    check is never made again. The checks read event rows at
-///    [`OPERATOR_WAIT_CHECK_BYTES_PER_SEC`] at most (estimated, [`OPERATOR_WAIT_CHECK_BYTES_PER_SEC`]), one session at a time.
+///    (`wait_state_lazy`).
 ///
 /// A session not reached yet (and an old recording-only one, whose events
-/// are not in the store) is derived on its first read (3). Before it is, it
+/// are not in the store) is derived on its first read (4). Before it is, it
 /// reads as [`UNKNOWN_STATE`] and counts in the inbox's `unknown`
 /// ([`SessionWaitStateStore::progress`]). Each session is rebuilt from its
 /// history and written over the version it read ([`rebuild_row`],
@@ -2501,14 +2688,34 @@ pub async fn backfill_pass(
     // A replay the operator-wait check decided: paced by its recording's
     // bytes too.
     const CHECKED: &str = "wait_state_check";
+
+    // The sweep's checks, before and outside the replay batch (0.6.18
+    // HF-waitstate2): on production the live and recently ended sessions
+    // always had replays queued, and checks that waited for a free slot never
+    // ran, so an old unanswered question never reached the inbox.
+    if !backfill.swept {
+        sweep_checks(pool, source, backfill, &pace, &mut pass).await?;
+    }
+
+    // The replays. The lazy queue keeps up to `LAZY_MIN_SLOTS` of them.
+    let reserved = LAZY_MIN_SLOTS.min(backfill.lazy.len());
+    let others = BACKFILL_BATCH - reserved;
     // 1. The active sessions.
     let live = statuses_at_start(AtStart::Live);
     let ids =
         SessionWaitStateStore::missing_or_stale_in_statuses(pool, &live, limit, WAIT_FOLD_VERSION)
             .await?;
-    take_into(&mut batch, ids, &backfill.skipped, EAGER);
-    // 2. Those within the prompt cache's lifetime, and the partial rows.
-    if !full(&batch) {
+    take_up_to(&mut batch, ids, &backfill.skipped, EAGER, others);
+    // 2. The ended sessions the sweep found may still wait (an operator's
+    // wait, or any wait of a stopped or interrupted one).
+    while batch.len() < others {
+        let Some(id) = backfill.eager_replays.pop_front() else {
+            break;
+        };
+        take_up_to(&mut batch, vec![id], &backfill.skipped, CHECKED, others);
+    }
+    // 3. Those within the prompt cache's lifetime, and the partial rows.
+    if batch.len() < others {
         let since = chrono::Utc::now() - crate::cache_warmth::cold_after();
         let ids = SessionWaitStateStore::missing_or_stale_ended_since(
             pool,
@@ -2517,8 +2724,8 @@ pub async fn backfill_pass(
             WAIT_FOLD_VERSION,
         )
         .await?;
-        take_into(&mut batch, ids, &backfill.skipped, EAGER);
-        if !full(&batch) {
+        take_up_to(&mut batch, ids, &backfill.skipped, EAGER, others);
+        if batch.len() < others {
             let ids = SessionWaitStateStore::recording_only_missing_or_stale_since(
                 pool,
                 since.timestamp_millis(),
@@ -2526,10 +2733,10 @@ pub async fn backfill_pass(
                 WAIT_FOLD_VERSION,
             )
             .await?;
-            take_into(&mut batch, ids, &backfill.skipped, EAGER);
+            take_up_to(&mut batch, ids, &backfill.skipped, EAGER, others);
         }
     }
-    // 3. The sessions reads found without a current row.
+    // 4. The sessions reads found without a current row.
     while !full(&batch) {
         let Some(id) = backfill.lazy.pop() else {
             break;
@@ -2542,100 +2749,7 @@ pub async fn backfill_pass(
             _ => take_into(&mut batch, vec![id], &backfill.skipped, "wait_state_lazy"),
         }
     }
-    // 4. The older ended sessions that may still hold an operator wait.
-    for class in [AtStart::StatusOnly, AtStart::Dormant] {
-        if full(&batch) {
-            break;
-        }
-        let ids = SessionWaitStateStore::missing_or_stale_in_statuses(
-            pool,
-            &statuses_at_start(class),
-            limit,
-            WAIT_FOLD_VERSION,
-        )
-        .await?;
-        take_into(&mut batch, ids, &backfill.skipped, EAGER);
-    }
-    if !full(&batch) && !backfill.swept {
-        let ended = statuses_at_start(AtStart::IfOperatorWait);
-        let page = SessionWaitStateStore::missing_or_stale_in_statuses_after(
-            pool,
-            &ended,
-            backfill.sweep_after.as_ref().map(|(at, id)| (at.as_str(), id.as_str())),
-            SWEEP_PAGE,
-            WAIT_FOLD_VERSION,
-        )
-        .await?;
-        if page.is_empty() {
-            backfill.swept = true;
-        }
-        let row_bytes = match backfill.row_bytes {
-            Some(bytes) => bytes,
-            None => {
-                let bytes = SessionWaitStateStore::event_row_bytes_estimate(pool)
-                    .await?
-                    .unwrap_or(DEFAULT_ROW_BYTES);
-                backfill.row_bytes = Some(bytes);
-                bytes
-            }
-        };
-        for (id, started_at) in page {
-            if full(&batch) {
-                break;
-            }
-            // Already taken by this pass (a read queued it, or it is recent)
-            // or unreadable: not checked, so not given a row from its status
-            // just before its replay.
-            if backfill.skipped.contains(&id) || batch.iter().any(|(queued, _)| *queued == id) {
-                backfill.sweep_after = Some((started_at, id));
-                continue;
-            }
-            let started = std::time::Instant::now();
-            let (verdict, rows) = operator_wait_verdict(pool, source, &id).await?;
-            let metrics = ah_hub_metrics::hub();
-            metrics.wait_state_operator_wait_checks_total.with(&[verdict.label()]).inc();
-            // The row from the status alone, when the verdict allows it and
-            // the status is still a final one no wait but an operator's
-            // outlives; else the history is replayed (paced by its bytes).
-            let from_status = match &verdict {
-                CheckVerdict::Clear => {
-                    rebuild_from_status(pool, &id, |status| {
-                        at_start(status) == AtStart::IfOperatorWait
-                    })
-                    .await?
-                }
-                CheckVerdict::Summary(fold) => {
-                    rebuild_from_status(pool, &id, |status| {
-                        at_start(status) == AtStart::IfOperatorWait
-                            && fold.waiting_in(Some(status)).is_none()
-                    })
-                    .await?
-                }
-                CheckVerdict::Wait | CheckVerdict::Unknown => None,
-            };
-            match from_status {
-                Some(rebuilt) => {
-                    if commit_rebuilt(pool, &rebuilt).await? {
-                        pass.from_status += 1;
-                    }
-                }
-                None => take_into(&mut batch, vec![id.clone()], &backfill.skipped, CHECKED),
-            }
-            let read_bytes = rows.saturating_mul(row_bytes);
-            metrics.wait_state_operator_wait_check_bytes_total.with(&[]).add(read_bytes);
-            pace.rest_after(started.elapsed()).await;
-            // The read budget: the rows read at the checks' rate.
-            let budget = std::time::Duration::from_secs_f64(
-                read_bytes as f64 / OPERATOR_WAIT_CHECK_BYTES_PER_SEC as f64,
-            );
-            if let Some(rest) = budget.checked_sub(started.elapsed()) {
-                tokio::time::sleep(rest).await;
-            }
-            pass.rested += 1;
-            pass.checked += 1;
-            backfill.sweep_after = Some((started_at, id));
-        }
-    }
+    publish_sweep(backfill);
     for (session_id, caller) in batch {
         let started = std::time::Instant::now();
         // The work: the history's replay and the row's write. `None`: the

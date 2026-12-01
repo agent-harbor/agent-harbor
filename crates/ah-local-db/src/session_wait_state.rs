@@ -613,17 +613,31 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
-    /// When `session_id`'s row was last written (`updated_at`, RFC 3339 in
-    /// UTC), without the rest of the row: the cache-warmth tracker's last
-    /// activity of an open session (production 0.6.18 HF-cold-open).
-    pub async fn updated_at_of(pool: &AnyPool, session_id: &str) -> crate::Result<Option<String>> {
+    /// The event times `session_id`'s row carries, without the rest of it:
+    /// its state's start (`state_since`, milliseconds since the Unix epoch)
+    /// and its wait's start (`entered_at`, RFC 3339), each `None` when the
+    /// fold knows none. The cache-warmth tracker's last activity of an open
+    /// session (production 0.6.18 HF-cold-open2). Not `updated_at`: that is
+    /// when the row was WRITTEN, and a backfill or a lazy derive writes an
+    /// idle session's row now, which made it look active (HF-cold-open).
+    pub async fn event_times_of(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<(Option<i64>, Option<String>)>> {
         let sql = portable(
             pool,
-            "SELECT updated_at FROM session_wait_state WHERE session_id = ?",
+            "SELECT state_since, entered_at FROM session_wait_state WHERE session_id = ?",
         )
         .await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
-        Ok(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?)
+        Ok(row
+            .map(|row| -> crate::Result<_> {
+                Ok((
+                    row.try_get::<Option<i64>, _>("state_since")?,
+                    row.try_get::<Option<String>, _>("entered_at")?,
+                ))
+            })
+            .transpose()?)
     }
 
     /// The rows of `session_ids` that exist, in no particular order.
@@ -940,12 +954,41 @@ impl SessionWaitStateStore {
         limit: i64,
         current_fold_version: i64,
     ) -> crate::Result<Vec<(String, String)>> {
+        Self::missing_or_stale_ended_before_after(
+            pool,
+            statuses,
+            None,
+            after,
+            limit,
+            current_fold_version,
+        )
+        .await
+    }
+
+    /// [`Self::missing_or_stale_in_statuses_after`] among the sessions that
+    /// ended before `ended_before` (RFC 3339) or have no end recorded, when
+    /// given: the sweep over the OLD ended sessions leaves the ones that
+    /// ended within the prompt cache's lifetime to their own replay (0.6.18
+    /// HF-waitstate2).
+    pub async fn missing_or_stale_ended_before_after(
+        pool: &AnyPool,
+        statuses: &[String],
+        ended_before: Option<&str>,
+        after: Option<(&str, &str)>,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<(String, String)>> {
         if statuses.is_empty() {
             return Ok(Vec::new());
         }
         let placeholders = vec!["?"; statuses.len()].join(", ");
         let after_clause = if after.is_some() {
             "AND (s.started_at < ? OR (s.started_at = ? AND s.id < ?)) "
+        } else {
+            ""
+        };
+        let ended_clause = if ended_before.is_some() {
+            "AND (s.ended_at IS NULL OR s.ended_at < ?) "
         } else {
             ""
         };
@@ -956,7 +999,7 @@ impl SessionWaitStateStore {
                  LEFT JOIN session_wait_state w ON w.session_id = s.id \
                  WHERE s.status IN ({placeholders}) \
                  AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
-                 {after_clause}\
+                 {ended_clause}{after_clause}\
                  ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
             ),
         )
@@ -966,6 +1009,9 @@ impl SessionWaitStateStore {
             query = query.bind(status);
         }
         query = query.bind(current_fold_version);
+        if let Some(ended_before) = ended_before {
+            query = query.bind(ended_before);
+        }
         if let Some((started_at, id)) = after {
             query = query.bind(started_at).bind(started_at).bind(id);
         }
@@ -978,6 +1024,39 @@ impl SessionWaitStateStore {
                 ))
             })
             .collect()
+    }
+
+    /// How many sessions of the `sessions` table whose `status` is one of
+    /// `statuses` have no row, a `partial` one or one of another fold version:
+    /// the work a sweep over them starts with (0.6.18 HF-waitstate2, its
+    /// progress gauge).
+    pub async fn count_missing_or_stale_in_statuses(
+        pool: &AnyPool,
+        statuses: &[String],
+        ended_before: &str,
+        current_fold_version: i64,
+    ) -> crate::Result<i64> {
+        if statuses.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT COUNT(*) AS pending FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 AND (s.ended_at IS NULL OR s.ended_at < ?)"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        let row = query.bind(current_fold_version).bind(ended_before).fetch_one(pool).await?;
+        Ok(row.try_get("pending")?)
     }
 
     /// Whether `session_id`'s stored events (`session_events`) include one

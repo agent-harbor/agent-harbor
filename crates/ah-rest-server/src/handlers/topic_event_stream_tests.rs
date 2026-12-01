@@ -855,3 +855,185 @@ async fn a_lagged_follower_resumes_from_the_store_at_its_cursor() {
         "no whole-history load for a lag"
     );
 }
+
+/// HF-sse-producer: a direct session's recording, `events` written with
+/// their `event_idx`, closed with a terminal status (which flushes it).
+fn record_direct_session(
+    dir: &std::path::Path,
+    id: &str,
+    events: impl IntoIterator<Item = (u32, SessionEvent)>,
+) -> std::path::PathBuf {
+    let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+        dir.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let mut last = 0;
+    for (event_idx, event) in events {
+        registry.write_event(id, &event, event_idx).expect("recorded");
+        last = event_idx;
+    }
+    registry
+        .write_event(id, &status(u64::from(last) + 1), last + 1)
+        .expect("the terminal status");
+    drop(registry);
+    crate::ahr_events::events_ahr_path(dir, id)
+}
+
+fn stored(event: &SessionEvent, anchor: Option<u64>) -> String {
+    let payload = serde_json::to_string(event).expect("a payload");
+    match anchor {
+        Some(anchor) => crate::models::with_stream_anchor(payload, anchor),
+        None => payload,
+    }
+}
+
+/// Every page of a gap, `limit` at a time, from `after` through `through`.
+fn pages_of(
+    mut read: impl FnMut(HistoryRange) -> HistoryPage,
+    after: Option<EventId>,
+    through: Option<EventId>,
+    limit: usize,
+) -> Vec<Vec<(EventId, SessionEvent)>> {
+    let mut pages = Vec::new();
+    let mut after = after;
+    loop {
+        let page = read(HistoryRange {
+            after,
+            through,
+            limit,
+            high_water: None,
+        });
+        after = page.events.last().map(|(id, _)| *id).or(after);
+        let more = page.more;
+        pages.push(page.events);
+        if !more {
+            return pages;
+        }
+    }
+}
+
+/// HF-sse-producer: the streamed history of a direct session is exactly the
+/// whole read's, page for page: the hub's own events at `p.k` among the
+/// uploads, a mirror of a stored event dropped, of two events sharing an id
+/// the first, and a range cut at both ends.
+#[test]
+fn a_streamed_producer_history_is_the_assembled_history() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let id = "hf-sse-producer-exact";
+    let hub_event = log(1001);
+    let rows = vec![
+        (1, stored(&hub_event, Some(3))),
+        (2, stored(&log(1002), Some(3))),
+        (3, stored(&log(1003), None)),
+        (4, stored(&log(1004), Some(15))),
+    ];
+    let mut recorded: Vec<(u32, SessionEvent)> = (1..=20).map(|n| (n, log(u64::from(n)))).collect();
+    recorded.push((20, log(9_999)));
+    recorded.push((21, hub_event.clone()));
+    let path = record_direct_session(tmp.path(), id, recorded);
+
+    let mut from_file = Vec::new();
+    crate::ahr_events::visit_indexed_session_events(&path, |idx, event| {
+        from_file.push((idx, event))
+    })
+    .expect("the recording");
+    let whole = assemble_producer_history(rows.clone(), from_file);
+    for (after, through, limit) in [
+        (None, None, 4),
+        (Some(EventId::from(3)), None, 5),
+        (Some(EventId::from(10)), Some(EventId::from(15)), 3),
+        (Some(EventId::new(3, 1)), Some(EventId::new(15, 1)), 100),
+    ] {
+        let expected = pages_of(|range| page_of(&whole, range), after, through, limit);
+        let mut stream = ProducerStream::new(rows.clone(), Some(&path));
+        let streamed = pages_of(|range| stream.page(range), after, through, limit);
+        assert_eq!(
+            streamed, expected,
+            "after {after:?} through {through:?} limit {limit}"
+        );
+    }
+}
+
+/// HF-sse-producer's events: a direct session of this many uploads.
+const DIRECT_HISTORY: u32 = 200_000;
+/// How far its lagged follower is behind.
+const DIRECT_LAG: u32 = 2_000;
+
+/// HF-sse-producer: a lagged follower of a 200,000-event direct session
+/// resumes through the production history reader with no whole read: it
+/// gets every event after its cursor, once and in order, while the reader
+/// holds at most one block of the recording and one page. Revert check:
+/// with the whole read, the history is loaded (and held) whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagged_follower_of_a_direct_session_streams_its_gap() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let id = "hf-sse-producer-lag";
+    let path = record_direct_session(
+        tmp.path(),
+        id,
+        (1..=DIRECT_HISTORY).map(|n| (n, log(u64::from(n)))),
+    );
+    let mut largest_block = 0;
+    let mut blocks = crate::ahr_events::IndexedEventBlocks::open(&path).expect("open");
+    while let Some(block) = blocks.next_block().expect("a block") {
+        largest_block = largest_block.max(block.len());
+    }
+
+    let mut config = crate::ServerConfig::default();
+    config.recordings_dir = Some(tmp.path().to_path_buf());
+    let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.db = Arc::new(
+        ah_local_db::Database::open(
+            &format!("sqlite:{}", tmp.path().join("hub.sqlite").display()),
+            &Default::default(),
+        )
+        .await
+        .expect("a file database"),
+    );
+
+    MOST_STREAM_BUFFERED.store(0, Ordering::Relaxed);
+    let loads_before = crate::handlers::sessions::history_loads_of(id);
+    let history = state_history(&state);
+    let mut after = Some(EventId::from(u64::from(DIRECT_HISTORY - DIRECT_LAG)));
+    let mut received = Vec::new();
+    loop {
+        let page = history(
+            id.to_string(),
+            Numbering::Producer,
+            HistoryRange {
+                after,
+                through: None,
+                limit: HISTORY_PAGE,
+                high_water: None,
+            },
+        )
+        .await
+        .expect("a page");
+        after = page.events.last().map(|(id, _)| *id).or(after);
+        received.extend(page.events.into_iter().map(|(id, _)| id));
+        if !page.more {
+            break;
+        }
+    }
+    let expected: Vec<EventId> = (DIRECT_HISTORY - DIRECT_LAG + 1..=DIRECT_HISTORY + 1)
+        .map(|n| EventId::from(u64::from(n)))
+        .collect();
+    assert_eq!(
+        received, expected,
+        "every event after the cursor, once, in order"
+    );
+    assert_eq!(
+        crate::handlers::sessions::history_loads_of(id),
+        loads_before,
+        "no whole read of the history"
+    );
+    let most = MOST_STREAM_BUFFERED.load(Ordering::Relaxed);
+    assert!(
+        most > 0 && most <= largest_block + HISTORY_PAGE + 1,
+        "the reader held {most} events (a block holds at most {largest_block}, a page \
+         {HISTORY_PAGE}) of a {DIRECT_HISTORY}-event history"
+    );
+}

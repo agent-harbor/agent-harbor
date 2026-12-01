@@ -132,6 +132,51 @@ fn state_history(state: &AppState) -> HistoryReader {
             let paging = Arc::clone(&paging);
             Box::pin(async move {
                 let mut held = paging.lock().await;
+                // HF-sse-producer: a producer-numbered gap is streamed a block
+                // at a time, never read whole.
+                if held.is_none() {
+                    if numbering == Numbering::Producer {
+                        let stream = ProducerStream::open(&state, &session_id).await;
+                        *held = Some(GapPaging::Producer(Some(Box::new(stream))));
+                    }
+                }
+                if let Some(GapPaging::Producer(stream)) = held.as_mut() {
+                    let taken = stream.take()?;
+                    let started = std::time::Instant::now();
+                    let (mut taken, page) = on_blocking_pool(async move {
+                        let mut taken = taken;
+                        let page = taken.page(range);
+                        (taken, page)
+                    })
+                    .await?;
+                    taken.elapsed += started.elapsed();
+                    if page.more {
+                        *stream = Some(taken);
+                    } else {
+                        note_large_history(
+                            &session_id,
+                            "topic_history_stream",
+                            numbering,
+                            range.after.is_some() || taken.first_after.is_some(),
+                            taken.streamed,
+                            std::time::Instant::now() - taken.elapsed,
+                        );
+                        if taken.out_of_order > 0 {
+                            // The merge's documented limit, seen in production.
+                            tracing::warn!(
+                                target: ah_hub_metrics::PERF_TARGET,
+                                session_id,
+                                out_of_order = taken.out_of_order,
+                                streamed = taken.streamed,
+                                "a direct session's recording held events below one read \
+                                 before them; the streamed history passed them where they \
+                                 came (HF-sse-producer)"
+                            );
+                        }
+                        *held = None;
+                    }
+                    return Some(page);
+                }
                 if held.is_none() {
                     let source = match numbering {
                         Numbering::Store => resume_source(
@@ -145,7 +190,13 @@ fn state_history(state: &AppState) -> HistoryReader {
                         GapSource::Ranged => GapPaging::Ranged,
                         GapSource::Unnumbered => return None,
                         GapSource::Whole => GapPaging::Whole(Arc::new(
-                            whole_history_off_worker(&state, &session_id, numbering).await?,
+                            whole_history_off_worker(
+                                &state,
+                                &session_id,
+                                numbering,
+                                range.after.is_some(),
+                            )
+                            .await?,
                         )),
                     });
                 }
@@ -156,7 +207,13 @@ fn state_history(state: &AppState) -> HistoryReader {
                         // The key read failed: read the gap whole instead.
                         None => {
                             let whole = Arc::new(
-                                whole_history_off_worker(&state, &session_id, numbering).await?,
+                                whole_history_off_worker(
+                                    &state,
+                                    &session_id,
+                                    numbering,
+                                    range.after.is_some(),
+                                )
+                                .await?,
                             );
                             let page = page_of(&whole, range);
                             *held = Some(GapPaging::Whole(whole));
@@ -184,6 +241,208 @@ enum GapPaging {
     Ranged,
     /// From the whole history, read once for the gap.
     Whole(NumberedHistory),
+    /// A producer-numbered session's history, streamed (HF-sse-producer);
+    /// `None` only while a page is being read.
+    Producer(Option<Box<ProducerStream>>),
+}
+
+/// The most events a [`ProducerStream`] held at once (tests: its bound).
+#[cfg(test)]
+pub(crate) static MOST_STREAM_BUFFERED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A producer-numbered (direct) session's history streamed in id order
+/// (production hotfix HF-sse-producer, 0.6.18): the same events with the same
+/// ids, in the same order, as [`assemble_producer_history`] over the whole
+/// history, while holding only the hub's own stored rows, one block of the
+/// recording and one page. Production, Build C: such histories of 1.6-4.3 M
+/// events were read whole (up to 153 s and gigabytes each) on every lag of
+/// their followers.
+///
+/// The merge relies on the recording's uploads coming in `event_idx` order (a
+/// producer's sequence is gapless and rising). A recorded event that is not
+/// (an unmatched mirror of the hub's own event, numbered by the hub's count)
+/// is counted in `out_of_order` and passed where it comes, which a follower
+/// past its id would not get; the whole read placed it by its id.
+pub(crate) struct ProducerStream {
+    rows: VecDeque<(EventId, SessionEvent)>,
+    mirrored: std::collections::HashMap<Vec<u8>, usize>,
+    blocks: Option<crate::ahr_events::IndexedEventBlocks>,
+    recorded: VecDeque<(EventId, SessionEvent)>,
+    last_recorded: Option<EventId>,
+    last_out: Option<EventId>,
+    ahead: Option<(EventId, SessionEvent)>,
+    /// Events passed into pages so far.
+    pub(crate) streamed: usize,
+    /// Time spent reading, over the pages.
+    pub(crate) elapsed: std::time::Duration,
+    /// The cursor of the gap's first page.
+    pub(crate) first_after: Option<EventId>,
+    /// Recorded events below one read before them (see above).
+    pub(crate) out_of_order: usize,
+}
+
+impl ProducerStream {
+    /// The stream of `session_id`: its stored rows (one read, as
+    /// [`producer_history`]'s) and its recording, opened, not read.
+    async fn open(state: &AppState, session_id: &str) -> Self {
+        let rows = match ah_local_db::SessionEventStore::new(state.db.pool())
+            .read_after(session_id, 0)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|row| Some((u64::try_from(row.seq).ok()?, row.payload?)))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    "reading a direct session's stored events: {error}"
+                );
+                Vec::new()
+            }
+        };
+        let path = super::sessions::session_ahr_events_path(state, session_id).await;
+        Self::new(rows, path.as_deref())
+    }
+
+    /// The stream of the stored `rows` (`seq`, payload) and the recording at
+    /// `path`, with [`assemble_producer_history`]'s ids and mirror rule.
+    pub(crate) fn new(rows: Vec<(u64, String)>, path: Option<&std::path::Path>) -> Self {
+        let mut mirrored = std::collections::HashMap::new();
+        let mut stored = Vec::with_capacity(rows.len());
+        for (seq, payload) in rows {
+            let Ok(event) = serde_json::from_str::<SessionEvent>(&payload) else {
+                continue;
+            };
+            let anchor = crate::models::stream_anchor_of(&payload).unwrap_or(0);
+            *mirrored.entry(serde_json::to_vec(&event).unwrap_or_default()).or_default() += 1;
+            stored.push((
+                EventId::new(anchor, u32::try_from(seq).unwrap_or(u32::MAX)),
+                event,
+            ));
+        }
+        // Stable: rows sharing an id keep their order, as the whole read's.
+        stored.sort_by_key(|(id, _)| *id);
+        let blocks =
+            path.and_then(
+                |path| match crate::ahr_events::IndexedEventBlocks::open(path) {
+                    Ok(blocks) => Some(blocks),
+                    Err(error) => {
+                        tracing::warn!("opening a direct session's recording: {error:#}");
+                        None
+                    }
+                },
+            );
+        Self {
+            rows: stored.into(),
+            mirrored,
+            blocks,
+            recorded: VecDeque::new(),
+            last_recorded: None,
+            last_out: None,
+            ahead: None,
+            streamed: 0,
+            elapsed: std::time::Duration::ZERO,
+            first_after: None,
+            out_of_order: 0,
+        }
+    }
+
+    /// Read blocks until one holds an event to pass, or the recording ends.
+    fn refill(&mut self) {
+        while self.recorded.is_empty() {
+            let Some(blocks) = self.blocks.as_mut() else {
+                return;
+            };
+            match blocks.next_block() {
+                Ok(Some(events)) => {
+                    for (event_idx, event) in events {
+                        let key = serde_json::to_vec(&event).unwrap_or_default();
+                        if let Some(count) = self.mirrored.get_mut(&key) {
+                            if *count > 0 {
+                                *count -= 1;
+                                continue;
+                            }
+                        }
+                        let id = EventId::from(u64::from(event_idx));
+                        if self.last_recorded.is_some_and(|last| id < last) {
+                            self.out_of_order += 1;
+                        }
+                        self.last_recorded = Some(id);
+                        self.recorded.push_back((id, event));
+                    }
+                }
+                Ok(None) => self.blocks = None,
+                Err(error) => {
+                    tracing::warn!("reading a direct session's recording: {error:#}");
+                    self.blocks = None;
+                }
+            }
+        }
+    }
+
+    /// The next event in id order; of events sharing an id the first.
+    fn pop(&mut self) -> Option<(EventId, SessionEvent)> {
+        loop {
+            self.refill();
+            let take_row = match (self.rows.front(), self.recorded.front()) {
+                (Some(row), Some(recorded)) => row.0 <= recorded.0,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return None,
+            };
+            let item = if take_row {
+                self.rows.pop_front()
+            } else {
+                self.recorded.pop_front()
+            }?;
+            if self.last_out == Some(item.0) {
+                continue;
+            }
+            self.last_out = Some(item.0);
+            return Some(item);
+        }
+    }
+
+    fn peek_id(&mut self) -> Option<EventId> {
+        if self.ahead.is_none() {
+            self.ahead = self.pop();
+        }
+        self.ahead.as_ref().map(|(id, _)| *id)
+    }
+
+    /// The page `range` of the history, as [`page_of`] cuts it from the
+    /// whole; the events before it are passed over, unkept.
+    pub(crate) fn page(&mut self, range: HistoryRange) -> HistoryPage {
+        if self.streamed == 0 && self.first_after.is_none() {
+            self.first_after = range.after;
+        }
+        let mut page = HistoryPage::default();
+        while let Some(id) = self.peek_id() {
+            if range.after.is_some_and(|after| id <= after) {
+                self.ahead = None;
+                continue;
+            }
+            if range.through.is_some_and(|through| id > through) {
+                break;
+            }
+            if page.events.len() == range.limit {
+                page.more = true;
+                break;
+            }
+            if let Some(item) = self.ahead.take() {
+                self.streamed += 1;
+                page.events.push(item);
+            }
+            #[cfg(test)]
+            MOST_STREAM_BUFFERED.fetch_max(
+                self.recorded.len() + page.events.len() + 1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        page
+    }
 }
 
 /// Where a store-numbered gap is read from ([`gap_source_of`]).
@@ -373,13 +632,21 @@ async fn whole_history_off_worker(
     state: &AppState,
     session_id: &str,
     numbering: Numbering,
+    cursor: bool,
 ) -> Option<Vec<(EventId, SessionEvent)>> {
     let (state, session_id) = (state.clone(), session_id.to_string());
     on_blocking_pool(async move {
         let started = std::time::Instant::now();
         let history = whole_history(&state, &session_id, numbering).await;
         let events = history.as_ref().map_or(0, Vec::len);
-        note_large_history(&session_id, "topic_history", numbering, events, started);
+        note_large_history(
+            &session_id,
+            "topic_history",
+            numbering,
+            cursor,
+            events,
+            started,
+        );
         history
     })
     .await
@@ -392,6 +659,7 @@ fn note_large_history(
     session_id: &str,
     read: &'static str,
     numbering: Numbering,
+    cursor: bool,
     events: usize,
     started: std::time::Instant,
 ) {
@@ -405,9 +673,11 @@ fn note_large_history(
             session_id,
             read,
             numbering,
+            cursor = if cursor { "set" } else { "none" },
             events,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "an event stream read a session's whole history (on the blocking pool, HF-sse-body)"
+            "an event stream read a session's history (off the async workers: HF-sse-body, \
+             HF-sse-producer)"
         );
     }
 }
@@ -468,6 +738,7 @@ fn state_positions(state: &AppState) -> PositionReader {
                         &session_id,
                         "topic_state_positions",
                         numbering,
+                        true,
                         merged.len(),
                         started,
                     );
