@@ -1,0 +1,4401 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* rb-sandbox-and-io-monitor: manifest format md m6 system build user keys and forward compatibility
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/manifest format md m6 system build user keys and forward compatibility
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: manifest format md m6 system build user keys and forward compatibility
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: manifest format md native example duplicate targets and limitations
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/manifest format md native example duplicate targets and limitations
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: manifest format md native example duplicate targets and limitations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md entering an image the shim cannot enter
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md entering an image the shim cannot enter
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md entering an image the shim cannot enter
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md inline raw syscall site scan later scan synchronization
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md inline raw syscall site scan later scan synchronization
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md inline raw syscall site scan later scan synchronization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md inline raw syscall site scan system runtime exclusions
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md inline raw syscall site scan system runtime exclusions
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md inline raw syscall site scan system runtime exclusions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md inputs and shim control abi
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md inputs and shim control abi
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md inputs and shim control abi
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md resolution evidence and links a dropped path was resolved through
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md resolution evidence and links a dropped path was resolved through
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md resolution evidence and links a dropped path was resolved through
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md trap signal virtualization asynchronous delivery
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md trap signal virtualization asynchronous delivery
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md trap signal virtualization asynchronous delivery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: monitor hook shim md windows install backend requirement
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/monitor hook shim md windows install backend requirement
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: monitor hook shim md windows install backend requirement
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: readme md execution instructions and why a separate throwaway distro
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/readme md execution instructions and why a separate throwaway distro
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: readme md execution instructions and why a separate throwaway distro
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: sandbox and monitoring md the network dimension proposed runtime enforcement milestone
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/sandbox and monitoring md the network dimension proposed runtime enforcement milestone
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: sandbox and monitoring md the network dimension proposed runtime enforcement milestone
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: windows system resources md 2 1 requireselevation
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/windows system resources md 2 1 requireselevation
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: windows system resources md 2 1 requireselevation
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: windows system resources md 2 1 where the substitution happens
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/windows system resources md 2 1 where the substitution happens
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: windows system resources md 2 1 where the substitution happens
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: windows system resources md 2 3
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/windows system resources md 2 3
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: windows system resources md 2 3
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: windows system resources md two axis classification and 2 1 s runner registration example
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/windows system resources md two axis classification and 2 1 s runner registration example
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: windows system resources md two axis classification and 2 1 s runner registration example
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: a crash after disk publication can leave a permanently false completeness claim
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/a crash after disk publication can leave a permanently false completeness claim
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: a crash after disk publication can leave a permanently false completeness claim
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: a runtime dependency absent at first observation is exempted from missing dependency detection
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/a runtime dependency absent at first observation is exempted from missing dependency detection
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: a runtime dependency absent at first observation is exempted from missing dependency detection
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: a storage additive change is incorrectly treated as gc compatible
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/a storage additive change is incorrectly treated as gc compatible
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: a storage additive change is incorrectly treated as gc compatible
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: absence of an embedded path does not prove path independent output
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/absence of an embedded path does not prove path independent output
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: absence of an embedded path does not prove path independent output
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: default portable caching introduces an unbounded retention plane
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/default portable caching introduces an unbounded retention plane
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: default portable caching introduces an unbounded retention plane
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: destructive symlink and overwrite fixes are described as not landed under an implemented status
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/destructive symlink and overwrite fixes are described as not landed under an implemented status
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: destructive symlink and overwrite fixes are described as not landed under an implemented status
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: direct mode recovery has no exclusion from live writers
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/direct mode recovery has no exclusion from live writers
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: direct mode recovery has no exclusion from live writers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: eager gc can remove dependencies from an active build
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/eager gc can remove dependencies from an active build
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: eager gc can remove dependencies from an active build
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: index recovery loses liveness information without suspending later gc
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/index recovery loses liveness information without suspending later gc
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: index recovery loses liveness information without suspending later gc
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: multi output restore has no partial commit recovery protocol
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/multi output restore has no partial commit recovery protocol
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: multi output restore has no partial commit recovery protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: output addressed dependency binding has no defined scheduling point
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/output addressed dependency binding has no defined scheduling point
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: output addressed dependency binding has no defined scheduling point
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: post layout finalizers can mutate an already shared source inode
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/post layout finalizers can mutate an already shared source inode
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: post layout finalizers can mutate an already shared source inode
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: prefix identity covers executable bits but normal verification deliberately omits them
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/prefix identity covers executable bits but normal verification deliberately omits them
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: prefix identity covers executable bits but normal verification deliberately omits them
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: restore completeness depends on why payloads were stored
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/restore completeness depends on why payloads were stored
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: restore completeness depends on why payloads were stored
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: shared prefixes have no confidentiality boundary
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/shared prefixes have no confidentiality boundary
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: shared prefixes have no confidentiality boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: shared writable memoization permits cross tenant cache poisoning
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/shared writable memoization permits cross tenant cache poisoning
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: shared writable memoization permits cross tenant cache poisoning
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: the acknowledged insert versus flatten race does not necessarily trigger fallback
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/the acknowledged insert versus flatten race does not necessarily trigger fallback
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: the acknowledged insert versus flatten race does not necessarily trigger fallback
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: the collector cannot reclaim an unrooted reference cycle
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/the collector cannot reclaim an unrooted reference cycle
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: the collector cannot reclaim an unrooted reference cycle
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: the mixed version acceptance criteria require contradictory outcomes
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/the mixed version acceptance criteria require contradictory outcomes
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: the mixed version acceptance criteria require contradictory outcomes
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: the newest alias cannot detect a rewrite of a different container
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/the newest alias cannot detect a rewrite of a different container
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: the newest alias cannot detect a rewrite of a different container
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: the rename loser can index an incompletely published winner
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/the rename loser can index an incompletely published winner
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: the rename loser can index an incompletely published winner
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-store-and-local-caching: tool changes can escape non monitored action keys
+:PROPERTIES:
+:ID: r1/rb-store-and-local-caching/tool changes can escape non monitored action keys
+:ROUND: r1
+:CLUSTER: rb-store-and-local-caching
+:KEY: tool changes can escape non monitored action keys
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: glossary md graph fragment owned effect claim
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/glossary md graph fragment owned effect claim
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: glossary md graph fragment owned effect claim
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild cache consultation latency md metrics reprobuild monitor overhead md metrics
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild cache consultation latency md metrics reprobuild monitor overhead md metrics
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild cache consultation latency md metrics reprobuild monitor overhead md metrics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild dotfiles replacement md pre flight step 6a step 7 failure modes and recovery
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild dotfiles replacement md pre flight step 6a step 7 failure modes and recovery
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild dotfiles replacement md pre flight step 6a step 7 failure modes and recovery
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild dotfiles replacement md steps 4 5 step 7 pass criteria
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild dotfiles replacement md steps 4 5 step 7 pass criteria
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild dotfiles replacement md steps 4 5 step 7 pass criteria
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild fs snoop md fixture expected behavior failure semantics
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild fs snoop md fixture expected behavior failure semantics
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild fs snoop md fixture expected behavior failure semantics
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild local build engine md expected behavior reprobuild build engine api md failure semantics
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild local build engine md expected behavior reprobuild build engine api md failure semantics
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild local build engine md expected behavior reprobuild build engine api md failure semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild local build engine md fixture expected behavior
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild local build engine md fixture expected behavior
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild local build engine md fixture expected behavior
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild md documents regression gates shared benchmark design guidelines md required sections
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild md documents regression gates shared benchmark design guidelines md required sections
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild md documents regression gates shared benchmark design guidelines md required sections
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild monitored cache md fixture expected behavior
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild monitored cache md fixture expected behavior
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild monitored cache md fixture expected behavior
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild multi project composition md commands
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild multi project composition md commands
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild multi project composition md commands
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild multi project composition md fixture expected behavior
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild multi project composition md fixture expected behavior
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild multi project composition md fixture expected behavior
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: reprobuild workspace lock dependencies md purpose commands release gate
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/reprobuild workspace lock dependencies md purpose commands release gate
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: reprobuild workspace lock dependencies md purpose commands release gate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: shared benchmark design guidelines md required metadata processes a harness starts reprobuild cache consultation latency md definitions
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/shared benchmark design guidelines md required metadata processes a harness starts reprobuild cache consultation latency md definitions
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: shared benchmark design guidelines md required metadata processes a harness starts reprobuild cache consultation latency md definitions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-and-benchmark-designs: test suite architecture guidelines md tests do not change the invoking user s home
+:PROPERTIES:
+:ID: r1/rb-test-and-benchmark-designs/test suite architecture guidelines md tests do not change the invoking user s home
+:ROUND: r1
+:CLUSTER: rb-test-and-benchmark-designs
+:KEY: test suite architecture guidelines md tests do not change the invoking user s home
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: a bounded best effort sweep can block forever on one provider
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/a bounded best effort sweep can block forever on one provider
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: a bounded best effort sweep can block forever on one provider
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: a client s engine upgrade can terminate another project s active work
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/a client s engine upgrade can terminate another project s active work
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: a client s engine upgrade can terminate another project s active work
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: a mandatory engine binding check is introduced as an ignorable optional field
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/a mandatory engine binding check is introduced as an ignorable optional field
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: a mandatory engine binding check is introduced as an ignorable optional field
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: a per group lease is promised without a durable per group authority
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/a per group lease is promised without a durable per group authority
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: a per group lease is promised without a durable per group authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: an unsupported locking environment is accepted through the default location
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/an unsupported locking environment is accepted through the default location
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: an unsupported locking environment is accepted through the default location
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: certificates do not bind the tested dependency lock for record store projects
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/certificates do not bind the tested dependency lock for record store projects
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: certificates do not bind the tested dependency lock for record store projects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: crash recovery begins too late to recover a resource created before its binding is recorded
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/crash recovery begins too late to recover a resource created before its binding is recorded
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: crash recovery begins too late to recover a resource created before its binding is recorded
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: equal before and after content ids do not prove one tested state
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/equal before and after content ids do not prove one tested state
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: equal before and after content ids do not prove one tested state
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: http resource consumption is not bounded by the five second ingress deadline
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/http resource consumption is not bounded by the five second ingress deadline
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: http resource consumption is not bounded by the five second ingress deadline
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: immediate does not provide the promised daemonless up test down lifecycle
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/immediate does not provide the promised daemonless up test down lifecycle
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: immediate does not provide the promised daemonless up test down lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: last holder release can create a permanently unreapable resource
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/last holder release can create a permanently unreapable resource
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: last holder release can create a permanently unreapable resource
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: lock refresh is ordered before tests not before the whole computation being certified
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/lock refresh is ordered before tests not before the whole computation being certified
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: lock refresh is ordered before tests not before the whole computation being certified
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: remote access exposes a command execution bearer token over plaintext http
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/remote access exposes a command execution bearer token over plaintext http
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: remote access exposes a command execution bearer token over plaintext http
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: resource liveness ends before execution liveness
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/resource liveness ends before execution liveness
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: resource liveness ends before execution liveness
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: shared in use locks exclude reapers but not destructive reconciliation by another consumer
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/shared in use locks exclude reapers but not destructive reconciliation by another consumer
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: shared in use locks exclude reapers but not destructive reconciliation by another consumer
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: system mode has an unclosed root execution boundary
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/system mode has an unclosed root execution boundary
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: system mode has an unclosed root execution boundary
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: the linux placement model provides neither the promised action kill domain nor invariant resource ancestry
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/the linux placement model provides neither the promised action kill domain nor invariant resource ancestry
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: the linux placement model provides neither the promised action kill domain nor invariant resource ancestry
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: the macos emptiness check cannot establish the stated no orphan guarantee
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/the macos emptiness check cannot establish the stated no orphan guarantee
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: the macos emptiness check cannot establish the stated no orphan guarantee
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-test-edges-daemons-and-resources: the proposed regression guard rejects explicitly permitted tests
+:PROPERTIES:
+:ID: r1/rb-test-edges-daemons-and-resources/the proposed regression guard rejects explicitly permitted tests
+:ROUND: r1
+:CLUSTER: rb-test-edges-daemons-and-resources
+:KEY: the proposed regression guard rejects explicitly permitted tests
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: a resumed fork has no stable operation identity or baseline snapshot
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/a resumed fork has no stable operation identity or baseline snapshot
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: a resumed fork has no stable operation identity or baseline snapshot
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: an emitter upgrade can carry one repository s environment into another
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/an emitter upgrade can carry one repository s environment into another
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: an emitter upgrade can carry one repository s environment into another
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: checkout placement changes whether a locked dependency is a producer or a host tool
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/checkout placement changes whether a locked dependency is a producer or a host tool
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: checkout placement changes whether a locked dependency is a producer or a host tool
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: clone recovery can delete a directory it does not own
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/clone recovery can delete a directory it does not own
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: clone recovery can delete a directory it does not own
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: deletion safety does not account for surviving nested checkouts
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/deletion safety does not account for surviving nested checkouts
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: deletion safety does not account for surviving nested checkouts
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: fetching repository content silently grants shell execution trust
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/fetching repository content silently grants shell execution trust
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: fetching repository content silently grants shell execution trust
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: immutable lock keys do not identify the state stored under them
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/immutable lock keys do not identify the state stored under them
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: immutable lock keys do not identify the state stored under them
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: indirect membership changes bypass the affected repository gate
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/indirect membership changes bypass the affected repository gate
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: indirect membership changes bypass the affected repository gate
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: library dependency resolution has two incompatible authorities
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/library dependency resolution has two incompatible authorities
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: library dependency resolution has two incompatible authorities
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: required publication fails open when the backend has no upstream
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/required publication fails open when the backend has no upstream
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: required publication fails open when the backend has no upstream
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: the default ci reproducibility requirement is not implemented
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/the default ci reproducibility requirement is not implemented
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: the default ci reproducibility requirement is not implemented
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: the named target bypasses shared dependency protection
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/the named target bypasses shared dependency protection
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: the named target bypasses shared dependency protection
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: the specified conflict predictor is insufficient for rebases
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/the specified conflict predictor is insufficient for rebases
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: the specified conflict predictor is insufficient for rebases
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: the valid empty workspace state is forbidden by its schema
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/the valid empty workspace state is forbidden by its schema
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: the valid empty workspace state is forbidden by its schema
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: valid membership identities cannot be represented unambiguously in locks
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/valid membership identities cannot be represented unambiguously in locks
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: valid membership identities cannot be represented unambiguously in locks
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: workspace materialization has no destination ownership or confinement contract
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/workspace materialization has no destination ownership or confinement contract
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: workspace materialization has no destination ownership or confinement contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-workspace-and-multirepo: workspace wide atomicity has no execution failure contract
+:PROPERTIES:
+:ID: r1/rb-workspace-and-multirepo/workspace wide atomicity has no execution failure contract
+:ROUND: r1
+:CLUSTER: rb-workspace-and-multirepo
+:KEY: workspace wide atomicity has no execution failure contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: 1 1 workaround is not an enforceable transport capability
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/1 1 workaround is not an enforceable transport capability
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: 1 1 workaround is not an enforceable transport capability
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: a copied store is accepted as a second legitimate holder
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/a copied store is accepted as a second legitimate holder
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: a copied store is accepted as a second legitimate holder
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: atomic file replacement does not make the binding transition atomic
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/atomic file replacement does not make the binding transition atomic
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: atomic file replacement does not make the binding transition atomic
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: automatic renewal contradicts the promised persistence of token revocation
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/automatic renewal contradicts the promised persistence of token revocation
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: automatic renewal contradicts the promised persistence of token revocation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: cloud code is a denylist exception to the promised allowlist
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/cloud code is a denylist exception to the promised allowlist
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: cloud code is a denylist exception to the promised allowlist
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: credential removal has no bounded effect on existing tunnels
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/credential removal has no bounded effect on existing tunnels
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: credential removal has no bounded effect on existing tunnels
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: dns resolution bypasses the proxy port restriction
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/dns resolution bypasses the proxy port restriction
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: dns resolution bypasses the proxy port restriction
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: executable discovery is treated as authority to read the ca key
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/executable discovery is treated as authority to read the ca key
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: executable discovery is treated as authority to read the ca key
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: executor enrollment is not authorization to export all native sessions
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/executor enrollment is not authorization to export all native sessions
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: executor enrollment is not authorization to export all native sessions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: guest isolation does not cover ordinary host relays
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/guest isolation does not cover ordinary host relays
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: guest isolation does not cover ordinary host relays
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: no isolation contract for sharing this proxy among untrusted tenants
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/no isolation contract for sharing this proxy among untrusted tenants
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: no isolation contract for sharing this proxy among untrusted tenants
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: per request rollover breaks account bound multi request operations
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/per request rollover breaks account bound multi request operations
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: per request rollover breaks account bound multi request operations
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: placeholder isolation expires after one hour
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/placeholder isolation expires after one hour
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: placeholder isolation expires after one hour
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: placeholder only bypass is not fail closed for repository contents
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/placeholder only bypass is not fail closed for repository contents
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: placeholder only bypass is not fail closed for repository contents
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: provider restricted policies reject valid goose and qwen accounts
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/provider restricted policies reject valid goose and qwen accounts
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: provider restricted policies reject valid goose and qwen accounts
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: rollover can select an account incompatible with the running client
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/rollover can select an account incompatible with the running client
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: rollover can select an account incompatible with the running client
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: several installation paths cannot deliver the required macos trust state
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/several installation paths cannot deliver the required macos trust state
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: several installation paths cannot deliver the required macos trust state
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: successful proxy refresh still leaves the client s request failed
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/successful proxy refresh still leaves the client s request failed
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: successful proxy refresh still leaves the client s request failed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: system trusted root containment is assumed without the relevant negative test
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/system trusted root containment is assumed without the relevant negative test
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: system trusted root containment is assumed without the relevant negative test
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* remote-llm-proxy: the general control plane can send credentials over non loopback http
+:PROPERTIES:
+:ID: r1/remote-llm-proxy/the general control plane can send credentials over non loopback http
+:ROUND: r1
+:CLUSTER: remote-llm-proxy
+:KEY: the general control plane can send credentials over non loopback http
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: an expression file digest is not its evaluation input closure
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/an expression file digest is not its evaluation input closure
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: an expression file digest is not its evaluation input closure
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: atomic publication does not bind evidence to an execution attempt
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/atomic publication does not bind evidence to an execution attempt
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: atomic publication does not bind evidence to an execution attempt
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (private per-execution capture; test_wrapped_monitor_evidence_ownership.nim). Doc correction reprobuild a7f2dc45d not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: cold cache dry runs have no defined non mutating behavior
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/cold cache dry runs have no defined non mutating behavior
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: cold cache dry runs have no defined non mutating behavior
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 8089c49c6
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: current bootstrap cache descriptions omit required invalidation inputs
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/current bootstrap cache descriptions omit required invalidation inputs
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: current bootstrap cache descriptions omit required invalidation inputs
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: denied candidates can block admissible work and produce false deadlocks
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/denied candidates can block admissible work and produce false deadlocks
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: denied candidates can block admissible work and produce false deadlocks
+:SEVERITY: HIGH
+:STATE: checked
+:REF: holds in part (medium; stall via synchronous batch retry, spec already ideal, no spec edit owed); held in reports/d024/ledger-waiting.json for a filing place (bound reached), provisional record in reprobuild-pm/issues/ not filed; no contract state fits
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: expression support has no specified post evaluation validation boundary
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/expression support has no specified post evaluation validation boundary
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: expression support has no specified post evaluation validation boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (evaluated values are validated by the acquisition/realization consumers); no edit made or owed
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: full evidence recovery conflicts with publication suppression
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/full evidence recovery conflicts with publication suppression
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: full evidence recovery conflicts with publication suppression
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold (checks.json F00)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: hosted monitoring removes the live output bound
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/hosted monitoring removes the live output bound
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: hosted monitoring removes the live output bound
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: moved to the ledger below the bar: documented opt-in trade-off (ledger-waiting.json F05)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: independently computed duration shards can omit tests
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/independently computed duration shards can omit tests
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: independently computed duration shards can omit tests
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of metacraft-labs/reprobuild-pm:issues/2026-11-12-by-default-each-ci-shard-computes-its-own-partition-from-history-stored-on-that-host.md; evidence added in reprobuild-pm 0f62b71f (on latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: mount isolation does not implement the stated host resource exclusions
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/mount isolation does not implement the stated host resource exclusions
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: mount isolation does not implement the stated host resource exclusions
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (launcher is deliberately transparent). Doc bullet reprobuild 0b3c458f8 not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: name only lookup loses the resolved dependency identity
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/name only lookup loses the resolved dependency identity
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: name only lookup loses the resolved dependency identity
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: optional telemetry bypasses the resource admission authority
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/optional telemetry bypasses the resource admission authority
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: optional telemetry bypasses the resource admission authority
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (observation lease by design). Doc sentence reprobuild 04733aa62 not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: process wide ipc trust incorrectly certifies mutable query responses
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/process wide ipc trust incorrectly certifies mutable query responses
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: process wide ipc trust incorrectly certifies mutable query responses
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-909
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: rejecting cycles excludes ordinary mandatory package closures
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/rejecting cycles excludes ordinary mandatory package closures
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: rejecting cycles excludes ordinary mandatory package closures
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (walkCatalogGraph returns the reachable set; checker ran it). Doc correction reprobuild 464dc62a4 not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty): below-bar correction still owed
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: retiring the legacy hook removes functionality not yet migrated
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/retiring the legacy hook removes functionality not yet migrated
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: retiring the legacy hook removes functionality not yet migrated
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild f9bc0a1fb; gap record reprobuild-pm issues/2026-11-30-the-dotfiles-replacement-reference-profile-still-installs-the-direnv-hook-the-m70-note-replaced.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: the declaration schema can authenticate a claim chosen by the claimant
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/the declaration schema can authenticate a claim chosen by the claimant
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: the declaration schema can authenticate a claim chosen by the claimant
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold; already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: the examples still teach the superseded producer declaration
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/the examples still teach the superseded producer declaration
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: the examples still teach the superseded producer declaration
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 1c5f02557
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: the primary windows launcher mechanism does not configure the launched executable
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/the primary windows launcher mechanism does not configure the launched executable
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: the primary windows launcher mechanism does not configure the launched executable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: the specified unprivileged setup sequence is incomplete
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/the specified unprivileged setup sequence is incomplete
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: the specified unprivileged setup sequence is incomplete
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar, already specified: spec lags code (launcher.c already writes setgroups deny and MS_BIND|MS_REMOUNT|MS_RDONLY). Doc correction reprobuild e8258cd9d not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: transitive library binding is unspecified
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/transitive library binding is unspecified
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: transitive library binding is unspecified
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-implementation-notes: triage labels infer history and causation that the observations do not establish
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/triage labels infer history and causation that the observations do not establish
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: triage labels infer history and causation that the observations do not establish
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 1fa09a391
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-implementation-notes: two mechanisms own gitconfig without a precedence contract
+:PROPERTIES:
+:ID: r1/reprobuild-implementation-notes/two mechanisms own gitconfig without a precedence contract
+:ROUND: r1
+:CLUSTER: reprobuild-implementation-notes
+:KEY: two mechanisms own gitconfig without a precedence contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (reprobuild-pm spec/Home-Profile-Intent-Layer.md §Suppression Of Package-Generated Files)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: cold host prerequisites are inconsistent and sometimes appear after the failing command
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/cold host prerequisites are inconsistent and sometimes appear after the failing command
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: cold host prerequisites are inconsistent and sometimes appear after the failing command
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild c42c2c9b0; unsettled README half in ledger-waiting.json F10-rest
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: environment activation is presented as sandboxed execution without a security boundary
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/environment activation is presented as sandboxed execution without a security boundary
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: environment activation is presented as sandboxed execution without a security boundary
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: reprobuild agents: docs/agents page "reprobuild records dependencies, it does not sandbox", pointing to the Bazel/Buck2 user-guide page (d024 commit 7600cec98, not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)); no gap record needed (code already matches)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: exact restoration lacks backend bootstrap and silently degrades to branch tips
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/exact restoration lacks backend bootstrap and silently degrades to branch tips
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: exact restoration lacks backend bootstrap and silently degrades to branch tips
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-user-guide-and-agent-docs: filename and command variants have no discovery or alias contract
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/filename and command variants have no discovery or alias contract
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: filename and command variants have no discovery or alias contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 4ebebe1ec
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: fresh project examples include a generated file without creating it
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/fresh project examples include a generated file without creating it
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: fresh project examples include a generated file without creating it
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild e928cfd57
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: makefile replacement has no stated equivalence boundary
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/makefile replacement has no stated equivalence boundary
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: makefile replacement has no stated equivalence boundary
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: reprobuild agents: docs/user-guide Make-convention equivalence boundary (d024 commit edb663c64 "docs(user-guide): the Make convention builds what the Makefile says", not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)); gap record landed: reprobuild-pm f10ee5fc amends milestones/Standard-Provider-Implementation.milestones.org M17
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: missing locally is incorrectly equated with gone and recovery targets the wrong repository class
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/missing locally is incorrectly equated with gone and recovery targets the wrong repository class
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: missing locally is incorrectly equated with gone and recovery targets the wrong repository class
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 30ba326e, reprobuild 1db37e753; gap record reprobuild-pm issues/2026-11-30-the-locked-revision-unreachable-remedy-calls-a-commit-missing-from-the-local-checkout-gone.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: missing mod dependencies are presented as a limitation without a safe supported boundary
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/missing mod dependencies are presented as a limitation without a safe supported boundary
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: missing mod dependencies are presented as a limitation without a safe supported boundary
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: reprobuild agents: docs/user-guide/languages/fortran.md .mod ordering/invalidation text (d024 commit 8ce142d13 "docs(user-guide): Fortran modules order and invalidate their users", not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)); gap record exists: reprobuild-pm milestones/Mode3-Language-Expansion.milestones.org M37 Outstanding Tasks (USE/MODULE scanner, -fsyntax-only split)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: mode 1 support overstates available dependency inference
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/mode 1 support overstates available dependency inference
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: mode 1 support overstates available dependency inference
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild ca3c1925c; gap planned in reprobuild-pm spec/Three-Mode-Convention-System.md §Outstanding work
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: non nim input changes have no defined cache invalidation contract
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/non nim input changes have no defined cache invalidation contract
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: non nim input changes have no defined cache invalidation contract
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d093/questions-d093.md Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: private classification has no defined authority independent of routing
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/private classification has no defined authority independent of routing
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: private classification has no defined authority independent of routing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-user-guide-and-agent-docs: the default workflow promises test discovery that several recommended conventions do not provide
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the default workflow promises test discovery that several recommended conventions do not provide
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the default workflow promises test discovery that several recommended conventions do not provide
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-user-guide-and-agent-docs: the escape hatch example does not define its graph semantics
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the escape hatch example does not define its graph semantics
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the escape hatch example does not define its graph semantics
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 5e9a0832d
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: the migration instructs users to depend on a hook that the same bundle calls planned
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the migration instructs users to depend on a hook that the same bundle calls planned
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the migration instructs users to depend on a hook that the same bundle calls planned
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: already fixed on reprobuild agents (How-Repro-Replaces-Direnv.md rewritten)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: the mode 3 tutorial contains the manifest that supposedly selects mode 2
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the mode 3 tutorial contains the manifest that supposedly selects mode 2
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the mode 3 tutorial contains the manifest that supposedly selects mode 2
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: moved to the ledger below the bar: low, measured harmless for Nim (ledger-waiting.json F14)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: the reference profile walkthrough includes tools whose realization is explicitly unavailable
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the reference profile walkthrough includes tools whose realization is explicitly unavailable
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the reference profile walkthrough includes tools whose realization is explicitly unavailable
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold (checks.json F11); stale opposite text noted in ledger-waiting.json F11-side
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: the two principal references define incompatible dependency and dsl contracts
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/the two principal references define incompatible dependency and dsl contracts
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: the two principal references define incompatible dependency and dsl contracts
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-user-guide-and-agent-docs: three different daemon roles are conflated
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/three different daemon roles are conflated
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: three different daemon roles are conflated
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild 1244f15ea
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: tool ownership is not tied to a successfully activated generation
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/tool ownership is not tied to a successfully activated generation
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: tool ownership is not tied to a successfully activated generation
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: reprobuild agents: docs/user-guide/migrating-from-env-ps1.md, env.ps1 defers to the active home generation (d024 commit 561758b37, not found on GitHub (gh api: "No commit found"; d024 report Landing section is empty)); gap record landed: reprobuild-pm 64e575eb amends milestones/Builtin-Catalog-And-Home-Profile-Provisioning.milestones.org M70
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: trace ownership and freshness are unspecified
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/trace ownership and freshness are unspecified
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: trace ownership and freshness are unspecified
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: moved to the ledger below the bar: opt-in prototype, low (ledger-waiting.json F08)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: unchanged function hashes do not establish an unchanged test result
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/unchanged function hashes do not establish an unchanged test result
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: unchanged function hashes do not establish an unchanged test result
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reprobuild-user-guide-and-agent-docs: universal environment guarantees contradict documented path based exceptions
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/universal environment guarantees contradict documented path based exceptions
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: universal environment guarantees contradict documented path based exceptions
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: moved to the ledger below the bar: low, disclosed on the language pages; which side is current unsettled (ledger-waiting.json F07)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reprobuild-user-guide-and-agent-docs: whole workspace ownership is undefined for multiple consumers
+:PROPERTIES:
+:ID: r1/reprobuild-user-guide-and-agent-docs/whole workspace ownership is undefined for multiple consumers
+:ROUND: r1
+:CLUSTER: reprobuild-user-guide-and-agent-docs
+:KEY: whole workspace ownership is undefined for multiple consumers
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-910
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-attestation-and-remix: a signature threshold does not enforce independent rebuilding
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/a signature threshold does not enforce independent rebuilding
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: a signature threshold does not enforce independent rebuilding
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm a728a5d2 (spec/ReproOS.md, spec/ReproOS-Remote-Attestation.md); gap: WTA-M8 in milestones/2026-11-30-Workspace-Trust-And-Attestation-Release.milestones.org
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: ak chain omits the essential tpm enrollment step
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/ak chain omits the essential tpm enrollment step
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: ak chain omits the essential tpm enrollment step
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm 928b486b (spec/ReproOS-Remote-Attestation.md); gap: existing plan milestones/ReproOS-Remote-Attestation.milestones.org M4 (AK provisioning; EK/AK chain validation)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: attest only evidence is overclaimed as authentication of the communicating endpoint
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/attest only evidence is overclaimed as authentication of the communicating endpoint
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: attest only evidence is overclaimed as authentication of the communicating endpoint
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm c21f678d4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-attestation-and-remix: evidence backed verification does not specify configuration authorization
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/evidence backed verification does not specify configuration authorization
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: evidence backed verification does not specify configuration authorization
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm d51d8bb8 (spec/CLI/attest.md, spec/ReproOS-Remote-Attestation.md); gap: WTA-M5 in milestones/2026-11-30-Workspace-Trust-And-Attestation-Release.milestones.org
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: inclusion and age cannot establish absence of a successful dispute
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/inclusion and age cannot establish absence of a successful dispute
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: inclusion and age cannot establish absence of a successful dispute
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate: reprobuild-pm issues/2026-11-12-time-locked-substitution-delays-security-fixes-treats-silence-as-verification-and-cannot.md (addendum 7d75848a; awaits that record's owner decision D2)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: named provisioning cannot follow the stated aad reconstruction rule
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/named provisioning cannot follow the stated aad reconstruction rule
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: named provisioning cannot follow the stated aad reconstruction rule
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 050dc658c
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-attestation-and-remix: one shot key destruction lacks an installation and retry state machine
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/one shot key destruction lacks an installation and retry state machine
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: one shot key destruction lacks an installation and retry state machine
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 0a918ae2a
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-attestation-and-remix: ordinary generation updates lack a sealing transaction
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/ordinary generation updates lack a sealing transaction
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: ordinary generation updates lack a sealing transaction
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reproos-attestation-and-remix: short lived credentials do not satisfy the incident recovery condition
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/short lived credentials do not satisfy the incident recovery condition
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: short lived credentials do not satisfy the incident recovery condition
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm feeef816 (spec/ReproOS-Remote-Attestation.md); gap: WTA-M7 in milestones/2026-11-30-Workspace-Trust-And-Attestation-Release.milestones.org
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: signer names do not cryptographically pin signer keys
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/signer names do not cryptographically pin signer keys
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: signer names do not cryptographically pin signer keys
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm 8f78d6a4 (spec/CLI/attest.md, spec/ReproOS-Remote-Attestation.md); gap: WTA-M4 in milestones/2026-11-30-Workspace-Trust-And-Attestation-Release.milestones.org
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: the baked in measurement manifest has no specified acyclic placement
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the baked in measurement manifest has no specified acyclic placement
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the baked in measurement manifest has no specified acyclic placement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reproos-attestation-and-remix: the bootstrap executor remains an unaccounted binary trust root
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the bootstrap executor remains an unaccounted binary trust root
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the bootstrap executor remains an unaccounted binary trust root
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re052/new:11
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: the documented activity does not reach the system planner
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the documented activity does not reach the system planner
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the documented activity does not reach the system planner
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reproos-attestation-and-remix: the provisioning recipient does not authenticate the sender
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the provisioning recipient does not authenticate the sender
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the provisioning recipient does not authenticate the sender
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reproos-attestation-and-remix: the supplied interface cannot enforce challenge age
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the supplied interface cannot enforce challenge age
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the supplied interface cannot enforce challenge age
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold / already specified (reviewer miss): CLI/attest.md challenge-freshness; drifted duplicate removed in reprobuild-pm 4bdbaff0
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: the tee build proof producer is unspecified
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/the tee build proof producer is unspecified
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: the tee build proof producer is unspecified
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar, fixed directly: reprobuild-pm 01b0b343 (spec/ReproOS.md); gap: none (no code implements type 3)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-attestation-and-remix: there is no instance specific encrypted volume enrollment protocol
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/there is no instance specific encrypted volume enrollment protocol
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: there is no instance specific encrypted volume enrollment protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* reproos-attestation-and-remix: tmpfs does not provide the promised non persistence
+:PROPERTIES:
+:ID: r1/reproos-attestation-and-remix/tmpfs does not provide the promised non persistence
+:ROUND: r1
+:CLUSTER: reproos-attestation-and-remix
+:KEY: tmpfs does not provide the promised non persistence
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm 1c5e438e (spec/ReproOS-Remote-Attestation.md); gap: WTA-M6 in milestones/2026-11-30-Workspace-Trust-And-Attestation-Release.milestones.org
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: a fallback boot can confirm the generation that failed
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/a fallback boot can confirm the generation that failed
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: a fallback boot can confirm the generation that failed
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: rbx-b5 #9: holds, measured; gap record reprobuild-pm issues/2026-11-29-a-fallback-boot-to-the-previous-generation-confirms-the-generation-that-failed.md filed confirmed in e5c5f2db (verified; status confirmed at latest). No spec commit owed: milestone B2 already states the contract; the fix is code
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: atomic activation lacks a crash consistent transaction spanning configuration boot artifacts and generation state
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/atomic activation lacks a crash consistent transaction spanning configuration boot artifacts and generation state
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: atomic activation lacks a crash consistent transaction spanning configuration boot artifacts and generation state
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: Q-635 Applied (covers inbox d033 Q1): reprobuild-pm d04efdea (spec/ReproOS-Configuration-Architecture.md §5.2), ddc2238f, 009109f2; gap record reprobuild-pm issues/2026-11-30-reproos-system-activation-is-a-live-etc-flip-in-the-spec-and-a-next-boot-promotion-in-the-plan-and-neither-orders-its-writes-for-a-crash.md (c413f800, Decision section) and milestones/ReproOS-Remote-Attestation.milestones.org M0
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: cancellation and retry have no partial installation state machine
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/cancellation and retry have no partial installation state machine
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: cancellation and retry have no partial installation state machine
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm c3d85915 (spec/ReproOS-Installer-PRD.md §7.3, §7.5); gap record reprobuild-pm issues/2026-11-30-cancelling-an-install-has-no-broker-owned-session-so-a-closed-wizard-leaves-a-mounted-half-installed-target.md (62365c1e, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: configuration restoration omits the credential provisioning step it still needs
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/configuration restoration omits the credential provisioning step it still needs
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: configuration restoration omits the credential provisioning step it still needs
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm 9d1fe0dc (spec/ReproOS-Installer-PRD.md §5.1, §5.2); gap record reprobuild-pm issues/2026-11-30-the-installer-restore-paths-are-built-and-planned-by-nothing-and-must-collect-credentials-and-bind-the-reviewed-tree.md (e5d25622, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: configuration rollback has no compatibility contract with persistent service data
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/configuration rollback has no compatibility contract with persistent service data
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: configuration rollback has no compatibility contract with persistent service data
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of reprobuild-pm issues/2026-11-29-attested-generation-rollback-keeps-the-shared-var-a-newer-generation-migrated-and-nothing-says-whether-the-older-one-can-read-it.md (addendum 9084c1cd); decision applied by Q-631 (reprobuild-pm 8a75b946 spec/ReproOS-Staged-Data-Stores.md, 98c2ffd3 spec/Remix-Protocol.md) and Q-635 (009109f2 rollback floor; SDS-M3)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: copied activity modules shadow the catalog updates that are promised to flow automatically
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/copied activity modules shadow the catalog updates that are promised to flow automatically
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: copied activity modules shadow the catalog updates that are promised to flow automatically
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm dd827006; gap: evidence added to issues/2026-11-16-the-installer-discards-its-hardware-probe-and-skips-steps-the-prd-install-sequence-lists.md (reprobuild-pm ac57c097): the built-in catalog does not exist
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: destructive authorization is not bound to the reviewed physical devices and complete storage effect set
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/destructive authorization is not bound to the reviewed physical devices and complete storage effect set
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: destructive authorization is not bound to the reviewed physical devices and complete storage effect set
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (rbx-b5 #2) of reprobuild-pm issues/2026-11-29-the-installer-wipes-the-disk-named-by-a-kernel-device-name-chosen-earlier-without-checking-it-is-still-that-disk.md (ros-b1, confirmed); own record 38329378 removed and evidence merged in 9c389b9c (both verified)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: generated configuration editable source machine state and secrets are assigned conflicting storage semantics
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/generated configuration editable source machine state and secrets are assigned conflicting storage semantics
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: generated configuration editable source machine state and secrets are assigned conflicting storage semantics
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of reprobuild-pm issues/2026-11-12-the-image-recipe-puts-the-user-password-hash-into-the-content-addressed-build.md (addendum a8d7e497); Q-938 Applied: reprobuild-pm f5616726, b02b2ab0, a3772bd1 (spec/ReproOS-Image-Recipe.md), 5743365a (spec/ReproOS-Installer-PRD.md)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: git review does not bind the executable source closure that will be applied
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/git review does not bind the executable source closure that will be applied
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: git review does not bind the executable source closure that will be applied
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm 840a8d25 (spec/ReproOS-Installer-PRD.md §5.1-§8.4); gap record reprobuild-pm issues/2026-11-30-the-installer-restore-paths-are-built-and-planned-by-nothing-and-must-collect-credentials-and-bind-the-reviewed-tree.md (e5d25622, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: hardware inventory identity is conflated with operating system instance identity
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/hardware inventory identity is conflated with operating system instance identity
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: hardware inventory identity is conflated with operating system instance identity
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 127cf40f; gap: new provisional record issues/2026-11-30-install-root-mirrors-the-live-sessions-etc-machine-id-into-the-installed-system.md (reprobuild-pm 5a1a88bc)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: mirroring the live root conflicts with the assertion that live only privileges never reach the target
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/mirroring the live root conflicts with the assertion that live only privileges never reach the target
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: mirroring the live root conflicts with the assertion that live only privileges never reach the target
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm a1a34d1f (spec/ReproOS-Installer-PRD.md §6.2, §7.2); gap record reprobuild-pm issues/2026-11-30-a-wizard-install-copies-the-live-roots-live-user-its-published-password-hash-and-root-autologin-to-the-target.md (4f2b504f, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: ordinary configuration reconciliation is conflated with destructive filesystem migration
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/ordinary configuration reconciliation is conflated with destructive filesystem migration
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: ordinary configuration reconciliation is conflated with destructive filesystem migration
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-656
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: privileged image construction lacks a job scoped isolation and resource ownership contract
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/privileged image construction lacks a job scoped isolation and resource ownership contract
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: privileged image construction lacks a job scoped isolation and resource ownership contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm e11f2d54 (spec/ReproOS-Image-Recipe.md); gap record reprobuild-pm issues/2026-11-30-the-image-build-runs-raw-sudo-picks-an-nbd-device-without-a-lock-and-shares-one-work-directory-across-builds.md (73f6e7ee, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: publication quarantine has no specified emergency security update path
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/publication quarantine has no specified emergency security update path
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: publication quarantine has no specified emergency security update path
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d095/questions-d095.md Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: reproducibility gates do not cover the claimed deliverable
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/reproducibility gates do not cover the claimed deliverable
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: reproducibility gates do not cover the claimed deliverable
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (qcow2 half) of reprobuild-pm issues/2026-11-29-no-mandatory-release-qualification-target-runs-the-opt-in-boot-attestation-and-byte-reproducibility-layers-before-a-reproos-image-is-published.md; ISO half added as addendum 3b04a9eb; README scope wording on the proposed-corrections list in reports/d033
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: supported storage layouts lack a specified boot time activation closure
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/supported storage layouts lack a specified boot time activation closure
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: supported storage layouts lack a specified boot time activation closure
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: rbx-b5 #8: spec commit ba24dbfd (verified; modifies spec/ReproOS-Disko-Port.md §5.4 and spec/ReproOS-Installer-PRD.md §6.2) and gap record reprobuild-pm issues/2026-11-29-the-installed-initramfs-is-the-live-medium-s-not-one-built-from-the-layout-s-boot-activation-plan.md (provisional, exists at latest); spec-gap record a8f80a1b closed in ba24dbfd
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: the configuration schema gives incompatible rules for omitted fields
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the configuration schema gives incompatible rules for omitted fields
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the configuration schema gives incompatible rules for omitted fields
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 8b889910; gap: new open record issues/2026-11-30-the-reproos-image-recipe-has-no-auto-config-validator-and-its-driver-applies-its-own-defaults-and-ignores-unknown-keys.md (reprobuild-pm d5df6a02)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: the declared cache contract does not establish the identity of the actual staged inputs and image building tools
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the declared cache contract does not establish the identity of the actual staged inputs and image building tools
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the declared cache contract does not establish the identity of the actual staged inputs and image building tools
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild-pm bcd28e46 (spec/ReproOS-Image-Recipe.md); gap record reprobuild-pm issues/2026-11-30-the-reproos-image-action-fingerprints-its-scripts-not-the-install-mirrors-config-override-or-host-tools-it-builds-from.md (b3050834, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: the development activity grants administrative power to every declared user
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the development activity grants administrative power to every declared user
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the development activity grants administrative power to every declared user
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: Q-939 Applied: reprobuild-pm 41d45dd2 (spec/ReproOS-Configuration-Architecture.md §4.2; milestones/Activity-Module-DSL.milestones.org AM4); DRY edit 4642d8be (spec/ReproOS-Installer-PRD.md); gap record reprobuild-pm issues/2026-11-30-the-development-activity-puts-every-declared-user-in-the-root-equivalent-docker-group.md (080cbd25, Decision section)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: the filesystem configuration has no valid derivation from the installed target
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the filesystem configuration has no valid derivation from the installed target
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the filesystem configuration has no valid derivation from the installed target
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (rbx-b5 #7) of reprobuild-pm issues/2026-11-16-the-installer-discards-its-hardware-probe-and-skips-steps-the-prd-install-sequence-lists.md (provisional); evidence added in 7917769d (verified, touches that record)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: the installer destroys the destination before establishing that the requested system is installable
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the installer destroys the destination before establishing that the requested system is installable
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the installer destroys the destination before establishing that the requested system is installable
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: reprobuild-pm issues/2026-11-29-the-installer-erases-the-target-disk-before-anything-checks-that-the-requested-configuration-resolves.md
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: the package acceptance oracle admits nonfunctional implementations
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the package acceptance oracle admits nonfunctional implementations
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the package acceptance oracle admits nonfunctional implementations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar: not filed; on the proposed-corrections list in reports/d033/report.md § Proposed amendments item 3 (docs/reproos-mvp.md D2 stub fallback)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: the success criterion can bless an unusable desktop
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/the success criterion can bless an unusable desktop
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: the success criterion can bless an unusable desktop
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: rbx-b5 #10: holds in part, judged below the bar by the checker (multi-user.target is milestone B3's deliberate criterion; GRUB and reproos-rebuild rollback remain); README correction proposed, not made
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: two incompatible system configuration authorities remain without a migration or precedence contract
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/two incompatible system configuration authorities remain without a migration or precedence contract
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: two incompatible system configuration authorities remain without a migration or precedence contract
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-657
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: uid allocation is not stable across generations
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/uid allocation is not stable across generations
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: uid allocation is not stable across generations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: reprobuild db68ef087 on agents (docs/reproos-config-dsl.md); gap record reprobuild-pm issues/2026-11-30-the-reproos-rebuild-dsl-writes-an-empty-uid-for-a-user-without-one-and-keeps-no-uid-assignments.md (49759f57, provisional)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-image-installer-and-config: unsupported system constraints are accepted as if they were enforced
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/unsupported system constraints are accepted as if they were enforced
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: unsupported system constraints are accepted as if they were enforced
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: already specified (rbx-b5 #6; Configuration-Architecture §2.3 'PARSED AND INERT', §5.1; plan Activity-Module-DSL AM3)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-image-installer-and-config: writing the configuration is not connected to producing the installed generation
+:PROPERTIES:
+:ID: r1/reproos-image-installer-and-config/writing the configuration is not connected to producing the installed generation
+:ROUND: r1
+:CLUSTER: reproos-image-installer-and-config
+:KEY: writing the configuration is not connected to producing the installed generation
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: reprobuild-pm issues/2026-11-29-the-installed-system-is-a-copy-of-the-live-root-not-the-generation-its-system-nim-declares.md
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: a valid signature does not establish that current is current
+:PROPERTIES:
+:ID: r1/reproos-product-docs/a valid signature does not establish that current is current
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: a valid signature does not establish that current is current
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: land the reproos spec commit 3429895 (recipes/reproos-container/README.md § Signed Publication, index sequence + incus-pull high-water mark) and its test 4df88e6 from ~/spec-review-filing/d051/reproos-d051.bundle onto reproos agents: neither is on GitHub, and the README's last change on agents is 2026-08-23. Gap record exists: reprobuild-pm issues/2026-11-30-a-pull-of-the-current-incus-generation-accepts-a-replayed-older-signed-index.md (b921bf93, confirmed). Freshness/expiry and key rotation remain questions-d051.md Q1/Q2, not yet in questions/index.tsv
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: atomic disk publication is not an atomic installation state commit
+:PROPERTIES:
+:ID: r1/reproos-product-docs/atomic disk publication is not an atomic installation state commit
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: atomic disk publication is not an atomic installation state commit
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec: reproos agents 736fe3a (README vm-install); gap: reprobuild-pm issues/2026-11-30-vm-install-publishes-the-disk-before-its-manifest-and-nothing-recovers-a-disk-published-without-one.md (confirmed, 1fcf9b70); test: reproos provisional/vm-install-adopts-a-torn-publication 7faad68
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: configuration only generation ids prevent ordinary package updates
+:PROPERTIES:
+:ID: r1/reproos-product-docs/configuration only generation ids prevent ordinary package updates
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: configuration only generation ids prevent ordinary package updates
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-636 (open: Incus image identity, manifest digest vs config hash). ros-b1 F1 holds; gap record reprobuild-pm issues/2026-11-29-the-incus-image-generation-is-the-hash-of-the-configuration-alone-so-a-rebuild-with-updated-packages-cannot-be-published.md (confirmed, dcc4969d); no spec commit
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: destructive consent is not bound to a revalidated physical target
+:PROPERTIES:
+:ID: r1/reproos-product-docs/destructive consent is not bound to a revalidated physical target
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: destructive consent is not bound to a revalidated physical target
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F6: spec commit reprobuild-pm 83545b24 (spec/ReproOS-Installer-PRD.md §7.2/§7.3, verified) and gap record issues/2026-11-29-the-installer-wipes-the-disk-named-by-a-kernel-device-name-chosen-earlier-without-checking-it-is-still-that-disk.md (confirmed; 5c562d90, 5d6290e3)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: duplicate partition identifiers from cloned images are unhandled
+:PROPERTIES:
+:ID: r1/reproos-product-docs/duplicate partition identifiers from cloned images are unhandled
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: duplicate partition identifiers from cloned images are unhandled
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already fixed on reproos agents f3b7ec9 (init-disk refuses a PARTUUID on two disks; AGENTS.md test-verity-root; tests/test_verity_root.nim case 5), awaiting promotion to dev
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: enrollment completion is not bound to the identity being enrolled
+:PROPERTIES:
+:ID: r1/reproos-product-docs/enrollment completion is not bound to the identity being enrolled
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: enrollment completion is not bound to the identity being enrolled
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F5: already specified, spec/ReproOS-Cloud-Image-Threat-Model.md KG-11/T-11/C14 with owners M1/M2; not filed
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: first boot enrollment has no writable state contract for the attested image
+:PROPERTIES:
+:ID: r1/reproos-product-docs/first boot enrollment has no writable state contract for the attested image
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: first boot enrollment has no writable state contract for the attested image
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F4: holds in part, below the bar; already recorded as uefi-attested's unbuildableReason (repro/disk_layouts.nim), spec/ReproOS-Image-Recipe.md and milestones Attestation-Execution B5.5 / Remote-Attestation M0
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: generation changes lack a complete crash safe disk update protocol
+:PROPERTIES:
+:ID: r1/reproos-product-docs/generation changes lack a complete crash safe disk update protocol
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: generation changes lack a complete crash safe disk update protocol
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F2: Q-635 Applied; spec commits reprobuild-pm d04efdea (ReproOS-Configuration-Architecture.md §5.2), ddc2238f (ReproOS-Remote-Attestation.md §4.5/§9.1, milestones M0/M4), 009109f2, 9530ef52 (all verified); gap record issues/2026-11-29-an-attested-generation-switch-has-no-specified-crash-safe-order-and-no-fallback-from-a-candidate-that-fails-to-boot.md (confirmed, b2a4fa0b) and milestones ReproOS-Remote-Attestation M0/M4
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: installer choices are not constrained by boot capabilities
+:PROPERTIES:
+:ID: r1/reproos-product-docs/installer choices are not constrained by boot capabilities
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: installer choices are not constrained by boot capabilities
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: uefi-attested is declared-not-buildable and refused by the installer before any write; Secure Boot already documented unsupported (checks.json n=12)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: missing measurement can silently relax generation safety
+:PROPERTIES:
+:ID: r1/reproos-product-docs/missing measurement can silently relax generation safety
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: missing measurement can silently relax generation safety
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F10: holds in part, below the bar (refusal keys on the caller's --attested flag, no path in use); on the reproos AGENTS.md corrections list
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: replacing only path does not provide the claimed hermetic action boundary
+:PROPERTIES:
+:ID: r1/reproos-product-docs/replacing only path does not provide the claimed hermetic action boundary
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: replacing only path does not provide the claimed hermetic action boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F8: already specified, spec/Edge-Derived-Identities.md §3.4 item 5 and ReproOS-Campaign-Completion M17 (REPRO_PORTABLE_CACHE opt-in)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: root rollback has no mutable state compatibility contract
+:PROPERTIES:
+:ID: r1/reproos-product-docs/root rollback has no mutable state compatibility contract
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: root rollback has no mutable state compatibility contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F3: Q-635 Applied; spec commits reprobuild-pm 009109f2 (spec/ReproOS-Staged-Data-Stores.md rollback floor, SDS-M3), d04efdea, ddc2238f (all verified); gap record issues/2026-11-29-attested-generation-rollback-keeps-the-shared-var-a-newer-generation-migrated-and-nothing-says-whether-the-older-one-can-read-it.md (confirmed, 78f683e3) and milestone ReproOS-Staged-Data-Stores SDS-M3
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: staged generation identity is asserted rather than specified as verified
+:PROPERTIES:
+:ID: r1/reproos-product-docs/staged generation identity is asserted rather than specified as verified
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: staged generation identity is asserted rather than specified as verified
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d103/Q-d103-1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: the administrator toggle has no non administrator acceptance contract
+:PROPERTIES:
+:ID: r1/reproos-product-docs/the administrator toggle has no non administrator acceptance contract
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: the administrator toggle has no non administrator acceptance contract
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d103/Q-d103-2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* reproos-product-docs: the normal test collection cannot qualify an attested release
+:PROPERTIES:
+:ID: r1/reproos-product-docs/the normal test collection cannot qualify an attested release
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: the normal test collection cannot qualify an attested release
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:1 (mandatory release-qualification target). ros-b1 F7 holds in part; gap record reprobuild-pm issues/2026-11-29-no-mandatory-release-qualification-target-runs-the-opt-in-boot-attestation-and-byte-reproducibility-layers-before-a-reproos-image-is-published.md (confirmed, 4ad7beea); § Expected 'Not specified. Proposed'; no spec commit
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* reproos-product-docs: the specified pcr expectation does not bind the effective boot configuration
+:PROPERTIES:
+:ID: r1/reproos-product-docs/the specified pcr expectation does not bind the effective boot configuration
+:ROUND: r1
+:CLUSTER: reproos-product-docs
+:KEY: the specified pcr expectation does not bind the effective boot configuration
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ros-b1 F9: already specified (spec/ReproOS-Remote-Attestation.md §4.3/§4.4/§9.1) and duplicate of existing record issues/2026-11-16-tpm-sealing-and-verification-code-use-pcr-11-alone.md
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* review-methodology-and-primers: disposition completion contract
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/disposition completion contract
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: disposition completion contract
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: executor id conflates a reusable compute resource with an execution session or lease
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/executor id conflates a reusable compute resource with an execution session or lease
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: executor id conflates a reusable compute resource with an execution session or lease
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: human tokens cannot express the declared organization scoped epoch
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/human tokens cannot express the declared organization scoped epoch
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: human tokens cannot express the declared organization scoped epoch
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: mandatory bundle construction does not close over superseded model replacements
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/mandatory bundle construction does not close over superseded model replacements
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: mandatory bundle construction does not close over superseded model replacements
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: nix checkout ids cannot provide the stated worktree distinction
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/nix checkout ids cannot provide the stated worktree distinction
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: nix checkout ids cannot provide the stated worktree distinction
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: review completeness and revision composition are not verifiable
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/review completeness and revision composition are not verifiable
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: review completeness and revision composition are not verifiable
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: seam bundle construction can exclude the document that exposes the inconsistency
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/seam bundle construction can exclude the document that exposes the inconsistency
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: seam bundle construction can exclude the document that exposes the inconsistency
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: terminal promises stream finality while the session s resource lifecycle continues
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/terminal promises stream finality while the session s resource lifecycle continues
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: terminal promises stream finality while the session s resource lifecycle continues
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: the stated promotion tests do not justify unrestricted writes by older binaries
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/the stated promotion tests do not justify unrestricted writes by older binaries
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: the stated promotion tests do not justify unrestricted writes by older binaries
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* review-methodology-and-primers: two canonical vocabulary sources prescribe different schema names
+:PROPERTIES:
+:ID: r1/review-methodology-and-primers/two canonical vocabulary sources prescribe different schema names
+:ROUND: r1
+:CLUSTER: review-methodology-and-primers
+:KEY: two canonical vocabulary sources prescribe different schema names
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: accepting old clients after forward migrations lacks a compatibility contract
+:PROPERTIES:
+:ID: r1/runquota-observation-store/accepting old clients after forward migrations lacks a compatibility contract
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: accepting old clients after forward migrations lacks a compatibility contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: atomic access to cached reports does not make asynchronous measurements contemporaneous
+:PROPERTIES:
+:ID: r1/runquota-observation-store/atomic access to cached reports does not make asynchronous measurements contemporaneous
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: atomic access to cached reports does not make asynchronous measurements contemporaneous
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: completeness has no authoritative crash safe finalization
+:PROPERTIES:
+:ID: r1/runquota-observation-store/completeness has no authoritative crash safe finalization
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: completeness has no authoritative crash safe finalization
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database and analytical operations still interfere with admission
+:PROPERTIES:
+:ID: r1/runquota-observation-store/database and analytical operations still interfere with admission
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: database and analytical operations still interfere with admission
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: dependency loss silently changes a declared graph
+:PROPERTIES:
+:ID: r1/runquota-observation-store/dependency loss silently changes a declared graph
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: dependency loss silently changes a declared graph
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: dropping telemetry is not safely defined on the shared framed stream
+:PROPERTIES:
+:ID: r1/runquota-observation-store/dropping telemetry is not safely defined on the shared framed stream
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: dropping telemetry is not safely defined on the shared framed stream
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: execution hardware identity is undefined for the specified multi machine topology
+:PROPERTIES:
+:ID: r1/runquota-observation-store/execution hardware identity is undefined for the specified multi machine topology
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: execution hardware identity is undefined for the specified multi machine topology
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: explicit widening is substituted for authorization
+:PROPERTIES:
+:ID: r1/runquota-observation-store/explicit widening is substituted for authorization
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: explicit widening is substituted for authorization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: filesystem confidentiality is not established by the documented permissions
+:PROPERTIES:
+:ID: r1/runquota-observation-store/filesystem confidentiality is not established by the documented permissions
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: filesystem confidentiality is not established by the documented permissions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: final lease width is incorrectly used for the entire execution
+:PROPERTIES:
+:ID: r1/runquota-observation-store/final lease width is incorrectly used for the entire execution
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: final lease width is incorrectly used for the entire execution
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: inclusive process tree measurements overlap without a deduplication model
+:PROPERTIES:
+:ID: r1/runquota-observation-store/inclusive process tree measurements overlap without a deduplication model
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: inclusive process tree measurements overlap without a deduplication model
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: measurement coverage is not attached to the data it qualifies
+:PROPERTIES:
+:ID: r1/runquota-observation-store/measurement coverage is not attached to the data it qualifies
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: measurement coverage is not attached to the data it qualifies
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: merge is not an immutable row union for the schema actually described
+:PROPERTIES:
+:ID: r1/runquota-observation-store/merge is not an immutable row union for the schema actually described
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: merge is not an immutable row union for the schema actually described
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: offset pagination has no stable export snapshot
+:PROPERTIES:
+:ID: r1/runquota-observation-store/offset pagination has no stable export snapshot
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: offset pagination has no stable export snapshot
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: posix uids are incorrectly treated as cross host principal identities
+:PROPERTIES:
+:ID: r1/runquota-observation-store/posix uids are incorrectly treated as cross host principal identities
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: posix uids are incorrectly treated as cross host principal identities
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: product owned migrations have no specified runtime authority or confinement
+:PROPERTIES:
+:ID: r1/runquota-observation-store/product owned migrations have no specified runtime authority or confinement
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: product owned migrations have no specified runtime authority or confinement
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: pruning can turn a complete run into an apparently complete fragment
+:PROPERTIES:
+:ID: r1/runquota-observation-store/pruning can turn a complete run into an apparently complete fragment
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: pruning can turn a complete run into an apparently complete fragment
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: redacted and original rows conflict under the same immutable identities
+:PROPERTIES:
+:ID: r1/runquota-observation-store/redacted and original rows conflict under the same immutable identities
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: redacted and original rows conflict under the same immutable identities
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: replay is not defined for zero durations and incomplete profile coverage
+:PROPERTIES:
+:ID: r1/runquota-observation-store/replay is not defined for zero durations and incomplete profile coverage
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: replay is not defined for zero durations and incomplete profile coverage
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: row count limits do not bound the described store
+:PROPERTIES:
+:ID: r1/runquota-observation-store/row count limits do not bound the described store
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: row count limits do not bound the described store
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: saturation silently turns large workloads into smaller measurements
+:PROPERTIES:
+:ID: r1/runquota-observation-store/saturation silently turns large workloads into smaller measurements
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: saturation silently turns large workloads into smaller measurements
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the documented reader cannot answer arbitrary historical questions
+:PROPERTIES:
+:ID: r1/runquota-observation-store/the documented reader cannot answer arbitrary historical questions
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: the documented reader cannot answer arbitrary historical questions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the durable termination representation loses valid wire states and evidence
+:PROPERTIES:
+:ID: r1/runquota-observation-store/the durable termination representation loses valid wire states and evidence
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: the durable termination representation loses valid wire states and evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: the execution keyed extension model cannot represent its promised logical outcomes
+:PROPERTIES:
+:ID: r1/runquota-observation-store/the execution keyed extension model cannot represent its promised logical outcomes
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: the execution keyed extension model cannot represent its promised logical outcomes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: total bytes does not provide the requested quantile s coverage
+:PROPERTIES:
+:ID: r1/runquota-observation-store/total bytes does not provide the requested quantile s coverage
+:ROUND: r1
+:CLUSTER: runquota-observation-store
+:KEY: total bytes does not provide the requested quantile s coverage
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: a nested non jobserver client can deadlock behind its own parent reservation
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/a nested non jobserver client can deadlock behind its own parent reservation
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: a nested non jobserver client can deadlock behind its own parent reservation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: a recorded pre handshake whole daemon crash has no supplied closure evidence
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/a recorded pre handshake whole daemon crash has no supplied closure evidence
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: a recorded pre handshake whole daemon crash has no supplied closure evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: bounded frames and in flight requests do not bound retained daemon state
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/bounded frames and in flight requests do not bound retained daemon state
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: bounded frames and in flight requests do not bound retained daemon state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: candidate withdrawal racing with grant has no terminal outcome contract
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/candidate withdrawal racing with grant has no terminal outcome contract
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: candidate withdrawal racing with grant has no terminal outcome contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: class endpoint selection has an unresolved bootstrap and downgrade path
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/class endpoint selection has an unresolved bootstrap and downgrade path
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: class endpoint selection has an unresolved bootstrap and downgrade path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: class socket authorization is not reconciled with immutable group membership
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/class socket authorization is not reconciled with immutable group membership
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: class socket authorization is not reconciled with immutable group membership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: granted sub leases explicitly become unbacked when their parent ends
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/granted sub leases explicitly become unbacked when their parent ends
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: granted sub leases explicitly become unbacked when their parent ends
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: memory charging is unresolved precisely where negotiated widths change it
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/memory charging is unresolved precisely where negotiated widths change it
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: memory charging is unresolved precisely where negotiated widths change it
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: per benchmark timers do not bound aggregate starvation of ordinary work
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/per benchmark timers do not bound aggregate starvation of ordinary work
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: per benchmark timers do not bound aggregate starvation of ordinary work
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: read only ipc exposes cross owner information without a defined authorization check
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/read only ipc exposes cross owner information without a defined authorization check
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: read only ipc exposes cross owner information without a defined authorization check
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: restart and retirement can discard reservations for live workloads
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/restart and retirement can discard reservations for live workloads
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: restart and retirement can discard reservations for live workloads
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: root process or forwarding process death is not process tree termination
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/root process or forwarding process death is not process tree termination
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: root process or forwarding process death is not process tree termination
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: superseded resize targets can release cpu before the client relinquishes it
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/superseded resize targets can release cpu before the client relinquishes it
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: superseded resize targets can release cpu before the client relinquishes it
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the advertised fail closed behavior conflicts with the default launcher contract
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/the advertised fail closed behavior conflicts with the default launcher contract
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the advertised fail closed behavior conflicts with the default launcher contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the base protocol and public abi remain insufficient for independent interoperable implementation
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/the base protocol and public abi remain insufficient for independent interoperable implementation
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the base protocol and public abi remain insufficient for independent interoperable implementation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the finished state has no defined disconnect cleanup
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/the finished state has no defined disconnect cleanup
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the finished state has no defined disconnect cleanup
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the launch to registration crash window releases capacity beneath a live child
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/the launch to registration crash window releases capacity beneath a live child
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the launch to registration crash window releases capacity beneath a live child
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: the multi owner guarantee has no real credential boundary qualification
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/the multi owner guarantee has no real credential boundary qualification
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the multi owner guarantee has no real credential boundary qualification
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: vm cpu lending has no safe return of capacity protocol
+:PROPERTIES:
+:ID: r1/runquota-protocol-and-admission/vm cpu lending has no safe return of capacity protocol
+:ROUND: r1
+:CLUSTER: runquota-protocol-and-admission
+:KEY: vm cpu lending has no safe return of capacity protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: a bounded grace period cannot make partially published ownership safe
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/a bounded grace period cannot make partially published ownership safe
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: a bounded grace period cannot make partially published ownership safe
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: bounds checking does not protect the host daemon from a producer controlled mapping
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/bounds checking does not protect the host daemon from a producer controlled mapping
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: bounds checking does not protect the host daemon from a producer controlled mapping
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: concurrent reapers can clear a slot after another process has reused it
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/concurrent reapers can clear a slot after another process has reused it
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: concurrent reapers can clear a slot after another process has reused it
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: concurrent recomputation does not guarantee budgetexact at quiescence
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/concurrent recomputation does not guarantee budgetexact at quiescence
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: concurrent recomputation does not guarantee budgetexact at quiescence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: epoch fencing does not protect the separately stored publication payload and wait value
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/epoch fencing does not protect the separately stored publication payload and wait value
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: epoch fencing does not protect the separately stored publication payload and wait value
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: exhaustion prevents recovery of the final committed round
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/exhaustion prevents recovery of the final committed round
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: exhaustion prevents recovery of the final committed round
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: known record loss can still produce a complete window
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/known record loss can still produce a complete window
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: known record loss can still produce a complete window
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: pending request cancellation has no specified linearization or cleanup protocol
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/pending request cancellation has no specified linearization or cleanup protocol
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: pending request cancellation has no specified linearization or cleanup protocol
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: published state is incorrectly treated as proof that a notification was delivered
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/published state is incorrectly treated as proof that a notification was delivered
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: published state is incorrectly treated as proof that a notification was delivered
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: recovery requires an active observer but the production progress driver is unspecified
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/recovery requires an active observer but the production progress driver is unspecified
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: recovery requires an active observer but the production progress driver is unspecified
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: retirement can discard reservations for workloads that still run
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/retirement can discard reservations for workloads that still run
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: retirement can discard reservations for workloads that still run
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: supervisor death is incorrectly sufficient to reclaim an execution s capacity
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/supervisor death is incorrectly sufficient to reclaim an execution s capacity
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: supervisor death is incorrectly sufficient to reclaim an execution s capacity
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the atomic access contract is insufficient for a correct seqlock implementation
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the atomic access contract is insufficient for a correct seqlock implementation
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the atomic access contract is insufficient for a correct seqlock implementation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the boundary between lossy observations and authoritative lease completion is undefined
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the boundary between lossy observations and authoritative lease completion is undefined
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the boundary between lossy observations and authoritative lease completion is undefined
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the cache key is not tied to the authoritative aggregate identity
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the cache key is not tied to the authoritative aggregate identity
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the cache key is not tied to the authoritative aggregate identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the proposed owner anchor repair retains an unrecoverable reservation window
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the proposed owner anchor repair retains an unrecoverable reservation window
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the proposed owner anchor repair retains an unrecoverable reservation window
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the rounding rule does not distinguish demand from capacity
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the rounding rule does not distinguish demand from capacity
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the rounding rule does not distinguish demand from capacity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: the sleep predicate tests occupied tickets rather than drainable records
+:PROPERTIES:
+:ID: r1/runquota-shared-memory-transport/the sleep predicate tests occupied tickets rather than drainable records
+:ROUND: r1
+:CLUSTER: runquota-shared-memory-transport
+:KEY: the sleep predicate tests occupied tickets rather than drainable records
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: a stolen loopback cookie also steals its elevation
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/a stolen loopback cookie also steals its elevation
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: a stolen loopback cookie also steals its elevation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: account partitions cannot deliver the advertised separate policy behavior
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/account partitions cannot deliver the advertised separate policy behavior
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: account partitions cannot deliver the advertised separate policy behavior
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: approval identity drops security relevant request arguments
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/approval identity drops security relevant request arguments
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: approval identity drops security relevant request arguments
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: audit and safety telemetry create secondary sensitive data stores
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/audit and safety telemetry create secondary sensitive data stores
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: audit and safety telemetry create secondary sensitive data stores
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: budgets can be multiplied by session fan out and reset by restart
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/budgets can be multiplied by session fan out and reset by restart
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: budgets can be multiplied by session fan out and reset by restart
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: content in response headers and trailers bypasses the endpoint byte budget
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/content in response headers and trailers bypasses the endpoint byte budget
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: content in response headers and trailers bypasses the endpoint byte budget
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: credential isolation is not closed over upstream responses
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/credential isolation is not closed over upstream responses
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: credential isolation is not closed over upstream responses
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: disclosure controls stop at the browser or account binding rather than covering the whole task
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/disclosure controls stop at the browser or account binding rather than covering the whole task
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: disclosure controls stop at the browser or account binding rather than covering the whole task
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: existing sessions and connections have no complete revocation protocol
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/existing sessions and connections have no complete revocation protocol
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: existing sessions and connections have no complete revocation protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: governance authorizes mutable labels rather than immutable recipients
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/governance authorizes mutable labels rather than immutable recipients
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: governance authorizes mutable labels rather than immutable recipients
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: human only credential screens have no enforcement mechanism
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/human only credential screens have no enforcement mechanism
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: human only credential screens have no enforcement mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: human ui only is not evidence that a human approved an operation
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/human ui only is not evidence that a human approved an operation
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: human ui only is not evidence that a human approved an operation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: omitting a session token selects an older less protected content path
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/omitting a session token selects an older less protected content path
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: omitting a session token selects an older less protected content path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: ordinary step up currently grants bulk secret revelation
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/ordinary step up currently grants bulk secret revelation
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: ordinary step up currently grants bulk secret revelation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: placeholder lifetime is undefined across restart resume and failover
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/placeholder lifetime is undefined across restart resume and failover
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: placeholder lifetime is undefined across restart resume and failover
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: raw source grants have no defined compatibility rule with third party no store
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/raw source grants have no defined compatibility rule with third party no store
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: raw source grants have no defined compatibility rule with third party no store
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: read only true is accepted for grpc while enforcing nothing
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/read only true is accepted for grpc while enforcing nothing
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: read only true is accepted for grpc while enforcing nothing
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: reader separation
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/reader separation
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: reader separation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: refusing a grant is incorrectly used as a substitute for denying ambient access
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/refusing a grant is incorrectly used as a substitute for denying ambient access
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: refusing a grant is incorrectly used as a substitute for denying ambient access
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: source restrictions do not follow derived data into subsequent readers
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/source restrictions do not follow derived data into subsequent readers
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: source restrictions do not follow derived data into subsequent readers
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: strict shielding can deliberately ignore an explicitly declared secret
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/strict shielding can deliberately ignore an explicitly declared secret
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: strict shielding can deliberately ignore an explicitly declared secret
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: the documented self hosted only workflow has no runnable launch path
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/the documented self hosted only workflow has no runnable launch path
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: the documented self hosted only workflow has no runnable launch path
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: the hosted data access authorization contract is missing
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/the hosted data access authorization contract is missing
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: the hosted data access authorization contract is missing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: the human cli remains an unbudgeted bulk export bypass
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/the human cli remains an unbudgeted bulk export bypass
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: the human cli remains an unbudgeted bulk export bypass
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: the streaming rewrite contract does not define logical field boundaries
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/the streaming rewrite contract does not define logical field boundaries
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: the streaming rewrite contract does not define logical field boundaries
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* sensitive-data-protection: there is no deletion or retention state machine for ingested communications
+:PROPERTIES:
+:ID: r1/sensitive-data-protection/there is no deletion or retention state machine for ingested communications
+:ROUND: r1
+:CLUSTER: sensitive-data-protection
+:KEY: there is no deletion or retention state machine for ingested communications
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: a prewritten snapshot marker is neither a completed snapshot nor a synchronization fence
+:PROPERTIES:
+:ID: r1/session-core/a prewritten snapshot marker is neither a completed snapshot nor a synchronization fence
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: a prewritten snapshot marker is neither a completed snapshot nor a synchronization fence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: an ambiguous transport result can duplicate an accepted input
+:PROPERTIES:
+:ID: r1/session-core/an ambiguous transport result can duplicate an accepted input
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: an ambiguous transport result can duplicate an accepted input
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: canonical identity and human addressing are conflated
+:PROPERTIES:
+:ID: r1/session-core/canonical identity and human addressing are conflated
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: canonical identity and human addressing are conflated
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: cumulative token accounting is not context occupancy
+:PROPERTIES:
+:ID: r1/session-core/cumulative token accounting is not context occupancy
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: cumulative token accounting is not context occupancy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: filesystem starting point lookup loses the identity of the requested state
+:PROPERTIES:
+:ID: r1/session-core/filesystem starting point lookup loses the identity of the requested state
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: filesystem starting point lookup loses the identity of the requested state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: per client ordering has no client identity
+:PROPERTIES:
+:ID: r1/session-core/per client ordering has no client identity
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: per client ordering has no client identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: remove downgrade expiry and revocation lack an end to end enforcement contract
+:PROPERTIES:
+:ID: r1/session-core/remove downgrade expiry and revocation lack an end to end enforcement contract
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: remove downgrade expiry and revocation lack an end to end enforcement contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: reports are session scoped but results are attempt scoped
+:PROPERTIES:
+:ID: r1/session-core/reports are session scoped but results are attempt scoped
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: reports are session scoped but results are attempt scoped
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: resuming has no complete failure or recovery protocol
+:PROPERTIES:
+:ID: r1/session-core/resuming has no complete failure or recovery protocol
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: resuming has no complete failure or recovery protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: retention does not establish continued resumability
+:PROPERTIES:
+:ID: r1/session-core/retention does not establish continued resumability
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: retention does not establish continued resumability
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: session access is insufficient authorization for branching execution
+:PROPERTIES:
+:ID: r1/session-core/session access is insufficient authorization for branching execution
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: session access is insufficient authorization for branching execution
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: session scoped
+:PROPERTIES:
+:ID: r1/session-core/session scoped
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: session scoped
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: shutdown sealing does not provide the claimed encrypted crash recovery
+:PROPERTIES:
+:ID: r1/session-core/shutdown sealing does not provide the claimed encrypted crash recovery
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: shutdown sealing does not provide the claimed encrypted crash recovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: terminality contradicts continuation
+:PROPERTIES:
+:ID: r1/session-core/terminality contradicts continuation
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: terminality contradicts continuation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the canonical event path reports false success and omits essential activity
+:PROPERTIES:
+:ID: r1/session-core/the canonical event path reports false success and omits essential activity
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the canonical event path reports false success and omits essential activity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the documented id rewriting namespace cannot distinguish clients
+:PROPERTIES:
+:ID: r1/session-core/the documented id rewriting namespace cannot distinguish clients
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the documented id rewriting namespace cannot distinguish clients
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the prescribed cleanup preserves staged changes
+:PROPERTIES:
+:ID: r1/session-core/the prescribed cleanup preserves staged changes
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the prescribed cleanup preserves staged changes
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the schema rejects every declared event
+:PROPERTIES:
+:ID: r1/session-core/the schema rejects every declared event
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the schema rejects every declared event
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the shared native terminal path conflicts with redaction and attributed delivery
+:PROPERTIES:
+:ID: r1/session-core/the shared native terminal path conflicts with redaction and attributed delivery
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the shared native terminal path conflicts with redaction and attributed delivery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: the specified cli path cannot enforce its audience and identity guarantees
+:PROPERTIES:
+:ID: r1/session-core/the specified cli path cannot enforce its audience and identity guarantees
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: the specified cli path cannot enforce its audience and identity guarantees
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: transcript advancement can contradict the restored filesystem
+:PROPERTIES:
+:ID: r1/session-core/transcript advancement can contradict the restored filesystem
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: transcript advancement can contradict the restored filesystem
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: whole history verification checks only the first and last message
+:PROPERTIES:
+:ID: r1/session-core/whole history verification checks only the first and last message
+:ROUND: r1
+:CLUSTER: session-core
+:KEY: whole history verification checks only the first and last message
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: advertised search modes have no federated query contract
+:PROPERTIES:
+:ID: r1/session-import-search-archive/advertised search modes have no federated query contract
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: advertised search modes have no federated query contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: an intentionally stale sqlite read can erase a more complete archive
+:PROPERTIES:
+:ID: r1/session-import-search-archive/an intentionally stale sqlite read can erase a more complete archive
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: an intentionally stale sqlite read can erase a more complete archive
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: changing the embedding model does not invalidate existing vectors
+:PROPERTIES:
+:ID: r1/session-import-search-archive/changing the embedding model does not invalidate existing vectors
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: changing the embedding model does not invalidate existing vectors
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: generation fencing does not prevent an older source snapshot from replacing newer history
+:PROPERTIES:
+:ID: r1/session-import-search-archive/generation fencing does not prevent an older source snapshot from replacing newer history
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: generation fencing does not prevent an older source snapshot from replacing newer history
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: hit identity is not stable enough for deduplication or subsequent addressing
+:PROPERTIES:
+:ID: r1/session-import-search-archive/hit identity is not stable enough for deduplication or subsequent addressing
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: hit identity is not stable enough for deduplication or subsequent addressing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: import fabricates a completed execution state
+:PROPERTIES:
+:ID: r1/session-import-search-archive/import fabricates a completed execution state
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: import fabricates a completed execution state
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: in place resume treats unreadable ownership evidence as permission to proceed
+:PROPERTIES:
+:ID: r1/session-import-search-archive/in place resume treats unreadable ownership evidence as permission to proceed
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: in place resume treats unreadable ownership evidence as permission to proceed
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: index publication has no durable generation qualified completion contract
+:PROPERTIES:
+:ID: r1/session-import-search-archive/index publication has no durable generation qualified completion contract
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: index publication has no durable generation qualified completion contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: native discovery has no specified organization team or source ownership authorization boundary
+:PROPERTIES:
+:ID: r1/session-import-search-archive/native discovery has no specified organization team or source ownership authorization boundary
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: native discovery has no specified organization team or source ownership authorization boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: no supplied adapter satisfies the sensitive semantic index storage contract
+:PROPERTIES:
+:ID: r1/session-import-search-archive/no supplied adapter satisfies the sensitive semantic index storage contract
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: no supplied adapter satisfies the sensitive semantic index storage contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: organization isolation is specified but imported session sharing is not
+:PROPERTIES:
+:ID: r1/session-import-search-archive/organization isolation is specified but imported session sharing is not
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: organization isolation is specified but imported session sharing is not
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: path based exclusion can suppress unrelated sessions in a shared database
+:PROPERTIES:
+:ID: r1/session-import-search-archive/path based exclusion can suppress unrelated sessions in a shared database
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: path based exclusion can suppress unrelated sessions in a shared database
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: re import can destroy the last valid archive before a replacement exists
+:PROPERTIES:
+:ID: r1/session-import-search-archive/re import can destroy the last valid archive before a replacement exists
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: re import can destroy the last valid archive before a replacement exists
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: recorded by agent harbor is incorrectly treated as durably archived on this destination
+:PROPERTIES:
+:ID: r1/session-import-search-archive/recorded by agent harbor is incorrectly treated as durably archived on this destination
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: recorded by agent harbor is incorrectly treated as durably archived on this destination
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: resuming an archive can reinstate rolled back conversation turns
+:PROPERTIES:
+:ID: r1/session-import-search-archive/resuming an archive can reinstate rolled back conversation turns
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: resuming an archive can reinstate rolled back conversation turns
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: retention can delete the baseline required by retained entries
+:PROPERTIES:
+:ID: r1/session-import-search-archive/retention can delete the baseline required by retained entries
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: retention can delete the baseline required by retained entries
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: snapshot warnings are keyed to the wrong discriminator
+:PROPERTIES:
+:ID: r1/session-import-search-archive/snapshot warnings are keyed to the wrong discriminator
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: snapshot warnings are keyed to the wrong discriminator
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: source authorization and budget inheritance have no producer or representation
+:PROPERTIES:
+:ID: r1/session-import-search-archive/source authorization and budget inheritance have no producer or representation
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: source authorization and budget inheritance have no producer or representation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: streaming has no deterministic global result set contract
+:PROPERTIES:
+:ID: r1/session-import-search-archive/streaming has no deterministic global result set contract
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: streaming has no deterministic global result set contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the client s credential preference makes a valid hosted configuration fail
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the client s credential preference makes a valid hosted configuration fail
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the client s credential preference makes a valid hosted configuration fail
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the hash chain cannot provide the promised deletion detection
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the hash chain cannot provide the promised deletion detection
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the hash chain cannot provide the promised deletion detection
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the private window requirement is knowingly violated by the specified classifier
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the private window requirement is knowingly violated by the specified classifier
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the private window requirement is knowingly violated by the specified classifier
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the schema does not represent the configured chunking model
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the schema does not represent the configured chunking model
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the schema does not represent the configured chunking model
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the source fingerprint does not cover all inputs that determine converted frames
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the source fingerprint does not cover all inputs that determine converted frames
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the source fingerprint does not cover all inputs that determine converted frames
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: the unconditional imported winner can hide the actual match
+:PROPERTIES:
+:ID: r1/session-import-search-archive/the unconditional imported winner can hide the actual match
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: the unconditional imported winner can hide the actual match
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-import-search-archive: verification can disclose history before it reports failure
+:PROPERTIES:
+:ID: r1/session-import-search-archive/verification can disclose history before it reports failure
+:ROUND: r1
+:CLUSTER: session-import-search-archive
+:KEY: verification can disclose history before it reports failure
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* trace-filters-and-recorder-conventions: accepted exception handling programs can produce unusable recordings even when execution succeeds
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/accepted exception handling programs can produce unusable recordings even when execution succeeds
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: accepted exception handling programs can produce unusable recordings even when execution succeeds
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified (reviewer miss): d058 F5; WASM-Instrumentation-Layer §8 "Residual" paragraph and pinning test already state it
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: applying regular function argument instrumentation to arrows changes program behavior
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/applying regular function argument instrumentation to arrows changes program behavior
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: applying regular function argument instrumentation to arrows changes program behavior
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ct-b2 F6: already fixed in code (codetracer-js-recorder visitor.ts mkArrowEnterCall, pinned by tests); stale JavaScript-Recorder.md text is on the proposed-corrections list in reports/ct-b2/report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: cached decisions and pathid s have no recording lifetime namespace
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/cached decisions and pathid s have no recording lifetime namespace
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: cached decisions and pathid s have no recording lifetime namespace
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec codetracer-trace-format-spec 082d083 (Trace-Filters.md); no gap record needed: Python generation key (76faeee) and Nim per-tracer caches already match
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: completion and support claims are not tied to non skippable interoperability gates
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/completion and support claims are not tied to non skippable interoperability gates
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: completion and support claims are not tied to non skippable interoperability gates
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec codetracer-pm e5d9583c (spec/Language-Support-Matrix.md, Nim-Compile-Time-Tracing-Milestones.md M5 item); gap record codetracer-pm issues/2026-11-30-the-cli-record-smoke-lane-passes-while-a-supported-languages-recorder-is-missing.md (a106b845, open)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: concurrent shell producers cannot be distinguished on the wire
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/concurrent shell producers cannot be distinguished on the wire
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: concurrent shell producers cannot be distinguished on the wire
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F7: new:5 (shell wire producer ids; open record codetracer-pm issues/2026-11-29-shell-wire-events-name-no-producer-so-a-background-jobs-events-land-in-anothers-frame.md @cfbbfa8c)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: dynamic growth outcomes cannot be encoded merely as initial state
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/dynamic growth outcomes cannot be encoded merely as initial state
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: dynamic growth outcomes cannot be encoded merely as initial state
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F3: spec codetracer-pm d582794c (WASM-Instrumentation-Layer.md, WASM-Replay-Snapshots-And-Slices.md) landed on latest; gap record milestones/Value-Origin-Tracking.milestones.org M76 (codetracer-pm b922da67)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: eof is not equivalent to completion of the recorded script
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/eof is not equivalent to completion of the recorded script
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: eof is not equivalent to completion of the recorded script
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F8: new:6 (shell session end / drain policy; open record codetracer-pm issues/2026-11-29-shell-recording-ends-at-descriptor-eof-and-background-jobs-write-after-exit.md @d341fc0f)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: exact boundary float capture does not establish cross engine deterministic execution
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/exact boundary float capture does not establish cross engine deterministic execution
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: exact boundary float capture does not establish cross engine deterministic execution
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F4, below the bar, fixed directly: spec codetracer-pm 5e8be566 (WASM-Instrumentation-Layer.md) landed on latest; relaxed-SIMD gap in M76 (b922da67), NaN part needs no record
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: explicit confidentiality requirements fail open on unsupported recorders
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/explicit confidentiality requirements fail open on unsupported recorders
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: explicit confidentiality requirements fail open on unsupported recorders
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified (spec lags code); duplicate of d052 F20 (trace-format-spec dfd4f8c): d058 F8; design copy DRY edit codetracer-pm 0ff4ac5e (spec/Recording-Backends/Trace-Filters.md) landed on latest
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: exported function entry is incorrectly equated with a host boundary crossing
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/exported function entry is incorrectly equated with a host boundary crossing
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: exported function entry is incorrectly equated with a host boundary crossing
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-991
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: filter composition does not define how value policies survive later scope matches
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/filter composition does not define how value policies survive later scope matches
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: filter composition does not define how value policies survive later scope matches
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F1: new:1 (value-policy composition; open record codetracer-trace-format-spec issues/2026-11-29-a-later-filters-exec-only-rule-drops-an-earlier-filters-redaction-patterns.md @90a967a; Q-005 covers only the record's placement)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: fresh import ids do not make the producer to importer handoff immutable
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/fresh import ids do not make the producer to importer handoff immutable
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: fresh import ids do not make the producer to importer handoff immutable
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F7, below the bar, fixed directly: spec codetracer-pm 16fdd498 (Nim-Compile-Time-Tracing-Milestones.md, carries the new unchecked M9 deliverable) landed on latest
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: host state capture omits valid inputs and installs initial state too late
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/host state capture omits valid inputs and installs initial state too late
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: host state capture omits valid inputs and installs initial state too late
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: ct-b2 F9: codetracer-pm issues/2026-11-29-wasm-boundary-recording-captures-no-host-write-to-a-modules-exported-memory.md (commit 2dbf826b on latest; Status provisional at head)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: known approximations are emitted as definite execution facts
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/known approximations are emitted as definite execution facts
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: known approximations are emitted as definite execution facts
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re054/new:12
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: layout sensitive type identity is specified only for ruby
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/layout sensitive type identity is specified only for ruby
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: layout sensitive type identity is specified only for ruby
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec codetracer-pm b3d8366a (spec/Type-Representation-Guidelines.md); no gap record needed today: Python and JS do not emit Struct for these
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: numeric lowering loses observable distinctions
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/numeric lowering loses observable distinctions
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: numeric lowering loses observable distinctions
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec codetracer-pm 6ba0b787 (spec/Type-Representation-Guidelines.md); gap record codetracer-pm issues/2026-11-30-the-javascript-recorder-records-negative-zero-and-unsafe-integers-as-int.md (04afb1d2, open)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: optional value erasure has no lossless rule for nested optionals
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/optional value erasure has no lossless rule for nested optionals
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: optional value erasure has no lossless rule for nested optionals
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: spec codetracer-pm 383b7078 (spec/Type-Representation-Guidelines.md) landed, but whether a gap record is needed is unknown: d090 left unverified whether native Rust/Swift value decoding erases Option, and no record was filed
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: producer and launcher artifact contracts disagree
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/producer and launcher artifact contracts disagree
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: producer and launcher artifact contracts disagree
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F6, below the bar, fixed directly: spec codetracer-pm 460744bf (Recorder-CLI-Conventions.md + JS/Shell recorder docs) landed on latest; gap record milestones/Shell-Recorder.status.org M11 (codetracer-pm 148edc2b)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: provenance identifies configuration bytes but does not make enforcement auditable
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/provenance identifies configuration bytes but does not make enforcement auditable
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: provenance identifies configuration bytes but does not make enforcement auditable
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re054/new:13
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: return events occur before the function s actual completion
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/return events occur before the function s actual completion
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: return events occur before the function s actual completion
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F4: new:4 (MVP unwinding / completion after finally; open record codetracer-pm issues/2026-11-29-js-recorder-records-two-returns-when-finally-returns-and-none-for-a-frame-an-exception-leaves.md @1159f5ff)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: scope filtering is not separated from replay essential capture
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/scope filtering is not separated from replay essential capture
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: scope filtering is not separated from replay essential capture
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ct-b2 F0: does not hold (ct-b2 checks.json F0, checker NOT_UPHELD): Trace-Filters.md §2 filters the materialized trace, never the WASM boundary log
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: skipping a scope has no specified stack projection semantics
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/skipping a scope has no specified stack projection semantics
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: skipping a scope has no specified stack projection semantics
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F3: new:3 (skip-scope stack projection; open record codetracer-trace-format-spec issues/2026-11-29-skipping-a-scope-does-not-say-where-calls-and-returns-across-the-skipped-frame-attach.md @fc7fc3a)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: source map paths become filesystem authority without containment rules
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/source map paths become filesystem authority without containment rules
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: source map paths become filesystem authority without containment rules
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F9: spec codetracer-pm 6c0910e9 (JavaScript-Recorder.md) landed on latest; gap record milestones/JavaScript-Recorder.status.org M10 (codetracer-pm 0e439308)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: the classifier api and cache granularity cannot implement the advertised selectors
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/the classifier api and cache granularity cannot implement the advertised selectors
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: the classifier api and cache granularity cannot implement the advertised selectors
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: ct-b2 F2: new:2 (classifier signature; open record codetracer-trace-format-spec issues/2026-11-29-trace-filter-classify-takes-only-a-path-while-rules-select-packages-and-code-objects.md @d83897e)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: the interception surface does not support the stated arbitrary build system guarantee
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/the interception surface does not support the stated arbitrary build system guarantee
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: the interception surface does not support the stated arbitrary build system guarantee
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re054/new:14
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: the mvp async stream is not a valid single stack trace
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/the mvp async stream is not a valid single stack trace
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: the mvp async stream is not a valid single stack trace
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: ct-b2 F5: below the bar (holds in part): on the proposed-corrections list for JavaScript-Recorder.md "Async and Concurrency Model"/"MVP" in reports/ct-b2/report.md; the limitation is already stated and Phase 2 / Milestone D plan the fix
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: the recommended secret name regex has materially narrower coverage than its description suggests
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/the recommended secret name regex has materially narrower coverage than its description suggests
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: the recommended secret name regex has materially narrower coverage than its description suggests
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec codetracer-trace-format-spec fb12ac7 (Trace-Filters.md) + codetracer-pm acae1564 (spec/Recording-Backends/Trace-Filters.md); no gap record needed: Python recorder already matches
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: the wire protocol cannot carry ordinary multiline values
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/the wire protocol cannot carry ordinary multiline values
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: the wire protocol cannot carry ordinary multiline values
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (Shell-Recorder.md § Value Quoting escapes newlines)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* trace-filters-and-recorder-conventions: value capture has no non interference or aggregate work contract
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/value capture has no non interference or aggregate work contract
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: value capture has no non interference or aggregate work contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d058 F11: spec codetracer-pm fde0e03c (JavaScript-Recorder.md, Type-Representation-Guidelines.md) landed on latest; gap record JavaScript-Recorder.status.org M10 (codetracer-pm 0e439308, 542d8748); xfail test codetracer-js-recorder agents 66bfad3
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* trace-filters-and-recorder-conventions: value redaction does not cover the trace bundle s other secret bearing channels
+:PROPERTIES:
+:ID: r1/trace-filters-and-recorder-conventions/value redaction does not cover the trace bundle s other secret bearing channels
+:ROUND: r1
+:CLUSTER: trace-filters-and-recorder-conventions
+:KEY: value redaction does not cover the trace bundle s other secret bearing channels
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-990
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* usage-limits-and-telemetry: a mutable current turn cannot reliably parent concurrent requests
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/a mutable current turn cannot reliably parent concurrent requests
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a mutable current turn cannot reliably parent concurrent requests
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: a pause has no defined recovery when its blocking condition naturally disappears
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/a pause has no defined recovery when its blocking condition naturally disappears
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a pause has no defined recovery when its blocking condition naturally disappears
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: a reset less rejection can permanently defeat newer explicit recovery evidence
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/a reset less rejection can permanently defeat newer explicit recovery evidence
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a reset less rejection can permanently defeat newer explicit recovery evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: a reusable registry name is treated as permanent account identity
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/a reusable registry name is treated as permanent account identity
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: a reusable registry name is treated as permanent account identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: billable failures and retries have no complete accounting lifecycle
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/billable failures and retries have no complete accounting lifecycle
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: billable failures and retries have no complete accounting lifecycle
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: budget role names are not mapped to canonical execution roles
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/budget role names are not mapped to canonical execution roles
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: budget role names are not mapped to canonical execution roles
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: compound budget scopes lack an unambiguous counter key
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/compound budget scopes lack an unambiguous counter key
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: compound budget scopes lack an unambiguous counter key
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: credential facts have no complete round trip synchronization protocol
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/credential facts have no complete round trip synchronization protocol
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: credential facts have no complete round trip synchronization protocol
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: fail closed shielding does not cover every configurable content path
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/fail closed shielding does not cover every configurable content path
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: fail closed shielding does not cover every configurable content path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: hosted subscription enforcement depends on telemetry the hosted gateway rejects
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/hosted subscription enforcement depends on telemetry the hosted gateway rejects
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: hosted subscription enforcement depends on telemetry the hosted gateway rejects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: integer storage does not define exact pricing
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/integer storage does not define exact pricing
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: integer storage does not define exact pricing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
