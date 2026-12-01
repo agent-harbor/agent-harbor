@@ -402,6 +402,20 @@ speed I guess".
   the TUI's own settings); owners: the TUI, the Rust/gaps agent; the tray,
   the Slint fleet-popup session.
 
+## Touch targets and safe areas
+
+For phones ([WebUI-PRD.md WUI-PHONE-AREQ1](../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)):
+
+| Token                 | Value                                | Used by                                                                                               |
+| --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `--touch-target`      | 44 px                                | The least hit area of a control on a coarse pointer, applied by one shared utility, never per control |
+| `--safe-area-inset-*` | `env(safe-area-inset-*)`, 0 in a tab | The bars, the bottom band and full-screen overlays; a story sets them to show the padding             |
+
+The shared utility grows a control's hit area to `--touch-target` around its
+drawn icon on `(pointer: coarse)` only. Each band pads by the insets once, at
+its outer edge; panels inside it inherit that and add no inset of their own.
+The focus ring keeps its shared 3 px token on touch screens too.
+
 ## Responsive Breakpoints
 
 - **Wide** (>=1200px): Multi-column grid layouts

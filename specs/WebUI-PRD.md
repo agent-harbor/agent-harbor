@@ -160,33 +160,63 @@ details page.
 ### WUI-PHONE-AREQ1: The shell on a phone
 
 _☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
-shell's navigation"), approval pending._
+shell's navigation"; revised after ux-home's review), approval pending._
 
 The shell's narrow widths are already specified: the sidebars show one at a
 time below 808 px and open as full-screen overlays below 584 px
 ([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
 hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
-the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds the
+following. Their design rules are in the Design System (top-bar.md TOP-70 to
+TOP-72, status-bar.md STAT-29, Design-System.md § Touch targets and safe
+areas).
 
 - **Safe areas.** The installed app runs edge to edge
   (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
-  keeps clear of the notch and the status bar, and anything fixed to the bottom
-  (the status bar, the install banner, an overlay's last row) keeps clear of the
-  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
-  insets are zero and nothing changes.
+  keeps clear of the notch and the status bar by `env(safe-area-inset-top)`.
+  The bottom band (TDP-AREQ21: call bar, running-items line, status bar) pads
+  its last row by `env(safe-area-inset-bottom)`, once for the band; toasts
+  placed bottom-right (POP-27) sit above the band; the install banner and a
+  full-screen overlay's last row pad their own bottom the same way. Held
+  sideways, the top bar, the bottom band and a sidebar overlay also pad their
+  sides by `env(safe-area-inset-left)` and `env(safe-area-inset-right)`; the
+  content panels inherit that and do not repeat it. In a browser tab the insets
+  are zero and nothing changes.
 - **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
-  top bar, the status bar and a sidebar overlay has a hit area of at least
-  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
-  drawn icon keeps its size and the hit area grows around it. With a mouse,
-  nothing changes.
-- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
-  page never scrolls sideways; only content that is wide by nature (a diff, a
-  terminal) scrolls inside its own panel.
+  top bar, the bottom band, a sidebar overlay, a dialog or popup (POP), and the
+  question and feedback forms (TDP-AREQ22, TDP-AREQ26) has a hit area of at
+  least 44 × 44 px (the `--touch-target` token), as Apple's Human Interface
+  Guidelines and WCAG 2.5.5 ask; the drawn icon keeps its size and only the hit
+  area grows. Hit areas never overlap: where the controls do not fit at 44 px,
+  the lowest-priority ones move into the bar's overflow menu in TOP-40's
+  narrowing order, rather than shrinking. On a touch screen the status bar and
+  the running-items line are 44 px tall. With a mouse, nothing changes.
+- **The on-screen keyboard.** The viewport meta also sets
+  `interactive-widget=resizes-content`, so the layout viewport shrinks above
+  the keyboard: the focused field and its form's submit row stay visible, and
+  the bottom band hides while the keyboard is up. Where a browser ignores it
+  (Safari), the page reads `visualViewport` and does the same.
+- **No sideways scrolling.** At 320 px wide (WCAG 2.2 1.4.10 Reflow; also a
+  360 px phone with larger text) the page never scrolls sideways; only content
+  that is wide by nature (a diff, a terminal) scrolls inside its own panel.
+- **Touch only.** No action depends on hover, a drag or a double tap; anything
+  shown on hover is also reachable by a tap (as WCALL-AREQ10). The focus ring
+  is the shared token (3 px), not restyled for touch.
 - _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
-  suite: the document is no wider than the viewport on the home, task-details,
-  notes and settings pages; each top-bar control's box is at least 44 px; a
-  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
-  `viewport-fit=cover`.
+  suite:
+  - at 320 px and at each profile's own width, the document is no wider than
+    the viewport on the home, task-details, notes and settings pages, also with
+    a sidebar overlay open and with a question form open;
+  - each control of the top bar, the bottom band and an open overlay has a box
+    of at least 44 px, and no two boxes overlap;
+  - a sidebar toggle opens its overlay and Escape closes it;
+  - the viewport meta has `viewport-fit=cover` and
+    `interactive-widget=resizes-content`;
+  - with simulated insets, the bands are padded once.
+    Storybook stories at 390 × 844 and 412 × 915 of the home, task-details, notes
+    and settings pages, over stand-ins with no network, show the safe-area
+    padding by setting `--safe-area-inset-*` in the story; their ids are listed
+    in the WebUI Design Brief's Stories list.
 
 <a id="home-the-conversation-page"></a>
 
