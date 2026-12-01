@@ -51,6 +51,7 @@ import {
 } from '../../stand-ins/calls';
 import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
+import { phoneStory } from '../phone-frame';
 import {
   CLAUDE_CODE_ALL_EVENTS,
   CODEX_ALL_EVENTS,
@@ -1255,3 +1256,13 @@ export const RingMicrophoneBlocked: Story = {
     await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
   },
 };
+
+/**
+ * The task page on an iPhone 13, installed (specs/WebUI-PRD.md
+ * WUI-PHONE-AREQ1): the sidebars collapse to their toggles, and the top and
+ * bottom bands pad by the notch and the home indicator.
+ */
+export const DefaultIPhone: RecordedStory = { ...Default, ...phoneStory('iphone13') };
+
+/** The same on a Pixel 7. */
+export const DefaultPixel: RecordedStory = { ...Default, ...phoneStory('pixel7') };

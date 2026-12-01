@@ -17,6 +17,8 @@
  *   bar and an open overlay has a box of at least 44 px, and no two overlap;
  *   the status bar is 44 px tall;
  * - a sidebar toggle opens its overlay and Escape closes it;
+ * - a dialog's controls (the composer's Launch options) are 44 px too, and
+ *   the page does not scroll sideways with it open;
  * - with safe-area insets set (`--safe-area-inset-*`, the tokens the shell
  *   reads `env(safe-area-inset-*)` into), the top band (`data-shell-band="top"`)
  *   pads its top and the bottom band its bottom by them, once: the page
@@ -163,6 +165,36 @@ test('phn_m1_phone_shell', async ({ page }, testInfo) => {
     expect(closeBox.height).toBeGreaterThanOrEqual(TOUCH_TARGET - 0.5);
     await page.keyboard.press('Escape');
     await expect(close).toBeHidden();
+
+    // A dialog (POP): the home composer's Launch options. Its controls are
+    // touch targets too, and the page still does not scroll sideways.
+    await page.getByRole('button', { name: 'Launch options' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    expect(await scrollsSideways(page), 'with a dialog open').toBe(false);
+    const dialogBoxes = await page.evaluate(() => {
+      const d = document.querySelector('[role="dialog"]');
+      if (!d) return null;
+      return [...d.querySelectorAll<HTMLElement>('button, a[href], [role="radio"], [role="tab"]')]
+        .filter(el => el.getBoundingClientRect().width > 0)
+        .map(el => {
+          const r = el.getBoundingClientRect();
+          return {
+            name:
+              el.getAttribute('aria-label') || el.textContent?.trim().slice(0, 30) || el.tagName,
+            w: r.width,
+            h: r.height,
+          };
+        });
+    });
+    log.record(`dialog controls: ${JSON.stringify(dialogBoxes)}`);
+    expect(dialogBoxes?.length ?? 0).toBeGreaterThan(0);
+    for (const b of dialogBoxes!) {
+      expect(b.w, `dialog: ${b.name} width`).toBeGreaterThanOrEqual(TOUCH_TARGET - 0.5);
+      expect(b.h, `dialog: ${b.name} height`).toBeGreaterThanOrEqual(TOUCH_TARGET - 0.5);
+    }
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
 
     // Safe areas: the bars pad by the insets, once.
     await page.evaluate(() => {

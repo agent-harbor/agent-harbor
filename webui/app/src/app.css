@@ -112,13 +112,22 @@ aside[data-overlay] {
    --touch-target, the drawn icon unchanged. */
 @media (pointer: coarse) {
   /* A field inside its label: the label is the hit area, so it grows and the
-     field stays inside it. */
-  [data-shell-band]
-    :is(button, a[href], select, [role='button'], input:not(label > input), label:has(> input)),
-  [data-overlay]
-    :is(button, a[href], select, [role='button'], input:not(label > input), label:has(> input)),
-  [data-touch-targets]
-    :is(button, a[href], select, [role='button'], input:not(label > input), label:has(> input)) {
+     field stays inside it. Dialogs and popups (POP) count, as the bands and
+     overlays do. */
+  :is([data-shell-band], [data-overlay], [data-touch-targets], [role='dialog'])
+    :is(
+      button,
+      a[href],
+      select,
+      [role='button'],
+      [role='radio'],
+      [role='checkbox'],
+      [role='tab'],
+      [role='menuitem'],
+      [role='option'],
+      input:not(label > input),
+      label:has(> input)
+    ) {
     min-width: var(--touch-target);
     min-height: var(--touch-target);
   }
