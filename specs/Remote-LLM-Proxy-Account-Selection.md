@@ -589,10 +589,11 @@ count at exactly one proxy:
     it from the hub when it starts and then every 30 s. While the hub holds a
     fence for an AH session and F is live (the hub's HA state says so; with
     the hub unreachable, P's own last probe of F succeeded), P refuses to
-    bind or reopen a
-    capture session for it (`409 remote_proxy_session_adopted_elsewhere`,
-    naming F), and it counts no load for it. Every other session and every new
-    binding at P is unaffected.
+    bind or reopen a capture session for it, a new binding included: it
+    answers `409` with the code `remote_proxy_session_adopted_elsewhere`,
+    naming F, and counts no load for the session. This answer is not an
+    admission decision: `admission_decisions_total` does not count it. Every
+    other session and every new binding at P is unaffected.
   - _Release._ When F reports the session's end, the hub drops the fence; a
     later opening of that AH session at P is answered by P's own steps.
   - _The fence lapses._ F renews its active adoptions with the hub every 30 s,
@@ -668,7 +669,7 @@ does not adopt); `an_adoption_for_another_ah_session_is_not_exempt`;
 `an_account_the_fallback_refuses_gets_a_new_selection_with_its_cause`;
 `adopted_sessions_may_pass_the_bound_but_the_next_new_binding_is_refused`;
 `a_moved_session_stops_counting_at_the_primary_once_the_hub_reports_its_adoption`;
-`an_idle_session_counts_until_the_live_window_after_its_last_inference`;
+`an_idle_session_counts_for_the_whole_live_window`;
 `a_primary_cut_off_from_the_hub_counts_a_moved_session_until_the_hub_returns`;
 `a_double_count_after_a_hub_outage_is_logged_and_counted_on_reconciliation`;
 `a_stale_fallback_record_does_not_override_the_bound_account`;
