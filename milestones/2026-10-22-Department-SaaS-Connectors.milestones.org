@@ -4595,6 +4595,7 @@
 
     - [ ] The explicit per-scope `approval` value (decision DI7, approved), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`, per call for `money`, `send`, `publish`, `delete` and `admin`; an existing `approval` setting keeps its per-call meaning.
     - [ ] Token lifetimes, re-issue on widening, the revocation list the gate checks on every request, and revocation of every token of a session at its end.
+    - [ ] The approver chooses the scope (decision DI9, approval pending): Approve, Approve during session and an Always dropdown that edits the execution profile or the workspace policy under the right it needs; `approvalCeiling` on an entry and in the organization cap; Always not offered for the high-risk tags. Not started until DI9 is approved.
 
 *** Verification
     - test_name: test_broker_credential_allows_in_scope_holds_hold_mode_and_refuses_the_rest

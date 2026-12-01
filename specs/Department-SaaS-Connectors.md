@@ -4222,6 +4222,70 @@ the capability is answered by holding its calls one by one.
   as "When the store changes" (§ Capability sets) applies a tightening at
   once.
 
+### The approver chooses the scope
+
+> **Status:** ☐ Amendment to decision DI7, on the operator's ruling of
+> 2026-12-01 (relayed by fm-mgr). Approval pending (decision DI9).
+
+The approval screen offers three answers to a held call or an access request, in
+the order of how long they last:
+
+| Answer                                | What it does                                                                                                                                  |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Approve**                           | Decides this call only (`"call"`).                                                                                                            |
+| **Approve during session**            | Issues the session capability grant of [Approval per scope](#approval-per-scope) (`"grant"`): the calls it covers run until the session ends. |
+| **Always** (a dropdown on the button) | Edits the execution profile or the workspace policy so that the question is not asked again (below).                                          |
+
+**Policy sets the default and the ceiling; the approver chooses within them.**
+The `approvalScope` of an entry (DI7) is the **default**: the answer the screen
+offers first. An entry may also state `approvalCeiling`, `"call"` or `"grant"`,
+the widest answer the approver may choose. Absent, the ceiling is the default,
+so **no existing setting changes**: a capability that is per call today offers
+only **Approve**.
+
+- The approver may always choose **narrower** than the default. Choosing wider
+  than the default (a per-call capability whose ceiling is `"grant"`) is the
+  approver's decision for that one answer and changes no policy.
+- The ceiling follows the layers as the cap does. A cap that states
+  `approvalScope = "call"` or `approvalCeiling = "call"` on a key lowers the
+  ceiling of every entry under it, and an entry may not state a wider ceiling
+  than its cap (`400`). The strictest of the layers wins.
+- A new setting's ceiling is its default (DI7): per scope for `read` and `write`,
+  per call for `money`, `send`, `publish`, `delete` and (agent-proposed) `admin`.
+  An administrator who wants approvers to be able to widen a `send` capability
+  writes `approvalCeiling = "grant"` on it, and that is a policy edit that needs
+  `org.change`.
+- On Path B the chosen answer decides the entry the broker issues: **Approve**
+  releases the one held call, **Approve during session** issues the `allow`
+  entries of the grant, with the cancel window of the grant. The answer is in the
+  audit trail with the ceiling it was chosen under.
+- The approver of **Approve during session** holds every capability the grant
+  reaches (APR-AREQ4), as DI7 already says.
+
+**Always edits the policy, and has its own right.** The dropdown on **Always**
+offers the places the standing answer can be written, each only where the
+approver may write there:
+
+- **The execution profile** of the session ([Execution Profiles](Execution-Profiles.md)):
+  adds the capability to the profile's `capabilities` grants, with the limits of the
+  answer. The approver needs the right to publish a revision of that profile.
+- **The workspace policy**: writes or changes the entry of the capability
+  (`approvalScope`, and `approvalCeiling` if the approver also chooses it).
+  The approver needs `org.change` and presents the person credential, as for
+  every write of the capability policy, and the screen shows the `preview` of the
+  change before it is applied.
+
+An approver without the right sees the option disabled with the reason. A
+standing answer **never exceeds the ceiling of the layers above it** (the
+organization cap, the service profile's declared ceiling and the operator's deny
+list, as for any request), is checked against them again at every launch, and is
+audited like every policy change, with the capabilities whose effective effect it
+moved. **Always** is not offered for an action tagged `money`, `send`, `publish`,
+`delete` or `admin`, or for a `hold` entry, as `AllowPersist{User}` is not
+(agent-proposed): for those the administrator edits the policy deliberately in
+Settings → Capability policy. A tightening ends a standing answer at once, as
+"Approval per scope" says.
+
 ### Every connector call has a session
 
 Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
@@ -5979,6 +6043,14 @@ milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-
   for `money`, `send`, `publish` and `delete`; existing `approval` settings keep their
   per-call meaning. _Approved 2026-12-01 by ZK (DI7)._ The default for `admin` (per
   call) is agent-proposed within this ruling.
+- **DI9: who chooses the scope of an approval.** The approver chooses on the screen:
+  **Approve** (this call), **Approve during session**, and an **Always** dropdown
+  that edits the execution profile or the workspace policy and may need the
+  policy-edit right. Policy sets the default and the ceiling (`approvalScope`,
+  `approvalCeiling`); the approver may choose wider within the ceiling. Text:
+  [The approver chooses the scope](#the-approver-chooses-the-scope). The ceiling key,
+  the exclusion of **Always** for the high-risk tags and the new setting's ceiling
+  default are agent-proposed within this ruling. _Approval pending._
 - **DI8: the action vocabulary of the maps.** A route, command or tool entry names the
   service's own action and carries one required risk tag; there is no shared verb set.
   This is decision NS4 of the standard. _Approved 2026-12-01 by ZK (NS4)._
