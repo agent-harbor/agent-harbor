@@ -4209,7 +4209,7 @@ decides whether a person is offered that answer for the capability and whether
 an access request may ask for it. With `"call"`, an access request that reaches
 the capability is answered by holding its calls one by one.
 
-- **The ceiling** ([The approver chooses the scope](#the-approver-chooses-the-scope), pending) is a second key, `approvalCeiling`, that the cap lowers in the same way.
+- **The ceiling** ([The approver chooses the scope](#the-approver-chooses-the-scope)) is a second key, `approvalCeiling`, that the cap lowers in the same way.
 - **The organization cap** may state `approvalScope = "call"` on a key, and a
   workspace entry under it may then not state `"grant"` (`400`).
 - **No existing setting changes.** `standard` and the other presets state no
@@ -4225,9 +4225,8 @@ the capability is answered by holding its calls one by one.
 
 ### The approver chooses the scope
 
-> **Status:** ☐ Amendment to decision DI7, on the operator's ruling of
-> 2026-12-01 (relayed by fm-mgr). Approval pending (decision DI9). The approved
-> text above is unchanged until DI9 is approved.
+> **Status:** ✓ Amendment to decision DI7, on the operator's ruling of
+> 2026-12-01 (relayed by fm-mgr). _Approved 2026-12-01 by ZK (DI9)._
 
 The approval screen offers these answers to a held call or an access request:
 
@@ -5918,7 +5917,7 @@ as its claim.
 **Approval has two granularities.** Today an `approval` effect means a person decides
 **each call**, and every existing setting keeps that meaning. **Per scope** is a new,
 explicit value (decision DI7, approved by the operator; text in [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
-per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The default of a new setting is the more restrictive of its tag's and its capability class's default (per scope for the classes `read`, `local`, `draft` and `record`; per call for `outward`, `spend` and `binding`). The approver may choose a different scope on the screen, within the entry's ceiling ([The approver chooses the scope](#the-approver-chooses-the-scope), approval pending). **Per scope is the `approvalScope = "grant"` value of [Approval per scope](#approval-per-scope)**: approving an access request for such a capability issues the session capability grant and, on Path B, the `allow` entries derived from it, with the cancel window of the grant (the capability's by default); a capability set to `"call"` yields `hold` entries. The approver of an access request must hold the right to
+per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The default of a new setting is the more restrictive of its tag's and its capability class's default (per scope for the classes `read`, `local`, `draft` and `record`; per call for `outward`, `spend` and `binding`). The approver may choose a different scope on the screen, within the entry's ceiling ([The approver chooses the scope](#the-approver-chooses-the-scope)). **Per scope is the `approvalScope = "grant"` value of [Approval per scope](#approval-per-scope)**: approving an access request for such a capability issues the session capability grant and, on Path B, the `allow` entries derived from it, with the cancel window of the grant (the capability's by default); a capability set to `"call"` yields `hold` entries. The approver of an access request must hold the right to
 decide every operation the requested scope reaches:
 
 - **per scope**: the operator approves an access request, and the agent then uses the
@@ -6067,7 +6066,11 @@ milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-
   `approvalCeiling`); the approver may choose wider within the ceiling. Text:
   [The approver chooses the scope](#the-approver-chooses-the-scope). The ceiling key,
   the exclusion of **Always** for the high-risk tags, the new setting's ceiling
-  default and the `standing-approvals` profile field are agent-proposed within this ruling. _Approval pending._
+  default and the `standing-approvals` profile field are agent-proposed within this ruling.
+  _Approved 2026-12-01 by ZK (DI9)._ The operator approved the three proposals named in
+  the ruling (the key `approvalCeiling`; no **Always** for `money`, `send`, `publish`,
+  `delete`, `admin` or `hold` entries; widening a ceiling is an `org.change` edit). The
+  Execution Profiles amendment for `standing-approvals` stays an open item.
 - **DI6: money.** A rule states a vendor's amount as `amount = { unit, currency |
 currency_field, minor_exponent }`; the step's amount is ISO 4217 minor units; limits,
   grants and caps apply in their own currency, and a call in another currency goes to
