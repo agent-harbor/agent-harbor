@@ -160,8 +160,8 @@
     - [X] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back (9add29fd8b; its page ViewModel, a78de8aafb)
     - [X] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it (uploaded at launch, on reconnect and by the worker's Background Sync)
     - [X] Queue durability (Phone-PWA.md § Voice Notes on the Phone): "Noted" only after the queue write commits; =navigator.storage.persist()= requested before the first queued note, with the waiting count and the eviction warning while it is not granted; a failed queue write says the note was not saved and keeps the audio in memory (70833490b1)
-    - [ ] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention. Built (37f93f5dc7): the routes, the files under =voice-notes/<org>/= (0700/0600), redaction and 30-day audio retention; left: the =[voice.notes] retention_days= setting, since the hub's configuration has no voice section yet
-    - [ ] The note's metadata: the time, the surface, and the page in focus, when there is one. The time and the surface are sent and kept; the hub takes the page in focus (=X-AH-Note-Context=), which the capture page does not send yet
+    - [X] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention (37f93f5dc7: the routes, the files under =voice-notes/<org>/= (0700/0600), redaction; 6485c94d38: audio retention from =[voice.notes] retention_days=, default 30)
+    - [X] The note's metadata: the time, the surface, and the page in focus, when there is one (the page in focus from =/notes/new?from=<path>=, ea19570ff7)
 
 *** Verification
     - test_name: phn_m4_note_capture_e2e
