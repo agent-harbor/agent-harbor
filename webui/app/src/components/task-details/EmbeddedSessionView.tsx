@@ -30,6 +30,7 @@ import {
   type SessionViewKind,
 } from '../../viewmodel/reframed-question-vm';
 import { SessionViewer } from './SessionViewer';
+import { TERMINAL_LEAVE_EVENT } from './TerminalPanel';
 
 /** What can take the keyboard focus, in document order. */
 const FOCUSABLE =
@@ -138,14 +139,20 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
     first?.focus({ preventScroll: true });
   };
 
-  // Esc leaves the view; from the view itself (or with focus outside it) it
-  // returns from full screen. Either way the form's own Esc (which closes the
-  // row) does not run: the event is marked handled.
+  // Esc leaves the GUI and LLM views; from the view itself (or with focus
+  // outside it) it returns from full screen. Either way the form's own Esc
+  // (which closes the row) does not run: the event is marked handled.
+  //
+  // The TUI is not left with Esc: Esc is the agent's key there (xterm.js
+  // sends it to the session and stops it), so the terminal is left with a
+  // click outside it, or with the terminal's own leave key once one is
+  // approved (`TERMINAL_LEAVE_EVENT`, TerminalPanel's `isTerminalLeaveKey`).
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.defaultPrevented) return;
     const onRegion = event.target === region;
     if (event.key === 'Escape') {
       const inside = !onRegion && !!region?.contains(event.target as Node);
+      if (inside && entered() && props.view === 'terminal') return;
       if (inside && entered()) {
         event.preventDefault();
         leave();
@@ -296,11 +303,19 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
             </div>
             {/* The view: one Tab stop (Enter in, Esc out). */}
             <div
-              ref={region}
+              ref={element => {
+                region = element;
+                // The terminal's leave key (none bound yet) leaves the view.
+                element.addEventListener(TERMINAL_LEAVE_EVENT, () => leave());
+              }}
               class="flex min-h-0 flex-1 flex-col overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
               tabindex="0"
               role="region"
-              aria-label={`${props.sessionLabel}. Press Enter to go into it, Escape to leave it.`}
+              aria-label={
+                props.view === 'terminal'
+                  ? `${props.sessionLabel}'s terminal. Press Enter to type in it; click outside it to leave it.`
+                  : `${props.sessionLabel}. Press Enter to go into it, Escape to leave it.`
+              }
               data-entered={entered() ? '' : undefined}
               data-testid="embedded-session-view-region"
               onFocusIn={onFocusIn}

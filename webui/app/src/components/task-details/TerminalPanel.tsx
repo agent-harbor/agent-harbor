@@ -307,6 +307,26 @@ const STRIP_ICON: Record<keyof typeof STRIP_TONE, JSX.Element> = {
   },
 };
 
+/**
+ * The event a terminal dispatches (bubbling, from its frame) when its leave
+ * key is pressed, so whatever holds it (a question's embedded view, later the
+ * centre column) moves the focus out. xterm.js takes Esc and Tab for the
+ * agent and stops them, so without a key of its own a terminal is left only
+ * with the pointer.
+ */
+export const TERMINAL_LEAVE_EVENT = 'ah-terminal-leave';
+
+/**
+ * The single "leave the terminal" key, read in the capture phase before
+ * xterm.js sees it, like the link-list chord. None is bound yet: ux-home is
+ * proposing Ctrl+] to the operator (2026-12-01), and until a key is approved
+ * a terminal is left with a click outside it. Binding the key is a change
+ * here and nowhere else.
+ */
+export function isTerminalLeaveKey(_event: KeyboardEvent): boolean {
+  return false;
+}
+
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
   return (
@@ -618,11 +638,21 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   // Ctrl+Shift+L opens the link list. Taken in the capture phase, before
   // xterm.js's own input element sees the key, so it is never sent to the
   // agent; Ctrl+L alone still is (TLINK-AREQ5).
-  const onLinkListChord = (event: KeyboardEvent) => {
-    if (!isLinkListChord(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void openLinkList()?.();
+  //
+  // The terminal frame's own keys are all read here, in one place: the link
+  // list's chord and the leave key (`isTerminalLeaveKey`, none bound yet).
+  const onFrameKey = (event: KeyboardEvent) => {
+    if (isLinkListChord(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      void openLinkList()?.();
+      return;
+    }
+    if (isTerminalLeaveKey(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      frame?.dispatchEvent(new CustomEvent(TERMINAL_LEAVE_EVENT, { bubbles: true }));
+    }
   };
 
   onMount(() => {
@@ -631,8 +661,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     if (isServer || container === undefined) return;
 
     // Capture phase: the chord is seen before xterm.js's input element.
-    frame?.addEventListener('keydown', onLinkListChord, true);
-    onCleanup(() => frame?.removeEventListener('keydown', onLinkListChord, true));
+    frame?.addEventListener('keydown', onFrameKey, true);
+    onCleanup(() => frame?.removeEventListener('keydown', onFrameKey, true));
 
     const cols = props.initialCols ?? DEFAULT_COLS;
     const rows = props.initialRows ?? DEFAULT_ROWS;
