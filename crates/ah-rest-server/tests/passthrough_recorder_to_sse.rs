@@ -404,7 +404,7 @@ impl PassthroughRecorderTestHarness {
                 non_interactive: false,
             },
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             webhooks: vec![],
             fleet: None,

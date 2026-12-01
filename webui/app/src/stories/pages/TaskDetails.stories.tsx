@@ -43,6 +43,12 @@ import {
   type StandInAccountFixture,
 } from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
+import {
+  createStandInCalls,
+  STORY_CALL_REQUEST_RING,
+  STORY_URGENT_RING,
+  type StandInCallsOptions,
+} from '../../stand-ins/calls';
 import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
@@ -1168,5 +1174,84 @@ export const AccountSwitchRefused: Story = {
     await expect(await screen.findByTestId('account-switch-notes', {}, SLOW)).toHaveTextContent(
       'Not switched',
     );
+  },
+};
+
+// ---------------------------------------------------------------------------
+// A call ringing over the page (specs/WebUI-PRD.md § Incoming Calls,
+// WCALL-AREQ1): the shell's ring toast over the task page, from the calls
+// stand-in (stand-ins/calls.ts; no network, no microphone).
+// ---------------------------------------------------------------------------
+
+/** The task page with a call ringing over it. */
+const ringingPage = (calls: StandInCallsOptions) =>
+  page(defaultTaskDetailsFixture(), {}, { calls: createStandInCalls(calls).services });
+
+/** An urgent call: its reason and Why now first, then the situation; Answer, Decline, Later, Text me instead. */
+export const RingUrgentCall: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_URGENT_RING] }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await expect(toast).toHaveTextContent('Why now');
+    await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
+  },
+};
+
+/** A call request from the Manager: who asks and the first question; no Text me. */
+export const RingCallRequest: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_CALL_REQUEST_RING] }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await expect(toast).toHaveTextContent('the Manager');
+    await expect(within(toast).queryByRole('button', { name: /^Text me instead/ })).toBeNull();
+  },
+};
+
+/** Answered on another surface first: the toast says where, then leaves. */
+export const RingAnsweredElsewhere: Story = {
+  tags: ['calls'],
+  render: () =>
+    ringingPage({
+      rings: [STORY_URGENT_RING],
+      then: [
+        {
+          event: 'ring_ended',
+          ringId: STORY_URGENT_RING.ringId,
+          outcome: 'answered',
+          by: { id: 'phone-1', label: 'Phone' },
+        },
+      ],
+    }),
+  play: async () => {
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toHaveTextContent('Phone');
+  },
+};
+
+/** Nobody answered within the ring's time: "Missed call". */
+export const RingMissed: Story = {
+  tags: ['calls'],
+  render: () =>
+    ringingPage({
+      rings: [STORY_URGENT_RING],
+      then: [{ event: 'ring_ended', ringId: STORY_URGENT_RING.ringId, outcome: 'unanswered' }],
+    }),
+  play: async () => {
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toHaveTextContent(
+      /missed/i,
+    );
+  },
+};
+
+/** The microphone refused on Answer: the ring keeps ringing and offers Text me instead. */
+export const RingMicrophoneBlocked: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_URGENT_RING], microphone: 'denied' }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toBeVisible();
+    await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
   },
 };

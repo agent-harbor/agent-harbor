@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Derive the EX18 [`ExtraRevision`] snapshot of one verified artifact.
+//! Derive the EX18 [`ExtensionRevision`] snapshot of one verified artifact.
 //!
 //! [`crate::update_policy`] compares two *complete* snapshots: a package
 //! subject, a per-part subject for every capability-bearing part, and a
@@ -39,15 +39,15 @@ use serde::Serialize;
 
 use crate::capability::{CapabilityEnvelope, CapabilitySubject, PartType};
 use crate::part_requests::derive_part_requests;
-use crate::schema::{Extra, VersionIdentity};
-use crate::update_policy::{ExtraRevision, PartKey, PartRevision};
+use crate::schema::{Extension, VersionIdentity};
+use crate::update_policy::{ExtensionRevision, PartKey, PartRevision};
 
 /// Domain tags. Every hashed field is length-prefixed under one of these so no
 /// two different inputs can produce the same byte stream.
 const PART_DOMAIN: &[u8] = b"ah.extra.part-content.v1";
 const PAYLOAD_DOMAIN: &[u8] = b"ah.extra.package-payload.v1";
 
-/// The reserved package subject every [`ExtraRevision`] is rooted at.
+/// The reserved package subject every [`ExtensionRevision`] is rooted at.
 pub(crate) fn package_subject(
     extra: &str,
     account: &str,
@@ -68,13 +68,13 @@ pub(crate) fn package_subject(
 /// advisory label is refused by the caller, because a snapshot is the identity
 /// grants and update decisions are bound to.
 pub(crate) fn derive(
-    extra: &Extra,
+    extra: &Extension,
     identity: &VersionIdentity,
     account: &str,
     publisher_key: &str,
     files: &BTreeMap<String, Vec<u8>>,
     executables: &BTreeSet<String>,
-) -> Result<ExtraRevision> {
+) -> Result<ExtensionRevision> {
     let declarations = declarations(extra)?;
     let attribution = attribution(extra, files)?;
 
@@ -118,7 +118,7 @@ pub(crate) fn derive(
     }
 
     let payload = payload_digest(extra, &claimed, files, executables)?;
-    Ok(ExtraRevision::new(
+    Ok(ExtensionRevision::new(
         package_subject(&identity.name, account, publisher_key)?,
         &identity.version,
         &identity.content_hash,
@@ -129,7 +129,7 @@ pub(crate) fn derive(
 
 /// The typed declaration behind every capability-bearing part, keyed the same
 /// way [`derive_part_requests`] keys its output.
-fn declarations(extra: &Extra) -> Result<BTreeMap<PartKey, serde_json::Value>> {
+fn declarations(extra: &Extension) -> Result<BTreeMap<PartKey, serde_json::Value>> {
     let manifest = &extra.manifest;
     let mut map = BTreeMap::new();
     let mut insert =
@@ -173,7 +173,7 @@ fn declarations(extra: &Extra) -> Result<BTreeMap<PartKey, serde_json::Value>> {
 
 /// Which captured payload files belong to which part.
 fn attribution(
-    extra: &Extra,
+    extra: &Extension,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<PartKey, BTreeSet<String>>> {
     let mut map: BTreeMap<PartKey, BTreeSet<String>> = BTreeMap::new();
@@ -260,14 +260,14 @@ fn part_digest(
 /// The package payload digest: package-level metadata plus every captured file
 /// no part claimed.
 fn payload_digest(
-    extra: &Extra,
+    extra: &Extension,
     claimed: &BTreeMap<&str, PartKey>,
     files: &BTreeMap<String, Vec<u8>>,
     executables: &BTreeSet<String>,
 ) -> Result<String> {
     // Package metadata WITHOUT the per-part tables (they are digested by their
     // own parts) and without the version string (release bookkeeping, already
-    // carried by `ExtraRevision::version`). Everything else — description,
+    // carried by `ExtensionRevision::version`). Everything else — description,
     // title, readme reference, options, requires, pricing — is package content
     // and a change to it is a real package change.
     let mut metadata = extra.manifest.clone();

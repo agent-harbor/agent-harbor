@@ -10,12 +10,14 @@
 //! fixes the wire contract the PWA's service worker consumes:
 //!
 //! * the payload is JSON, at most [`MAX_PAYLOAD_BYTES`] before encryption:
-//!   `{ v, kind: "notify"|"retract", id, delivery_id, tag, title, body, url,
-//!   urgency, actions?, badge?, expires_at? }`, `tag` = the notification id;
+//!   `{ v, kind: "call"|"notification"|"retract", id, delivery_id, tag, title,
+//!   body, url, urgency, actions?, badge?, expires_at? }`, `tag` = the
+//!   notification id; `kind` and `actions` (`{action, title}`) are what the
+//!   PWA's service worker reads (`specs/Phone-PWA.md` § Push);
 //! * `Urgency: high` and a short `TTL` for High and Critical notifications
 //!   (RFC 8030 § 5.2–5.3), `normal` and the route's `ttl_secs` otherwise;
 //! * `Topic` = the notification id without hyphens, so the push service
-//!   replaces an undelivered notify with its retract (RFC 8030 § 5.4 allows
+//!   replaces an undelivered notification with its retract (RFC 8030 § 5.4 allows
 //!   at most 32 base64url characters);
 //! * a 404 or 410 from the push service deletes the subscription.
 //!
@@ -26,8 +28,8 @@
 pub mod webpush_crypto;
 
 use crate::model::{
-    ContentFormat, Delivery, DeliveryReceipt, Notification, NotificationRecipient,
-    SinkCapabilities, SinkKind, Urgency,
+    ContentFormat, Delivery, DeliveryReceipt, Notification, NotificationKind,
+    NotificationRecipient, SinkCapabilities, SinkKind, Urgency,
 };
 use crate::sink::{Sink, SinkError};
 use crate::store::{NotificationStore, PushSubscription};
@@ -242,8 +244,37 @@ pub fn topic_for(notification_id: Uuid) -> String {
     notification_id.simple().to_string()
 }
 
-/// Build the `notify` payload, trimming the body so the JSON stays within
-/// [`MAX_PAYLOAD_BYTES`].
+/// The payload's `kind`: `call` for an urgent call, which the PWA's service
+/// worker keeps showing until it is acted on or retracted, else
+/// `notification` (`specs/Phone-PWA.md` § Push).
+fn push_kind(notif: &Notification) -> &'static str {
+    if notif.kind == NotificationKind::UrgentCall {
+        "call"
+    } else {
+        "notification"
+    }
+}
+
+/// The notification's actions in the Notifications API's shape,
+/// `{action, title}`
+/// (<https://notifications.spec.whatwg.org/#dictdef-notificationaction>).
+/// Publishers name an action `id` (the shape the screen sink passes on) or
+/// `action`; an entry with neither, or without a title, is dropped.
+fn push_actions(actions: &Value) -> Option<Value> {
+    let mapped: Vec<Value> = actions
+        .as_array()?
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("action").or_else(|| a.get("id")).and_then(Value::as_str)?;
+            let title = a.get("title").and_then(Value::as_str)?;
+            Some(json!({ "action": name, "title": title }))
+        })
+        .collect();
+    (!mapped.is_empty()).then(|| Value::Array(mapped))
+}
+
+/// Build a notification's payload (`kind` `call` or `notification`),
+/// trimming the body so the JSON stays within [`MAX_PAYLOAD_BYTES`].
 pub fn notify_payload(notif: &Notification, delivery: &Delivery, sink_config: &Value) -> Vec<u8> {
     let id = notif.id.to_string();
     let url = sink_config
@@ -253,7 +284,7 @@ pub fn notify_payload(notif: &Notification, delivery: &Delivery, sink_config: &V
         .unwrap_or_else(|| format!("/?notification={id}"));
     let mut payload = json!({
         "v": 1,
-        "kind": "notify",
+        "kind": push_kind(notif),
         "id": id,
         "delivery_id": delivery.id.to_string(),
         "tag": id,
@@ -262,8 +293,8 @@ pub fn notify_payload(notif: &Notification, delivery: &Delivery, sink_config: &V
         "url": url,
         "urgency": urgency_str(notif.urgency),
     });
-    if let Some(actions) = notif.payload.extras.get("actions").filter(|a| a.is_array()) {
-        payload["actions"] = actions.clone();
+    if let Some(actions) = notif.payload.extras.get("actions").and_then(push_actions) {
+        payload["actions"] = actions;
     }
     if let Some(expires) = notif.expires_at {
         payload["expires_at"] = json!(expires.to_rfc3339());
@@ -365,7 +396,7 @@ impl Sink for PushSink {
         if accepted.is_empty() {
             return Err(SinkError::Transient(errors.join("; ")));
         }
-        // The subscriptions that took the notify are the ones a retract goes to.
+        // The subscriptions that took the notification are the ones a retract goes to.
         let external_ref = json!({ "org_id": notif.org_id, "subscriptions": accepted }).to_string();
         Ok(DeliveryReceipt {
             external_ref: Some(external_ref),
@@ -419,5 +450,38 @@ impl Sink for PushSink {
 
     async fn is_available(&self) -> bool {
         !self.providers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actions_take_the_notifications_api_shape_and_malformed_ones_are_dropped() {
+        let given = json!([
+            { "id": "answer", "title": "Answer" },
+            { "action": "decline", "title": "Decline" },
+            { "id": "untitled" },
+            { "title": "nameless" },
+            "not an object",
+        ]);
+        assert_eq!(
+            push_actions(&given),
+            Some(json!([
+                { "action": "answer", "title": "Answer" },
+                { "action": "decline", "title": "Decline" },
+            ]))
+        );
+        assert_eq!(
+            push_actions(&json!([{ "id": "x" }])),
+            None,
+            "nothing usable: no actions field"
+        );
+        assert_eq!(
+            push_actions(&json!({ "id": "x", "title": "X" })),
+            None,
+            "not a list"
+        );
     }
 }

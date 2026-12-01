@@ -29,7 +29,10 @@ none. Never use another granted organisation, even to read.
 
 Lists page with `page`; continue with `page.next_page` while `page.has_more`
 is true. Reports come back flattened (`columns`; `rows` with `section`,
-`type` and `cells`).
+`type` (`data` or `summary`) and `cells`).
+Take figures from `data` rows; a `summary` row is the subtotal of its section, used to check
+the sum of that section's `data` rows and never added to them. Cite a report figure by its pull
+file, `section` path, row (its first cell, the account, or `summary`) and column title.
 
 Save what you ingest as JSON under `${options.artifact_inbox_dir}/` exactly as
 returned, and post reconciled figures to `departments/finance/ledgers/`,

@@ -113,6 +113,10 @@ approves once and can revoke**:
 - Each run writes source files to the agent-accessible drop location and a status
   line the agent reads; a login-expired run parks a re-login request rather than
   saving a garbage file.
+- Revoking means deleting the scheduled task, or deleting the profile (which ends
+  its browser session). A file that a run delivers after its task or profile was
+  revoked is not ingested: leave it in the drop location and report it to the
+  human, who decides whether to keep or delete it.
 
 Prefer a durable, versioned tool the agent maintains over re-deriving an
 interaction every cycle.

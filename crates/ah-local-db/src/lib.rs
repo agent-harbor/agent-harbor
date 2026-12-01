@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
@@ -243,6 +244,13 @@ pub enum Error {
     /// Nothing was written.
     #[error("{0}")]
     CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
+
+    /// CLD-M3: a preflight record or usage reading that may not be stored
+    /// (an invalid account label, a field that is not one short line,
+    /// secret-looking text). Nothing was written
+    /// (`cloud_launcher::CloudAccountRecordStore`).
+    #[error("{0}")]
+    CloudAccountInvalid(ah_domain_types::cloud_account::InvalidAccountRecord),
 }
 
 impl Error {
@@ -337,6 +345,12 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session launcher's account records and launch log
+/// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
+pub use cloud_launcher::{
+    CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchRow, CloudLaunchStore,
+    NewCloudLaunch,
+};
 /// The cloud-session watcher's rows, event log and sink checkpoints
 /// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
 pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
@@ -3040,6 +3054,39 @@ mod workspace_breaker_tests {
         assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
         assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
         assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // The tripped epochs from a window start on: the December trip, not
+        // November's (tripped too, but before the bound), and no armed or
+        // unlimited epoch. Filtered to this run's workspace, because the
+        // PostgreSQL database may hold other runs' rows.
+        let tripped_since = |bound: i64| {
+            let ws = ws.clone();
+            async move {
+                store
+                    .list_tripped_since(bound)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.reading.workspace_uid == ws)
+                    .map(|row| row.reading.window_start_ms)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(tripped_since(DECEMBER_MS).await, [DECEMBER_MS], "{backend}");
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS, DECEMBER_MS],
+            "{backend}: both epochs are tripped"
+        );
+        assert!(
+            store.record(&reading(&ws, DECEMBER_MS, armed, 20_000_000, 950)).await.unwrap(),
+            "{backend}: a raised ceiling re-arms December"
+        );
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS],
+            "{backend}: an armed epoch is not listed"
+        );
 
         // An unlimited window records no ceiling.
         let other = format!("ws-{backend}-{run}-unlimited");

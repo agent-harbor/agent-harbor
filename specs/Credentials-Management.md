@@ -1064,7 +1064,11 @@ proxy host applies the policy to its own accounts:
 - **Runtime switching and wait-out hold to it.** The proxy host's switcher
   never switches to an account the policy excludes; with no permitted
   alternate the session waits the limit out (`RAR-AREQ8`), holding the
-  request in flight when that fits the agent's client timeout.
+  request in flight when that fits the agent's client timeout, and parked
+  `Dormant` by the device's daemon until the reset when it does not
+  ([Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out](Remote-LLM-Proxy-Account-Selection.md#runtime-switching-and-wait-out);
+  ☐ the park,
+  [issue](../issues/2026-11-30-rar-areq8s-park-until-reset-is-delivered-neither-in-remote-mode-nor-for-daemon-executed-tasks-while-its-sections-are-marked-implemented.org)).
 - **Auxiliary calls hold to it.** An auxiliary LLM call on repository
   content in remote mode (`ah review` reviewers, ask-expert) runs through
   `ah agent start`, opens its own capture session with its own policy and is
@@ -1773,8 +1777,9 @@ recommendation.
 
 ### Model Access and Reserve Planning (requirements approved 2026-11-14, design 🚧 proposed)
 
-_Status:_ 🚧 Design only. Nothing here is implemented, and nothing in it changes the shipped
-`SelectionStrategy::Auto` until the operator approves it. It extends the capacity planner of
+_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission), which is implemented (its own
+status names the sites). Nothing else here changes the shipped `SelectionStrategy::Auto` until the
+operator approves it. It extends the capacity planner of
 [Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
 which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
 store ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Every account, model and
@@ -2453,7 +2458,11 @@ A **need** is `(agent, model?)`: the agent always, and the model when one is `re
 (`--model`, a repository or agent default, the session's current model). A model that is not named
 is the agent's configured default, and when the session is `substitutable` an entitlement failure
 at model level degrades the need to the agent alone and ranks the account by the model-need term
-instead of excluding it. Whether a need **requires a known entitlement** is a property of the catalog
+instead of excluding it. An account that is `not_entitled` to the requested model then serves the
+session only with a model it is entitled to: the assignment names that model, the most likely one
+of the session's `likely` list the account is entitled to, and the launcher starts the agent with it
+in place of `requested`. An account entitled to no model of that list is excluded with its reason.
+Whether a need **requires a known entitlement** is a property of the catalog
 row (`requires_known`, default true where a row exists).
 
 The **state** of an account for a need is a pure function of the fact, the catalog, the need, the
@@ -2568,7 +2577,8 @@ fact changes, the state function gives a new state, and the next selection sees 
 
 **Composition with the forecast and reserve logic.** The pool $\text{Pool}(M)$ of the
 [access map](#mas-access-map) and every supply figure of [Reserve planning](#mas-reserve) count only accounts
-that are `entitled` (or `entitled_last_known`) for the model. An account that loses a model by a
+that are `entitled` (or `entitled_last_known`) for the model, and `not_gated` accounts the access map
+grants the model: no plan gates a `not_gated` account, so its access entry alone decides. An account that loses a model by a
 downgrade drops out of $\text{Pool}(M)$ at the next plan run and, at once, loses any hold it
 carried for $M$ (`MAS-INV15`); the capacity it contributed to the scarce model is removed, the
 floor is re-placed on the remaining pool, and if the remaining supply cannot meet it the planner
@@ -2636,7 +2646,7 @@ never writes an entitlement fact.
 | `MAS-INV18` | **Staleness is monotone.** The state is a pure function of fact, catalog, need and clock; age can only move `entitled` to `entitled_last_known` to `unknown`, and only a reading with a later `as_of` or an observation newer than `as_of` moves it back.                                                                                                                                   | AREQ6             |
 | `MAS-INV19` | **Every exclusion is explained and minimal.** Each exclusion carries one reason of the vocabulary and the same kind at both sites; the only text-derived datum is the plan label, and no token, claim body or identifier appears anywhere.                                                                                                                                                  | AREQ6, CON1, CON2 |
 | `MAS-INV20` | **Entitlement change moves no running session.** A change, by itself, binds new sessions only; a bound session is re-bound only by a provider denial, an operator action or the affinity rule above.                                                                                                                                                                                        | AREQ6, CON5       |
-| `MAS-INV21` | **Supply counts entitled accounts only.** Pools, floors and holds count `entitled` (and last-known) accounts; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                                                                                | AREQ6, AREQ1      |
+| `MAS-INV21` | **Supply counts only accounts that may serve the model.** Pools, floors and holds count `entitled` (and last-known) accounts and `not_gated` accounts with `granted` access; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                 | AREQ6, AREQ1      |
 
 **Operator controls**
 
@@ -4064,7 +4074,11 @@ empty), by launch class:
   the re-evaluation wins when they differ. The request
   waits at most `queue-max-wait` (default 30 min), re-tested each minute and on every session end
   or reset; then, if the eta is later, it is handed back to the scheduler as `deferred` with its
-  next attempt at the eta. After `max-total-deferral` (default 5 h 30 min, one window plus the
+  next attempt at the eta. The scheduler keeps a deferred request durably on its run
+  ([Scheduled-Tasks.md](Scheduled-Tasks.md)), with the instant admission first deferred it: its
+  `deferral_age_ms` and its `max-total-deferral` count from that instant across every retry and
+  every restart of the scheduler, the daemon or the proxy, and a retry never resets them. After
+  `max-total-deferral` (default 5 h 30 min, one window plus the
   queue wait) it is launched on the lowest-load account with `five_hour_override` and an audit
   event. Requests are served in the order of their class (mandatory scheduled work, which names a model
   it cannot replace, then other scheduled work, then automated work) and, inside a class, of their
@@ -4152,11 +4166,12 @@ not from the window start alone: after a provider's off-schedule reset the accou
 life and its deadline is $\tau_a + H$, so a mass reset never produces an instant overdue state.
 The deadline is $d_a = \min(t_r, \tau_a + H^{\text{eff}}_a)$.
 
-**Achievability.** The 5-hour constraint bounds throughput. With $\lambda_5 = (1-\mu)\hat C_5 / W_5$
-units per hour (the most the gate lets the account spend, assuming back-to-back windows, so an
-upper bound), the earliest the full weekly limit $\hat L_a$ can be spent is
-$H^{\text{ach}}_a = \hat L_a / \lambda_5$ hours; over $H$ days the account can spend at most
-$H \cdot 24/5 \cdot (1-\mu)\hat C_5$. The planner computes
+**Achievability.** The 5-hour constraint bounds throughput. With $\lambda_5 = \hat C_5 / W_5$
+units per hour (the 5-hour limit spent in every window, back to back, so an upper bound: the
+margin $\mu$ of the [admission test](#mas-admission) is kept on the remainder at each admission, so it
+slows the spending of a window without capping it below $\hat C_5$), the earliest the full weekly
+limit $\hat L_a$ can be spent is $H^{\text{ach}}_a = \hat L_a / \lambda_5$ hours; over $H$ days the
+account can spend at most $H \cdot 24/5 \cdot \hat C_5$. The planner computes
 
 $$H^{\text{eff}}_a = \min\big(W_a,\ \max(H_a,\ H^{\text{ach}}_a)\big)$$
 
@@ -4210,18 +4225,18 @@ $\text{now} < t_r - 2\ \text{h}$ (more than the 1 hour by which a daylight-savin
 passed), the life anchors move to the event time, the pace averages restart, and the burst of
 demand after it is bounded by the gate on each account, not by a special rule.
 
-_Worked examples_ ($\hat C_5 = 100\,000$, $\mu = 0.15$, so $\lambda_5 = 17\,000$/h;
+_Worked examples_ ($\hat C_5 = 100\,000$, so $\lambda_5 = 20\,000$/h;
 $W_a = 7$ d $= 168$ h; $H = 2$ d $= 48$ h):
 
-1. _Horizon against the full window._ $\hat L_a = 600\,000$ gives $H^{\text{ach}} = 35.3$ h, so
+1. _Horizon against the full window._ $\hat L_a = 600\,000$ gives $H^{\text{ach}} = 30$ h, so
    $H^{\text{eff}} = 48$ h. One day in with 80% left: $\text{tf}^{\text{eff}} = 24/48 = 0.5$, the ratio is
    1.6, $\log_2 = 0.678$, term $5 \cdot 0.678 = 3.39$. Over the full window, $\text{tf} = 144/168 = 0.857$, ratio
    0.933, $\log_2 = -0.0995$, term $-0.50$.
-2. _Unreachable horizon._ $\hat L_a = 2\,000\,000$: $H^{\text{ach}} = 117.6$ h $= 4.9$ d, so the 2-day
-   horizon is `horizon_unreachable` and the schedule follows 4.9 days. $\hat L_a = 816\,000$ is
-   exactly the 2-day limit ($48 \cdot 17\,000 = 816\,000$, which is $9.6 \cdot 100\,000 \cdot 0.85$).
-   $\hat L_a = 3\,000\,000$: $H^{\text{ach}} = 176.5$ h $= 7.35$ d $> 7$ d, so
-   `cannot_deplete_before_reset` with $\text{max\_depletable\_fraction} = 168 \cdot 17\,000 / 3\,000\,000 = 0.952$.
+2. _Unreachable horizon._ $\hat L_a = 2\,000\,000$: $H^{\text{ach}} = 100$ h $= 4.17$ d, so the 2-day
+   horizon is `horizon_unreachable` and the schedule follows 4.17 days. $\hat L_a = 960\,000$ is
+   exactly the 2-day limit ($48 \cdot 20\,000 = 960\,000$, which is $9.6 \cdot 100\,000$).
+   $\hat L_a = 3\,500\,000$: $H^{\text{ach}} = 175$ h $= 7.29$ d $> 7$ d, so
+   `cannot_deplete_before_reset` with $\text{max\_depletable\_fraction} = 168 \cdot 20\,000 / 3\,500\,000 = 0.96$.
 3. _Overdue._ $\hat L_a = 600\,000$, 3 days in, 40% left (240 000 units, above the 2% floor),
    $d_a$ at day 2: overdue 24 h, boost $20 \cdot \min(1, 24/24) = 20$; at 12 h overdue, 10. The
    pressure term is saturated at 25. A fresh-window account scores at most $10$ (`new_window_bonus`) $+$ its own pressure.
@@ -4272,7 +4287,8 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
 - `ModelIntent { requested: Option<ModelId>, likely: Vec<(ModelId, f32)>, substitutable: bool }`,
   per slot: `requested` from `--model`, a repository or agent default, or the session's current
   model; `likely` from the agent's configured default and the session's history when none is
-  named; `substitutable` when the session accepts another model.
+  named; `substitutable` when the session accepts another model. An assignment that substitutes
+  carries the model it substitutes ([Need and state](#mas-entitlement)).
 
 **Rules**, added to `Auto` and evaluated in this order:
 
@@ -4471,6 +4487,28 @@ sends one. The error code follows the `remote_proxy_*` family:
 store. The proxy answers a device with the bound account and `selection_reason` only, never the
 hold, the floor or another account's usage. A device sees holds only for accounts it may already
 see in the limit store.
+
+<a id="mas-hub-state-inventory"></a>
+
+**Hub state inventory against `MAS-INV29` (MRP9, read 2026-12-01).** The table records where each
+piece of planning, admission and selection state lives today. It covers
+the hub's state and the proxy state a second proxy or a restarted hub
+depends on. A "defect" row is a datum that is neither a row nor a pure
+function of rows; each one has an issue. The hub-wide gaps in the server
+process that block two replicas (G1-G9) are listed in
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)'s
+plan, `milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`.
+
+| State                                                                      | Where it lives today                                                                                                                                                            | Against `MAS-INV29`                                                                                                              |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Planner owner and `(owner, term, epoch)` lineage, reservations, burn model | Not implemented (MRP8)                                                                                                                                                          | Built database-first by MRP8, with the planner-owner lease of FHA-AREQ8                                                          |
+| Admission owner and the opened-session ledger                              | Not on the hub. The 5-hour gate is a pure library (`ah-credentials/src/admission.rs`) run by the launcher and the proxy. The proxy keeps `account-admissions.json`.             | Built database-first by MRP8 (OD-13)                                                                                             |
+| Limit book (`limited_until`, windows, gate hysteresis, bounds, episodes)   | The proxy's memory (`llm-api-proxy/src/remote/selection.rs`, `BookInner`). Windows also reach the hub's database through ingest.                                                | Defect: [issue](../issues/2026-12-01-the-limit-book-lives-in-the-proxys-memory-so-a-second-proxy-or-a-restart-loses-it.org)      |
+| Live load per account                                                      | The proxy's memory (`LiveBindings`). Other devices' load arrives only through the view.                                                                                         | Defect: [issue](../issues/2026-12-01-live-load-per-account-is-held-only-in-each-proxys-memory.org)                               |
+| Claim ids                                                                  | `credential_pool_claims`, one open claim per account by a partial unique index                                                                                                  | Satisfied. The claim executor needs the lease of FHA-AREQ8.                                                                      |
+| Account-limits view                                                        | A cache rebuilt from the database (≤ 10 s on PostgreSQL through the change digest). It also reads `accounts.toml`, a local file.                                                | Defect: the local file ([G6 issue](../issues/2026-12-01-hub-ha-g6-the-server-keeps-state-in-local-files-in-postgresql-mode.org)) |
+| Sticky session-to-account bindings                                         | The proxy's state directory (`capture-sessions/`, `session-affinity/`, `account-bindings.json`); the hub keeps the latest binding per account (`account_limit_latest_bindings`) | Not hub state. With two proxies the client names the bound account (FHA-AREQ9).                                                  |
+| Proxy registrations, device tokens, revocations                            | `llm_proxy_registrations`, `llm_proxy_tokens`                                                                                                                                   | Satisfied                                                                                                                        |
 
 <a id="mas-advisor"></a>
 
@@ -4892,7 +4930,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
   dominates the other score terms, moves new bindings to the accounts nearest their weekly reset
   without more 5-hour limit events, because admission is unchanged and the boost never admits.
   _Validation_: SEL-T-515 to SEL-T-523, `SEL-P-S31`, `SEL-P-L22`, `X14`. _Threshold_: the four
-  measures of `MAS-AREQ7` and `FM-23`. _Fallback_: the boost contributes nothing (the neutral value
+  measures of `MAS-AREQ7` (`FM-23` is reported beside them). _Fallback_: the boost contributes nothing (the neutral value
   of `MAS-INV4`) and the current `Auto` decides, with the load-fallback tie-break above.
 
 - **E29 — Weekly-window admission** ([design](#mas-weekly-admission)). _Serves_ AREQ9. _Hypothesis_:
@@ -6756,7 +6794,10 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage);
+  `.ahr` archive reconstructs the full account lineage). The history exposure is recorded only in
+  `SessionStarted`, and only when an account is bound; recording every widening of it, so that
+  `--seed-from` can replay it from a parent on another server, is pending operator approval (FM2
+  Spec Changes record 17, [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
   to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
   counts.
@@ -6933,10 +6974,9 @@ _Serves: `RAR-AREQ8`_
 > from the durable log by the CLI's progress channel, which `ah review` runs use), and
 > the anti-halting `stall.concluded` publisher (`AntiHaltingChannel::observe`) takes the
 > same gate. The stall detector takes a planned-wait pause
-> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`).
-> Neither `AntiHaltingChannel` nor `AntiHaltingMonitor` has a production caller yet
-> (both are exercised by tests only), so in production the paused watchdog is
-> `session.slow`; the anti-halting pauses take effect once the monitor is wired.
+> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`), which
+> the live anti-halting monitor of the session (`LiveAntiHaltingSetup` in `ah-cli`) applies for
+> the same wait, so no watchdog concludes a stall while the session waits out a limit.
 
 Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
 rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific

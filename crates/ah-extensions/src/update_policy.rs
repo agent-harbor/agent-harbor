@@ -7,7 +7,7 @@
 //! artifact and supply complete part snapshots and fresh hard-block checks.
 //! Constructing these types is not proof that those operations happened. No
 //! decision here is an installation token: revalidate immediately before commit.
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#per-plugin-update-authorization).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#per-plugin-update-authorization).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +53,7 @@ impl PartKey {
 ///
 /// # Why the requests are held as a digest
 ///
-/// This type is what an *installed* Extra is reconstructed from, and the
+/// This type is what an *installed* Extension is reconstructed from, and the
 /// installed record lives in the machine owner's own `extensions` fragment. Copying
 /// the publisher's full request envelope there would write the publisher's
 /// **optional** requests — including ones the owner deliberately withheld — into
@@ -131,9 +131,9 @@ pub fn envelope_digest(envelope: &CapabilityEnvelope) -> Result<String, UpdateIn
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// A complete immutable Extra candidate, not a mix of independently chosen parts.
+/// A complete immutable Extension candidate, not a mix of independently chosen parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraRevision {
+pub struct ExtensionRevision {
     identity: CapabilitySubject,
     version: String,
     artifact_digest: String,
@@ -141,10 +141,7 @@ pub struct ExtraRevision {
     parts: BTreeMap<PartKey, PartRevision>,
 }
 
-/// Type alias for `ExtraRevision` under the `Extension` terminology.
-pub type ExtensionRevision = ExtraRevision;
-
-impl ExtraRevision {
+impl ExtensionRevision {
     /// Build a complete snapshot. `identity` must use `Payload` / `package`.
     ///
     /// `payload_digest` covers all non-part bytes (skills and package metadata
@@ -289,8 +286,8 @@ pub struct UpdatePolicies {
 /// Explainable reasons why the whole candidate must remain pending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateBlocker {
-    /// This is not an update to the installed Extra name.
-    ExtraChanged,
+    /// This is not an update to the installed Extension name.
+    ExtensionChanged,
     /// Account or key changed; an existing delegation cannot follow it.
     PublisherChanged,
     /// Different artifact bytes reused the installed version.
@@ -350,8 +347,8 @@ impl UpdateDecision {
 /// `AutoUpdateAlways` permits future grant extension only within those validated
 /// checks; the trusted grant writer must still perform that extension atomically.
 pub fn evaluate_update(
-    installed: &ExtraRevision,
-    candidate: &ExtraRevision,
+    installed: &ExtensionRevision,
+    candidate: &ExtensionRevision,
     policies: &UpdatePolicies,
     relation: ReleaseRelation,
     checks: &BTreeMap<HardCheck, CheckStatus>,
@@ -362,7 +359,7 @@ pub fn evaluate_update(
         already_installed: installed == candidate,
     };
     if installed.identity.extra() != candidate.identity.extra() {
-        decision.blockers.push(UpdateBlocker::ExtraChanged);
+        decision.blockers.push(UpdateBlocker::ExtensionChanged);
     }
     if installed.identity.publisher() != candidate.identity.publisher()
         || installed.identity.publisher_key() != candidate.identity.publisher_key()

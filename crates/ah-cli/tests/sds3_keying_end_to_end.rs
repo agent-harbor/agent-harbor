@@ -6,8 +6,9 @@
 //! on, against **one** `daemon.sqlite`, in which no opener is refused.
 //!
 //! Keying is switched on by the debug test hook
-//! (`ah_local_db::daemon_db_key::TEST_DAEMON_DB_KEYING_ENV`; it is off in
-//! every release build) in every process of the run, and the daemon key lives
+//! (`ah_local_db::daemon_db_key::TEST_DAEMON_DB_KEYING_ENV`; a release build
+//! ignores it and keys on Linux alone) in every process of the run, and the
+//! daemon key lives
 //! in the namespace's injected keys directory (`AH_TEST_INJECTED_KEYS_DIR`),
 //! so no process reaches the host's OS keystore (decision 3a). In order:
 //!

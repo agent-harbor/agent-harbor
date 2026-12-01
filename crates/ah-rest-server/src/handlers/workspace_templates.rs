@@ -24,8 +24,8 @@
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::schema::{
-    DEPARTMENT_PRESET_CATEGORY, ExtraManifest, ExtraOption, OptionValue, SAAS_CONNECTOR_CATEGORY,
-    WORKSPACE_TEMPLATE_CATEGORY,
+    DEPARTMENT_PRESET_CATEGORY, ExtensionManifest, ExtensionOption, OptionValue,
+    SAAS_CONNECTOR_CATEGORY, WORKSPACE_TEMPLATE_CATEGORY,
 };
 use ah_org_context::AutonomyMode;
 use ah_rest_api_contract::connector_catalog::ExtensionCategoryCatalogResponse;
@@ -52,7 +52,7 @@ fn option_default(value: &OptionValue) -> String {
     value.as_interpolation_string()
 }
 
-fn option_node(option: &ExtraOption) -> TemplateOptionNode {
+fn option_node(option: &ExtensionOption) -> TemplateOptionNode {
     TemplateOptionNode {
         key: option.key.clone(),
         option_type: option.option_type.token().to_string(),
@@ -69,7 +69,7 @@ fn option_node(option: &ExtraOption) -> TemplateOptionNode {
 /// manifest validation, so this is a defence, not an expected branch).
 pub fn template_extension(
     name: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     source: &ExtensionSource,
 ) -> Option<WorkspaceTemplateExtension> {
     let spec = manifest.workspace_template.as_ref()?;
@@ -171,19 +171,22 @@ pub fn template_catalog(store: &InstalledWithBuiltins) -> WorkspaceTemplateCatal
 /// The categories `GET /api/v1/extensions` serves, for its `400` answers.
 const SERVED_CATEGORIES: &str = "workspace-template, saas-connector or department-preset";
 
-/// List the Extensions of one category: the Workspace Templates, or the
-/// Department Connector catalog; see the module documentation.
+/// List every offered Extension and its enablement, or the Extensions of one
+/// category: the Workspace Templates, or the Department Connector catalog; see
+/// the module documentation.
 #[utoipa::path(
     get,
     path = "/api/v1/extensions",
-    params(("category" = String, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`")),
+    params(("category" = Option<String>, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`; without it, every offered Extension")),
     responses(
-        (status = 200, description = "The installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
-        (status = 400, description = "No category, or a category that is not served")
+        (status = 200, description = "Without a category, an ExtensionsListResponse listing every offered Extension and its enablement; with one, the installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
+        (status = 400, description = "A category that is not served")
     ),
     tag = "extras"
 )]
 pub async fn list_extensions(
+    axum::Extension(team_ctx): axum::Extension<ah_local_db::TeamContext>,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     Query(query): Query<ExtensionsQuery>,
 ) -> ServerResult<Json<ExtensionCategoryCatalogResponse>> {
     let category = match query.category.as_deref() {
@@ -198,8 +201,8 @@ pub async fn list_extensions(
             )));
         }
         None => {
-            return Err(ServerError::BadRequest(format!(
-                "the category query parameter is required: the served categories are {SERVED_CATEGORIES}"
+            return Ok(Json(ExtensionCategoryCatalogResponse::Listing(
+                super::extensions_defaults::extension_listing(&state, &team_ctx).await?,
             )));
         }
     };

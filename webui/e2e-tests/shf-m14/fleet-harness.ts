@@ -256,7 +256,16 @@ export interface Hub {
   getJson: (pathname: string) => Promise<any>;
 }
 
-export async function startHub(root: string, log: TestLog): Promise<Hub> {
+/**
+ * Start a hub of the test's own. `extraEnv` adds to the hub's environment
+ * (for example `AH_NOTIFICATION_VAPID_PRIVATE_KEY`, which the hermetic
+ * environment otherwise strips with every inherited `AH_NOTIFICATION_*`).
+ */
+export async function startHub(
+  root: string,
+  log: TestLog,
+  extraEnv: Record<string, string> = {},
+): Promise<Hub> {
   const home = path.join(root, 'hub-home');
   fs.mkdirSync(path.join(home, 'sockets'), { recursive: true });
   const restPort = await freeTcpPort();
@@ -297,6 +306,7 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
       AH_BYO_EXECUTOR_ENABLED: '1',
       AH_EXECUTOR_GATEWAY_URL: fleetUrl,
       AH_PREWARM_ENABLED: 'false',
+      ...extraEnv,
     },
     log,
   );

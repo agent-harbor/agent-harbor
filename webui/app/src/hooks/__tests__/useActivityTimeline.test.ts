@@ -647,6 +647,17 @@ describe('useActivityTimeline - Event Conversion', () => {
           expect(content.summary).toContain(reason);
         }
       });
+
+      // specs/Activity-View-Fidelity.md § Native States, `idle`: a turn that ends to run a
+      // tool is a turn boundary, not a completion. Expected failure until AF-M5 lands; that fix
+      // flips it. Control: test_turn_complete_event_converts_to_completed_card (`end_turn`).
+      it.fails('test_tool_use_turn_end_is_not_a_completion', () => {
+        const event = createTurnCompleteEvent('tool_use', 100, 50);
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.type).not.toBe('completed');
+      });
     });
 
     describe('Harness lifecycle event conversion', () => {

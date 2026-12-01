@@ -1203,8 +1203,9 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
 /// it, and install it for every later open of the file in this process
 /// (`ah_local_db::daemon_db_key`). Nothing happens unless
-/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
-/// release build until the openers outside the daemon are migrated.
+/// [`ah_local_db::daemon_db_key::keying_enabled`]: on in a release build on
+/// Linux (plan step 6), off in a release build elsewhere, and in a debug
+/// build only under the test hook.
 ///
 /// A still-plaintext file is converted only when no other process has it
 /// open (decision 3b); otherwise the daemon runs on it as before, logs why,
@@ -1538,6 +1539,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         exec_in_place: _,
         metrics_listen,
     } = config;
+
+    // The sessions a previous run left in the recordings directory, taken
+    // before this start serves anything: its REST API answers well before the
+    // recording aggregator is built below, and a session launched in between
+    // (a task posted as soon as `/healthz` answers) is not a leftover for the
+    // startup grace to judge (`specs/Auto-Daemonization.md`, the start's
+    // recovery of sessions awaiting a recorder).
+    let startup_reconciliation_candidates = task_manager_sock_path.as_ref().map(|_| {
+        ah_server::recorder::capture_startup_reconciliation_candidates(
+            &recordings_dir
+                .clone()
+                .unwrap_or_else(ah_server::recorder::default_recordings_dir),
+        )
+    });
 
     // Account limits (AL11): the REST refresh routes run on the refresh
     // scheduler, which starts after the REST server; both hold this shared
@@ -4116,6 +4131,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_db.clone(),
+            )
+            .with_startup_reconciliation_candidates(
+                startup_reconciliation_candidates.unwrap_or_default(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)

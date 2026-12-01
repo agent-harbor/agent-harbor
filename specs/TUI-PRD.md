@@ -1036,7 +1036,7 @@ become the `task_spec` reused on each scheduled run.
   presets (UTC, host local, `Europe/Berlin`, `America/New_York`,
   `Asia/Tokyo`) plus a free-text autocomplete.
 - **Concurrency Policy**: `Allow` (default) | `Forbid` | `Replace`.
-- **Misfire Policy**: `RunOnce` (default) | `RunAll`. When `RunAll`
+- **Misfire Policy**: `RunOnce` (default) | `RunAll` | `Skip`. When `RunAll`
   is selected, a `Catch-up Window (secs)` field appears (default
   21600).
 - **Jitter (secs)**: Integer 0..`scheduled_tasks.jitter_cap_secs`.

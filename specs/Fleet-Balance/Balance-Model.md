@@ -154,7 +154,7 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
 - The current period has `quota_k = remaining_w` and `overlap_k =
-  min(H, resets_in_w)`; each later period that starts before the horizon ends
+min(H, resets_in_w)`; each later period that starts before the horizon ends
   has `quota_k = 1` and the hours of it inside the horizon. A session counts
   only if it can run for the whole horizon, so every period it crosses must
   hold it. A period with no overlap (a window resetting at the evaluation

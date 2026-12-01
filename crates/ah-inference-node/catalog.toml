@@ -34,6 +34,26 @@ url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/a483e9e6cbd59
 size = 22134528992
 sha256 = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
 
+# A safety classifier: Qwen3Guard-Gen answers "Safety: Safe|Unsafe|
+# Controversial" and the categories for a prompt or a reply, through the
+# chat template (llama.cpp --jinja). Qwen publishes only safetensors, so
+# this is mradermacher's Q8_0 conversion of Qwen/Qwen3Guard-Gen-0.6B
+# (fada3b2f655b89601929198343c94cd2f64d93cc), pinned by revision and
+# sha256; checked on CPU with llama.cpp 8983 on 2026-11-30.
+[[model]]
+id = "qwen3guard-gen-0.6b-q8"
+description = "Qwen3Guard-Gen 0.6B, Q8_0 GGUF (a safety classifier)"
+engine = "llama-cpp"
+capabilities = ["llm"]
+license = "Apache-2.0"
+revision = "2a59799e089fba3807d534a89c6b95bdf38ee76a"
+
+[[model.file]]
+path = "Qwen3Guard-Gen-0.6B.Q8_0.gguf"
+url = "https://huggingface.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF/resolve/2a59799e089fba3807d534a89c6b95bdf38ee76a/Qwen3Guard-Gen-0.6B.Q8_0.gguf"
+size = 804753920
+sha256 = "127e8833aa16c6839613cd08df5409440302e8c61e90617914b3100f2141411a"
+
 [[model]]
 id = "smollm2-135m-q8"
 description = "SmolLM2 135M Instruct, Q8_0 GGUF (CPU tests and the cpu variant)"

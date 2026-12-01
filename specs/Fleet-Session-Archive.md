@@ -1411,9 +1411,10 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      its raw native records are not written to the target. The read reports
      its coverage: the agent events read, the covered AHR sequence (the
      highest `event_idx`), the paired and unpaired results, the dangling
-     calls, the raw native records, and the `SessionEvent` types that map to
-     no timeline event. The import is lossless only when nothing was left
-     out.
+     calls, the raw native records, the frames whose values the upload cut
+     (`ah_import.truncated`, § "Upload format"), and the `SessionEvent` types
+     that map to no timeline event. The import is lossless only when nothing
+     was left out or cut.
   3. **Write.** The session gets a fresh native id (`--session-id` in
      `resume-ahr` overrides it), so it never takes the id the original has in
      some store, and is installed without replacing anything:

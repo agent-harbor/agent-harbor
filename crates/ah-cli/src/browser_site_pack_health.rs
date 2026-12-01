@@ -18,7 +18,7 @@
 //!   pack's, Agent Harbor; a Marketplace or organization-registry pack's, the
 //!   publisher whose signature verified at install) or the **workspace** that
 //!   wrote it (an unsigned local install, recorded with the directory it was
-//!   added from, `ExtraProvenance::source_dir`);
+//!   added from, `ExtensionProvenance::source_dir`);
 //! - [`record_check`]: the health ledger (`<Extensions store>/site-pack-health.json`)
 //!   and the one action a broken version raises, deduplicated across runs:
 //!   a [`PublisherIssue`] through a [`PublisherIssueSink`], or a
@@ -37,7 +37,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use ah_extensions::provenance::{ExtraProvenance, InstallSource};
+use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
 use ah_extensions::site_pack::{ResolvedSitePack, SitePackSource};
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -92,8 +92,8 @@ pub fn owner_of(resolved: &ResolvedSitePack) -> PackOwner {
         SitePackSource::Marketplace { publisher } => PackOwner::Publisher {
             publisher: publisher.clone(),
         },
-        SitePackSource::Unsigned => match ExtraProvenance::load_from_store_dir(&resolved.dir) {
-            Some(ExtraProvenance {
+        SitePackSource::Unsigned => match ExtensionProvenance::load_from_store_dir(&resolved.dir) {
+            Some(ExtensionProvenance {
                 source: InstallSource::LocalFile,
                 source_dir: Some(source_dir),
                 ..
