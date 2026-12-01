@@ -11,8 +11,13 @@
 //! the server is stopped:
 //!
 //! 1. `ah server maintenance drop-legacy-history --db-path <daemon.sqlite>`
-//!    drops the legacy history tables, one statement each. It does not
-//!    `VACUUM`: the file keeps its size, and SQLite reuses the freed pages.
+//!    drops the legacy history tables only when `history.sqlite` holds every
+//!    legacy row as it is now (FHA-M2: no legacy session, conversation or
+//!    nameable sync cursor missing, none newer than its copy), all in one
+//!    transaction; otherwise it refuses and prints what is missing. It opens
+//!    both stores with the chat history master key (`--key-file`, or the
+//!    configured key storage). It does not `VACUUM`: the file keeps its size,
+//!    and SQLite reuses the freed pages.
 //! 2. `ah server maintenance vacuum --db-path <daemon.sqlite>` rewrites the
 //!    file without the free pages, with SQLite's temporary storage in a file
 //!    (`PRAGMA temp_store = FILE`) because the bundled SQLCipher keeps it in
@@ -22,15 +27,19 @@
 //!
 //! Both need `--server-is-stopped`, and also probe for an exclusive lock
 //! (which only catches a server that is writing at that moment), because a
-//! `DROP` or `VACUUM` under a running server fails every write. The drop
-//! also refuses until the migration has recorded a completed copy. They open
-//! the file without a key, so a `daemon.sqlite` that is encrypted at rest is
-//! refused with SQLite's "file is not a database".
+//! `DROP` or `VACUUM` under a running server fails every write. They open
+//! `daemon.sqlite` without its at-rest key, so a `daemon.sqlite` that is
+//! encrypted at rest is refused with SQLite's "file is not a database".
 
 use std::path::{Path, PathBuf};
 
-use ah_local_db::history::migration::{drop_legacy_history_tables_only, vacuum_database};
-use ah_local_db::history::migration_recorded_beside;
+use ah_local_db::chat_history::EncryptedChatHistoryStore;
+use ah_local_db::history::migration::{
+    LegacyHistoryDrop, drop_legacy_history_tables_after_parity, vacuum_database,
+};
+use ah_local_db::history::{
+    EncryptedHistoryStore, Fts5HistoryStore, history_database_key, history_database_path_beside,
+};
 use ah_local_db::{Database, PoolConfig};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
@@ -47,10 +56,11 @@ pub struct MaintenanceArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub enum MaintenanceCommands {
     /// Drop the legacy chat-history tables of `daemon.sqlite` that the SDS3
-    /// migration already copied into `history.sqlite`. Does not shrink the
-    /// file. The server must be stopped.
+    /// migration copied into `history.sqlite`, only if `history.sqlite`
+    /// holds every legacy row. Does not shrink the file. The server must be
+    /// stopped.
     #[command(name = "drop-legacy-history")]
-    DropLegacyHistory(MaintenanceTarget),
+    DropLegacyHistory(DropLegacyHistoryArgs),
     /// `VACUUM` `daemon.sqlite` with its temporary storage in a file, to
     /// return the free pages to the file system. Needs free disk space of
     /// about the database's size (set `SQLITE_TMPDIR` to the disk that has
@@ -73,34 +83,26 @@ pub struct MaintenanceTarget {
     pub server_is_stopped: bool,
 }
 
+/// Arguments of `drop-legacy-history`.
+#[derive(Args, Debug, Clone)]
+pub struct DropLegacyHistoryArgs {
+    #[command(flatten)]
+    pub target: MaintenanceTarget,
+    /// The chat history master key file of the installation that owns the
+    /// database (`chat-history.master.key`: 32 raw bytes or 64 hex
+    /// characters), read only. Without it the key comes from the configured
+    /// `[history] key-storage`. The parity check needs it to open
+    /// `history.sqlite` and to name the legacy sync cursors.
+    #[arg(long, value_name = "PATH")]
+    pub key_file: Option<PathBuf>,
+}
+
 impl MaintenanceArgs {
     /// Run the step.
     #[allow(clippy::disallowed_methods)] // user-facing results (specs/Logging-Guidelines.md)
     pub async fn run(self) -> Result<()> {
         match self.command {
-            MaintenanceCommands::DropLegacyHistory(target) => {
-                require_stopped(&target)?;
-                // The legacy rows are the only copy of the history until the
-                // migration has copied them: refuse before it has (the
-                // `*.pre-sds3.bak` backup is the only other copy).
-                if !migration_recorded_beside(&target.db_path) {
-                    bail!(
-                        "the SDS3 migration has not recorded a completed copy of {} (no \
-                         history.sqlite.sds3-migrated beside a history.sqlite): start the server \
-                         and let the migration finish before dropping the legacy tables",
-                        target.db_path.display()
-                    );
-                }
-                let db = open_unused(&target.db_path).await?;
-                drop_legacy_history_tables_only(db.pool())
-                    .await
-                    .context("dropping the legacy history tables")?;
-                println!(
-                    "dropped the legacy history tables of {}; the file keeps its size until \
-                     `ah server maintenance vacuum`",
-                    target.db_path.display()
-                );
-            }
+            MaintenanceCommands::DropLegacyHistory(args) => drop_legacy_history(args).await?,
             MaintenanceCommands::Vacuum(target) => {
                 require_stopped(&target)?;
                 let before = file_size(&target.db_path);
@@ -122,6 +124,68 @@ impl MaintenanceArgs {
         }
         Ok(())
     }
+}
+
+/// `drop-legacy-history`: open `daemon.sqlite`'s legacy store and the
+/// `history.sqlite` beside it, and drop the legacy tables only if the latter
+/// holds every legacy row ([`drop_legacy_history_tables_after_parity`]).
+#[allow(clippy::disallowed_methods)] // user-facing results (specs/Logging-Guidelines.md)
+async fn drop_legacy_history(args: DropLegacyHistoryArgs) -> Result<()> {
+    let target = &args.target;
+    require_stopped(target)?;
+    // The legacy rows are the only copy of the history that has not reached
+    // history.sqlite; without that file there is nothing to compare with,
+    // and opening it would create an empty one.
+    let history_path = history_database_path_beside(&target.db_path);
+    if !history_path.is_file() {
+        bail!(
+            "{} has no history.sqlite beside it ({}): start the server and let the SDS3 \
+             migration copy the history before dropping the legacy tables",
+            target.db_path.display(),
+            history_path.display()
+        );
+    }
+    let master_key = match &args.key_file {
+        Some(path) => ah_local_db::read_master_key_file(path)
+            .context("loading the chat history master key")?,
+        None => {
+            let keys = crate::chat_history_cmd::history_key_source();
+            tokio::task::spawn_blocking(move || keys.load_master_key())
+                .await
+                .context("loading the chat history master key")?
+                .context("loading the chat history master key")?
+        }
+    };
+    let db = open_unused(&target.db_path).await?;
+    let legacy = EncryptedHistoryStore::new(
+        EncryptedChatHistoryStore::open_with_master_key(db.pool().clone(), master_key.clone())
+            .await
+            .context("opening the legacy chat history of daemon.sqlite")?,
+    );
+    let history = Fts5HistoryStore::open(&history_path, history_database_key(&master_key))
+        .await
+        .with_context(|| format!("opening {}", history_path.display()))?;
+    drop(master_key);
+    match drop_legacy_history_tables_after_parity(&legacy, &history)
+        .await
+        .context("dropping the legacy history tables")?
+    {
+        LegacyHistoryDrop::Dropped(report) => println!(
+            "dropped the legacy history tables of {} ({report}); the file keeps its size \
+             until `ah server maintenance vacuum`",
+            target.db_path.display()
+        ),
+        LegacyHistoryDrop::Refused(report) => bail!(
+            "refusing to drop the legacy history tables of {}: {} does not hold every legacy \
+             row ({report}). A missing row is copied when the SDS3 migration runs again \
+             (remove {}.sds3-migrated and start the server); a stale one (updated in \
+             daemon.sqlite after it was copied) is not",
+            target.db_path.display(),
+            history_path.display(),
+            history_path.display()
+        ),
+    }
+    Ok(())
 }
 
 fn require_stopped(target: &MaintenanceTarget) -> Result<()> {

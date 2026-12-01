@@ -318,21 +318,48 @@ async fn copy_session_records(
 /// Copy the legacy store's sync cursors into `target`, keeping any cursor
 /// `target` already has. Returns how many were copied and how many could not
 /// be (see [`MigrationReport::cursors_dropped`]).
-///
-/// The SDS8 store keys an adapter source's cursor by the keyed tag of its
-/// partition, not by the partition. The partitions the migrated adapter
-/// conversations name are therefore tagged with the legacy keys, and each
-/// cursor is matched to its partition by the tag; its position is then opened
-/// through the legacy store and written in the clear inside `target`.
 async fn copy_sync_cursors(
     legacy: &EncryptedHistoryStore,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<(u64, u64)> {
+    let (named, unnameable) = {
+        let mut conn = legacy.inner().pool().acquire().await?;
+        name_legacy_cursors(&mut conn, legacy, target).await?
+    };
+    let mut copied = 0u64;
+    for (source, partition) in named {
+        let Some(cursor) = legacy.sync_cursor(&source, partition.as_deref()).await? else {
+            continue;
+        };
+        if target.put_sync_cursor(&cursor, false).await? {
+            copied += 1;
+        }
+    }
+    Ok((copied, unnameable))
+}
+
+/// The `(source, partition)` of every sync cursor of the legacy store that
+/// can be named, and how many cannot.
+///
+/// The SDS8 store keys an adapter source's cursor by the keyed tag of its
+/// partition, not by the partition. The partitions the migrated adapter
+/// conversations name are therefore tagged with the legacy keys, and each
+/// cursor is matched to its partition by the tag. A cursor whose partition
+/// no conversation in `target` names cannot be matched; the copy drops it
+/// (its source syncs again from the start).
+///
+/// `legacy_conn` is a connection to `legacy`'s database, which the rows are
+/// read on.
+async fn name_legacy_cursors(
+    legacy_conn: &mut sqlx::AnyConnection,
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<(Vec<(String, Option<String>)>, u64)> {
     let rows = sqlx::query("SELECT source, partition_key FROM history_sync_cursors")
-        .fetch_all(legacy.inner().pool())
+        .fetch_all(&mut *legacy_conn)
         .await?;
     if rows.is_empty() {
-        return Ok((0, 0));
+        return Ok((Vec::new(), 0));
     }
     // Legacy cursor key (source, partition_key) -> partition, for every
     // partition the target's adapter conversations name.
@@ -350,7 +377,8 @@ async fn copy_sync_cursors(
             adapter_partitions.insert((source, key), partition);
         }
     }
-    let (mut copied, mut dropped) = (0u64, 0u64);
+    let mut named = Vec::with_capacity(rows.len());
+    let mut unnameable = 0u64;
     for row in rows {
         let source: String = row.try_get("source")?;
         let partition_key: String = row.try_get("partition_key")?;
@@ -360,21 +388,16 @@ async fn copy_sync_cursors(
             match adapter_partitions.get(&(source.clone(), partition_key)) {
                 Some(partition) => Some(partition.clone()),
                 None => {
-                    dropped += 1;
+                    unnameable += 1;
                     continue;
                 }
             }
         } else {
             Some(partition_key)
         };
-        let Some(cursor) = legacy.sync_cursor(&source, partition.as_deref()).await? else {
-            continue;
-        };
-        if target.put_sync_cursor(&cursor, false).await? {
-            copied += 1;
-        }
+        named.push((source, partition));
     }
-    Ok((copied, dropped))
+    Ok((named, unnameable))
 }
 
 /// The legacy SDS8 history tables of `daemon.sqlite`: the payload tables, the
@@ -398,13 +421,281 @@ pub const LEGACY_HISTORY_TABLES: [&str; 6] = [
 /// Each `DROP TABLE` holds the database's write lock until it finishes, and
 /// on a database of tens of gigabytes one table took over an hour, during
 /// which every write failed after the busy timeout. Call this only while the
-/// server is stopped (`ah server maintenance drop-legacy-history`); the
-/// server's own open never drops anything (`open_history_backend`).
+/// server is stopped; the server's own open never drops anything
+/// (`open_history_backend`).
+///
+/// It checks nothing first. An operator's drop goes through
+/// [`drop_legacy_history_tables_after_parity`], which refuses while
+/// `history.sqlite` lacks any legacy row.
 pub async fn drop_legacy_history_tables_only(pool: &sqlx::AnyPool) -> HistoryResult<()> {
     for table in LEGACY_HISTORY_TABLES {
         pool.execute(format!("DROP TABLE IF EXISTS {table}").as_str()).await?;
     }
     Ok(())
+}
+
+/// How many legacy rows [`legacy_history_parity`] reads per page, so a
+/// legacy table of any size is checked in bounded memory.
+const PARITY_PAGE: i64 = 1000;
+
+/// What [`legacy_history_parity`] found: for each kind of legacy history row,
+/// how many `daemon.sqlite` holds and how many of them `history.sqlite` does
+/// not hold as they are now.
+///
+/// A row is *missing* when `history.sqlite` has no row with its id, and
+/// *stale* when its copy is older than the legacy row: the copy skips a row
+/// it already has (by id), so an update written to the legacy tables after
+/// the copy (an older binary still writing `daemon.sqlite`) never reaches
+/// `history.sqlite`. Either one means the legacy row is the only copy of
+/// that history, and the legacy tables must not be dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyParityReport {
+    /// Legacy chat-session records (`chat_sessions`).
+    pub sessions: u64,
+    /// ... with no record of their id in `history.sqlite`.
+    pub sessions_missing: u64,
+    /// ... whose record in `history.sqlite` has an older `updated_at`.
+    pub sessions_stale: u64,
+    /// Legacy adapter conversations (`history_conversations`, SDS9).
+    pub conversations: u64,
+    /// ... with no conversation of their id in `history.sqlite`.
+    pub conversations_missing: u64,
+    /// ... whose copy's last activity is older than theirs.
+    pub conversations_stale: u64,
+    /// Legacy sync cursors (`history_sync_cursors`) that name a partition.
+    pub cursors: u64,
+    /// ... with no cursor of their source and partition in `history.sqlite`.
+    pub cursors_missing: u64,
+    /// Legacy cursors whose partition no conversation names, which no copy
+    /// can carry ([`MigrationReport::cursors_dropped`]). They do not block
+    /// the drop: a source without its cursor syncs again from the start, and
+    /// the conversations it would sync are checked above.
+    pub cursors_unnameable: u64,
+}
+
+impl LegacyParityReport {
+    /// Whether `history.sqlite` holds every legacy row as it is now, so the
+    /// legacy tables may be dropped.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.sessions_missing == 0
+            && self.sessions_stale == 0
+            && self.conversations_missing == 0
+            && self.conversations_stale == 0
+            && self.cursors_missing == 0
+    }
+}
+
+impl std::fmt::Display for LegacyParityReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "chat sessions: {} ({} missing, {} stale); adapter conversations: {} ({} missing, \
+             {} stale); sync cursors: {} ({} missing, {} unnameable)",
+            self.sessions,
+            self.sessions_missing,
+            self.sessions_stale,
+            self.conversations,
+            self.conversations_missing,
+            self.conversations_stale,
+            self.cursors,
+            self.cursors_missing,
+            self.cursors_unnameable
+        )
+    }
+}
+
+/// Whether the copy of `stored` is at least as new as the legacy row's
+/// `legacy`. Both are chat timestamps in the canonical form
+/// ([`crate::chat_history::format_chat_timestamp`]); a pair that does not
+/// parse is compared as text, which orders that canonical form correctly.
+fn copy_is_current(stored: Option<&str>, legacy: &str) -> bool {
+    let Some(stored) = stored else {
+        return false;
+    };
+    match (
+        crate::chat_history::parse_chat_timestamp(stored),
+        crate::chat_history::parse_chat_timestamp(legacy),
+    ) {
+        (Some(stored), Some(legacy)) => stored >= legacy,
+        _ => stored >= legacy,
+    }
+}
+
+/// Compare the legacy history of `daemon.sqlite` (`legacy`) with what
+/// `history.sqlite` (`target`) holds (FHA-M2, the guard of
+/// [`drop_legacy_history_tables_after_parity`]).
+///
+/// It reads the legacy tables' plaintext ids and times a page at a time and
+/// looks each row up in `target`:
+///
+/// - a chat-session record by its id, current when the copy's `updated_at`
+///   is not older than the legacy row's;
+/// - an adapter conversation by its id, current when the copy's activity
+///   (its last activity, [`super::adapter_store::activity_key`], the column
+///   both stores keep) is not older than the legacy row's;
+/// - a sync cursor by its source and partition, which must be present.
+///
+/// Nothing is written to either database.
+///
+/// # Errors
+///
+/// A database error from either store.
+pub async fn legacy_history_parity(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<LegacyParityReport> {
+    let mut conn = legacy.inner().pool().acquire().await?;
+    parity_on(&mut conn, legacy, target).await
+}
+
+/// [`legacy_history_parity`], reading `daemon.sqlite` on `legacy_conn`, so a
+/// caller that holds its write lock on that connection reads under it.
+async fn parity_on(
+    legacy_conn: &mut sqlx::AnyConnection,
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<LegacyParityReport> {
+    let mut report = LegacyParityReport::default();
+
+    let mut after = String::new();
+    loop {
+        let rows = sqlx::query(
+            "SELECT session_id, updated_at FROM chat_sessions WHERE session_id > ? \
+             ORDER BY session_id LIMIT ?",
+        )
+        .bind(&after)
+        .bind(PARITY_PAGE)
+        .fetch_all(&mut *legacy_conn)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.try_get("session_id")?;
+        for row in &rows {
+            let id: String = row.try_get("session_id")?;
+            let updated_at: String = row.try_get("updated_at")?;
+            report.sessions += 1;
+            let copy = sqlx::query("SELECT updated_at FROM chat_sessions WHERE session_id = ?")
+                .bind(&id)
+                .fetch_optional(target.pool())
+                .await?;
+            match copy {
+                None => report.sessions_missing += 1,
+                Some(copy) => {
+                    let stored: Option<String> = copy.try_get("updated_at")?;
+                    if !copy_is_current(stored.as_deref(), &updated_at) {
+                        report.sessions_stale += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut after = String::new();
+    loop {
+        let rows = sqlx::query(
+            "SELECT conversation_id, last_activity FROM history_conversations \
+             WHERE conversation_id > ? ORDER BY conversation_id LIMIT ?",
+        )
+        .bind(&after)
+        .bind(PARITY_PAGE)
+        .fetch_all(&mut *legacy_conn)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.try_get("conversation_id")?;
+        for row in &rows {
+            let id: String = row.try_get("conversation_id")?;
+            let activity: String = row.try_get("last_activity")?;
+            report.conversations += 1;
+            let copy = sqlx::query("SELECT activity FROM conversations WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(target.pool())
+                .await?;
+            match copy {
+                None => report.conversations_missing += 1,
+                Some(copy) => {
+                    let stored: Option<String> = copy.try_get("activity")?;
+                    if !copy_is_current(stored.as_deref(), &activity) {
+                        report.conversations_stale += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let (named, unnameable) = name_legacy_cursors(legacy_conn, legacy, target).await?;
+    report.cursors_unnameable = unnameable;
+    for (source, partition) in named {
+        report.cursors += 1;
+        if target.sync_cursor(&source, partition.as_deref()).await?.is_none() {
+            report.cursors_missing += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// What [`drop_legacy_history_tables_after_parity`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyHistoryDrop {
+    /// `history.sqlite` held every legacy row, and the legacy tables are
+    /// dropped.
+    Dropped(LegacyParityReport),
+    /// It did not; nothing was dropped. The report says what is missing or
+    /// stale.
+    Refused(LegacyParityReport),
+}
+
+/// Drop the legacy history tables of `daemon.sqlite` (`legacy`) only when
+/// `history.sqlite` (`target`) holds every legacy row
+/// ([`legacy_history_parity`]); otherwise drop nothing (FHA-M2,
+/// `milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`).
+///
+/// The check and the drop run under one write transaction on
+/// `daemon.sqlite` (`BEGIN IMMEDIATE`), so no legacy writer can add a row
+/// between them, and the tables are dropped all together or not at all. It
+/// does not `VACUUM`: the file keeps its size and SQLite reuses the freed
+/// pages; returning them to the file system is [`vacuum_database`], a
+/// deployment's planned step.
+///
+/// Each `DROP TABLE` holds the write lock until it finishes (over an hour for
+/// tens of gigabytes), so call this only while the server is stopped
+/// (`ah server maintenance drop-legacy-history`).
+///
+/// # Errors
+///
+/// A database error from either store; the transaction is rolled back and
+/// nothing is dropped.
+pub async fn drop_legacy_history_tables_after_parity(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<LegacyHistoryDrop> {
+    let mut writer = legacy.inner().pool().acquire().await?;
+    writer.execute("BEGIN IMMEDIATE").await?;
+    let outcome = async {
+        // Read under the write lock, on this connection: no writer can
+        // change the legacy rows between the check and the drop.
+        let report = parity_on(&mut writer, legacy, target).await?;
+        if !report.holds() {
+            return Ok(LegacyHistoryDrop::Refused(report));
+        }
+        for table in LEGACY_HISTORY_TABLES {
+            writer.execute(format!("DROP TABLE IF EXISTS {table}").as_str()).await?;
+        }
+        Ok(LegacyHistoryDrop::Dropped(report))
+    }
+    .await;
+    match outcome {
+        Ok(LegacyHistoryDrop::Dropped(report)) => {
+            writer.execute("COMMIT").await?;
+            Ok(LegacyHistoryDrop::Dropped(report))
+        }
+        other => {
+            // Nothing was written, or a failed drop is undone.
+            if let Err(error) = writer.execute("ROLLBACK").await {
+                tracing::warn!(error = %error, "rolling back the legacy history drop failed");
+            }
+            other
+        }
+    }
 }
 
 /// `VACUUM` the database behind `pool`, with SQLite's temporary storage in a
