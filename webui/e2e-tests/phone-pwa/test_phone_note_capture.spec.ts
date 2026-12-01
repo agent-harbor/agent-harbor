@@ -23,14 +23,21 @@
  * Voice-Transcription's own suites measure. The fixture text carries an API
  * key so that the redaction is checked on the real path.
  *
- * Chromium only: WebKit has no fake capture device that reads a file; the
- * iPhone's microphone is part of the real-device run (PHN-M6).
+ * `phn_m1_worker_note_upload_e2e` (§ The Service Worker: "uploads queued notes
+ * when the network returns"): a note recorded offline makes the page register
+ * a Background Sync; with the app closed and the network back, the sync makes
+ * the worker upload the note, and the phone's copy is gone. The sync is fired
+ * through CDP `ServiceWorker.dispatchSyncEvent`, the event the browser fires.
+ *
+ * Chromium only: WebKit has no fake capture device that reads a file and no
+ * Background Sync; the iPhone's microphone and its next-launch upload are part
+ * of the real-device run (PHN-M6).
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { chromium, devices, expect, test } from '@playwright/test';
+import { chromium, devices, expect, test, type Page } from '@playwright/test';
 
 import { TestLog, removeRoot, startWorkstation, tempRoot } from '../shf-m14/fleet-harness';
 
@@ -71,15 +78,9 @@ function filesUnder(dir: string): string[] {
   });
 }
 
-test('phn_m4_note_capture_e2e', async ({ browserName }) => {
-  test.skip(browserName !== 'chromium', 'WebKit has no fake microphone that reads a file');
-  const log = new TestLog('phn_m4_note_capture_e2e', 'phone-pwa');
-  const root = tempRoot('phone-pwa-notes');
-  const dataHome = path.join(root, 'xdg-data');
-  const wavPath = path.join(root, 'note.wav');
-  fs.writeFileSync(wavPath, toneWav());
-  let workstation: Awaited<ReturnType<typeof startWorkstation>> | undefined;
-  const browser = await chromium.launch({
+/** Chromium whose microphone is its fake capture device reading `wavPath`. */
+function launchWithFakeMicrophone(wavPath: string) {
+  return chromium.launch({
     args: [
       '--no-sandbox',
       '--disable-dev-shm-usage',
@@ -92,6 +93,54 @@ test('phn_m4_note_capture_e2e', async ({ browserName }) => {
       ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
       : {}),
   });
+}
+
+/** How many notes wait in the page origin's IndexedDB queue. */
+function pendingNotes(page: Page): Promise<number> {
+  return page.evaluate(
+    () =>
+      new Promise<number>((resolve, reject) => {
+        const open = indexedDB.open('ah-voice-notes', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('pending', { keyPath: 'id' });
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const count = open.result
+            .transaction('pending', 'readonly')
+            .objectStore('pending')
+            .count();
+          count.onsuccess = () => {
+            resolve(count.result);
+            open.result.close();
+          };
+          count.onerror = () => reject(count.error);
+        };
+      }),
+  );
+}
+
+/** Record one note of about 1.5 s on the open capture page, and wait for "Noted". */
+async function recordNote(page: Page) {
+  await page.getByTestId('new-note-record').click();
+  await expect(page.getByTestId('new-note-elapsed')).toBeVisible();
+  await expect
+    .poll(async () =>
+      Number(await page.getByTestId('new-note-level').getAttribute('aria-valuenow')),
+    )
+    .toBeGreaterThan(0);
+  await page.waitForTimeout(1_500);
+  await page.getByTestId('new-note-record').click();
+  await expect(page.getByTestId('new-note-noted')).toHaveText('Noted');
+}
+
+test('phn_m4_note_capture_e2e', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', 'WebKit has no fake microphone that reads a file');
+  const log = new TestLog('phn_m4_note_capture_e2e', 'phone-pwa');
+  const root = tempRoot('phone-pwa-notes');
+  const dataHome = path.join(root, 'xdg-data');
+  const wavPath = path.join(root, 'note.wav');
+  fs.writeFileSync(wavPath, toneWav());
+  let workstation: Awaited<ReturnType<typeof startWorkstation>> | undefined;
+  const browser = await launchWithFakeMicrophone(wavPath);
   try {
     workstation = await startWorkstation(root, undefined, log, {
       AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT: FIXTURE_TRANSCRIPT,
@@ -110,40 +159,11 @@ test('phn_m4_note_capture_e2e', async ({ browserName }) => {
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 120_000,
     });
-    const pending = () =>
-      page.evaluate(
-        () =>
-          new Promise<number>((resolve, reject) => {
-            const open = indexedDB.open('ah-voice-notes', 1);
-            open.onupgradeneeded = () =>
-              open.result.createObjectStore('pending', { keyPath: 'id' });
-            open.onerror = () => reject(open.error);
-            open.onsuccess = () => {
-              const count = open.result
-                .transaction('pending', 'readonly')
-                .objectStore('pending')
-                .count();
-              count.onsuccess = () => {
-                resolve(count.result);
-                open.result.close();
-              };
-              count.onerror = () => reject(count.error);
-            };
-          }),
-      );
+    const pending = () => pendingNotes(page);
 
     // Offline: the note is recorded and kept on the phone.
     await context.setOffline(true);
-    await page.getByTestId('new-note-record').click();
-    await expect(page.getByTestId('new-note-elapsed')).toBeVisible();
-    await expect
-      .poll(async () =>
-        Number(await page.getByTestId('new-note-level').getAttribute('aria-valuenow')),
-      )
-      .toBeGreaterThan(0);
-    await page.waitForTimeout(1_500);
-    await page.getByTestId('new-note-record').click();
-    await expect(page.getByTestId('new-note-noted')).toHaveText('Noted');
+    await recordNote(page);
     expect(await pending()).toBe(1);
     expect(filesUnder(dataHome)).toEqual([]);
 
@@ -207,6 +227,97 @@ test('phn_m4_note_capture_e2e', async ({ browserName }) => {
     });
     expect(deleted.status()).toBe(204);
     expect(filesUnder(dataHome)).toEqual([]);
+    await context.close();
+  } finally {
+    await browser.close();
+    await workstation?.proc.stop();
+    removeRoot(root);
+  }
+});
+
+test('phn_m1_worker_note_upload_e2e', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', 'WebKit has no Background Sync and no fake microphone');
+  const log = new TestLog('phn_m1_worker_note_upload_e2e', 'phone-pwa');
+  const root = tempRoot('phone-pwa-worker-notes');
+  const wavPath = path.join(root, 'note.wav');
+  fs.writeFileSync(wavPath, toneWav());
+  let workstation: Awaited<ReturnType<typeof startWorkstation>> | undefined;
+  const browser = await launchWithFakeMicrophone(wavPath);
+  try {
+    workstation = await startWorkstation(root, undefined, log, {
+      AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT: 'a note uploaded by the worker',
+      XDG_DATA_HOME: path.join(root, 'xdg-data'),
+    });
+    const base = workstation.restUrl;
+    // Chrome allows Background Sync by default (a phone's Chrome does); a
+    // Playwright context grants only what it lists, so it is listed.
+    const context = await browser.newContext({
+      ...devices['Pixel 7'],
+      permissions: ['microphone', 'background-sync'],
+    });
+    const page = await context.newPage();
+    page.on('pageerror', error => log.record(`pageerror: ${String(error)}`));
+    const cdp = await context.newCDPSession(page);
+    const registrations = new Map<string, string>();
+    cdp.on('ServiceWorker.workerRegistrationUpdated', event => {
+      for (const r of event.registrations) registrations.set(r.scopeURL, r.registrationId);
+    });
+    await cdp.send('ServiceWorker.enable');
+
+    await page.goto(await workstation.loginUrl());
+    await page.goto(`${base}/notes/new`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 120_000,
+    });
+    // The worker controls the page (installing caches the whole shell).
+    await expect
+      .poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null), {
+        timeout: 180_000,
+      })
+      .toBe(true);
+
+    // Offline, the upload keeps the note and asks the worker for a sync.
+    await context.setOffline(true);
+    await recordNote(page);
+    expect(await pendingNotes(page)).toBe(1);
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.ready;
+          return (
+            registration as unknown as { sync: { getTags(): Promise<string[]> } }
+          ).sync.getTags();
+        }),
+      )
+      .toContain('ah-notes-upload');
+
+    // The app is closed: no page of it is left to upload at launch or online.
+    await page.goto('about:blank');
+    await context.setOffline(false);
+    const registrationId = registrations.get(`${base}/`);
+    expect(registrationId, 'the app worker registration').toBeTruthy();
+    // The browser fires the sync once online; CDP fires the same event at
+    // once, so the test does not wait on the browser's own schedule.
+    await cdp.send('ServiceWorker.dispatchSyncEvent', {
+      origin: base,
+      registrationId: registrationId!,
+      tag: 'ah-notes-upload',
+      lastChance: false,
+    });
+
+    // The worker uploaded it: the hub lists it and the phone's copy is gone.
+    await expect
+      .poll(
+        async () =>
+          (await (await page.request.get(`${base}/api/v1/voice/notes?status=all`)).json()).notes
+            .length,
+        { timeout: 60_000 },
+      )
+      .toBe(1);
+    // Read the queue from a same-origin document that runs no app code.
+    await page.goto(`${base}/manifest.webmanifest`);
+    expect(await pendingNotes(page)).toBe(0);
+    log.record('the worker uploaded the queued note on its sync');
     await context.close();
   } finally {
     await browser.close();

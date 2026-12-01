@@ -5,7 +5,8 @@
  * The WebUI's service worker (specs/Phone-PWA.md § The Service Worker).
  *
  * This is the source; `scripts/build-csr.sh` writes `dist/client/sw.js` as
- * one line declaring `AH_SHELL` followed by this file. `AH_SHELL` is
+ * one line declaring `AH_SHELL`, then the page's note queue module bundled as
+ * the global `AHNotes` (`src/lib/notes/note-queue.ts`), then this file. `AH_SHELL` is
  * `{ version, assets }`: the CSR bundle's hash, and the paths of the app
  * shell (`/index.html`, `/manifest.js` and the bundle's JS and CSS), each as
  * the server serves it under `/assets/`.
@@ -19,7 +20,9 @@
  *   only when the network fails, so sign-in redirects and fresh builds behave
  *   as without a worker;
  * - shows each push (specs/Phone-PWA.md § Push), closes the notification a
- *   `retract` names, and on a click takes the app to the push's URL.
+ *   `retract` names, and on a click takes the app to the push's URL;
+ * - uploads the phone's queued notes on the page's Background Sync, also when
+ *   the app is closed by then (§ Voice Notes on the Phone).
  *
  * A new bundle's worker waits until every window of the old one is closed (no
  * skipWaiting), so a page never runs against a shell from another build: the
@@ -30,7 +33,7 @@
  * https://www.w3.org/TR/push-api/
  */
 
-/* global AH_SHELL */
+/* global AH_SHELL, AHNotes */
 
 const SHELL_CACHE_PREFIX = 'ah-shell-';
 const SHELL_CACHE = `${SHELL_CACHE_PREFIX}${AH_SHELL.version}`;
@@ -202,4 +205,18 @@ self.openFromNotification = openFromNotification;
 
 self.addEventListener('notificationclick', event => {
   event.waitUntil(openFromNotification(event.notification, event.action));
+});
+
+// ---------------------------------------------------------------------------
+// Notes (specs/Phone-PWA.md § Voice Notes on the Phone)
+// ---------------------------------------------------------------------------
+
+// The page registers this sync when an upload leaves notes queued
+// (src/lib/notes/background-upload.ts). The pass rejects while a note is kept
+// for a retry, so the browser fires the sync again later.
+self.addEventListener('sync', event => {
+  if (event.tag !== AHNotes.NOTES_SYNC_TAG) return;
+  event.waitUntil(
+    AHNotes.uploadForBackgroundSync(AHNotes.createIndexedDbNoteStore(self.indexedDB)),
+  );
 });

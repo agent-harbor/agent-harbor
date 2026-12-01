@@ -9,7 +9,8 @@
 
 import { createContext, useContext, type JSX } from 'solid-js';
 
-import { createIndexedDbNoteStore, uploadPendingNotes } from '../../lib/notes/note-queue';
+import { uploadNowOrLater } from '../../lib/notes/background-upload';
+import { createIndexedDbNoteStore } from '../../lib/notes/note-queue';
 import { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { NewNotePageServices } from './new-note-page-vm';
 
@@ -32,7 +33,8 @@ function liveServices(): NewNotePageServices {
   return {
     startCapture: options => startBrowserVoiceCapture(options),
     store,
-    upload: () => uploadPendingNotes(store),
+    // Now, or by the worker once the network returns.
+    upload: () => uploadNowOrLater(store),
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
     vibrate: ms => {
