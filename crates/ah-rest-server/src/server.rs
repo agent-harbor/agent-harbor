@@ -198,6 +198,19 @@ pub struct Server {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
 }
 
+/// Keeps the chat-bot supervisor alive for as long as the server serves.
+/// Dropping it (when `serve` ends) aborts the supervisor's workers.
+enum BotSupervisorGuard {
+    /// Started before `serve` (a real-hosted deployment), or not at all.
+    Started {
+        _handle: Option<ah_bot_manager::BotSupervisorHandle>,
+    },
+    /// Starting, or started, in a task beside `serve`, which holds the handle.
+    Starting {
+        _task: crate::channel_inbound::AbortOnDrop,
+    },
+}
+
 /// A server that has been bound to a socket but not yet started serving.
 ///
 /// This intermediate state allows callers to discover the actual bound address
@@ -238,9 +251,9 @@ pub struct BoundServer {
     session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     app: Router,
     acp_gateway: Option<AcpGateway>,
-    /// Supervisor handle started right before `serve()` begins so its
-    /// per-bot workers have the freshly-bound REST server already up.
-    bot_supervisor: Option<ah_bot_manager::BotSupervisorHandle>,
+    /// The chat-bot supervisor ([`BotSupervisorGuard`]), started once the
+    /// listener is bound so its per-bot workers reach a live REST server.
+    bot_supervisor: BotSupervisorGuard,
     /// Phase S.4 follow-on: handle on the AppState slot holding the
     /// Scheduled-Tasks Runner's `shutdown_tx`.  Cloned from the
     /// upstream [`Server::pending_state`] at bind time so the
@@ -4570,6 +4583,38 @@ impl Server {
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
+        //
+        // Its start scans the channels table. Everywhere but a real-hosted
+        // deployment it runs beside `serve` instead of before it: the
+        // daemon publishes its PID file without waiting for `serve`, and
+        // while that query waited on a busy database (a daemon recorded
+        // under a tracer) the REST port accepted connections and answered
+        // none, not even `GET /api/v1/healthz`, which reads no database. A
+        // start failure there only disables the chat dispatcher, as it did.
+        // A real-hosted deployment refuses to start without its workers, so
+        // it still awaits the scan here.
+        if !is_real_hosted(&self.config) {
+            let config = self.config.clone();
+            let state = self.pending_state.clone();
+            let handler = self.pending_handler.clone();
+            let starting = tokio::spawn(async move {
+                // Never `Err` off real-hosted: a failure is logged, `None`.
+                let supervisor =
+                    start_bot_supervisor_from_state(&config, &state, handler).await.ok().flatten();
+                // Held until `serve` ends and aborts this task, which drops
+                // the handle and with it every per-bot worker.
+                let _supervisor = supervisor;
+                std::future::pending::<()>().await;
+            });
+            return self.finish_bind_with_supervisor(
+                listener,
+                session_listener,
+                session_listener_slot,
+                BotSupervisorGuard::Starting {
+                    _task: crate::channel_inbound::AbortOnDrop(starting),
+                },
+            );
+        }
         let bot_supervisor = match start_bot_supervisor_from_state(
             &self.config,
             &self.pending_state,
@@ -4577,7 +4622,9 @@ impl Server {
         )
         .await
         {
-            Ok(supervisor) => supervisor,
+            Ok(supervisor) => BotSupervisorGuard::Started {
+                _handle: supervisor,
+            },
             Err(primary) => {
                 let hosted_cell = self.hosted_cell.take();
                 let product_pools = self.stop_product_tasks_and_pools();
@@ -4590,7 +4637,23 @@ impl Server {
                 .await);
             }
         };
+        self.finish_bind_with_supervisor(
+            listener,
+            session_listener,
+            session_listener_slot,
+            bot_supervisor,
+        )
+    }
 
+    /// The rest of [`Self::finish_bind`], once the bot supervisor is started
+    /// or starting.
+    fn finish_bind_with_supervisor(
+        mut self,
+        listener: TcpListener,
+        session_listener: Option<TcpListener>,
+        session_listener_slot: crate::data_auth::SessionListenerSlot,
+        bot_supervisor: BotSupervisorGuard,
+    ) -> ServerResult<BoundServer> {
         // Feedback delivery recovery: deliver the feedback requests a stopped
         // server committed but never delivered on their origin channel, and
         // settle the deliveries it was interrupted making
@@ -6593,6 +6656,147 @@ mod tests {
             .expect("attach pre-bound listener without rebinding");
         log.record(&format!("bound_addr={}", bound.local_addr()));
         assert_eq!(bound.local_addr(), expected_addr);
+    }
+
+    /// A channel store whose supervisor scan never returns, standing in for a
+    /// session database that is write-locked or whose pool waits (a daemon
+    /// recorded under a tracer). Everything else is delegated.
+    struct StalledSupervisorScan(std::sync::Arc<dyn ah_bot_manager::ChannelStore>);
+
+    #[async_trait::async_trait]
+    impl ah_bot_manager::ChannelStore for StalledSupervisorScan {
+        async fn create(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            params: &ah_bot_manager::CreateChannelParams,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.create(tenant, params).await
+        }
+        async fn get(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.get(tenant, id).await
+        }
+        async fn list(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError> {
+            self.0.list(tenant).await
+        }
+        async fn update(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            update: &ah_bot_manager::ChannelUpdate,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.update(tenant, id, update).await
+        }
+        async fn delete(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.delete(tenant, id).await
+        }
+        async fn set_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            plaintext: Option<&str>,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_token(tenant, id, plaintext).await
+        }
+        async fn reveal_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<String>, ah_bot_manager::ChannelStoreError> {
+            self.0.reveal_token(tenant, id).await
+        }
+        async fn list_for_supervisor(
+            &self,
+        ) -> Result<Vec<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            std::future::pending().await
+        }
+        async fn set_last_error(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            reason: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_last_error(tenant, id, reason).await
+        }
+        async fn list_stats(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::ChannelStats>, ah_bot_manager::ChannelStoreError> {
+            self.0.list_stats(tenant).await
+        }
+        async fn find_by_webhook_secret(
+            &self,
+            secret: &str,
+        ) -> Result<Option<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.find_by_webhook_secret(secret).await
+        }
+        async fn count_branded_bots_for_tenant(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<u32, ah_bot_manager::ChannelStoreError> {
+            self.0.count_branded_bots_for_tenant(tenant).await
+        }
+    }
+
+    /// Regression (recorded-daemon runs, 2026-11-26): the daemon spawns
+    /// `bind_with_listener(..).serve()` and publishes its PID file without
+    /// waiting for it, but `bind` awaited the chat-bot supervisor's initial
+    /// scan of the channels table before `serve` began. While that query
+    /// waited on a busy database, the REST port accepted connections and
+    /// answered nothing, not even `GET /api/v1/healthz`, which reads no
+    /// database. Liveness must not wait on the database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database() {
+        let mut log =
+            TestLog::new("healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+        let config = ServerConfig {
+            bind_addr: addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let mut state = deps.into_state();
+        state.channel_store = std::sync::Arc::new(StalledSupervisorScan(std::sync::Arc::clone(
+            &state.channel_store,
+        )));
+        let server = Server::with_state(config, state).await.expect("server");
+
+        // As the daemon runs it (`ah_cli::daemon::runtime`).
+        let serving = tokio::spawn(async move {
+            let bound = server.bind_with_listener(listener).await?;
+            bound.serve_with_shutdown(std::future::pending()).await
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        let answer = client.get(format!("http://{addr}/api/v1/healthz")).send().await;
+        log.record(&format!("healthz answer: {answer:?}"));
+        serving.abort();
+
+        let response = answer.expect("healthz answers while the supervisor scan is stalled");
+        assert!(
+            response.status().is_success(),
+            "healthz status {}",
+            response.status()
+        );
     }
 
     #[tokio::test]
