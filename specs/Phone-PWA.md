@@ -10,7 +10,7 @@ last_updated: 2026-11-27
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
 
-_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr, from the phone proposal of the
+_Approved 2026-11-27 by ZK (relayed by voice-mgr, from the phone proposal of the
 same day)._
 
 ## Summary
@@ -220,7 +220,7 @@ session, reports a heartbeat to the hub every 30 s, and accepts the hub's signed
 reboot commands. A web page or the PWA is never an always-on endpoint: browsers stop capture when
 the screen turns off or the app leaves the foreground. iPhones are not supported as terminals.
 
-_Approved 2026-11-27 by Zahary Karadjov (mobile-pwa question 2, Decision 1 and Decision 2; the
+_Approved 2026-11-27 by ZK (mobile-pwa question 2, Decision 1 and Decision 2; the
 text of question 2 § 7.2; relayed by voice-mgr)._
 
 ☐ Proposed, approval pending (2026-11-27), from the operator's answers to question 2 (relayed by
@@ -232,10 +232,11 @@ voice-mgr), which decided the points but not this wording:
 - The phone stays on its charger. The heartbeat carries the charging state, whether the charge
   cap holds, the battery level and its temperature. The hub alerts when a terminal stops
   charging, which usually means a power cut or an unplugged charger, with the battery's
-  estimated time left, and warns above 45 °C. When power returns before the battery drains,
+  estimated time left, and warns above a set battery temperature
+  (`[voice.terminals] max_battery_temp_c`, default 45). When power returns before the battery drains,
   nothing is needed; after a full drain, the phone is powered on by hand.
-- The charge cap is the phone's own (Battery Defender on a Pixel; the vendor's on others),
-  checked on each phone; no custom ROM.
+- The charge cap is the phone's own (for example, Battery Defender on a Pixel), checked on each
+  phone; no custom ROM.
 
 ☐ Proposed, approval pending (2026-11-29), from the operator's request that the terminal listen
 with the screen off (relayed by voice-mgr):
@@ -243,7 +244,9 @@ with the screen off (relayed by voice-mgr):
 - **The screen is off unless needed.** The microphone service keeps capturing with the screen
   off; only its start needs a visible app. So Home starts the service while visible, at boot and
   after a restart, and then turns the screen off (`DevicePolicyManager.lockNow()`). Stay-on while
-  plugged in is off, and a wake (a touch, the power button) turns the screen off again after 15 s.
+  plugged in is off, and a wake (a touch, the power button) turns the screen off again after the
+  screen timeout (`[voice.terminals] screen_off_secs`, default 15). The hub sends both settings to
+  its terminals; a user's own values belong in that user's hub configuration.
   Since the phone has no screen lock, a wake shows Home at once.
 - **The screen is used for:** a pairing code, an error the terminal cannot report to the hub, and
   a deliberate wake.

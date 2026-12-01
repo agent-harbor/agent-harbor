@@ -49,6 +49,9 @@ export interface NoteStore {
 /** The route that receives a note. */
 export const NOTES_ROUTE = '/api/v1/voice/notes';
 
+/** The Background Sync tag the page registers and the worker answers (`background-upload.ts`). */
+export const NOTES_SYNC_TAG = 'ah-notes-upload';
+
 const DB_NAME = 'ah-voice-notes';
 const STORE_NAME = 'pending';
 
@@ -168,6 +171,24 @@ export async function uploadPendingNotes(
       });
       (outcome.refused ? summary.refused : summary.retained).push(note.id);
     }
+  }
+  return summary;
+}
+
+/**
+ * The service worker's pass on a Background Sync: upload the queue, and reject
+ * while any note is kept for a retry, which makes the browser fire the sync
+ * again later (https://wicg.github.io/background-sync/spec/#fire-a-sync-event).
+ * A refused note does not reject: the same request would be refused again; it
+ * stays queued and marked, and the next launch or upload pass tries it.
+ */
+export async function uploadForBackgroundSync(
+  store: NoteStore,
+  options: UploadOptions = {},
+): Promise<UploadSummary> {
+  const summary = await uploadPendingNotes(store, options);
+  if (summary.retained.length > 0) {
+    throw new Error(`${summary.retained.length} note(s) kept on the phone for a retry`);
   }
   return summary;
 }
