@@ -583,11 +583,23 @@ impl CloudSessionRecord {
         }
         for land in &self.lands {
             for (field, value, max) in [
-                ("lands.target_repo", land.target_repo.as_str(), MAX_URL_CHARS),
-                ("lands.target_branch", land.target_branch.as_str(), MAX_FACT_CHARS),
+                (
+                    "lands.target_repo",
+                    land.target_repo.as_str(),
+                    MAX_URL_CHARS,
+                ),
+                (
+                    "lands.target_branch",
+                    land.target_branch.as_str(),
+                    MAX_FACT_CHARS,
+                ),
                 ("lands.source", land.source.as_str(), MAX_TEXT_CHARS),
                 ("lands.detail", land.detail.as_str(), MAX_STATE_DETAIL_CHARS),
-                ("lands.landed_commit", land.landed_commit.as_str(), MAX_FACT_CHARS),
+                (
+                    "lands.landed_commit",
+                    land.landed_commit.as_str(),
+                    MAX_FACT_CHARS,
+                ),
                 ("lands.host", land.host.as_str(), MAX_FACT_CHARS),
             ] {
                 one_line(value, max).map_err(|reason| refuse(field, reason))?;
@@ -715,12 +727,21 @@ pub fn merge_cloud_session(
 
 /// The body of `POST /api/v1/cloud-sessions` and its answer: the records to
 /// merge, answered with the merged record of each session of the batch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CloudSessionsExchange {
     /// At most [`CLOUD_SESSIONS_MAX_RECORDS`].
     #[serde(default)]
     pub records: Vec<CloudSessionRecord>,
+    /// Preflight results (CLD-M3, spec § "Records in the registry"), at most
+    /// [`crate::cloud_account::CLOUD_ACCOUNT_MAX_RECORDS`]. A hub built
+    /// before them answers without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflights: Vec<crate::cloud_account::CloudPreflightRecord>,
+    /// Usage readings (CLD-M3), at most
+    /// [`crate::cloud_account::CLOUD_ACCOUNT_MAX_RECORDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<crate::cloud_account::CloudAccountUsageRecord>,
 }
 
 /// The filters of `GET /api/v1/cloud-sessions` and of the local store's
@@ -1006,13 +1027,28 @@ mod tests {
     #[test]
     fn cloud_session_lands_are_joined_per_target_and_source() {
         let mut log = TestLog::new("lands-join");
-        let own_branch = land("github.com/org/a", "branch:claude/x", 10, CloudLandStep::Push);
-        let bundle = land("github.com/org/b", "bundle:i.b.patch", 5, CloudLandStep::Fetch);
+        let own_branch = land(
+            "github.com/org/a",
+            "branch:claude/x",
+            10,
+            CloudLandStep::Push,
+        );
+        let bundle = land(
+            "github.com/org/b",
+            "bundle:i.b.patch",
+            5,
+            CloudLandStep::Fetch,
+        );
         let newer_push = CloudSessionLand {
             status: CloudLandStatus::Ok,
             step: CloudLandStep::Done,
             landed_commit: "abc".to_string(),
-            ..land("github.com/org/a", "branch:claude/x", 20, CloudLandStep::Done)
+            ..land(
+                "github.com/org/a",
+                "branch:claude/x",
+                20,
+                CloudLandStep::Done,
+            )
         };
         let a = CloudSessionRecord {
             lands: vec![own_branch.clone(), bundle.clone()],
@@ -1070,13 +1106,30 @@ mod tests {
         };
         let mut unsorted = base();
         unsorted.lands = vec![
-            land("github.com/org/b", "branch:claude/x", 1, CloudLandStep::Fetch),
-            land("github.com/org/a", "branch:claude/x", 1, CloudLandStep::Fetch),
+            land(
+                "github.com/org/b",
+                "branch:claude/x",
+                1,
+                CloudLandStep::Fetch,
+            ),
+            land(
+                "github.com/org/a",
+                "branch:claude/x",
+                1,
+                CloudLandStep::Fetch,
+            ),
         ];
         assert_eq!(refused(unsorted).field, "lands");
         let mut too_many = base();
         too_many.lands = (0..=MAX_LANDS)
-            .map(|i| land(&format!("github.com/org/r{i:02}"), "branch:b", 1, CloudLandStep::Done))
+            .map(|i| {
+                land(
+                    &format!("github.com/org/r{i:02}"),
+                    "branch:b",
+                    1,
+                    CloudLandStep::Done,
+                )
+            })
             .collect();
         assert_eq!(refused(too_many).field, "lands");
         let mut secret = base();

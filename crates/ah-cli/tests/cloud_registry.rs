@@ -146,7 +146,10 @@ impl Hub {
         let response = reqwest::Client::new()
             .post(format!("{}/api/v1/cloud-sessions", self.base))
             .header("Authorization", format!("ApiKey {API_KEY}"))
-            .json(&CloudSessionsExchange { records })
+            .json(&CloudSessionsExchange {
+                records,
+                ..CloudSessionsExchange::default()
+            })
             .send()
             .await
             .expect("reach the hub");

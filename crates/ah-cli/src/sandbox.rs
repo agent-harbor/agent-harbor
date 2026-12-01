@@ -1824,7 +1824,7 @@ impl SandboxRunArgs {
         // -- ah agent start`) whose `$AH_HOME` this sandbox makes read-only:
         // write the built-in Extensions' on-disk copies from this side first
         // (`specs/Extensions.md` § "Built-in Extensions").
-        crate::extras_resolve::prewarm_builtin_extensions();
+        crate::extensions_resolve::prewarm_builtin_extensions();
 
         let SandboxRunArgs {
             sandbox_type,
@@ -4268,6 +4268,19 @@ impl SandboxRunArgs {
                      isolation mechanism)"
                 );
             }
+
+            // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+            // § "Who loads the daemon key"): a process in the sandbox never
+            // tries to load the daemon key itself. Set last, so nothing
+            // pushed above (or inherited into `env_vars` from the caller)
+            // can unset it, mirroring the Linux setup helper's placement.
+            env_vars.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case(ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV)
+            });
+            env_vars.push((
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV.to_string(),
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
+            ));
 
             let launch_outcome = if let Some(ref overlay) = winfsp_overlay_map {
                 ah_sandbox_windows::run_in_job_object_with_dlls_and_winfsp_overlay(

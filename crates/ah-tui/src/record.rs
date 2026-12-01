@@ -4679,6 +4679,13 @@ fn build_live_switchable_session(
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
     // § External focus commands).
     session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
+    // The workspace tools behind leader `t`, `g` and `e` (`specs/TUI-PRD.md`
+    // § Task Window and Workspace Tools, TWT-AREQ2). No `[workspace-tools]`
+    // implementation is wired yet, so every tool reports that it is not
+    // configured and names the key to set; the TUI-Workspace-Tools plan's M3
+    // replaces this with the port that reads `[workspace-tools]` and runs the
+    // tool through `ah session run`.
+    session.set_workspace_tools(Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools));
     session
 }
 

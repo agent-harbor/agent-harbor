@@ -62,3 +62,28 @@
   M8 moved only the inbound-email routes to per-IP keying
   (=RateLimitState::bucket_for=); widening that to every tenant-exempt route is part of the
   same fix, once the client IP itself can be trusted.
+
+* Addendum 2026-11-30: the load balancer passes the forged entry through
+
+  From the d023 spec review (deep-think), checked by an independent reader
+  on 2026-11-30 against =origin/agents= =3019830c7=; measured by search,
+  nothing run.
+
+  =nix/nixos-modules/ah-load-balancer.nix= (~proxyConfig~) sets
+  =X-Forwarded-For= to =$proxy_add_x_forwarded_for=, which appends the peer
+  to whatever the client sent, and has no =set_real_ip_from= or header
+  stripping. That is correct for a backend that takes the right-most entry
+  appended by a trusted proxy (the rule under =* Expected=, which
+  =webui_session.rs= ~request_origin~ already follows), but
+  ~rate_limit_middleware~ still takes the whole header: a client sending
+  =X-Forwarded-For: 127.0.0.1= through the load balancer reaches it as
+  =127.0.0.1, <real address>=, which starts with =127.= and is exempt. The
+  M10 review (=docs/M10-SEC-Security-Review-Report.md= § 4, "Proxy
+  Headers") calls the forwarded value "the actual client IP" without this
+  rule. The fix of this record therefore needs no change to the load
+  balancer; its test should send the forged header through it.
+
+  #+begin_example
+  $ git show origin/agents:nix/nixos-modules/ah-load-balancer.nix | grep -n "X-Forwarded-For\|set_real_ip_from"
+  146:      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  #+end_example

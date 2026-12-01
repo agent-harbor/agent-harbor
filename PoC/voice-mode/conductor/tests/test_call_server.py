@@ -19,6 +19,7 @@ import time
 import contextlib
 import io
 
+import pytest
 from aiohttp import ClientSession, WSMsgType
 from aiohttp.test_utils import TestServer
 
@@ -244,7 +245,7 @@ async def test_vuc_d1_every_page_sees_the_call_being_prepared():
             page = await h.page()
             await page.send_json({"type": "stage", "kind": "urgent"})
             first = await next_json(page, "warming")
-            assert first["state"] == "preparing" and first["talker"] == "minicpm"
+            assert first["state"] == "preparing" and first["talker"] == "cascade"  # the default (window 4b)
             ready = await next_json(page, "warming")
             assert ready["state"] == "ready" and ready["secs"] >= 0.25
             await page.close()
@@ -441,8 +442,8 @@ async def test_the_page_is_offered_the_configured_talkers_and_may_stage_any_of_t
     async with Server("subset") as talker, Harness(talker, talkers=load_choices(path)) as h:
         page = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
         hello = await page.receive_json(timeout=5)
-        assert hello["talkers"] == [{"id": "minicpm", "label": "MiniCPM-o speech-to-speech"},
-                                    {"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+        assert hello["talkers"] == [{"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+                                    {"id": "minicpm", "label": "MiniCPM-o speech-to-speech (experimental)"},
                                     {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)"}]
         await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-bgtts"})
         assert "talker must be one of" in (await next_json(page, "error"))["message"]
@@ -544,6 +545,7 @@ def test_vuc_d1_the_server_serves_the_demo_brief():
         assert b.markdown == demo_brief.markdown(kind)
         assert b.summary == demo_brief.talker_summary(kind)
         assert b.identifiers == list(demo_brief.IDENTIFIERS)
+        assert b.terms == list(demo_brief.TERMS)
         assert (b.why_now is not None) == (kind == "urgent")
         assert "`" not in b.situation
         assert b.questions[0]["recommendation"] == demo_brief.QUESTIONS[0].recommendation
@@ -578,6 +580,26 @@ def test_a_brief_written_from_a_session_is_served_from_its_directory(tmp_path):
     assert "HA-Q1" in b.identifiers and b.why_now is None
     urgent = dir_brief_provider(tmp_path)("urgent")
     assert urgent.why_now  # an urgent call always says why now
+    # An older brief has no terms.json: no terms, so the call keeps the glossary STT prompt.
+    assert b.terms == []
+    (tmp_path / "terms.json").write_text(_json.dumps(["Manager Agent", "Session Status"]))
+    assert dir_brief_provider(tmp_path)("call_request").terms == ["Manager Agent", "Session Status"]
+
+
+def test_a_malformed_terms_file_is_refused(tmp_path):
+    """terms.json is a list of strings (brief_from_session.save); anything else is a
+    broken brief directory, reported rather than half-used."""
+    import json as _json
+
+    from call_server import dir_brief_provider
+
+    (tmp_path / "brief.md").write_text("# Call brief: x\n\n## Situation\n\ny\n")
+    (tmp_path / "summary.txt").write_text("This call is about x.")
+    (tmp_path / "situation.json").write_text(_json.dumps({"id": "x", "input": {}}))
+    for bad in ('{"terms": []}', '["ok", 3]', "not json"):
+        (tmp_path / "terms.json").write_text(bad)
+        with pytest.raises(ValueError, match="terms.json"):
+            dir_brief_provider(tmp_path)
 
 
 async def test_vuc_d1_the_talker_is_chosen_per_call_and_the_record_is_written(tmp_path):
@@ -654,7 +676,7 @@ async def test_vuc_d1_a_declined_call_leaves_no_record(tmp_path):
         page = await h.page()
         await page.send_json({"type": "stage", "kind": "urgent"})
         ring = await next_json(page, "ring")
-        assert ring["talker"] == "minicpm"
+        assert ring["talker"] == "cascade"
         await page.send_json({"type": "decline", "call_id": ring["call_id"]})
         await next_json(page, "ring_ended")
         assert not (tmp_path / "rec").exists() or not any((tmp_path / "rec").iterdir())
@@ -682,4 +704,97 @@ async def test_vuc_d1_the_server_serves_the_static_page_bundle(tmp_path):
             assert "outside" not in await resp.text(), path
         # The WebSocket and the ring endpoint still win over the fallback.
         page = await h.page()
+        await page.close()
+
+
+async def test_window_4b_a_shutdown_with_a_page_open_ends_at_once():
+    """Window 4b: SIGTERM closed the port, but the server lived on, as aiohttp waits
+    for open handlers and an open page's WebSocket is one; both servers needed
+    SIGKILL. A shutdown closes every page (going away) and ends within seconds."""
+    async with Server("subset") as talker:
+        h = Harness(talker)
+        await h.__aenter__()
+        try:
+            ws = await h.page()
+            started = time.monotonic()
+            async with asyncio.timeout(10):
+                closing = asyncio.create_task(h.server.close())
+                msg = await ws.receive()
+                while msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    msg = await ws.receive()
+                await closing
+            assert time.monotonic() - started < 5
+            assert ws.close_code == 1001  # going away
+            assert h.call_server.pages == set()
+        finally:
+            await h.http.close()
+
+
+class CascadeHarness(Harness):
+    """A Harness whose talker is the cascade on test_cascade's stubs (local STT, chat and
+    TTS servers), so the call's opening can be made while it rings."""
+
+    def __init__(self, stubs, **kw):
+        super().__init__(None, **kw)
+        self.stubs = stubs
+
+    async def parts(self, kind, _brief, talker_choice):
+        from cascade import CascadedTalker
+
+        self.factory_calls += 1
+        self.talkers_asked.append(talker_choice)
+        base = str(self.stubs.server.make_url("")).rstrip("/")
+        talker = CascadedTalker(stt_url=base, llm_url=f"{base}/v1", tts_url=f"{base}/v1", instructions="x")
+        await talker.connect()
+        args = parse_args(["--note-grace", "0.3"])
+        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts), brain=None,
+                     detector=ScriptedDetector(self.script), timeline=Timeline(out=io.StringIO()))
+
+
+async def test_q17_a_the_opening_is_made_while_it_rings_and_plays_at_the_answer():
+    """Question 17, A (approved 2026-11-28): while the call rings, the engine makes the
+    opening's words and speech; `warming` reports the opening's state, and the opening
+    plays on Answer without the model being asked again; its timing says prepared."""
+    from test_cascade import Stubs
+
+    async with Stubs(sample=b"\x00\x40") as stubs, CascadeHarness(stubs) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade"})
+        first = await next_json(page, "warming")
+        assert first["state"] == "preparing" and first["opening"] == "preparing"
+        ring = await next_json(page, "ring")
+        states = []
+        async with asyncio.timeout(10):
+            while not states or states[-1].get("opening") != "ready":
+                states.append(await next_json(page, "warming"))
+        assert states[-1]["state"] == "ready"
+        assert len(stubs.chat_bodies) == 2  # the warm-up token, then the opening itself
+        opening_prompt = stubs.chat_bodies[1]["messages"][-1]["content"]
+        assert "[call brief]" in opening_prompt and "[call opens]" in opening_prompt
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        timing = await next_json(page, "timing")
+        assert timing["what"] == "opening" and timing["prepared"] is True and timing["secs"] < 1.0
+        assert len(stubs.chat_bodies) == 2  # nothing more was asked at the answer
+        await page.send_json({"type": "hangup"})
+        await page.close()
+
+
+async def test_q17_a_a_talker_that_cannot_prepare_reports_no_opening_and_opens_live():
+    """MiniCPM-o has no separate TTS: its opening is `none`, and the call opens live."""
+    async with Server("subset") as talker, Harness(talker) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "minicpm"})
+        seen = {}
+        async with asyncio.timeout(10):
+            while "ring" not in seen or seen.get("warming", {}).get("state") != "ready":
+                m = await page.receive_json()
+                if m["type"] == "warming":
+                    assert m["opening"] == "none"
+                if m["type"] in ("warming", "ring"):
+                    seen[m["type"]] = m
+        ring = seen["ring"]
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        timing = await next_json(page, "timing")
+        assert timing["prepared"] is False
+        await page.send_json({"type": "hangup"})
         await page.close()

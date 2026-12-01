@@ -36,7 +36,7 @@ use std::time::Duration;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::workspace_binaries;
-use ah_agents::extras_fixture::extract_system_prompt;
+use ah_agents::extensions_fixture::extract_system_prompt;
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 use tokio::process::Command as TokioCommand;

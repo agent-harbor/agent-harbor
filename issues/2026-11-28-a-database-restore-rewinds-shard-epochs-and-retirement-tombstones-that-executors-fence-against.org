@@ -1,0 +1,133 @@
+#+TITLE: A database restore rewinds the shard epochs and retirement tombstones that executors fence against, and the restore runbook reconciles only cloud resources
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03
+  :area: specs/Durable-Execution-State-and-HA.md, milestones/Durable-Execution-State-and-HA.milestones.org
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the durability-ha cluster, batch ah-b1), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading a spec and its plan. Nothing was run.
+
+  The fencing authority lives in the database.
+  =specs/Durable-Execution-State-and-HA.md= §4, the =shards= table (line 926
+  at 061ffb0a03): "epoch INTEGER NOT NULL DEFAULT 0,     -- the shard_epoch:
+  meaningful ONLY for this (cell_id, shard_id)"; and line 942: "CREATE TABLE
+  shard_retirements (        -- durable RetireShard tombstones (offline-safe
+  fencing, see split/merge)".
+
+  Executors keep their own, independent copy of that authority, outside the
+  database. §4, "Executor-side validation" (lines 746-750): the executor
+  "**rejects any `shard_epoch` lower than the highest it has accepted _for
+  that `(cell_id, shard_id)`_**. The accepted-epoch state is persisted keyed
+  by `(cell_id, shard_id)`". §4, split/merge (lines 782-784): "the executor
+  **persists** retired `shard_id`s (alongside its per-`(cell_id, shard_id)`
+  accepted-epoch state)". §4, "Executor-side durability." (lines 1149-1152):
+  "The executor persists its **dedupe state and highest-accepted
+  `shard_epoch` (per `(cell_id, shard_id)`) across process restarts**". The
+  same section adds a durable executor-local journal of non-idempotent
+  commands.
+
+  The only restore procedure is about cloud resources. §3, "**Database
+  restore is a special, dangerous case.**" (lines 557-573):
+
+  #+begin_quote
+  1. bring up in **quarantine-only mode** — destructive reconciliation is
+     disabled;
+  2. **inventory every provider account/region** before re-enabling deletion;
+  3. compare each resource's **creation time against the restored DB
+     horizon** (resources newer than the horizon are expected to be unknown);
+  4. **reconstruct leases** wherever ownership can be proven from tags/handles;
+  5. require **operator approval** for the remaining unknown set;
+  6. resume normal reaping **only after** reconciliation completes.
+  #+end_quote
+
+  Searched the spec, =milestones/Durable-Execution-State-and-HA.milestones.org=
+  and =specs/Task-Resource-Management.md= (which points back to this runbook)
+  for any rule on shard epochs, =shard_retirements=, the command queue or
+  executor journals across a restore: there is none. The plan's restore gate
+  =db_restore_with_live_cloud_resources= (line 864) is resource-only, and its
+  M8 note defers PITR itself: "Note: deferred to production rollout —
+  provisioning PITR, rehearsing a live restore, ..." (line 784).
+
+  The reasoning. After a restore to a point before the last epoch bump, the
+  database's =shards.epoch= is lower than what executors have accepted:
+  - executors reject every new command for that shard as below-epoch, and
+    nothing in the spec raises the epoch past theirs, so the shard is wedged;
+  - a split or merge whose =shard_retirements= row is newer than the restore
+    point is lost, and an executor that never received that tombstone accepts
+    commands under the retired shard again;
+  - operations completed after the restore point have executor journal
+    entries and side effects but no operation row, so the dedupe that relies
+    on =operation_id= has nothing to match a re-issued command against.
+
+* Expected
+
+  Not specified. Proposed: §3 states a restore-generation protocol whose
+  monotonic counter is held outside the restored database (for example by
+  the executors' accepted state, or a small external fence store). On
+  restore, the control plane issues every shard an epoch above the highest
+  any executor reports, re-derives retirements from executors' persisted
+  retired sets before dispatch, and reconciles executor journals and
+  outstanding effects against the restored operation rows. Dispatch, not
+  only deletion, stays disabled until that reconciliation completes.
+
+* Evidence
+
+  Inferred from reading =specs/Durable-Execution-State-and-HA.md= and
+  =milestones/Durable-Execution-State-and-HA.milestones.org= at agent-harbor
+  =061ffb0a03= (branch =agents=). The review snapshot =d99fdcbdc6= had the
+  same runbook; the only change near it since is a new sentence that the
+  restore runbook does not apply the resource gate. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =gap=, severity =medium=. It
+  noted one partial defeater: because executors reject lower epochs, the
+  rewound-epoch case is a liveness failure (a wedge), not double execution;
+  the spec gives no way out of it. It did not read the code
+  (=Reconciler::run_restore_runbook=, =ShardStore=, =ExecutorEpochStore=,
+  =crates/ah-m8-faults-check/src/scenarios.rs=), nor whether =operation_id=
+  and =command_id= come from a database sequence that a restore could reissue.
+
+  Searched =issues/= at 061ffb0a03 for =PITR=, =point.in.time= and =database
+  restore=, and the deleted records for =pitr= and =restore=: none.
+
+* Related
+
+  - [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] §3 "The reconciler / reaper", §4 "HA: team-sharded ownership + executor gateways".
+  - =milestones/Durable-Execution-State-and-HA.milestones.org= M8 (PITR deferred) and the =db_restore_with_live_cloud_resources= gate.
+  - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] (the unknown-resource quarantine, which points to the same runbook).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  A fault-injection scenario next to =db_restore_with_live_cloud_resources=
+  in =crates/ah-m8-faults-check/src/scenarios.rs=, with one executor and one
+  shard:
+  - Rewound epoch: bump the shard to epoch 2 and have the executor accept a
+    command at 2. Snapshot the database at epoch 1 and restore it, run the
+    restore runbook, then dispatch a new command. Assertion 1: the command is
+    accepted within the reconcile window. Today the spec gives no step that
+    raises the epoch above 2, so it is expected to be rejected as
+    below-epoch indefinitely.
+  - Lost tombstone: snapshot, split shard =S=, so that =shard_retirements=
+    holds =S=, with the executor offline so it never sees the broadcast;
+    restore the snapshot, reconnect the executor and dispatch under =S=.
+    Assertion 2: the executor rejects it. Today nothing restores the
+    tombstone, so it is expected to be accepted.
+  - Completed-after-horizon operation: complete operation =O= after the
+    snapshot, restore, and re-issue =O='s intent. Assertion 3: the executor
+    recognises it from its journal and does not repeat the side effect.
+  - Control: the same three sequences with no restore pass today.
+
+  Exact assertions on accept/reject and on the side-effect count. Linux is
+  enough. If the executor fixture cannot persist accepted-epoch state across
+  the simulated restore, the scenario is not a demonstration; say so under
+  this heading rather than weakening it.

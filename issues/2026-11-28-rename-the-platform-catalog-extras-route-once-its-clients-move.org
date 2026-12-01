@@ -1,0 +1,24 @@
+#+TITLE: Rename the platform's catalog extras route once its clients move
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= (milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org=)
+  :area: =platform/crates/ah-platform-api/src/lib.rs= (=/api/v1/catalog/extras=), =js-libs/platform-contract/src/viewmodel/marketplace-vm.ts=
+  :END:
+
+* Observed
+
+  M9g renamed the open server's Extension routes from =extras= to
+  =extensions=. The commercial platform (the =platform= workspace, a separate
+  repository pinned as a submodule) serves the paid-Extension SKU catalog at
+  =GET /api/v1/catalog/extras=, which its deployed clients call; the manager
+  kept it as an alias for those clients (2026-11-27), and REST-Service/API.md
+  § Extensions names it.
+
+* What closes it
+
+  In the platform repository: serve =GET /api/v1/catalog/extensions=, move
+  =js-libs/platform-contract='s marketplace view model and the deployed clients
+  to it, then retire =/api/v1/catalog/extras= and the note in REST-Service/API.md.

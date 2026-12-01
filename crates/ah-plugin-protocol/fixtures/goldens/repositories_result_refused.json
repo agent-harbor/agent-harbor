@@ -1,0 +1,11 @@
+{
+  "method": "repositories/result",
+  "params": {
+    "requestId": "repo-stats:t1:8",
+    "plugin": "repo-stats",
+    "error": {
+      "code": "not-granted",
+      "message": "plugin repo-stats was not granted repositories.read for tenant t1 (its manifest must declare \"repositories\": [\"read\"] and the plugin must be enabled for the tenant)"
+    }
+  }
+}

@@ -1,0 +1,48 @@
+#+TITLE: Any caller of the tenant reads every connector proposal and its receipt, not only the bound session and its deciders
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (gap read from the code; the test below is not written)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ e1e0728668 (code reading)
+  :area: specs/REST-Service/API.md (Proposals, "Who may read"); specs/CLI/proposals.md (=ah proposals show=); crates/ah-rest-server/src/handlers/proposals.rs (=get_proposal=, =list_proposals=)
+  :kind: security
+  :severity: medium
+  :source: spec-review campaign 2026-11 (batch d028, F23), operator decision 2026-11-30 (Q-935)
+  :END:
+
+* Observed (by reading the code)
+
+  =get_proposal= and =list_proposals= in
+  =crates/ah-rest-server/src/handlers/proposals.rs= scope only by the
+  request's tenant (=proposal_store(&state, &tenant_ctx)=) and check no
+  principal. Every caller of the tenant, any session included, reads every
+  proposal and its =execution.receipt.response=, the connector's whole
+  answer. A session that does not run the connector reads another session's
+  receipt, and its LLM proxy applies only its own connectors'
+  =shield_patterns=. Reach: the surface exists on single-operator servers
+  only (a multi-tenant server answers =404=).
+
+* Expected
+
+  =specs/REST-Service/API.md= § Proposals, "Who may read": a proposal, its
+  receipt included, is readable by the session it is bound to (its session
+  capability token) and by the people who may decide it (the category's
+  escalation chain and its grant holders). Any other session's =GET=
+  answers =404=, and =list= omits the proposal.
+
+* Fix
+
+  1. =get_proposal= and =list_proposals=: resolve the caller as a session
+     (=AhSessionToken=, compared with the proposal's =session_id=) or as a
+     person (as "Who may decide" maps principals and local-owner proofs);
+     answer =404= and omit from =list= otherwise.
+  2. =ah proposals show= from inside a session sends the session's
+     capability token.
+  3. Test (=crates/ah-rest-server=): two sessions A and B; hold a proposal
+     for A and execute it; assert B's =GET= is =404= and B's =list= omits
+     it. Control: A's =GET= and a decider's =GET= return the receipt.
+
+* Confirmation
+
+  Not yet confirmed by a test; the test is step 3 above.

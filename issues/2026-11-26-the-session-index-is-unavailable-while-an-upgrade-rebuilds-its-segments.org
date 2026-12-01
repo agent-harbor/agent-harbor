@@ -44,3 +44,33 @@
   after a daemon start (2026-11-26). A normal restart is well within the
   route's grace; the fresh-store case is covered by raising the grace to a
   bounded 2 s.
+
+* Decision (2026-11-26, Zahary Karadjov, relayed by fsa-mgr)
+
+  Options 1 and 2 combined: each record carries its segment format
+  version; the previous format's tables and query path stay until a
+  record-by-record background rebuild finishes; meanwhile a search queries
+  the current tables for rebuilt records and the previous tables for the
+  rest, merges and re-ranks the union, so results stay complete and an
+  upgrade never answers "still opening". The previous tables are dropped
+  once every record is rebuilt. Slightly different scores during the window
+  are accepted; both indexes are present at once, about twice the index
+  size. The previous format's path lives for one format change. A test
+  searches before, during and after a forced rebuild and finds the same
+  records. Recorded in Encrypted-Chat-History-Database.md "Opening the
+  store at start", "A segment-format upgrade keeps search available". This
+  issue closes when that is built and tested.
+
+* Resolution (2026-11-27)
+
+  Built on SQLite as decided (=crates/ah-local-db/src/history/fts_segment_upgrade.rs=,
+  the server's =start_segment_upgrade=): a store of segment format 2 serves
+  at once from both formats' word tables and is rebuilt record by record in
+  the background; the previous tables are dropped when none is left. Tested
+  by =ah-local-db= =sds3_segment_format_upgrade= and =ah-rest-server=
+  =a_segment_format_upgrade_never_makes_the_index_still_opening=. What was
+  built, the evidence mapping and the disk cost:
+  Encrypted-Chat-History-Database.md, "A segment-format upgrade keeps search
+  available", "As built". PostgreSQL has no segment format and is not
+  changed (stated there). The status stays open for the operator's review
+  of the change.

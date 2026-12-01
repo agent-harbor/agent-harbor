@@ -79,6 +79,49 @@ const SCENARIO_MODEL: &str = "scenario-route-model";
 const PROMPT: &str = "route probe";
 const ANSWER: &str = "ROUTE-ANSWER-5c1";
 
+/// Every `ah` this file runs ([`Fixture::command`]) gets a scratch user
+/// environment: a sandboxed launch creates the Agent Harbor directories it
+/// protects or hides when they are missing, resolved from `HOME`, the XDG
+/// base directories and the `AH_*` overrides, so each of them must be set
+/// into the fixture (or removed), never inherited from the test runner, or a
+/// launch creates them in the real home. Checked on the command itself
+/// rather than by scanning the real home before and after, which proves
+/// nothing: the user's live daemon writes to that home on its own.
+#[test]
+fn every_fixture_command_points_the_user_directories_into_the_fixture() {
+    let fixture = Fixture::new("user-dirs");
+    let command = fixture.command();
+    let explicit: std::collections::HashMap<_, _> = command.get_envs().collect();
+    let inside = |key: &str| {
+        let value = explicit.get(std::ffi::OsStr::new(key))?;
+        Some(value.is_none_or(|path| {
+            let path = Path::new(path);
+            path.starts_with(fixture.root.path()) || path.starts_with(&fixture.ah_home)
+        }))
+    };
+    let mut offenders = Vec::new();
+    for key in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+        // Set, and inside the fixture.
+        if !matches!(explicit.get(std::ffi::OsStr::new(key)), Some(Some(_)))
+            || inside(key) != Some(true)
+        {
+            offenders.push(key);
+        }
+    }
+    for key in ["AH_HOME", "AH_DAEMON_DB_PATH", "AH_USER_CONFIG_LOCATION"] {
+        // Removed, or set inside the fixture.
+        if inside(key) != Some(true) {
+            offenders.push(key);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the fixture's `ah` would resolve these from the test runner's environment, \
+         outside the fixture: {offenders:?}; {}",
+        fixture.log_reference()
+    );
+}
+
 /// A local `ah task create` with an ACP agent from `.agents/config.toml` runs
 /// its turn and ends `completed`.
 ///
@@ -400,6 +443,19 @@ fn test_a_sandboxed_launch_cannot_reach_the_endpoints_of_a_visible_ah_home_daemo
     let fixture = Fixture::new_with_ah_home_in("ah-home-visible", Some(&visible_base))
         .without_socket_dir()
         .with_default_control_socket();
+    // The `AH_HOME` lies under this checkout, so a long checkout path makes
+    // its sockets too long for `sun_path` (108 bytes with the NUL on Linux,
+    // unix(7)): the daemon then serves no `run/` socket, and refuses to start
+    // once even `$AH_HOME/task-manager.sock` does not fit. Say so here, not
+    // as a daemon that exited.
+    let run_socket = fixture.ah_home.join("run").join("task-manager").join("task-manager.sock");
+    assert!(
+        run_socket.as_os_str().len() < 108,
+        "this checkout's path is too long for the test: {} is {} bytes, and a Unix socket \
+         path must be shorter than 108 (unix(7)); run it from a checkout with a shorter path",
+        run_socket.display(),
+        run_socket.as_os_str().len()
+    );
     let task_manager = fixture.start_daemon_on_default_sockets();
     fixture.log_text("daemon socket", &task_manager.display().to_string());
     assert_eq!(
@@ -655,8 +711,15 @@ impl Fixture {
     /// which it leaves to the daemon's default. Returns the task-manager
     /// socket a current client prefers once it is published: `run/` for an
     /// `AH_HOME` daemon, or the one socket a daemon without it names.
+    ///
+    /// The daemon's stderr goes to `default-daemon.stderr` in the fixture
+    /// root and into the failure message: a daemon that refuses to start
+    /// says why only there (its `--log-file` holds only what it logged before
+    /// it gave up).
     #[cfg(target_os = "linux")] // Only the Linux sandbox cell uses it.
     fn start_daemon_on_default_sockets(&self) -> PathBuf {
+        let stderr_path = self.root.path().join("default-daemon.stderr");
+        let stderr = std::fs::File::create(&stderr_path).expect("the fixture daemon's stderr file");
         let mut daemon = self.command();
         daemon
             .args(["--log-file"])
@@ -668,7 +731,7 @@ impl Fixture {
             .args(["--rest-port", "0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         let mut child = daemon.spawn().expect("spawn the fixture daemon");
         let deadline = Instant::now() + SETTLE_BUDGET;
         loop {
@@ -687,8 +750,12 @@ impl Fixture {
                 return socket;
             }
             if let Ok(Some(status)) = child.try_wait() {
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                self.log_text("default daemon stderr", &stderr);
                 panic!(
-                    "the fixture daemon exited before publishing its socket: {status}; log: {}",
+                    "the fixture daemon exited before publishing its socket: {status}; \
+                     stderr: {}; log: {}",
+                    stderr.trim(),
                     self.log_reference()
                 );
             }
@@ -879,8 +946,15 @@ impl Fixture {
         let mut invocation = Command::new(resolve_ah_bin());
         invocation
             .current_dir(&self.repo)
+            // A scratch user environment: a sandboxed launch creates the
+            // Agent Harbor directories it protects or hides under these when
+            // they are missing, so none may be inherited from the runner
+            // (`every_fixture_command_points_the_user_directories_into_the_fixture`).
             .env("HOME", self.root.path().join("home"))
             .env("XDG_CONFIG_HOME", self.root.path().join("home/.config"))
+            .env("XDG_STATE_HOME", self.root.path().join("home/.local/state"))
+            .env("XDG_DATA_HOME", self.root.path().join("home/.local/share"))
+            .env_remove("AH_USER_CONFIG_LOCATION")
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", &self.daemon_db)
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))

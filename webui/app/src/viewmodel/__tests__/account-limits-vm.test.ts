@@ -348,7 +348,7 @@ describe('account-limits view model groups, sorts by availability and presumes r
         window_seconds: null,
       });
       const meter = toWindowMeterModel(rejected, NOW, UTC);
-      expect(meter.label).toBe('Extra usage');
+      expect(meter.label).toBe('Extension usage');
       expect(meter.percentLabel).toBe('not available');
       expect(meter.tone).toBe('unknown');
       expect(meter.barPercent).toBeNull();

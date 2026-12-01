@@ -1,0 +1,124 @@
+#+TITLE: A PostgreSQL lineage reset empties the lease and command tables of live cloud resources without the quarantine the restore runbook requires
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Local-State-Recovery.md, specs/Durable-Execution-State-and-HA.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 4 (deep-think review of the durability-ha cluster, batch r4ah1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Found by reading specs and plans. Nothing was run.
+
+  =specs/Local-State-Recovery.md= § "The lineage reset":
+
+  #+begin_quote
+  PostgreSQL (the hosted backend of the same migration set) is reset by the
+  dedicated migration process only (`ah-migrate run --phase full-current`),
+  never by the runtime role, which refuses a `retired` database as it
+  refuses a legacy one today. Instead of `DROP DATABASE`, the migrator
+  renames the database to `<name>_retired_<yyyymmddThhmmssZ>` (after
+  terminating its other sessions, as the legacy path does) and creates a
+  fresh one with the same owner, encoding and locale. Importing a retired
+  PostgreSQL database is not in this initiative
+  #+end_quote
+
+  The fresh database is the one that holds the control plane of
+  =specs/Durable-Execution-State-and-HA.md= (=instance_leases=, =commands=,
+  =operations=, =executor_gateways=; =instance_leases= is in
+  =crates/ah-local-db/migrations/postgres=, the same migration set).
+
+  =specs/Durable-Execution-State-and-HA.md= § 3, for the analogous case of
+  a point-in-time restore:
+
+  #+begin_quote
+  **Database restore is a special, dangerous case.** Restoring Postgres to
+  an earlier point (PITR) while cloud resources keep running produces
+  resources that are valid at the provider but absent from the restored DB
+  — exactly the "unknown resource" the reaper would otherwise delete. The
+  operational restore procedure is therefore a guarded runbook, not an
+  automatic reap:
+
+  1. bring up in **quarantine-only mode** — destructive reconciliation is
+     disabled;
+  #+end_quote
+
+  A lineage reset is the limit case of that restore (the horizon is the
+  empty database), but neither document ties the two together: nothing
+  makes the reset refuse while live leases exist, set the "restore/migration
+  markers" the quarantine honours, or start in quarantine-only mode. After
+  the reset every running resource is unknown; § 3's ordinary quarantine
+  ("≥2 successful inventory scans", "a minimum age", "alert an operator",
+  "delete only after the quarantine threshold elapses") then leads to
+  deletion after an alert, and the leases, commands and executor
+  assignments of running sessions are gone.
+
+* Expected
+
+  Not specified. Proposed: a PostgreSQL lineage reset of a deployment that
+  holds live control-plane resources either refuses (the operator quiesces
+  first) or brings the new database up under § 3's restore runbook
+  (quarantine-only, inventory, lease reconstruction from tags, operator
+  approval), and Local-State-Recovery.md says which, pointing to § 3.
+  The recorded decision not to import a retired database
+  (=specs/Database-Promotion-Gates.md= § "Open questions", item 3, operator,
+  2026-10-25) stands; this concerns live resources, which that decision
+  does not address.
+
+* Evidence
+
+  Inferred from reading at agent-harbor =8b3c12e15= (the review snapshot):
+  =specs/Local-State-Recovery.md=, =specs/Durable-Execution-State-and-HA.md=
+  § 3, =specs/Database-Promotion-Gates.md=,
+  =milestones/2026-10-24-Local-State-Isolation.milestones.org=. Nothing was
+  run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld it in part. The claim's "ordinary quarantine may
+  eventually delete them" is narrowed: deletion comes only after two scans,
+  a minimum age and an alert. Its proposed export/import fix is against the
+  recorded 2026-10-25 decision. What remains is the missing guard between
+  the two documents, kind =gap=, severity =medium=. The reset is a single
+  flatten event that has not landed yet: the plan item "PostgreSQL:
+  =ah-migrate= renames a retired database instead of dropping it; the
+  runtime role refuses it." is open, and plans the rename only.
+
+  Searched =issues/= at =8b3c12e15= for =lineage reset=, =retired
+  lineage=, =retired database= and =quarantine-only=, and the names of
+  deleted records: no record of this defect. Related, different:
+  =2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against.org=
+  (a restore rewinding fencing state).
+
+* Related
+
+  - [[file:../specs/Local-State-Recovery.md][Local-State-Recovery.md]] § "The lineage reset".
+  - [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 3 (unknown resources, database restore).
+  - =milestones/2026-10-24-Local-State-Isolation.milestones.org=, the PostgreSQL rename item.
+  - =2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against.org=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  An integration test of =ah-migrate= against a real PostgreSQL, beside the
+  planned =postgres_retired_database_is_renamed_not_dropped= test:
+
+  1. Migrate a database, insert an =instance_leases= row in a live state
+     (and a queued =commands= row for it), then mark the lineage retired.
+  2. Run =ah-migrate run --phase full-current=.
+  3. Assertion: the migrator either refuses with an error naming the live
+     lease, or leaves the new database in quarantine-only mode (a marker
+     the reconciler honours). Today the plan's behaviour is to rename and
+     recreate unconditionally.
+  4. Assertion: a reconciler pass over a fake provider inventory that holds
+     the leased resource does not schedule its deletion.
+  5. Control: the same reset with no live lease renames and recreates, and
+     passes.
+
+  Exact comparison of the migrator's outcome and the reconciler's planned
+  actions. Linux with PostgreSQL is enough.

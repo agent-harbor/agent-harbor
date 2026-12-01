@@ -682,3 +682,478 @@ fn a_member_who_talks_to_the_manager_does_not_become_its_installer() {
         findings.finish();
     });
 }
+
+// ---------------------------------------------------------------------------
+// FM23 step 4b: a Manager session placed on a REMOTE executor (operator
+// decision "approved 2026-11-28 by operator (relayed by fm-mgr)": the hub
+// mints the Manager's credential and sends it with the placement dispatch).
+//
+// The hub is the production hosted server on the real ephemeral PostgreSQL
+// (`common/hosted_pg_hub.rs`), where every session is placed on one of its
+// organization's executors. The executor is played by the test at the seam a
+// real one uses: its gateway login claims the durable command the hub
+// enqueued for it and redeems the command's single-use credential reference
+// (`ExecutorCredentialGrantStore::redeem`, what
+// `ah_cli::agent::access_point::redeem_executor_credentials` runs for a
+// connected executor). What it redeems is the `credential_env` the executor's
+// `ExecuteAgent` handler gives the agent process. No agent process runs: the
+// executor's own handling of `credential_env` is not exercised here.
+// ---------------------------------------------------------------------------
+
+/// The credentials delivered to `tenant`'s executor for each session, as the
+/// executor redeems them: every agent launch it is sent within `within`,
+/// until `sessions` of them have come, by session id, with its command id.
+async fn delivered_by_session(
+    control: &hosted_pg_hub::HostedControl,
+    tenant: &hosted_pg_hub::HostedTenant,
+    sessions: usize,
+    within: Duration,
+) -> std::collections::HashMap<String, (String, Vec<(String, String)>)> {
+    use ah_executor_control_proto::PullRpcRequest;
+    let mut delivered = std::collections::HashMap::new();
+    let until = tokio::time::Instant::now() + within;
+    while delivered.len() < sessions {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let Some((command, request)) = control.claim(tenant, left).await else {
+            break;
+        };
+        let PullRpcRequest::ExecuteAgent { session_id, .. } = &request else {
+            continue;
+        };
+        let session = session_id.clone().unwrap_or_default();
+        let env = control
+            .redeem(tenant, &command.command_id, &request)
+            .await
+            .into_iter()
+            .map(|entry| (entry.name, entry.value))
+            .collect();
+        delivered.insert(session, (command.command_id.clone(), env));
+    }
+    delivered
+}
+
+/// The claims of a token the hosted hub minted, verified against its signing
+/// secret, issuer and audience.
+fn hosted_claims_of(token: &str) -> Value {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.required_spec_claims = ["exp".to_string()].into();
+    validation.set_issuer(&["https://platform.agentharbor.test"]);
+    validation.set_audience(&["agent-harbor-rest"]);
+    decode::<Value>(
+        token,
+        &DecodingKey::from_secret(hosted_pg_hub::JWT_SECRET.as_bytes()),
+        &validation,
+    )
+    .unwrap_or_else(|error| panic!("the token does not verify against the hub's secret: {error}"))
+    .claims
+}
+
+/// The origin a hosted deployment's executors reach it by (the canonical
+/// front door; the test hub configures none, so the default), as a Manager
+/// session's CLI is told it: without `/api/v1`.
+fn executor_facing_origin() -> String {
+    ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// How long a Manager credential lives: a session capability token's
+/// lifetime, which the hosted hub's issuer (the deployment key's) mints with.
+fn session_token_ttl_secs() -> i64 {
+    let key = ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&hosted_pg_hub::SDK_TOKEN_KEY)
+        .expect("the test's SDK token key");
+    ah_rest_server::sdk_auth::SdkTokenIssuer::from_key(&key)
+        .session_capability_ttl()
+        .as_secs() as i64
+}
+
+/// The tenant's Manager session after its owner's conversation turn (the
+/// owner becomes the Manager's installer).
+async fn remote_manager_session(hub: &Hub, tenant: &hosted_pg_hub::HostedTenant) -> String {
+    hub.start_conversation(&tenant.org_id, "a question for the Manager").await;
+    hub.manager_sessions_within(&tenant.org_id, 1, DUE)
+        .await
+        .first()
+        .unwrap_or_else(|| {
+            panic!(
+                "{} has no Manager session after its owner's conversation turn",
+                tenant.org_id
+            )
+        })["id"]
+        .as_str()
+        .expect("a session id")
+        .to_string()
+}
+
+/// What a remotely placed Manager session's delivered credentials must be:
+/// `AH_JWT` verifying against the hub's key, naming the session in its
+/// Manager claim, of the session's tenant and installer, living as long as a
+/// session token from about `minted_after`, and `AH_API_BASE_URL` the origin
+/// the executor reaches the hub by. The token, when there is one.
+fn check_remote_manager_env(
+    label: &str,
+    env: &[(String, String)],
+    manager: &str,
+    tenant: &hosted_pg_hub::HostedTenant,
+    minted_after: i64,
+    findings: &mut Findings,
+) -> Option<String> {
+    let (Some(token), Some(origin)) = (
+        value_of(env, MANAGER_JWT_ENV),
+        value_of(env, API_BASE_URL_ENV),
+    ) else {
+        findings.check(false, || {
+            format!(
+                "{label}: the remotely placed Manager session was delivered no {MANAGER_JWT_ENV} \
+                 and {API_BASE_URL_ENV}: {:?}",
+                env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>()
+            )
+        });
+        return None;
+    };
+    findings.check(origin == executor_facing_origin(), || {
+        format!(
+            "{label}: {API_BASE_URL_ENV} is {origin}, the executor reaches the hub at {}",
+            executor_facing_origin()
+        )
+    });
+    findings.check(!origin.contains("127.0.0.1"), || {
+        format!("{label}: {API_BASE_URL_ENV} {origin} is the hub host's loopback")
+    });
+    let claims = hosted_claims_of(token);
+    findings.check(claims["ah_manager_session"] == manager, || {
+        format!(
+            "{label}: the token names {} not {manager}",
+            claims["ah_manager_session"]
+        )
+    });
+    findings.check(claims["org_id"] == tenant.org_id.as_str(), || {
+        format!(
+            "{label}: org_id is {}, the tenant is {}",
+            claims["org_id"], tenant.org_id
+        )
+    });
+    findings.check(claims["sub"] == tenant.user_id.as_str(), || {
+        format!(
+            "{label}: sub is {}, the installer is {}",
+            claims["sub"], tenant.user_id
+        )
+    });
+    let ttl = session_token_ttl_secs();
+    let exp = claims["exp"].as_i64().unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    findings.check(exp >= minted_after + ttl && exp <= now + ttl + 1, || {
+        format!(
+            "{label}: the token expires at {exp}; minted after {minted_after} with a session \
+             token's lifetime ({ttl}s) it expires in [{}, {}]",
+            minted_after + ttl,
+            now + ttl + 1
+        )
+    });
+    Some(token.to_string())
+}
+
+/// FM23 step 4b: a Manager session the hosted hub places on its tenant's
+/// executor is delivered `AH_JWT` (a credential the hub minted for that
+/// session: it verifies, its Manager claim names the session, its tenant and
+/// installer are the session's) and `AH_API_BASE_URL` (the origin the
+/// executor reaches the hub by), exactly as a local launch gets them; the
+/// token works as a Bearer on the hub.
+///
+/// Falsifying mutation: dispatch without the Manager credential and the
+/// delivered env has neither variable.
+#[test]
+fn a_manager_session_placed_on_a_remote_executor_gets_its_credential() {
+    run_large("manager-remote-credential", || async {
+        let mut findings = Findings::default();
+        let (hub, tenants, control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let minted_after = chrono::Utc::now().timestamp();
+        let manager = remote_manager_session(&hub, tenant).await;
+        let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
+        let Some((_, env)) = delivered.remove(&manager) else {
+            panic!(
+                "the Manager session {manager} was never dispatched to the tenant's executor \
+                 (dispatched: {:?})",
+                delivered.keys().collect::<Vec<_>>()
+            );
+        };
+        if let Some(token) = check_remote_manager_env(
+            "remote",
+            &env,
+            &manager,
+            tenant,
+            minted_after,
+            &mut findings,
+        ) {
+            // The ordinary CLI's request, at the hub (the test cannot reach
+            // the front door, so the hub's own address), as the tenant.
+            let response = hub
+                .client
+                .get(hub.url("/sessions"))
+                .bearer_auth(&token)
+                .header("X-AH-Tenant", &tenant.org_id)
+                .header("X-AH-Team", &tenant.team_id)
+                .header("host", "agent-harbor.com")
+                .send()
+                .await
+                .expect("GET /sessions");
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            findings.check(status == 200, || {
+                format!("the delivered token is refused on GET /sessions: {status} {body}")
+            });
+        }
+        drop(control);
+        findings.finish();
+    });
+}
+
+/// The negative control: an ordinary session the same hub places on the same
+/// executor, after the tenant's Manager is installed (so a mint for it would
+/// succeed), is delivered neither variable; the Manager session dispatched
+/// beside it is (so the absence is the role's, not a failed mint).
+///
+/// Falsifying mutation: mint for every placed session and this goes red.
+#[test]
+fn an_ordinary_session_placed_on_a_remote_executor_gets_no_manager_credential() {
+    run_large("manager-remote-credential-ordinary", || async {
+        let mut findings = Findings::default();
+        let (hub, tenants, control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        let worker = worker_session(&hub, &tenant.org_id).await;
+        let delivered = delivered_by_session(&control, tenant, 2, DUE).await;
+        match delivered.get(&worker) {
+            Some((_, env)) => findings.check(
+                value_of(env, MANAGER_JWT_ENV).is_none()
+                    && value_of(env, API_BASE_URL_ENV).is_none(),
+                || {
+                    format!(
+                        "an ordinary remote session was delivered {:?}",
+                        env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>()
+                    )
+                },
+            ),
+            None => findings.check(false, || {
+                format!("the ordinary session {worker} was never dispatched")
+            }),
+        }
+        findings.check(
+            delivered
+                .get(&manager)
+                .is_some_and(|(_, env)| value_of(env, MANAGER_JWT_ENV).is_some()),
+            || "the Manager session beside it was delivered no credential".to_string(),
+        );
+        drop(control);
+        findings.finish();
+    });
+}
+
+/// Every row of every table of the hosted hub's database as one text, read as
+/// the database's owner (row security does not hide a row from it).
+async fn hosted_database_text(admin: &sqlx::AnyPool) -> String {
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(table_schema AS TEXT), CAST(table_name AS TEXT) FROM information_schema.tables \
+         WHERE table_type = 'BASE TABLE' \
+           AND table_schema NOT IN ('pg_catalog', 'information_schema')",
+    )
+    .fetch_all(admin)
+    .await
+    .expect("list the tables");
+    let mut text = String::new();
+    for (schema, table) in tables {
+        let rows: Vec<(String,)> = sqlx::query_as(&format!(
+            "SELECT CAST(t AS TEXT) FROM \"{schema}\".\"{table}\" t"
+        ))
+        .fetch_all(admin)
+        .await
+        .unwrap_or_else(|error| panic!("read {schema}.{table}: {error}"));
+        for (row,) in rows {
+            text.push_str(&row);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The remotely delivered credential travels only in the dispatch: neither
+/// the placement's stored request (`hosted_executor_assignments`), nor the
+/// durable command, nor its credential grant (sealed), nor any other row of
+/// the hub's database, nor any log line of the hub holds the token or its
+/// payload, before or after the executor redeemed it.
+///
+/// Falsifying mutation: persist the dispatched request in the placement row
+/// and this goes red.
+#[test]
+fn the_remote_manager_credential_is_not_stored_or_logged() {
+    run_large("manager-remote-credential-secret", || async {
+        let logs = capture_logs();
+        let mut findings = Findings::default();
+        let (hub, tenants, control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        let delivered = delivered_by_session(&control, tenant, 1, DUE).await;
+        let (command_id, env) = delivered
+            .get(&manager)
+            .unwrap_or_else(|| panic!("the Manager session {manager} was never dispatched"));
+        let token = value_of(env, MANAGER_JWT_ENV)
+            .unwrap_or_else(|| panic!("the remote Manager session was delivered no token"))
+            .to_string();
+        let payload = token.split('.').nth(1).unwrap_or_default().to_string();
+
+        let stored_request: String = sqlx::query_scalar(
+            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(&manager)
+        .fetch_one(&control.admin)
+        .await
+        .expect("the Manager session's placement row");
+        // The prompt itself names the variables, so the requests are read
+        // as requests: no credential entry by either name, and no token text.
+        let credential_names = |request: &ah_executor_control_proto::PullRpcRequest| match request {
+            ah_executor_control_proto::PullRpcRequest::ExecuteAgent { credential_env, .. } => {
+                credential_env.iter().map(|entry| entry.name.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let stored_names: Vec<String> = credential_names(
+            &serde_json::from_str(&stored_request).expect("the stored request decodes"),
+        );
+        findings.check(
+            !stored_request.contains(&token)
+                && !stored_names
+                    .iter()
+                    .any(|name| name == MANAGER_JWT_ENV || name == API_BASE_URL_ENV),
+            || {
+                format!(
+                    "the placement's stored request holds the Manager credential: {stored_names:?}"
+                )
+            },
+        );
+        let command: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM public.commands WHERE command_id = $1")
+                .bind(command_id)
+                .fetch_one(&control.admin)
+                .await
+                .expect("the dispatched command");
+        let command = command.unwrap_or_default();
+        let envelope: Value = serde_json::from_str(&command).expect("the command decodes");
+        let command_names: Vec<String> = credential_names(
+            &serde_json::from_value(envelope["request"].clone())
+                .expect("the command's request decodes"),
+        );
+        findings.check(
+            !command.contains(&token) && command_names.is_empty(),
+            || format!("the durable command holds a credential value: {command_names:?}"),
+        );
+
+        let stored = hosted_database_text(&control.admin).await;
+        findings.check(stored.contains(&manager), || {
+            "the database scan read nothing of the Manager's session; it proves nothing".to_string()
+        });
+        findings.check(
+            !stored.contains(&token) && !stored.contains(&payload),
+            || "a stored row holds the remote Manager token or its payload".to_string(),
+        );
+        let logged = logs.text();
+        findings.check(logged.contains(&manager), || {
+            "the log capture saw nothing of the Manager's session; it proves nothing".to_string()
+        });
+        findings.check(
+            !logged.contains(&token) && !logged.contains(&payload),
+            || "a log line holds the remote Manager token or its payload".to_string(),
+        );
+        drop(control);
+        findings.finish();
+    });
+}
+
+/// A re-dispatch mints a fresh credential: a hub restarted while the Manager
+/// session's command still waits for its executor recovers the placement and
+/// dispatches it again, and what the executor then redeems is a token minted
+/// by that dispatch (it expires a session token's lifetime after the
+/// restart, later than one minted at the first dispatch could), valid for the
+/// same session.
+///
+/// The restarted server is booted with a clone of the first boot's
+/// configuration, whose in-memory Manager installers are shared handles, so
+/// the installer the first boot recorded is known to it; a real restart has
+/// none until an owner talks to the Manager again (the recovered dispatch
+/// then carries no credential and logs why).
+///
+/// Falsifying mutation: dispatch without the Manager credential and the
+/// recovered dispatch delivers none.
+#[test]
+fn a_re_dispatch_mints_a_fresh_remote_manager_credential() {
+    run_large("manager-remote-credential-redispatch", || async {
+        let mut findings = Findings::default();
+        let (hub, tenants, mut control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        // The first dispatch has enqueued the command (unclaimed).
+        let until = tokio::time::Instant::now() + DUE;
+        let first_payload = loop {
+            let payload: Option<String> = sqlx::query_scalar(
+                "SELECT c.payload FROM public.commands c \
+                 JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
+                 WHERE a.session_id = $1",
+            )
+            .bind(&manager)
+            .fetch_optional(&control.admin)
+            .await
+            .expect("read the Manager session's command")
+            .flatten();
+            if let Some(payload) = payload {
+                break payload;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the Manager session's command was never enqueued"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // Long enough that a token minted at the first dispatch expires
+        // measurably earlier than one minted after the restart.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let restarted_at = chrono::Utc::now().timestamp();
+        control.restart().await;
+        // The recovered dispatch replaces the queued command's payload when
+        // it carries credentials (a fresh reference); one that carries none
+        // leaves it as it was, so the wait is bounded and the claim below
+        // reads whatever the executor would then be sent.
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let payload: Option<String> = sqlx::query_scalar(
+                "SELECT c.payload FROM public.commands c \
+                 JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
+                 WHERE a.session_id = $1",
+            )
+            .bind(&manager)
+            .fetch_one(&control.admin)
+            .await
+            .expect("the command survives the restart");
+            if payload.as_deref() != Some(first_payload.as_str())
+                || tokio::time::Instant::now() >= until
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
+        let Some((_, env)) = delivered.remove(&manager) else {
+            panic!("the re-dispatched Manager session {manager} never reached its executor");
+        };
+        check_remote_manager_env(
+            "re-dispatched",
+            &env,
+            &manager,
+            tenant,
+            restarted_at,
+            &mut findings,
+        );
+        drop(hub);
+        drop(control);
+        findings.finish();
+    });
+}

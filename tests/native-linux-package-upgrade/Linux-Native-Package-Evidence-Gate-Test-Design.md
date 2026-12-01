@@ -86,7 +86,9 @@ third-party adapter protocol sessions remain outside this gate.
 The gate fails closed. Missing commands, missing summaries, fewer or more than
 eight proof entries, non-passing matrix records, absent evidence directories,
 missing required files, empty evidence files, malformed JSON, or failed
-assertion predicates make the gate fail.
+assertion predicates make the gate fail. Every required file must have content
+except a command's stdout and stderr captures, which a successful command may
+leave empty.
 
 On failure, the script prints the gate evidence directory and compact log path
 summaries. Detailed package-manager, build, daemon, runner, and cleanup logs

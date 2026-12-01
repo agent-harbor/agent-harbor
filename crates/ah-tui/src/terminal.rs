@@ -10,8 +10,9 @@
 use crossterm::{
     ExecutableCommand,
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -40,6 +41,9 @@ static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Cleanup restores the terminal's default shape then.
 static CURSOR_SHAPE_SET: AtomicBool = AtomicBool::new(false);
 static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Terminal focus reporting (xterm `CSI ? 1004 h`), which the client
+/// attention reporter reads (UI-Broker § Client Attention Reports).
+static FOCUS_CHANGE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The DEC private mouse modes the live recorder enabled on the terminal to
 /// mirror its agent's tracking ([`write_mouse_mirror`]); `cleanup_terminal`
 /// disables each one still listed.
@@ -258,6 +262,12 @@ pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::
     if config.bracketed_paste {
         stdout.execute(EnableBracketedPaste)?;
         BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
+        // The full dashboard also asks for focus events, so the attention
+        // reporter knows whether the user is at this terminal. A terminal
+        // that does not support them ignores the request.
+        if stdout.execute(EnableFocusChange).is_ok() {
+            FOCUS_CHANGE_ENABLED.store(true, Ordering::SeqCst);
+        }
     }
 
     // Install signal handlers if requested
@@ -305,6 +315,11 @@ pub fn cleanup_terminal() {
     if BRACKETED_PASTE_ENABLED.load(Ordering::SeqCst) {
         let _ = stdout.execute(DisableBracketedPaste);
         BRACKETED_PASTE_ENABLED.store(false, Ordering::SeqCst);
+    }
+
+    if FOCUS_CHANGE_ENABLED.load(Ordering::SeqCst) {
+        let _ = stdout.execute(DisableFocusChange);
+        FOCUS_CHANGE_ENABLED.store(false, Ordering::SeqCst);
     }
 
     if MOUSE_CAPTURE_ENABLED.load(Ordering::SeqCst) {

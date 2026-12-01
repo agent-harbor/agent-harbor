@@ -274,7 +274,11 @@ export class MyServiceAdapter extends ChatServiceAdapter {
       try {
         const element = await frame.$(selector);
         if (element) {
-          return { status: 'authenticated' };
+          // Report who is signed in (service-specific: the account's email or
+          // handle, read from the user menu). Login acquisition compares it with
+          // the profile's expected account and refuses any other account
+          const username = await this.readAccountIdentifier(frame);
+          return { status: 'authenticated', username };
         }
       } catch {
         continue;
@@ -304,10 +308,14 @@ export class MyServiceAdapter extends ChatServiceAdapter {
    * Submit a prompt and receive streaming events.
    *
    * This is the most important method - it handles the full interaction cycle:
-   * 1. Type the prompt
-   * 2. Click send
-   * 3. Observe DOM mutations for streaming response
-   * 4. Yield events as they occur
+   * 1. Observe DOM mutations, installed before anything is sent
+   * 2. Type the prompt and click send
+   * 3. Wait for positive evidence that the answer to this prompt has begun
+   * 4. Yield events until the streaming indicator is gone
+   *
+   * `completed` is yielded only after the answer was seen to start and then to
+   * finish. A deadline that passes throws `ChatError.timeout`; it is never
+   * reported as `completed`.
    */
   async *submitPrompt(
     frame: Frame,
@@ -316,52 +324,70 @@ export class MyServiceAdapter extends ChatServiceAdapter {
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
+    const startTimeout = Math.min(timeout, 30000);
     const observerId = `myservice_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const assistantCount = async () =>
+      (await this.enumerateMessages(frame)).filter(m => m.role === MessageRole.Assistant).length;
 
-    // Step 1: Type the prompt
-    await this.typeIntoInput(frame, prompt);
-
-    // Step 2: Click send
-    await this.clickSubmit(frame);
-
-    // Step 3: Yield 'started' event
-    yield {
-      event: 'started',
-      timestamp: new Date(),
-    };
-
-    // Step 4: Set up MutationObserver for streaming
+    // Step 1: Observe before sending, so the first chunk cannot be missed
     await this.setupStreamingObserver(frame, observerId);
+    try {
+      const answersBefore = await assistantCount();
 
-    // Step 5: Poll and yield events
-    let lastContent = '';
-    while (Date.now() - startTime < timeout) {
-      const isCurrentlyStreaming = await this.isStreaming(frame);
-      const newText = await this.pollStreamingObserver(frame, observerId);
+      // Step 2: Type the prompt and click send
+      await this.typeIntoInput(frame, prompt);
+      await this.clickSubmit(frame);
+      yield {
+        event: 'started',
+        timestamp: new Date(),
+      };
 
-      for (const text of newText) {
-        if (text && text !== lastContent) {
-          let delta = text;
-          if (text.startsWith(lastContent)) {
-            delta = text.substring(lastContent.length);
-          }
-          if (delta.trim() || delta.includes(' ')) {
-            yield { event: 'text_delta', content: delta };
-          }
-          lastContent = text;
+      // Step 3: Wait until this prompt's answer has begun: a new assistant
+      // message, or a visible streaming indicator
+      while (!(await this.isStreaming(frame)) && (await assistantCount()) <= answersBefore) {
+        if (Date.now() - startTime >= startTimeout) {
+          throw ChatError.timeout('response start', startTimeout);
         }
+        await sleep(50);
       }
 
-      if (!isCurrentlyStreaming) break;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
+      // Step 4: Poll and yield events until streaming stops. Each observed
+      // value is a snapshot of the whole answer, so only the part that
+      // extends what was already shown is a delta; a snapshot that rewrites
+      // earlier text is kept, and `completed` carries the final one.
+      let lastContent = '';
+      let shown = '';
+      for (;;) {
+        const isCurrentlyStreaming = await this.isStreaming(frame);
+        const snapshots = await this.pollStreamingObserver(frame, observerId);
 
-    // Step 6: Cleanup and yield 'completed'
-    await this.cleanupStreamingObserver(frame, observerId);
-    yield {
-      event: 'completed',
-      durationMs: Date.now() - startTime,
-    };
+        for (const snapshot of snapshots) {
+          if (snapshot.answerIndex < answersBefore) continue; // an earlier answer
+          lastContent = snapshot.text;
+          if (lastContent.startsWith(shown) && lastContent.length > shown.length) {
+            yield { event: 'text_delta', content: lastContent.substring(shown.length) };
+            shown = lastContent;
+          }
+        }
+
+        if (!isCurrentlyStreaming) break;
+        if (Date.now() - startTime >= timeout) {
+          throw ChatError.timeout('streaming completion', timeout);
+        }
+        await sleep(50);
+      }
+
+      // Step 5: The answer started and finished; `content` is authoritative
+      yield {
+        event: 'completed',
+        durationMs: Date.now() - startTime,
+        content: lastContent,
+      };
+    } finally {
+      // Runs on success, on a thrown timeout, and when the caller stops iterating
+      await this.cleanupStreamingObserver(frame, observerId);
+    }
   }
 
   async isStreaming(frame: Frame): Promise<boolean> {
@@ -500,29 +526,20 @@ export class MyServiceAdapter extends ChatServiceAdapter {
           return;
         }
 
-        const events: string[] = [];
+        // One snapshot per change: the whole text of the newest assistant
+        // message and its position among the assistant messages. Fragments
+        // (a single text node) are never recorded.
+        const events: { answerIndex: number; text: string }[] = [];
         store[id] = events;
 
-        const observer = new MutationObserver(mutations => {
-          for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
-              for (const node of mutation.addedNodes) {
-                if (node.nodeType === Node.ELEMENT_NODE) {
-                  const element = node as Element;
-                  if (element.getAttribute('data-message-role') === 'assistant') {
-                    const text = element.textContent || '';
-                    if (text) events.push(text);
-                  }
-                }
-                if (node.nodeType === Node.TEXT_NODE) {
-                  const text = node.textContent || '';
-                  if (text) events.push(text);
-                }
-              }
-            } else if (mutation.type === 'characterData') {
-              const text = mutation.target.textContent || '';
-              if (text) events.push(text);
-            }
+        const observer = new MutationObserver(() => {
+          const answers = container.querySelectorAll('[data-message-role="assistant"]');
+          const newest = answers[answers.length - 1];
+          if (!newest) return;
+          const text = newest.textContent || '';
+          const previous = events[events.length - 1];
+          if (text && (!previous || previous.text !== text)) {
+            events.push({ answerIndex: answers.length - 1, text });
           }
         });
 
@@ -538,13 +555,17 @@ export class MyServiceAdapter extends ChatServiceAdapter {
     );
   }
 
-  private async pollStreamingObserver(frame: Frame, observerId: string): Promise<string[]> {
+  private async pollStreamingObserver(
+    frame: Frame,
+    observerId: string,
+  ): Promise<{ answerIndex: number; text: string }[]> {
     return await frame.evaluate(id => {
-      type ObserverStore = Record<string, string[] | (() => void) | undefined>;
+      type Snapshot = { answerIndex: number; text: string };
+      type ObserverStore = Record<string, Snapshot[] | (() => void) | undefined>;
       const win = window as unknown as { __observerStore?: ObserverStore };
       const store = win.__observerStore;
       if (!store) return [];
-      const arr = store[id] as string[] | undefined;
+      const arr = store[id] as Snapshot[] | undefined;
       if (!arr) return [];
       const result = [...arr];
       arr.length = 0;

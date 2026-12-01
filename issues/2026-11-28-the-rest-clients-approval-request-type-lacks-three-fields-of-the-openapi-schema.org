@@ -1,0 +1,21 @@
+#+TITLE: The REST client's ApprovalRequest lacks three fields of the OpenAPI schema
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =js-libs/rest-client= (=ApprovalRequest=, =tests/approval-requests.test.ts=)
+  :END:
+
+* Observed
+
+  =test_rest_client_approval_types_match_openapi > matches the generated schemas
+  field for field= fails: the client's =ApprovalRequest= has no =pendingPolicy=,
+  =policyRevision= or =settledBy=, which the =ApprovalRequest= schema of
+  =public-repo/api/openapi.json= has.
+
+* What closes it
+
+  Add the three fields to the client type and its fixture, as the contract
+  defines them.

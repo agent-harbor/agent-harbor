@@ -1833,6 +1833,51 @@ mod tests {
         );
     }
 
+    /// A role's retired `extras` key (`[[review_agents]]`, `[roles.<role>]`)
+    /// loads as `extensions`, so an existing file keeps its reviewers'
+    /// Extensions (`ah config` warns of it); an entry that sets both keys is
+    /// a fault of the layer, naming the retired key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_retired_role_extras_key_loads_as_extensions() {
+        let legacy = r#"
+            [[review_agents]]
+            name = "migrations"
+            extras = ["schema-lint"]
+            without = ["legacy-linter"]
+
+            [roles.reviewer]
+            extras = ["spec-review"]
+        "#;
+        let layer = loader::parse_layer(legacy, Scope::Repo)
+            .unwrap_or_else(|faults| panic!("the retired key must load: {faults:?}"));
+        assert_eq!(
+            layer.json["review_agents"][0],
+            serde_json::json!({
+                "name": "migrations",
+                "extensions": ["schema-lint"],
+                "without": ["legacy-linter"]
+            })
+        );
+        assert_eq!(
+            layer.json["roles"]["reviewer"],
+            serde_json::json!({ "extensions": ["spec-review"] })
+        );
+
+        let both = "[[review_agents]]\nname = \"r\"\nextras = [\"a\"]\nextensions = [\"b\"]\n";
+        let faults =
+            loader::parse_layer(both, Scope::Repo).expect_err("both keys on one entry are a fault");
+        assert_eq!(
+            faults
+                .iter()
+                .map(ToString::to_string)
+                .filter(|fault| fault.starts_with("review_agents.0.extras: "))
+                .count(),
+            1,
+            "{faults:?}"
+        );
+    }
+
     /// The legacy read changes nothing else: the array form is kept as is,
     /// and a `default-agents` table the dialog never wrote (another key, or
     /// `agents` that is not an array) is still left for the schema to reject.
@@ -2493,7 +2538,17 @@ mod managed_layer_tests {
         let root = tempfile::tempdir()?;
         let paths = paths_under(root.path());
         write(&paths.system, "editor = \"system\"\n");
+        // The per-account default this test shows being replaced, so the
+        // variable is unset first: scripts/run-test-suite.sh exports it (to
+        // a file of the run that must stay absent), and resolving the
+        // default with it set would write the run's file instead.
+        std::env::remove_var(paths::MANAGED_CONFIG_ENV);
         if let Some(default) = paths::managed_config_path(&paths.system) {
+            assert!(
+                default.starts_with(root.path()),
+                "the per-account default must follow the temporary system file: {}",
+                default.display()
+            );
             write(&default, "editor = \"per-account\"\n");
         }
 

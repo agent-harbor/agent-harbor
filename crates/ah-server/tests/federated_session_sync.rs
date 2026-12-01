@@ -333,7 +333,7 @@ async fn test_coarse_lifecycle_sync_receives_new_remote_sessions() {
         loop {
             match changes.recv().await {
                 Ok(IndexChange::Upserted { entry, kind }) if entry.session_id == launched => {
-                    return (entry, kind);
+                    return (*entry, kind);
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(error) => panic!("index changes closed: {error}"),

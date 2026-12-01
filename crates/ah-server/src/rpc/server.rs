@@ -1213,15 +1213,16 @@ fn answer_dashboard(
     let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
     let handled = service.handle(&peer, connection, op);
     // The first registration on this connection made its outbox: from now on
-    // targets for its dashboards are written onto this socket as pushes,
-    // between the replies, until the connection closes.
+    // the targets of its dashboards and the intents of its session viewers are
+    // written onto this socket as pushes, between the replies, until the
+    // connection closes.
     if let Some(mut outbox) = connection.take_outbox_receiver() {
         let writer = Arc::clone(writer);
         connection.set_forwarder(tokio::spawn(async move {
-            while let Some((dashboard_id, target)) = outbox.recv().await {
+            while let Some((registration_id, payload)) = outbox.recv().await {
                 let push = ah_core::control_plane_wire::DashboardPush {
-                    dashboard_id: dashboard_id.into_bytes(),
-                    target_json: serde_json::to_vec(&target).unwrap_or_default(),
+                    dashboard_id: registration_id.into_bytes(),
+                    target_json: payload,
                 };
                 if !try_send(&writer, ControlResponse::DashboardPush(push)).await {
                     return;

@@ -18,9 +18,9 @@
 //!
 //! One type serves the configuration (`ah_config_types::history`), the server
 //! configuration and the stores (`ah_local_db::history`), so the spelling
-//! cannot drift between them. The default keeps the behaviour before the
-//! setting existed (words and full trigrams) until FSA13's re-run records a
-//! measured recommendation.
+//! cannot drift between them. The default is words and full trigrams,
+//! option (b), which the operator chose on FSA13's re-run (2026-11-29;
+//! `specs/Encrypted-Chat-History-Database.md`, "The default is option (b)").
 
 use serde::{Deserialize, Serialize};
 
@@ -99,8 +99,9 @@ pub struct HistoryIndexFeatures {
 }
 
 impl Default for HistoryIndexFeatures {
-    /// Words and full trigrams: what the stores indexed before the setting
-    /// existed.
+    /// Words and full trigrams: option (b), the operator's default
+    /// (2026-11-29). It answers every query class, substrings inside
+    /// identifiers and paths included.
     fn default() -> Self {
         Self {
             identifier_parts: false,

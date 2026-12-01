@@ -4,12 +4,6 @@
  */
 
 @import 'tailwindcss';
-@source '../../shared/src';
-/* The hosted platform pages (the private `platform/` submodule, when present)
- * render inside the WebUI with this stylesheet: without its sources their
- * utilities were generated only when WebUI markup happened to use them, so
- * spacing such as `mb-8` vanished from the auth and billing pages. */
-@source '../../../platform/src';
 
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
@@ -23,6 +17,18 @@
 @import '../../shared/src/components/activity-feed/activity-feed.css';
 @import '../../shared/src/components/activity-feed/sticky-message.css';
 @import './components/task-details/gui-style-control.css';
+
+/* Every @import must come before any other statement (CSS, and Vite's
+ * postcss-import, which otherwise drops the later imports: the activity
+ * feed, markdown and GUI-style sheets vanished from Storybook's preview).
+ * `@source` is such a statement, so the sources follow the imports.
+ * Guarded by architecture/app-css-imports.test.ts. */
+@source '../../shared/src';
+/* The hosted platform pages (the private `platform/` submodule, when present)
+ * render inside the WebUI with this stylesheet: without its sources their
+ * utilities were generated only when WebUI markup happened to use them, so
+ * spacing such as `mb-8` vanished from the auth and billing pages. */
+@source '../../../platform/src';
 
 /* Manrope, the UI face of --font-manrope: bundled in public/fonts (one
  * variable file, every weight). Without this rule nothing loaded it and the

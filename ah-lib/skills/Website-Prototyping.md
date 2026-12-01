@@ -28,7 +28,7 @@ Once a winning prototype is selected from the unconstrained phase:
 - Use the existing `guides/Visual-Design-Iteration.md` process to refine it.
 - **Render to Image**: Open the HTML file via Playwright MCP or a Headless Chrome wrapper to capture deterministic screenshots.
 - **Review**: Pass the screenshots to a Visual Reviewer subagent (via `ah review` or a direct prompt) for critique on typography, grid alignment, contrast, and spacing.
-- **Fix**: Act on the reviewer's feedback directly in the CSS and repeat the loop until the design scores 10/10.
+- **Fix**: Act on the reviewer's feedback directly in the CSS and repeat the loop until the stop conditions of `guides/Visual-Design-Iteration.md` § "When to Stop Iterating" are met.
 
 ## 4. Phase 4: Substrate Migration
 

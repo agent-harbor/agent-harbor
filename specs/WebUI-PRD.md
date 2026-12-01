@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
 
 ### Product Summary
 
@@ -578,6 +578,13 @@ conversations/tasks".
   task's page) and "Conversation started", "Task started" or "Task
   scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
   the server's reason when it failed.
+  A message's destination and options are fixed when it is sent: **Retry**
+  resends the row's own message with the Send to choice, agent, repository,
+  branch, account, server and schedule it was sent with, whatever the dialog
+  holds by then, and under the same `Idempotency-Key` as its first attempt
+  ([REST-Service/API.md](REST-Service/API.md)), so a first attempt that
+  reached the server but whose answer was lost starts nothing twice
+  (☐ Proposed 2026-11-30).
   Each row has a dismiss button; **Clear started** removes the rows of the
   messages that started. The list is a polite live region. It lives as long
   as the page (leaving the page drops it); a failed message is never lost
@@ -870,7 +877,7 @@ session has no data for (a milestone, a summary) is not shown rather than invent
 
 ### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
 
-Operator request R1 (2026-11-05): every `ai --ah-lite` session the hub knows is
+Operator request R1 (2026-11-05): every `ah <agent>` session the hub knows is
 listed on the dashboard and opens its task-details page, from
 `GET /api/v1/sessions`, beside the tasks of `GET /api/v1/tasks`. Delivered by
 `fix(webui): list every session the hub knows on its dashboard`; check
@@ -879,7 +886,7 @@ listed on the dashboard and opens its task-details page, from
 Operator decision (2026-11-05): every session the server knows can be listed
 on the dashboard and opens its task-details page, including the sessions that
 have no task on it. On a fleet hub those are most of them: sessions launched
-directly on fleet hosts (`ai --ah-lite`) and registered with the hub by each
+directly on fleet hosts (`ah <agent>` in a tmux pane) and registered with the hub by each
 host's daemon, and sessions started from the CLI.
 
 - **What is listed.** The dashboard lists the server's tasks and, below them,
@@ -938,8 +945,10 @@ a structured interaction flow:
 
 **Feedback Response in Timeline** (after submission):
 
-- Displayed as a UserCard-like entry showing "YOU RESPONDED" title
-- Contains the user's selected choice (if applicable) and/or free-text response
+- Displayed as a UserCard-like entry authored by the person who answered
+  (`respondedBy`): "YOU RESPONDED" for the viewer's own answer, "<name>
+  RESPONDED" for another operator's
+- Contains the selected choice (if applicable) and/or free-text response
 - Timestamp of when the response was submitted
 
 **Blocking Question Activity Card** (in the timeline — the agent is STOPPED):
@@ -960,7 +969,7 @@ activity timeline**:
   (confirmation). Keyed off the proposed `SessionEvent::AgentQuestion` timeline event.
 - The human answers **inline**; on **Submit**, the answer is delivered through
   `Session::deliver` and the agent **unblocks and continues** — the response then renders as the
-  "YOU RESPONDED" entry described above.
+  responded entry described above.
 
 **Inbox-on-stop.** If the session **stops / goes dormant** while a blocking question is
 unanswered, it is routed to the **Input-Required inbox** (see §Header Input Required Indicator /
@@ -1203,7 +1212,7 @@ for the full data model.
   detected `Intl.DateTimeFormat().resolvedOptions().timeZone`.
 - **Concurrency Policy**: Radio buttons — `Allow` (default), `Forbid`,
   `Replace`. Hover tooltips explain each.
-- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`.
+- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`, `Skip`.
   Selecting `RunAll` reveals a numeric field for
   `catch_up_window_secs` (default 21600).
 - **Jitter (secs)**: Numeric input 0..`scheduled_tasks.jitter_cap_secs`
@@ -1465,6 +1474,7 @@ in this section differs from them, they win.
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
+      - ☐ **The Manager paired with an asker** (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): when the shown item is a Manager's reframed question, the Manager's event fork's glyph is drawn directly before the session it asks for, the two on one shared tinted fill with no border of their own, and either glyph, a toggle button, switches the transcript ([WebUI-Task-Details-Page.md → TDP-AREQ26](WebUI-Task-Details-Page.md#tdp-areq26-next-shows-the-questions-form-first-and-the-top-bar-pairs-the-manager-with-the-agent-it-asks-for)).
 
       The popup is anchored to the chevron and:
       - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
@@ -1510,7 +1520,7 @@ in this section differs from them, they win.
     - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **The GUI view's feed** is the activity feed of [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) (2026-11-24: the former chat-style prototype, the one feed in the product): its rows, the GUI styles (Executive, Compact, Detailed, Full; the `[[E] GUI]` control in the view switch), group titles, times, avatars and the cards it keeps (questions, plans, sub-agents, delegations).
-    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
+    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view. The turns are drawn by the agent activity feed of a coding session, not by a viewer of their own (amended 2026-11-26, the operator: one agent activity interface): the user's turns are the feed's own bubbles, the assistant's its agent prose with the turn's model mark and citation chips, a system turn its system divider (`chatHistoryTurns` → `ConversationFeed` → `ActivityFeed`; [activity-feed.md → FEED-41](Design-System/WebUI/activity-feed.md)). An empty chat shows the feed's empty state.
     - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
       - **The knob is remembered.** A click on the switch is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows GUI. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
@@ -2916,8 +2926,14 @@ Design, data source and states:
 
 ### Account Menu
 
-The account menu appears in the upper-right corner of the header. Its structure
-adapts based on whether the app runs in local mode or platform mode.
+☐ To be built (amended 2026-11-26). There is no upper-right account menu
+([top-bar.md → TOP-36](Design-System/WebUI/top-bar.md)): the entries below
+are to be built into the top bar's hamburger menu. The earlier `AccountMenu`
+and `ChannelOnboardingWizard` components, which no route mounted, were
+removed; until the entries exist the WebUI shows the executors in the
+`Navbar`'s executor summary and has no UI for the Manager's chat presence or
+channel onboarding. The entries' structure adapts based on whether the app
+runs in local mode or platform mode.
 
 #### Local Mode (Single User)
 
@@ -3226,6 +3242,333 @@ On the dashboard, as before:
 - **Visibility**: Only shown when total output tokens > 0
 - **Color**: Uses muted color to avoid distraction
 
+### Incoming Calls
+
+A call reaches the user in the WebUI as a ring on every open page, opens a call
+that continues while the user moves around the app, and ends with a verdict the
+user confirms. The calls themselves (the prepared call, the urgent call, the
+brief, the read-back, the verdict and the inbox voice mode) are specified in
+[Voice-Channel.md](Voice-Channel.md); this section specifies the WebUI's
+surfaces for them. The Agent Harbor app shows the same surfaces and adds the
+desktop's own
+([Agent-Harbor-GUI.md → Incoming Calls](Agent-Harbor-GUI.md#incoming-calls)).
+The REST routes are in
+[REST-Service/API.md → Voice Input, TTS, and Calls](REST-Service/API.md#voice-input-tts-and-calls).
+
+The surfaces were prototyped on the labs page `/labs/call-demo` (VUC-D1), where
+the operator took real calls; the product components replace that page's
+components. _Approved 2026-11-27 by ZK (call-demo question 10,
+decision 1; the text: call-surfaces question 1)._
+
+### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
+
+While a call request or an urgent call rings, every page of every open WebUI
+tab of the user shows it as a **ring toast**, top-right below the top bar
+([POP-27](Design-System/WebUI/modals-and-popups.md#26-toasts)), above the other
+toasts in the stack and never over the top bar, with a 16 px status icon. It
+does not auto-dismiss; it ends only when the call is answered, declined,
+deferred or turned into text, anywhere, or when its ring times out.
+
+- **An urgent call** shows "Urgent call", its reason in plain words and its
+  **Why now** sentence first, then the situation. Its buttons are **Answer**,
+  **Decline**, **Later** (a menu: in 15 minutes, in 1 hour, tomorrow morning)
+  and **Text me instead**.
+- **A call request** shows "Call request", who asks, and the situation in plain
+  words with its first question. Its buttons are **Accept**, **Later** (the
+  same menu) and **Decline**.
+- Both say "Nothing is captured until you answer." Nothing is captured while
+  the toast rings.
+- **Sound.** One tab per browser plays a ring tone (WCALL-AREQ2). Settings →
+  Calls → **Ring sound** turns it off. Browsers expose no do-not-disturb state;
+  quiet hours are applied before the ring
+  ([Voice-Channel.md → How the call reaches the user](Voice-Channel.md#how-the-call-reaches-the-user)).
+  Where the browser blocks sound until the page has been used
+  ([MDN, Autoplay guide](https://developer.mozilla.org/docs/Web/Media/Guides/Autoplay)),
+  the toast says "Sound is off in this tab" and rings silently.
+- **The tab title** alternates with "Call: <title>" each second while it rings,
+  and is restored when the ring ends. With motion off, or with reduced motion
+  under System, the title is not alternated: it reads "Call: <title>" for the
+  whole ring.
+- **Motion.** The toast's entrance and the call panel's opening follow
+  `ui.motion` and `ui.motionSpeed`
+  ([Design-System.md → Motion](Design-System/Design-System.md#motion)). Where the platform has an app badge (an
+  installed web app, the Agent Harbor app), the ringing call is counted in it
+  ([MDN, Badging API](https://developer.mozilla.org/docs/Web/API/Badging_API)).
+- **Keyboard.** `⌥⇧A` answers or accepts and `⌥⇧D` declines (Alt on Linux and
+  Windows); both work from a focused text field, and the toast shows them.
+  They act only while a ring is shown; otherwise the keys reach the page. They
+  are matched by the key's `code` (`KeyA`, `KeyD`), so the characters Option+Shift
+  types on macOS reach a text field whenever no ring is shown. Both are listed,
+  "while a call rings", in Settings → Keyboard Shortcuts
+  ([SET-53](Design-System/WebUI/settings.md)) and in the `⌘?` list. When
+  no text field has the focus, the focus moves to Answer (Accept); when one
+  has, the focus stays there, so the ring never takes keystrokes.
+- **Screen readers.** The toast is an `alertdialog`, labelled by its title and
+  described by its reason or situation, and is announced once through an
+  assertive live region
+  ([WAI-ARIA, alertdialog](https://www.w3.org/TR/wai-aria-1.2/#alertdialog)).
+- **Timeout.** After `ring_timeout_s` the toast reads "Missed call. It is in
+  your inbox" for 5 s and closes; what follows is Voice-Channel.md's (the
+  failover chain, then the end of the chain).
+- **While in a call**, a call request does not ring: it waits in the inbox. An
+  urgent call rings without sound, offering **Hang up and answer**, **Later**,
+  **Decline** and **Text me instead**.
+
+### WCALL-AREQ2: One ring per user: the first answer stops it everywhere `[status:proposed]`
+
+The hub holds the ring. Every tab, of every browser and the Agent Harbor app,
+on every device of the user, subscribes to the hub's ring stream and shows the
+rings it lists. The first answer, decline, "Later" or "Text me instead" on any
+of them ends the ring on all the others within 1 s
+([Notification-Routing.md → Retraction semantics](Notification-Routing.md#retraction-semantics)).
+A second answer loses the race and reads "Answered on <surface>", where the
+surface is the name of the device and browser that answered (Settings → Calls
+→ **This device's name**; by default the browser and the OS, "Firefox on
+Linux"). It opens no microphone. A tab that reconnects to the stream gets the
+rings that are still ringing, and never shows a ring that has ended.
+
+Within one browser, the tabs agree over a `BroadcastChannel`
+([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
+exactly one of them, the one focused last, plays the ring tone and shows the
+system notification (WCALL-AREQ3). The product never shows how many tabs are
+open: the labs page's "open in N tabs" notice is not carried over.
+
+### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
+
+- **The microphone** is asked for (`getUserMedia`) on the first Answer or
+  Accept, from that click or key, and never when a page loads.
+  - If it is refused or there is none, the call is not answered. The toast
+    reads "The microphone is blocked", keeps **Later** and **Text me
+    instead**, and links to how to allow it in this browser.
+  - On a page that is not a secure context (plain HTTP to a host other than
+    localhost), the browser offers no microphone
+    ([MDN, Secure contexts](https://developer.mozilla.org/docs/Web/Security/Secure_Contexts)).
+    Answer is disabled there and reads "Calls need HTTPS on this address".
+- **System notifications** are asked for only from Settings → Calls → **Notify
+  me of calls when this tab is in the background**, by that button, as the
+  browsers require. Once granted, a ring while every tab of the browser is
+  hidden also raises one system notification. Clicking it focuses the tab with
+  the ring.
+- **Answer from a notification** (the app's, or an installed web app's push)
+  opens `/calls/{id}?answer=1` (WCALL-AREQ7). That page counts as the Answer:
+  - the notification click is the user's action, so it asks for the microphone
+    at once;
+  - it answers the ring only once the microphone is granted, so a denied
+    microphone or a ring already answered elsewhere leaves the ring as it was,
+    and the page says which.
+
+  Decline, Later and Text me instead act from the notification itself, with no
+  window.
+
+### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
+
+Answering opens the **call panel**. It takes the right sidebar's place on
+pages that have one (the sidebar's contents return when the panel closes or
+collapses into the call bar), and is an overlay of the same width on pages that
+don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
+(WCALL-AREQ7). It shows:
+
+- the call state, in Voice-Channel.md's states (connecting, listening, you're
+  speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
+  **Hang up**;
+- the microphone state, always visible, and the activation mode
+  ([Voice-Activation.md → Activation modes](Voice-Activation.md#activation-modes):
+  push-to-talk, hold-to-talk, open microphone), chosen by the user and
+  remembered;
+- the brief, plain words first, with its identifiers under **Facts**;
+- the spoken transcript, kept apart from the assistant's activity: each thing it
+  was asked, then its finding, "nothing found" or "failed", with times. The page
+  may show the assistant; the call's speech never names it;
+- the read-back of each decision and the decisions confirmed so far
+  ([Voice-Read-Back.md](Voice-Read-Back.md));
+- while the call is prepared, "Preparing the call…", then "Ready";
+- per-turn latency, only with Settings → Calls → **Show call timings**.
+
+The call belongs to the app shell, not to the page. Moving to another page of
+the app keeps it: the panel collapses into the **call bar**, a row of the app
+shell's bottom band (above the status bar; above the session's running-items
+line where a page shows one,
+[TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+with the call's title, its state, the microphone state, the time
+since the answer, **Hang up** and a control that reopens the panel. The status
+bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
+row. A reload or a closed tab ends the call (`client_closed`); its
+record and its verdict are still written.
+
+### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
+
+When a call ends, the panel shows "Writing the verdict…", then the verdict
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call), "How
+it ends"): the question in plain words, the decision, the reasons, the
+conditions and follow-ups with who acts, what is still open, and the
+assistant's confidence with the turns it cites. A low confidence is shown first.
+
+- **Confirm** hands the decision to the Manager, which relays it to the
+  conversation or session that raised the call.
+- **Edit** opens the verdict's text; **Confirm** then relays the edited text.
+- **Discard** keeps the record and relays nothing.
+- A decision the user has delegated shows as "Recorded as decided", without
+  Confirm.
+
+A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
+confirm", and is listed under its call in the call history (WCALL-AREQ7).
+Confirming it twice relays it once.
+
+### WCALL-AREQ6: "Inbox by voice" turns the inbox voice mode on and off `[status:proposed]`
+
+**Inbox by voice** is a toggle in the header of the bell's dropdown and in the
+status bar beside the bell
+([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+It is disabled when nothing waits. Turning it on is the answer: the microphone
+is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
+item's title
+([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
+The toggle, an end phrase or **Hang up** in the call bar ends the mode at once,
+mid-item included. Afterwards, the panel lists each item's verdict to confirm,
+all at once or one by one (WCALL-AREQ5).
+
+### WCALL-AREQ7: The call history, and a page per call `[status:proposed]`
+
+`/calls`, reached from the hamburger menu, lists the user's calls, newest
+first: urgent calls apart from call requests, each with its time, its reason or
+situation, its outcome (answered, declined, later, text, unanswered), its
+duration, its decisions and its verdict's state. An urgent call shows its "was
+this urgent?" mark, and asks for it once after the call
+([Voice-Channel.md → Records](Voice-Channel.md#records)). A call opens to its
+page.
+
+**`/calls/{id}`** is one call's page, where `{id}` is its ring's id (the call
+request's or the urgent call's). It follows the call:
+
+- **while it rings:** `IncomingCall`, full size;
+- **once answered:** `CallPanel`, full size, which is the call panel's layout on
+  a narrow screen;
+- **afterwards:** its transcript, its brief and its verdict review.
+
+A push notification, a channel's "Open the call" link and the app's
+notification all open this page. Opened on another device than the one in the
+call, it shows the call's state and offers no audio.
+
+### WCALL-AREQ8: Calls settings `[status:proposed]`
+
+Settings → **Calls**, a tab of its own
+([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
+the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
+[Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
+Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation, its three settings under
+one heading: who moves between items, when verdicts are reviewed, and when they are read back
+([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
+`[voice.inbox_mode]`); the activation mode; the TTS engine and voice
+([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
+Show call timings; and the call settings of `[voice.call]` the user may change
+(`accept_call_requests`, `urgent_calls`).
+
+### WCALL-AREQ9: A large-screen mode, readable across the room `[status:proposed]`
+
+**Large-screen mode** lays the call out for a screen seen from across a room: a TV, or a monitor.
+It is turned on in Settings → Calls → **Large-screen mode** on that device, or by opening a call
+page with `?display=large`. A surface in it declares `screen = "large"`
+([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+
+- **The call alone.** Large-screen mode shows the call alone: no top bar, no sidebars and no
+  bottom band (the status bar, the running-items line and the call bar; TDP-AREQ21). Back from
+  the call leaves the mode, unless the device opened the page with `?display=large`.
+- **Rings and toasts.** A ring or a toast in large-screen mode is a banner across the top of the
+  safe area, in large-screen type. It never covers the decision or the verdict buttons, and it
+  never moves the focus: the remote reaches it with Up. POP-27's placement stays as it is in
+  every other mode.
+
+- **Type and contrast:**
+  - body text at least 32 px and the decision at least 56 px, on a 1920 × 1080 CSS px viewport,
+    scaled with the viewport;
+  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
+    text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
+    word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
+    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
+    pair;
+  - no text over images, and no meaning carried by colour alone.
+- **Layout:**
+  - one column of at most 40 characters per line;
+  - nothing within 5 % of the screen's edges, which a TV may crop;
+  - at most three buttons in a row.
+- **The call:** the state, the microphone state of the audio surface, the item ("Item 2 of 5:
+  <title>"), and the last two spoken turns in large type. The assistant's activity and the
+  timings are not shown.
+- **The verdict card** shows, in this order: the decision, largest; the conditions and
+  follow-ups, with who acts; the open items; a low confidence, as a line above the decision.
+  Below them: **Confirm**, **Change** and **Discard**.
+  - **Change** opens the verdict's text with the on-screen keyboard and also accepts a spoken
+    correction.
+  - A confirm or a discard shows "Done", with **Undo**, for 10 s.
+  - "Done" and its Undo, the card's change after a spoken answer, and the ring banner follow
+    `ui.motion` and `ui.motionSpeed` ([Design System → Motion](Design-System/Design-System.md#motion)). With motion
+    off, the 10 s countdown is shown as text, not as a shrinking bar.
+- **The read-back.** The verdict is also read back on the call's audio
+  ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back)). The first
+  answer, spoken or pressed, wins, and the card follows it.
+- **As a companion display**
+  ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
+  shows the call held on another of the user's surfaces, with no audio of its own.
+  - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
+    sends the call to the one chosen.
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+- **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
+  browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
+  browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
+  the verdict card with D-pad input only. It is the same call and verdict components, built for
+  the oldest supported engine: a legacy build target of the WebUI's bundle, with its transforms
+  and polyfills, whose engine is a build setting, not a fixed device. It drops what that engine
+  cannot run: audio, live updates beyond polling, and motion. It is not a separately written
+  page.
+
+### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
+
+Everything on the call surfaces works from a keyboard or a TV remote's D-pad alone: the ring, the
+call panel and bar, the verdict review and card, the inbox voice mode and the calls settings, in
+large-screen mode and in every other mode. Pointer and touch work too, but no action depends on
+them, on hover, on a drag or on a double click.
+
+- **Focus.**
+  - It moves in reading order: Tab and Shift+Tab, and the arrow keys between the controls of a
+    group and across groups, to the nearest control in that direction.
+  - Spatial arrow-key movement applies when the focused control does not use the arrows
+    itself. In a text field, a slider, a select, or a composite widget (a radio group, a
+    listbox, a grid), the arrows keep their role, and Back, or Tab, leaves the control. In
+    large-screen mode and on the display-only page it is always on; on other pages it is
+    limited to the call panel, the call bar and the verdict review.
+  - The focus is always visible: the Design System's focus ring (`--border-active`, at least
+    3:1; [Design System → Focus States](Design-System/Design-System.md#focus-states)), whose width is a token: 3 px normally, 6 px
+    in large-screen mode ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
+    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)). A wider ring for the whole
+    WebUI, if wanted, changes the token, not the call surfaces.
+  - Focus is never trapped. In large-screen mode and on the display-only page, the page always
+    has a focused control.
+- **Keys:**
+  - OK or Enter activates the focused control.
+  - **Back** goes back one level: it closes an open editor, then the panel. The Back key is
+    Escape, a remote's Back key, or the browser's back. For example, webOS reports a remote's
+    Back as `keyCode` 461 and its arrows and OK as 37–40 and 13
+    ([LG, Magic Remote](https://webostv.developer.lge.com/develop/guides/magic-remote)).
+  - Back never hangs up and never confirms.
+  - The inbox voice mode's next and back are the on-screen **Next** and **Back to item**
+    buttons, which the D-pad reaches, and Page Down/Up on a keyboard
+    ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  - A remote's channel keys are not used: TV platforms do not reliably give them to web apps
+    (for example webOS; LG, Magic Remote).
+- **Where focus starts.**
+  - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
+    key press that began before the focus moved, or within 500 ms of the move, does not
+    activate Answer.
+- **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
+  it. Nothing appears only on hover. Where a platform hides the pointer on the first arrow key
+  and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
+  page keeps a focused control in either mode.
+
+_WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
+(call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
+approved 2026-11-30 by ZK (call-surfaces q5)._
+
 ### Real-Time Behavior
 
 #### SSE Event Stream
@@ -3400,6 +3743,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 - **Save Timing**: Save requests are sent only after 500ms of continuous inactivity
 - **Concurrent Typing Protection**: Ongoing typing invalidates previous save requests, preventing text truncation
 - **Server Response Handling**: Save confirmations for invalidated requests are ignored if newer changes exist
+- **Server Refresh Ordering**: A draft published by a refresh (`GET /api/v1/drafts`, `GET /api/v1/drafts/{id}`) replaces the local prompt only while there are no unsaved or in-flight edits, and only when its `updatedAt` is not older than that of the newest server draft the client has already accepted, from a save response (`PUT` returns the updated draft) or an earlier refresh. A refresh answered before a save completed therefore never overwrites the saved prompt, however late it arrives
 - **Integrated Positioning**: Indicators overlay the textarea corner without affecting layout
 
 ### Performance Targets
@@ -3422,6 +3766,13 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
+| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                        |
+| `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
+| `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
+| `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |
+| `/api/v1/voice/calls/{id}/verdicts/{n}`     | POST   | ☐ Confirm or discard a verdict (WCALL-AREQ5)                                                            |
+| `/api/v1/voice/inbox-mode`                  | POST   | ☐ Start the inbox voice mode; `DELETE` ends it (WCALL-AREQ6)                                            |
+| `/api/v1/voice/call-records`                | GET    | ☐ The call history and each call's page, `/calls/{id}` (WCALL-AREQ7)                                    |
 
 #### SSE Events
 

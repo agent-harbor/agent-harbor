@@ -178,11 +178,11 @@ describe('draft autosave', () => {
     expect(store.getDraft('draft1')?.lastError).toBeTruthy();
   });
 
-  test('handles invalidated requests', async () => {
+  test('coalesces edits made inside the debounce window', async () => {
     store.updateDraftLocal('draft1', { prompt: 'Hello' });
-    clock.advance(300); // Halfway through debounce
+    clock.advance(300); // Halfway through debounce: no request sent yet
     store.updateDraftLocal('draft1', { prompt: 'Hello World' });
-    clock.advance(300); // First request should be invalidated
+    clock.advance(300); // The first debounce was restarted, so nothing fires
     await clock.flush();
 
     // Only one save call with latest text
@@ -235,20 +235,30 @@ test('updates draft local state', () => {
 For more complex scenarios:
 
 ```typescript
-test('draft autosave invalidates in-flight requests', async () => {
-  // Given: A draft with initial content
+test('draft autosave ignores the reply of a save the user overtook', async () => {
+  // Given: A save of 'Initial' is in flight and its reply is held back
   const draft = store.createDraft();
+  let resolveFirstSave!: (saved: Draft) => void;
+  mockApi.updateDraft.mockReturnValueOnce(new Promise(resolve => (resolveFirstSave = resolve)));
   store.updateDraftLocal(draft.id, { prompt: 'Initial' });
+  clock.advance(500); // The debounce fires: the request is sent
+  expect(store.getDraft(draft.id)?.saveState).toBe('saving');
 
-  // When: User types during save
-  clock.advance(300); // Halfway through debounce
+  // When: The user edits, and only then the first reply arrives
   store.updateDraftLocal(draft.id, { prompt: 'Updated' });
-  clock.advance(600); // Complete new debounce
+  resolveFirstSave({ ...draft, prompt: 'Initial' });
   await clock.flush();
 
-  // Then: Only final content is saved
-  expect(mockApi.savedDrafts.get(draft.id)).toBe('Updated');
-  expect(mockApi.saveCallCount).toBe(1);
+  // Then: The stale reply does not mark the newer text saved
+  expect(store.getDraft(draft.id)?.saveState).toBe('unsaved');
+  expect(store.getDraft(draft.id)?.prompt).toBe('Updated');
+
+  // And: The newer text is saved by its own request
+  mockApi.updateDraft.mockResolvedValueOnce({ ...draft, prompt: 'Updated' });
+  clock.advance(500);
+  await clock.flush();
+  expect(mockApi.updateDraft).toHaveBeenLastCalledWith(draft.id, { prompt: 'Updated' });
+  expect(store.getDraft(draft.id)?.saveState).toBe('saved');
 });
 ```
 
@@ -803,11 +813,11 @@ describe('LiveStore', () => {
 ### Document Complex Tests
 
 ```typescript
-test('invalidates in-flight save requests', async () => {
+test('coalesces edits made within the debounce window', async () => {
   /**
-   * This tests a critical race condition:
+   * This tests the debounce, before any request is in flight:
    * 1. User types "Hello" → starts 500ms debounce
-   * 2. After 300ms, types more → should cancel first save
+   * 2. After 300ms, types more → the first save never fires
    * 3. New 500ms debounce starts
    * 4. Only final content "Hello World" should be saved
    *

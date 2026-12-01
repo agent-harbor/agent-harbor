@@ -301,13 +301,27 @@ impl World {
 
     /// A forge repository with no commit, its working clone on `main`.
     pub fn empty_forge(&self, owner: &str, name: &str) -> Forge {
-        let url = format!("https://github.com/{owner}/{name}");
-        let bare = self.root.join(format!("forges/{owner}/{name}.git"));
+        self.empty_forge_on("github.com", owner, name)
+    }
+
+    /// [`Self::forge`] on the forge `host` (`gitlab.com`): the clone's
+    /// `origin` is `https://<host>/<owner>/<name>`.
+    pub fn forge_on(&self, host: &str, owner: &str, name: &str, seed_at: u64) -> Forge {
+        let forge = self.empty_forge_on(host, owner, name);
+        forge.commit(&SEED, seed_at, "seed", &[("seed.txt", Some(b"seed\n"))]);
+        forge.push("main");
+        forge
+    }
+
+    /// [`Self::empty_forge`] on the forge `host`.
+    pub fn empty_forge_on(&self, host: &str, owner: &str, name: &str) -> Forge {
+        let url = format!("https://{host}/{owner}/{name}");
+        let bare = self.root.join(format!("forges/{host}/{owner}/{name}.git"));
         std::fs::create_dir_all(&bare).expect("mkdir");
         git(&bare, &["init", "-q", "--bare", "-b", "main"]);
         git(&bare, &["config", "uploadpack.allowFilter", "true"]);
         git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        let work = self.root.join(format!("work/{owner}/{name}"));
+        let work = self.root.join(format!("work/{host}/{owner}/{name}"));
         std::fs::create_dir_all(&work).expect("mkdir");
         git(&work, &["init", "-q", "-b", "main"]);
         git(&work, &["remote", "add", "origin", &url]);

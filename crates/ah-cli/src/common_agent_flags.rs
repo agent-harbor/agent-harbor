@@ -392,6 +392,14 @@ pub struct CommonAgentFlags {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// A label on the task a server launch creates, `k=v`; repeatable. The
+    /// Manager marks a worker it starts for a conversation with
+    /// `--label ah.conversation=<id>` (`FM-AREQ52`). It needs a server
+    /// (`--server`, `--api-base-url` / `AH_API_BASE_URL`): a launch on this
+    /// machine records no labels, so it is refused rather than dropped.
+    #[arg(long = "label", value_name = "k=v")]
+    pub labels: Vec<String>,
+
     /// The Manager's proxy-fed baseline feed stage for this launch
     /// (`specs/Manager-Agent.md` FM-AREQ36), as the JSON of a
     /// `ManagerFeedSpec`. Internal surface of the REST server's task
@@ -644,8 +652,8 @@ pub struct CommonAgentFlags {
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
     /// layers merge by the EX12 enablement resolver
-    /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
-    /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
+    /// ([`crate::extensions_resolve::resolve_enablement`], LIVE at launch via
+    /// [`crate::agent::extensions_launch::resolve_launch_enablement`]): the effective
     /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
@@ -1090,6 +1098,7 @@ impl CommonAgentFlags {
             attach: false,
             attach_split: None,
             role: self.role,
+            labels: self.labels,
             prompt_snapshot: self.prompt_snapshot,
             resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
@@ -1172,6 +1181,7 @@ impl CommonAgentFlags {
                 ..Default::default()
             },
             proxy_note: None,
+            notification_section_follow_up: None,
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
@@ -2562,6 +2572,7 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            labels: Vec::new(),
             prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
@@ -3589,7 +3600,8 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
+                 read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\n",
+                tool = name.replace('-', "_"),
             )
         } else {
             String::new()
@@ -3625,16 +3637,17 @@ mod tests {
         with: &[String],
         without: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let store = crate::agent::extras_launch::DirExtraStore::new(vec![store.to_path_buf()]);
-        let launch = crate::agent::extras_launch::resolve_launch_enablement(
+        let store =
+            crate::agent::extensions_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
+        let launch = crate::agent::extensions_launch::resolve_launch_enablement(
             &serde_json::json!({}),
             &[],
             &config_core::provenance::Provenance::default(),
             with,
             without,
             &store,
-            &ah_extras::RevocationList::empty(),
-            &ah_extras::InMemoryEntitlementSource::new(),
+            &ah_extensions::RevocationList::empty(),
+            &ah_extensions::InMemoryEntitlementSource::new(),
             Some("acme"),
             &|scope| scope.policy_tag().to_string(),
         )?;
@@ -3876,7 +3889,9 @@ mod tests {
         let flags = parse(&["--with", "needs-helper"]);
         let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err();
         assert!(
-            error.downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>().is_some(),
+            error
+                .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
+                .is_some(),
             "{error:#}"
         );
     }

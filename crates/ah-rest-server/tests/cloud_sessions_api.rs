@@ -107,6 +107,7 @@ impl RunningServer {
             .header(header::AUTHORIZATION, format!("ApiKey {API_KEY}"))
             .json(&CloudSessionsExchange {
                 records: records.to_vec(),
+                ..CloudSessionsExchange::default()
             })
             .send()
             .await
@@ -405,6 +406,7 @@ async fn registry_merge_rules() {
         .post(hub.url(""))
         .json(&CloudSessionsExchange {
             records: vec![record("session_04intruder")],
+            ..CloudSessionsExchange::default()
         })
         .send()
         .await
@@ -419,6 +421,7 @@ async fn registry_merge_rules() {
         .header(header::AUTHORIZATION, "ApiKey not-the-operator-key")
         .json(&CloudSessionsExchange {
             records: vec![record("session_04intruder")],
+            ..CloudSessionsExchange::default()
         })
         .send()
         .await
@@ -429,4 +432,105 @@ async fn registry_merge_rules() {
         rows_before,
         "nothing stored without authentication"
     );
+}
+
+/// CLD-M3 (spec § "Records in the registry"): the same route carries the
+/// launcher's preflight records and usage readings. `POST` merges them by
+/// their rule (the newer copy wins, whichever arrives first) and answers the
+/// merged copies; `GET` answers them, filtered by `account`; an invalid
+/// account record refuses the whole batch, session records included.
+#[tokio::test]
+async fn account_records_travel_with_the_session_records() {
+    use ah_domain_types::cloud_account::{
+        CloudAccountUsageRecord, CloudCheckStatus, CloudPreflightCheck, CloudPreflightRecord,
+        CloudUsageWindow,
+    };
+    let mut log = FailureLog::new(
+        "cloud_sessions_api",
+        "account_records_travel_with_the_session_records",
+    );
+    let hub = RunningServer::start().await;
+    let reading = |account: &str, at: i64, utilization: f64| CloudAccountUsageRecord {
+        account: account.into(),
+        host: "host-1".into(),
+        observed_at_ms: at,
+        source: "session:session_01".into(),
+        five_hour: None,
+        seven_day: Some(CloudUsageWindow {
+            utilization,
+            resets_at_ms: Some(9_000),
+            status: "allowed".into(),
+        }),
+    };
+    let preflight = CloudPreflightRecord {
+        account: "acct-a".into(),
+        host: "host-1".into(),
+        checked_at_ms: 10,
+        passed: false,
+        failed_check: "github".into(),
+        repos: vec!["github.com/o/r".into()],
+        batch_size: 1,
+        session_share: 0.003,
+        session_share_source: "configured".into(),
+        checks: vec![CloudPreflightCheck {
+            name: "github".into(),
+            status: CloudCheckStatus::Failed,
+            detail: "no GitHub connection".into(),
+        }],
+    };
+    let post = |exchange: CloudSessionsExchange| {
+        let url = hub.url("");
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .header(header::AUTHORIZATION, format!("ApiKey {API_KEY}"))
+                .json(&exchange)
+                .send()
+                .await
+                .expect("post");
+            let status = response.status();
+            (status, response.text().await.expect("body"))
+        }
+    };
+    let (status, body) = post(CloudSessionsExchange {
+        preflights: vec![preflight.clone()],
+        usage: vec![reading("acct-a", 30, 0.4), reading("acct-b", 5, 0.1)],
+        ..CloudSessionsExchange::default()
+    })
+    .await;
+    log.record(format_args!("first post: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: CloudSessionsExchange = serde_json::from_str(&body).expect("answer");
+    assert_eq!(answer.preflights, vec![preflight.clone()]);
+    // An older reading loses: the answer is the hub's newer copy.
+    let (status, body) = post(CloudSessionsExchange {
+        usage: vec![reading("acct-a", 20, 0.9)],
+        ..CloudSessionsExchange::default()
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: CloudSessionsExchange = serde_json::from_str(&body).expect("answer");
+    assert_eq!(answer.usage, vec![reading("acct-a", 30, 0.4)]);
+    // GET filters by account.
+    let (status, body) = hub.get("?account=acct-a").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: CloudSessionsExchange = serde_json::from_str(&body).expect("listing");
+    assert_eq!(listed.preflights, vec![preflight.clone()]);
+    assert_eq!(listed.usage, vec![reading("acct-a", 30, 0.4)]);
+    // An invalid account record refuses the batch: its session is not stored.
+    let mut bad = preflight.clone();
+    bad.checks[0].detail = "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    let (status, body) = post(CloudSessionsExchange {
+        records: vec![record("session_05withbad")],
+        preflights: vec![bad],
+        ..CloudSessionsExchange::default()
+    })
+    .await;
+    log.record(format_args!("bad post: {status} {body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("checks.detail") && !body.contains("sk-ant"),
+        "{body}"
+    );
+    assert!(hub.rows().await.iter().all(|r| r.session_id != "session_05withbad"));
 }

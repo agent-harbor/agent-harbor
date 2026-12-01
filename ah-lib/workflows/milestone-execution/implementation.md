@@ -3,9 +3,11 @@ Implement milestone {{MILESTONE_ID}}: {{MILESTONE_NAME}}
 The plan is `{{MILESTONE_FILE}}`. Read that milestone's deliverables and verification
 criteria and make them true.
 
-Do NOT edit the milestone's `:status:`. Closure runs through `ah milestone complete`, which
-runs `ah lint` and the milestone-check gates first and only then flips the status. A
-hand-edited status is a claim nothing verified.
+Do NOT edit the milestone's `:status:`, and do not run `ah milestone complete` or
+`ah review milestone`. Closure is the supervisor's boundary call, made after review through
+`ah review milestone`, which runs `ah lint` and the milestone-check gates first and only then
+flips the status. Run `ah milestone check` to see where you stand. A hand-edited status is a
+claim nothing verified.
 
 Keep the milestone's review record current as you work — a reviewer reads it instead of
 your diff, in this order (Milestones-Files.md, "Review Record"):

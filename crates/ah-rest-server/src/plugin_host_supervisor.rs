@@ -25,7 +25,15 @@
 //!     the `sessions.read` capability) is decided against the grants the
 //!     tenant's `hello` declared and answered with one `sessions/result` line
 //!     on the child's stdin, from the server's session store for that tenant
-//!     only ([`crate::plugin_sessions`]);
+//!     only ([`crate::plugin_sessions`]); and a `service/invoke` line whose
+//!     provider is a core provider (protocol 1.6, `core:github`) is decided
+//!     against the `consumes` the tenant's `hello` declared, answered by the
+//!     server's own provider with the server's own credential, and its
+//!     `service/result` written back the same way
+//!     ([`crate::plugin_core_services`]); and a `repositories/query` line
+//!     (protocol 1.7, the `repositories.read` capability) is decided against
+//!     that tenant's grants and answered from the repository state fetcher's
+//!     model of its organization only ([`crate::plugin_repositories`]);
 //!   - **tell each generation the TUI boxes**: the dashboard's
 //!     `contribution/resize` POSTs are forwarded once the child has said
 //!     `hello`, and right after that handshake the child is first told the last
@@ -62,9 +70,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::plugin_core_services::{CoreServiceDecision, CoreServiceGrants};
 use crate::plugin_frames::{
     ContributionResizeRecord, ViewerCloseRecord, ViewerLine, ViewerOpenRecord, plugin_frame_hub,
 };
+use crate::plugin_repositories::{RepositoriesDecision, RepositoriesGrants};
 use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
 /// Where the supervisor finds the host `serve` entry, its runner, and the plugin
@@ -310,12 +320,28 @@ impl ProtocolEnvelope {
     }
 }
 
+/// Credentials the plugin host does not inherit beyond the server-secret rule:
+/// the generic GitHub token names (`gh` and Actions conventions).
+pub const PLUGIN_HOST_REMOVED_ENV_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
 /// Build the host launch command (piped stdio, killed with the parent).
 fn build_command(config: &PluginHostConfig) -> Command {
     let mut cmd = host_launcher_command(config);
     // Plugin code runs in this process tree. No plugin reads a server credential
     // from its environment, so none is passed.
     ah_core::server_secrets::scrub_tokio(&mut cmd);
+    // Nor a GitHub token the operator's shell holds: the server rule passes
+    // these generic names on to agents, but a plugin reaches GitHub only
+    // through the core's provider, which holds the server's own token
+    // (protocol 1.6, `crate::plugin_core_services`).
+    for name in PLUGIN_HOST_REMOVED_ENV_VARS {
+        cmd.env_remove(name);
+    }
+    // Which core providers exist (ids and interfaces, never a credential).
+    match crate::plugin_core_services::host_env_value() {
+        Some(value) => cmd.env(crate::plugin_core_services::CORE_PROVIDERS_ENV, value),
+        None => cmd.env_remove(crate::plugin_core_services::CORE_PROVIDERS_ENV),
+    };
     cmd.env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
         // The child host must also see the gate as on (its own routes/relays gate
         // on it). The server only spawns a child when the gate is on, so this is
@@ -758,6 +784,13 @@ where
 /// `sessions/result` line is sent on `replies`, which the supervisor writes to
 /// the child's stdin. The read runs in its own task, so a slow store never
 /// holds back the frames behind it. Without `replies` a query is not answered.
+/// A `service/invoke` line to a core provider (protocol 1.6) is decided against
+/// the `consumes` of this generation's `hello` lines ([`CoreServiceGrants`]) and
+/// answered the same way, from its own task, and so is a `repositories/query`
+/// line (protocol 1.7, the `repositories.read` capability) against the
+/// `repositories.read` grants ([`RepositoriesGrants`]), answered from the
+/// repository state fetcher's model of the tenant's organization
+/// ([`crate::plugin_repositories`]).
 async fn pump_stdout_with_replies<R>(
     stdout: R,
     commercial: bool,
@@ -778,11 +811,22 @@ async fn pump_stdout_with_replies<R>(
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
     let mut sessions_grants = SessionsGrants::default();
+    // The plugins each tenant's `hello` granted `repositories.read` (protocol 1.7).
+    let mut repositories_grants = RepositoriesGrants::default();
+    // The consumers each tenant's `hello` declared (protocol 1.6 core providers).
+    let mut core_grants = CoreServiceGrants::default();
+    let core_calls = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        crate::plugin_core_services::MAX_CONCURRENT_CORE_CALLS,
+    ));
     // At most this many session reads run at once for one host generation; a
     // plugin that asks in a loop queues behind them instead of fanning out
     // store reads.
     let session_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(
         crate::plugin_sessions::MAX_CONCURRENT_SESSION_READS,
+    ));
+    // Likewise for repository reads, which may run Git in a mirror.
+    let repository_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        crate::plugin_repositories::MAX_CONCURRENT_REPOSITORY_READS,
     ));
     loop {
         let line = match lines.next_line().await {
@@ -826,6 +870,8 @@ async fn pump_stdout_with_replies<R>(
                     }
                     for tenant in &targets {
                         sessions_grants.record_hello(tenant, &params);
+                        repositories_grants.record_hello(tenant, &params);
+                        core_grants.record_hello(tenant, &params);
                     }
                     let plugins = params
                         .plugins
@@ -877,25 +923,183 @@ async fn pump_stdout_with_replies<R>(
                     }
                 }
             }
+            // Protocol 1.7: a plugin asks about one of its tenant's repositories.
+            ah_plugin_protocol::repositories::REPOSITORIES_QUERY_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_repositories::decide(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &repositories_grants,
+                ) {
+                    RepositoriesDecision::Drop => {}
+                    RepositoriesDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: repositories/query refused");
+                        let _ = replies.send(crate::plugin_repositories::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    RepositoriesDecision::Read {
+                        tenant,
+                        org,
+                        canonical,
+                        query,
+                    } => {
+                        let replies = replies.clone();
+                        let repository_reads = repository_reads.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = repository_reads.acquire_owned().await;
+                            let result = crate::plugin_repositories::answer(
+                                crate::plugin_repositories::current_plugin_repositories_fetcher(),
+                                &org,
+                                &canonical,
+                                &query,
+                            )
+                            .await;
+                            let _ = replies.send(crate::plugin_repositories::result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
+                        });
+                    }
+                }
+            }
+            // Protocol 1.7: a plugin registers interest in a repository its
+            // options name.
+            ah_plugin_protocol::repositories::REPOSITORIES_REGISTER_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_repositories::decide_register(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &repositories_grants,
+                ) {
+                    crate::plugin_repositories::RegisterDecision::Drop => {}
+                    crate::plugin_repositories::RegisterDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: repositories/register refused");
+                        let _ = replies.send(crate::plugin_repositories::register_result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    crate::plugin_repositories::RegisterDecision::Register {
+                        tenant,
+                        org,
+                        canonical,
+                        request,
+                        decls,
+                    } => {
+                        let replies = replies.clone();
+                        let repository_reads = repository_reads.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = repository_reads.acquire_owned().await;
+                            let result = crate::plugin_repositories::register(
+                                crate::plugin_repositories::current_plugin_repositories_service(),
+                                &tenant,
+                                &org,
+                                &canonical,
+                                &request,
+                                &decls,
+                            )
+                            .await;
+                            let _ = replies.send(crate::plugin_repositories::register_result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
+                        });
+                    }
+                }
+            }
+            // Protocol 1.6: a consumer calls a core provider (`core:github`).
+            ah_plugin_protocol::services::SERVICE_INVOKE_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_core_services::decide(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &core_grants,
+                ) {
+                    CoreServiceDecision::Drop => {}
+                    CoreServiceDecision::Refuse { tenant, result } => {
+                        debug!(plugin = ?result.plugin, code = ?result.code, "plugin-host: service/invoke refused");
+                        let _ = replies.send(crate::plugin_core_services::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    CoreServiceDecision::Invoke {
+                        tenant,
+                        provider,
+                        params,
+                    } => {
+                        let replies = replies.clone();
+                        let core_calls = core_calls.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = core_calls.acquire_owned().await;
+                            let result =
+                                crate::plugin_core_services::answer(&provider, &params).await;
+                            let _ = replies.send(crate::plugin_core_services::result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
+                        });
+                    }
+                }
+            }
             // Protocol 1.5: a plugin asks the intents layer to run an intent,
             // with its Extension as the origin (`crate::plugin_intents`).
             ah_plugin_protocol::messages::INTENT_RUN_METHOD => {
                 let Some(replies) = replies.as_ref() else {
                     continue;
                 };
-                if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
-                    crate::plugin_intents::decide(
-                        envelope.scope.as_deref(),
-                        envelope.tenant.as_deref(),
-                        &envelope.params,
-                        &crate::plugin_intents::NoLinks,
-                    )
-                {
-                    let _ = replies.send(crate::plugin_intents::result_line(
+                // The tenant's grants are read from the database, so the
+                // answer is decided off this loop.
+                let replies = replies.clone();
+                let (scope, tenant, params) = (
+                    envelope.scope.clone(),
+                    envelope.tenant.clone(),
+                    envelope.params,
+                );
+                tokio::spawn(async move {
+                    match crate::plugin_intent_grants::decide_with_grants(
+                        crate::plugin_tenancy::current_plugin_db(),
+                        scope.as_deref(),
                         tenant.as_deref(),
-                        &result,
-                    ));
-                }
+                        &params,
+                    )
+                    .await
+                    {
+                        crate::plugin_intents::IntentLine::Answer { tenant, result } => {
+                            let _ = replies.send(crate::plugin_intents::result_line(
+                                tenant.as_deref(),
+                                &result,
+                            ));
+                        }
+                        crate::plugin_intents::IntentLine::Deliver {
+                            tenant,
+                            viewer,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_viewed(
+                                &tenant, &viewer, &intent, *result,
+                            );
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::Drop => {}
+                    }
+                });
             }
             "slot/upsert" => {
                 if let Ok(params) = serde_json::from_value::<SlotUpsertParams>(envelope.params) {
@@ -993,6 +1197,23 @@ fn backoff(n: usize, config: &PluginHostConfig) -> Duration {
 /// Resolve `plugins_dir` under a repo root (used by the server wiring + tests).
 pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
     root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5")
+}
+
+/// The running plugin host, registered once the server spawned it so the
+/// Extension install routes and the per-tenant enablement routes can reload it.
+/// Held as a `Weak`, so it never keeps the child alive past `serve()` teardown.
+static HOST_SUPERVISOR: std::sync::RwLock<Option<std::sync::Weak<PluginHostSupervisor>>> =
+    std::sync::RwLock::new(None);
+
+/// Register the running plugin host.
+pub fn register_host_supervisor(supervisor: &std::sync::Arc<PluginHostSupervisor>) {
+    *HOST_SUPERVISOR.write().expect("host supervisor registry") =
+        Some(std::sync::Arc::downgrade(supervisor));
+}
+
+/// The running plugin host, if one is registered and still alive.
+pub(crate) fn current_supervisor() -> Option<std::sync::Arc<PluginHostSupervisor>> {
+    HOST_SUPERVISOR.read().ok()?.as_ref()?.upgrade()
 }
 
 #[cfg(test)]

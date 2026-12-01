@@ -202,15 +202,16 @@ config / CLI / REST surface.
 
 Comma-separated, extensible, with two shortcuts:
 
-| Value               | Meaning                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------- |
-| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                   |
-| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals. |
-| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                  |
-| `product-decisions` | The Manager decides an open product question itself rather than waiting.            |
-| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).         |
-| `all`               | Shorthand for every category above **except** `safety-prompts`.                     |
-| `none`              | Shorthand for the empty set (no category auto-answered).                            |
+| Value               | Meaning                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                                                                    |
+| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals.                                                  |
+| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                                                                   |
+| `product-decisions` | The Manager decides an open product question itself rather than waiting.                                                             |
+| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).                                                          |
+| `continue`          | The Manager may urge the session on with a `continue` that decides nothing. Every category above except `safety-prompts` implies it. |
+| `all`               | Shorthand for every category above **except** `safety-prompts`.                                                                      |
+| `none`              | Shorthand for the empty set: no category, not even `continue`.                                                                       |
 
 `safety-prompts` is the odd one out, deliberately. It does not cover a question Agent Harbor
 asks or relays; it covers the confirmation screen a third-party agent raises for itself before a
@@ -233,19 +234,19 @@ The recognizers, the gate, and the logging are specified in
 
 The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFramework::decide`:
 
-| Category                           | `ConsentBoundary` flag    |
-| ---------------------------------- | ------------------------- |
-| `questions`                        | `allow_answer_blocking`   |
-| `permissions`                      | `allow_answer_permission` |
-| `feedback`                         | `allow_async_feedback`    |
-| `product-decisions`                | `allow_product_decision`  |
-| `safety-prompts`                   | _(none — see below)_      |
-| _(always, independent of the set)_ | `allow_continue = true`   |
+| Category                                                  | `ConsentBoundary` flag    |
+| --------------------------------------------------------- | ------------------------- |
+| `questions`                                               | `allow_answer_blocking`   |
+| `permissions`                                             | `allow_answer_permission` |
+| `feedback`                                                | `allow_async_feedback`    |
+| `product-decisions`                                       | `allow_product_decision`  |
+| `safety-prompts`                                          | _(none — see below)_      |
+| `continue`, or any category above except `safety-prompts` | `allow_continue`          |
 
-`all` sets every flag; `none` sets all four gated flags `false` while leaving
-`allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
-implementer to continue / steer it (the safest action), but it will **not** answer questions,
-approve gates, resolve feedback, or make product decisions on the user's behalf.
+`all` sets every flag. `none` sets every flag `false`, `allow_continue` included: the Manager
+takes no act on a `none` session, not even `continue`. `--auto-answer continue` sets only
+`allow_continue`: the Manager may urge the session on, and it answers no question, approves no
+gate, resolves no feedback and makes no product decision.
 
 `questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
 synchronous, blocking waits released the same way (`Session::deliver`), and both are the
@@ -271,7 +272,7 @@ the agent is waiting on) takes whatever is delivered to it as the question's rep
 the release bridge resolves the held RPC with the first message that arrives, and
 on an approval gate it selects the allow option. A Manager steer to such a session
 would therefore decide the question, and on an approval gate approve the gated
-operation, although `continue` is allowed under every `--auto-answer` set.
+operation, although the session's set allows `continue`.
 
 So a session held on its question receives **only an answer to the question**
 (`answer_blocking_question`, and only when the boundary allows it). Every other
@@ -297,6 +298,13 @@ The answer reaches the held question by the route that parked it:
   answer marks the session attended; the Manager's does not. The recorder takes
   either frame on its control connection or on its session socket. Nothing is
   typed into the terminal, where it would be taken as the reply.
+  Both frames name the request the question is parked under, and the recorder
+  drives an answer only while that question is the one parked: an answer for
+  another request, or for a question already answered, is refused
+  (`question_answer_refused`) and nothing is typed. So an answer that arrives
+  after its question was answered never lands on the next question, and a
+  repeated frame is never driven twice. Success is reported for the request it
+  names.
   When the question is a native tool-approval dialog (a permission gate,
   § Answering a permission gate), the answer is first mapped onto the option it
   chooses by that section's rules. The pipe drives that option's label. An
@@ -440,10 +448,23 @@ the session's prompt cache expires
 configuration key (`ah workspace init --template zero-human-*` writes it) and a
 per-task REST field (`manager.questionAutomation`), and it has two values:
 
-| Value              | Meaning                                                                                                                                                                                                                     |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                            |
-| `oracle-consensus` | The zero-human mode. The persistent oracles `@spec-index` and `@coordinator` answer from existing textual artifacts and at least `min_review_vendors` independent model families must agree. The human Inbox is never used. |
+| Value              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                                                                     |
+| `oracle-consensus` | The zero-human mode. Forks of the Manager session, each seeded with its unified context ([FM-AREQ22](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)), answer from existing textual artifacts on at least `min_review_vendors` independent model families, and they must agree. The human Inbox is not used unless `question_automation.no_quorum` is `human`. |
+
+☐ Proposed (2026-11-30; not built:
+[record](../issues/2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org)).
+When fewer than `min_review_vendors` model families can be reached, or their answers do
+not agree, the question is handled as `question_automation.no_quorum` says. It is a
+workspace configuration key beside `question_automation.mode` and a per-task REST field
+(`manager.questionAutomationNoQuorum`), and it has three values:
+
+| Value   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `retry` | The default. The question is held: the session waits `blocked` with the reason `oracle_quorum_unavailable` or `oracle_disagreement`, and the forks try again periodically. The human Inbox is not used.                                                                                                                                                                                                         |
+| `alert` | As `retry`, and the operator is also notified ([Notification Routing](Notification-Routing.md)) that a zero-human question is held.                                                                                                                                                                                                                                                                             |
+| `human` | The forks race the operator. The question enters the human Inbox while the forks keep trying. If they reach a quorum before the operator has seen the item (a [viewing heartbeat](REST-Service/API.md#viewing-heartbeat) for its session received after it entered the Inbox), they answer it and the item is withdrawn from the Inbox. Once the operator has seen it, the forks stop and the operator answers. |
 
 `oracle-consensus` is not subject to the `--auto-answer` set: it compiles
 `questions` into the effective set (`QuestionAutomationMode::apply_to`), so an
@@ -457,11 +478,6 @@ covers `questions`. `ah-cli` exposes the routing decision as
 explicit operator choice must not be silent, `ah task` logs a warning
 when the mode overrides an explicit `--auto-answer` set that did not cover
 `questions`.
-
-> [!NOTE]
-> Forking the persistent oracle sessions and tallying the vendor consensus is
-> not implemented: no persistent oracle session exists yet. Until it does, the
-> Manager Agent answers the question the mode has taken out of the human Inbox.
 
 ### The answering timeline
 
@@ -485,12 +501,13 @@ timeline, measured from the moment it entered the inbox:
   has the item open (its task-details page shows it), the `time-to-answer` timer is
   held; it resumes, with the time already elapsed, when they navigate away. Drafting
   is not held: a draft appearing while they read is help, not a race.
-- **Who drafts** is `manager.drafter`: `campaign-manager` (the default) drafts in a
-  short-lived fork of the session's campaign manager, which already knows the
-  campaign; `fresh-agent` starts a new session told to read the specs and the
-  session's status. A session with no campaign manager, or whose manager's agent
-  cannot fork, is drafted by a fresh agent. See
+- **Who drafts** is the Manager's event fork
+  ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)),
+  which takes the campaign's context from the journal and the specs; it may also reframe
+  the question or pass it on (FM-AREQ55). See
   [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
+  The operator removed the `manager.drafter` choice between a campaign-manager fork and a
+  fresh agent (approved 2026-11-27 by ZK (ah-manager-questions q2)).
 - **The answer step is the existing decision.** At `time-to-answer` the Manager runs
   [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
   with the draft injected as its recommendation; `--auto-answer` remains the hard
@@ -508,16 +525,15 @@ timeline, measured from the moment it entered the inbox:
   `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
   `time-to-answer` to 10 minutes.
 
-| Key                             | CLI / env                                                         | Type                           | Default            |
-| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | ------------------ |
-| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived     |
-| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`               |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`              |
-| `manager.drafter`               | `--drafter <campaign-manager\|fresh-agent>` / `AH_DRAFTER`        | enum                           | `campaign-manager` |
+| Key                             | CLI / env                                                         | Type                           | Default        |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`          |
 
-All four are precedence-participating, with defaults applied after the layers merge,
+All three are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
-(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m", "drafter": "campaign-manager" } }`).
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m" } }`).
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved
@@ -564,6 +580,12 @@ answer it automatically), the question must reach a human:
 shows it pre-selected or pre-filled, marked as the manager's draft with its
 rationale and confidence, and a **Send draft** button beside **Submit**.
 
+☐ A question the Manager reframed reaches the human as the Manager's reframed question,
+which takes the original's place in the inbox, and a question it passed on reaches them
+as the agent's own, with the Manager's note and its proposal when it wrote them
+([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow);
+approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+
 This is the human half of the same mechanism the Manager uses when a category **is** in
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's
 lifecycle (reaching `Answered`) are identical; only the **answerer** (human vs. Manager)
@@ -607,7 +629,8 @@ the inbox has that answer driven into the agent's question, or is told why it wa
     request) is answered exactly as the task-scoped respond route answers it, on the session's
     task.
   - Any other `{requestId}` (a recorder-parked native question) is delivered to the session's
-    recorder as `DeliverQuestionAnswer(answer)`, through a new
+    recorder as `DeliverQuestionAnswer { request, answer }`, bound to the question as
+    § Delivering to a held question says, through a new
     `TaskController::deliver_question_answer` beside 9e9d7b0ff1's
     `deliver_manager_question_answer`, over the recorder's control connection or its session
     socket, whichever the executor reaches. The answer bytes are the text the pipe matches
@@ -620,9 +643,9 @@ the inbox has that answer driven into the agent's question, or is told why it wa
   re-read screen, emits `SessionResumed { deliverer: Human }`, and marks the session attended
   ([Halt-Discovery.md HD-AREQ2](Halt-Discovery.md#hd-areq2-a-session-that-stops-making-llm-requests-is-noticed-whatever-the-cause)).
   Nothing is typed into the terminal by the server.
-- **Acknowledgement.** The route answers once the recorder has reported: success when the
-  session's events show `SessionResumed { Human }` after the frame was sent; refusal when the
-  recorder reports it. Today `deliver_answer` returns `false` and says nothing, so the recorder
+- **Acknowledgement.** The route answers once the recorder has reported for `{requestId}`:
+  success when its `SessionResumed { Human }` names the request; refusal when the recorder
+  reports it. Today `deliver_answer` returns `false` and says nothing, so the recorder
   reports a refusal as a new session event `question_answer_refused { request, reason, message,
 deliverer }` (appended last to `SessionEvent`, so it is also in the session's history), sent
   when nothing is parked, when injecting the answer fails (the option is no longer visible), and
@@ -635,7 +658,7 @@ mapping and the `DeliverQuestionAnswer` frame
 (`crates/ah-rest-server/src/handlers/session_question_answer.rs`,
 `TaskController::deliver_question_answer`, `TaskExecutor::deliver_question_answer`). The
 executor sends the frame as it sends the Manager's `DeliverManagerQuestionAnswer`: on the
-recorder's control connection, else its session socket. ☐ Not built: the acknowledgement on `SessionResumed` and the
+recorder's control connection, else its session socket. ☐ Not built: the frame's request binding, the acknowledgement on `SessionResumed` and the
 `question_answer_refused` event; the route answers `accepted: true` once the recorder's socket
 took the frame, and `no_recorder` when it could not be reached.
 
