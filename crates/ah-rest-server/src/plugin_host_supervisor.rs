@@ -1071,19 +1071,33 @@ async fn pump_stdout_with_replies<R>(
                     envelope.params,
                 );
                 tokio::spawn(async move {
-                    if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
-                        crate::plugin_intent_grants::decide_with_grants(
-                            crate::plugin_tenancy::current_plugin_db(),
-                            scope.as_deref(),
-                            tenant.as_deref(),
-                            &params,
-                        )
-                        .await
+                    match crate::plugin_intent_grants::decide_with_grants(
+                        crate::plugin_tenancy::current_plugin_db(),
+                        scope.as_deref(),
+                        tenant.as_deref(),
+                        &params,
+                    )
+                    .await
                     {
-                        let _ = replies.send(crate::plugin_intents::result_line(
-                            tenant.as_deref(),
-                            &result,
-                        ));
+                        crate::plugin_intents::IntentLine::Answer { tenant, result } => {
+                            let _ = replies.send(crate::plugin_intents::result_line(
+                                tenant.as_deref(),
+                                &result,
+                            ));
+                        }
+                        crate::plugin_intents::IntentLine::Deliver {
+                            tenant,
+                            viewer,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_viewed(
+                                &tenant, &viewer, &intent, *result,
+                            );
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::Drop => {}
                     }
                 });
             }

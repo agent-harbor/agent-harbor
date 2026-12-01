@@ -1266,6 +1266,26 @@ impl SwitchableSession {
     /// views the widgets their rows may show, then tell the host which
     /// widgets the active view shows, for which session and in which view
     /// (protocol 1.4). Returns whether anything changed.
+    /// Apply an intent the server or the daemon delivered to this viewer
+    /// (`specs/Intents.md` § Open a session popup, § Where the layer runs): open
+    /// the popup it names, or the Switch Account confirmation with its account
+    /// preselected.
+    pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
+        use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        match intent {
+            ViewerIntent::Popup { popup } => match popup {
+                ViewerPopup::Cost => self.open_cost_popup(),
+                ViewerPopup::Context => self.open_context_popup(),
+                ViewerPopup::Account => self.open_account_popup(),
+                ViewerPopup::Version => self.open_version_popup(),
+            },
+            ViewerIntent::SwitchAccount { to } => {
+                self.open_account_popup();
+                self.open_account_switch_to(to.as_deref());
+            }
+        }
+    }
+
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1275,6 +1295,11 @@ impl SwitchableSession {
         };
         let now = std::time::Instant::now();
         let changed = self.status_widgets.pump(now, open_panel);
+        // A granted popup of this session, sent by the server to the widget
+        // that asked for it, opens here (`specs/Intents.md`, the `viewed` path).
+        for intent in self.status_widgets.take_viewer_intents() {
+            self.apply_viewer_intent(intent);
+        }
         if changed {
             self.sync_status_widgets();
         }
