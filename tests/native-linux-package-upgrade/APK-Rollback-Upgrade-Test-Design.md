@@ -188,6 +188,10 @@ The proof records and verifies:
 - `apk fix --reinstall` against a local N+1 repair repository reruns the N+1
   package scriptlet after the induced fault is cleared.
 - Current metadata advances to N+1 and daemon handoff occurs after repair.
+- After installing N and after repair, the `current` pointer, read with
+  `readlink`, is a symlink to the installed-version root that `current.json`
+  names. In post-takeover mode this shows that repair replaced the injected
+  directory with the N+1 pointer.
 - Old N runners survive the repair; new runners launched after repair use N+1.
 - Managed cleanup refuses N while old N runners are live and removes N after
   those runners exit.
@@ -205,6 +209,7 @@ The evidence includes package build logs, expanded nFPM configs, APK command
 logs, the scriptlet environment probe, the faulted APK exit status, package
 database snapshots before install, after install, after fault, and after
 repair, current metadata snapshots before failure, after failure, and after
+repair, `readlink` captures of the `current` pointer after install and after
 repair, daemon PID snapshots, runner manifests, `/proc/<pid>/exe` captures,
 the stale runner live-reference evidence, repair repository index and
 `apk fix --reinstall` logs, live-reference snapshots, cleanup refusal/success
