@@ -92,7 +92,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
-    launchExtras: overrides?.launchExtras ?? [],
+    launchExtensions: overrides?.launchExtensions ?? [],
     onApplyLaunchOptions: overrides?.onApplyLaunchOptions ?? (() => {}),
     specSuggestions: overrides?.specSuggestions ?? defaultSpecSuggestions,
   };

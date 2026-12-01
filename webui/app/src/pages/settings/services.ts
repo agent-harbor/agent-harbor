@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * What the Settings page reaches (specs/WebUI-Testing-Architecture.md,
- * WTA-AREQ3 and WTA-AREQ10): the API calls of its voice and extras panels,
+ * WTA-AREQ3 and WTA-AREQ10): the API calls of its voice and Extensions panels,
  * and the browser's voice capture and assistant audio. The route supplies the
  * live set, the stories and tests a stand-in (`stand-ins/settings.ts`).
  */
@@ -27,7 +27,7 @@ export type SettingsApi = Pick<
   | 'startVoiceCall'
   | 'pushVoiceCallChunk'
   | 'finalizeVoiceCall'
-  | 'listExtras'
+  | 'listExtensions'
   | 'addExtra'
   | 'removeExtra'
   | 'getExtensionDefaults'
