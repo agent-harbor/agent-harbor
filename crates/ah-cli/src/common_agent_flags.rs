@@ -1124,6 +1124,7 @@ impl CommonAgentFlags {
             collect_output_files: self.collect_output_files,
             resume_session_file: self.resume_session_file,
             resume_recover_cwd: self.resume_recover_cwd,
+            seed_dir: None,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,

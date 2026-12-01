@@ -118,6 +118,7 @@ pub mod milestone;
 pub(crate) mod mount_info;
 /// The session-scoped drain endpoint a sandboxed notification hook drains through.
 pub mod notification_drain;
+pub mod notify_cmd;
 pub mod onboard;
 pub mod open;
 pub mod origin_front_end;
@@ -177,6 +178,7 @@ pub mod session_responsibility_cmd;
 pub mod session_resume_archived;
 pub mod session_run;
 pub mod session_search_cmd;
+pub mod session_seed;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
@@ -674,6 +676,12 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Notifications published from outside any session: show, acknowledge, source tokens
+    ///
+    /// `specs/Notification-Routing.md` § Publish from outside the substrate
+    /// is the reference. `ah notify show` only reads; `--ack` (or `ah notify
+    /// ack`) acknowledges what it printed.
+    Notify(notify_cmd::NotifyArgs),
     /// Claude Code for web cloud sessions: list, status, log and send
     ///
     /// Reads and drives the sessions of a claude.ai account through the
@@ -1184,6 +1192,7 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Notify(_)) => {}
             Some(Commands::Cloud { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}

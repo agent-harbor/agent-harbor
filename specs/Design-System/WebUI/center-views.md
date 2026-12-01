@@ -10,7 +10,13 @@ session viewer component · **Inherits:**
 [Theme-Dark-NeonCyan.md](../Theme-Dark-NeonCyan.md),
 [Theme-Light-Figma.md](../Theme-Light-Figma.md). The bottom row under both
 views is [instruction-card.md](instruction-card.md); the GUI view is
-[activity-feed.md](activity-feed.md).
+[activity-feed.md](activity-feed.md). A provider chat opened from the history
+(the Conversation History Viewer of the PRD) replaces the three views with
+its header and the same activity feed drawing its turns
+([activity-feed.md → FEED-41](activity-feed.md)); it has no TUI or LLM view.
+Story: `pages-taskdetails-chat-history--default` (`Pages/TaskDetails/Chat
+history`, over the stand-in history service; in the `states-task-details`
+review group and the page-stories smoke test).
 
 **Implements:**
 
@@ -385,8 +391,8 @@ across the three columns (VIEW-47) and the one background.
   (no hard-coded terminal background), VIEW-8 (read-only states in words),
   VIEW-21 (no native controls), VIEW-27 (a Turn tab with content on the
   reference set), VIEW-49 (nothing below 11 px).
-- **Exit** when the rating is ≥ 8 with only minor or subjective notes and
-  every state in §2 has a capture in both themes.
+- **Exit** when every hard gate holds, the rating is ≥ 8 with only minor
+  or subjective notes, and every state in §2 has a capture in both themes.
 - **Escalate** to the operator after 4 rounds or when a fix would change a
   spec decision (the terminal's light-theme look, the LLM column set,
   the narrow layout's stacking).

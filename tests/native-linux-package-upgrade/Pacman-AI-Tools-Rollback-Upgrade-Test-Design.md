@@ -47,8 +47,9 @@ target/test-logs/native-linux-pacman-ai-tools-post-takeover-rollback-upgrade/<ru
 Pacman has package-manager-specific scriptlet semantics, so this proof keeps
 the Pacman environment probe from the core Pacman rollback proof. Before Agent
 Harbor is installed, the guest installs and upgrades a tiny generated Arch
-probe package. The probe's `post_upgrade()` writes the complete environment to
-`pacman-scriptlet-env-probe-upgrade.env` and records the fault variables in
+probe package. The probe's `post_upgrade()` writes the names of its
+environment's variables to `pacman-scriptlet-env-probe-upgrade.env` (values
+only for the fault variables, as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#evidence-model) requires) and records the fault variables in
 `pacman-scriptlet-env-probe-upgrade.fault`.
 
 The Agent Harbor fault path is allowed only after the probe proves that:

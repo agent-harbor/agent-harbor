@@ -462,7 +462,7 @@ Plaintext JSON (ChatConversationPayload)
   ▼  1. Serialize UTF-8 JSON bytes (P, length L_raw <= MAX_UNCOMPRESSED_BYTES)
   │
   ▼  2. Compress with zstd (default level 3) -> C_zstd
-  │     Prepend 9-byte inner framing header:
+  │     Prepend 8-byte inner framing header:
   │     ┌──────────────┬────────────────────────┬──────────────────────┐
   │     │ magic: "AHZ1"│ uncompressed_len: u32le│ zstd_frame: [u8; ..] │
   │     │   (4 bytes)  │       (4 bytes)        │                      │

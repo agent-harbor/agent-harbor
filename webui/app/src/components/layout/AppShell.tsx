@@ -18,7 +18,7 @@
  */
 
 import { useNavigate } from '@solidjs/router';
-import { createEffect, createSignal, on, Show, untrack, type JSX } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, Show, untrack, type JSX } from 'solid-js';
 
 import {
   NO_SIDE_PANEL_REASON,
@@ -42,6 +42,8 @@ import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switche
 import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
 import { treeSearchCompletions } from '../sidebar/tree-search';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
+import { RingToast } from '../calls/RingToast';
+import { createRingsVM, type AnsweredCall, type CallsServices } from '../../lib/voice/calls/rings';
 
 export interface AppShellViewProps {
   /** False for a page that carries its own top bar (default: the shell's bar). */
@@ -63,7 +65,31 @@ export interface AppShellViewProps {
    * disabled).
    */
   sidebar?: WorkspaceSidebarServices | undefined;
+  /**
+   * The calls' services: with them the shell rings a call as a toast on every
+   * page, those with the shell's bar and those with their own
+   * (specs/WebUI-PRD.md § Incoming Calls, WCALL-AREQ1). Absent: no ring.
+   */
+  calls?: CallsServices | undefined;
+  /**
+   * Called with the call an answer from this tab opened; its page takes it over.
+   * The live shell passes both once the call's page exists (VCP-M1d): an answer
+   * opens the microphone, so a ring with nowhere to take the call is not shown.
+   */
+  onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
   children: JSX.Element;
+}
+
+/** The shell's one ring toast, over its own rings ViewModel. */
+function ShellRings(props: {
+  services: CallsServices;
+  onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
+}): JSX.Element {
+  const vm = createRingsVM(props.services, {
+    onAnswered: call => props.onCallAnswered?.(call),
+  });
+  onCleanup(() => vm.dispose());
+  return <RingToast vm={vm} />;
 }
 
 /** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
@@ -93,6 +119,8 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   // The tree's services, built once for the shell (a live wrapper's prop
   // expression would build new ones on every read).
   const sidebar = untrack(() => props.sidebar);
+  // The calls' services, likewise once: one ring stream per tab.
+  const calls = untrack(() => props.calls);
   // The user's choice per sidebar, the same on every page (TOP-66): read again
   // whenever a page of the shell's bar opens, since a page with its own bar
   // (task, home, conversation) may have changed it meanwhile.
@@ -227,6 +255,10 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
           />
         </Show>
       </AppFrame>
+      {/* Outside the frame's bar switch, so a page with its own bar rings too. */}
+      <Show when={calls}>
+        {services => <ShellRings services={services()} onCallAnswered={props.onCallAnswered} />}
+      </Show>
     </ShellSidePanelContext.Provider>
   );
 }

@@ -834,7 +834,11 @@ accessor can find them.
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
-own executors, never on the server. This follows from two specs:
+own executors, never on the server. A tenant's long-lived Manager ACP host is
+such a session: it runs on one of the tenant's executors, and the server only
+relays its ACP stdio
+([Manager-Agent.md § The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy),
+"Where"). This follows from two specs:
 
 - Hosted executor isolation is mandatory: "a fresh VM/microVM (or equivalently
   strong sandbox) per session", with per-session credentials delivered after

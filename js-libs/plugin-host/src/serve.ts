@@ -44,7 +44,13 @@
  *     `sessions/result` line (applied as it arrives, so a plugin may read
  *     during its activation); no answer within the timeout
  *     (`AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, default 15 s; a core of an older
- *     minor drops the query) answers the plugin `unavailable`, and
+ *     minor drops the query) answers the plugin `unavailable`,
+ *   - asks the core about a repository of a tenant on behalf of a plugin
+ *     granted the `repositories.read` capability (protocol 1.7), the same way:
+ *     a `repositories/query` line tagged with the worker's tenant, answered by
+ *     one inbound `repositories/result` line; no answer within the same
+ *     timeout (a core of 1.6 or older drops the query) answers the plugin
+ *     `unavailable`, and
  *   - calls a **core provider** on behalf of a consumer (protocol 1.6): the
  *     supervisor names the core providers in `AH_PLUGIN_HOST_CORE_PROVIDERS`
  *     (`core:github`, the server's own `forge.provider@1.1` for GitHub, which
@@ -94,10 +100,20 @@ import {
   type FrameOrigin,
   type IntentAnswer,
   type IntentRequest,
+  type RepositoriesAnswer,
+  type RepositoriesRequest,
+  type RepositoryInterestAnswer,
+  type RepositoryInterestRequest,
   type SessionsAnswer,
   type SessionsRequest,
 } from './live-services.js';
-import type { ContributionEvent, PluginSession } from './plugin-api.js';
+import type {
+  ContributionEvent,
+  PluginRepositoryRemote,
+  PluginSession,
+  RepositoryRelationAnswer,
+  RepositoryState,
+} from './plugin-api.js';
 import {
   type CoreServiceAnswer,
   type CoreServiceRequest,
@@ -278,6 +294,135 @@ const SESSIONS_ROUND_TRIP: RoundTripSpec<SessionsRequest, SessionsAnswer> = {
     ok: false,
     code: 'unavailable',
     error: `the server did not answer the sessions query within ${ms} ms`,
+  }),
+};
+
+/** `value` when it is a string, else nothing (for an optional string field). */
+function optionalString<K extends string>(key: K, value: unknown): { [P in K]?: string } {
+  return (typeof value === 'string' ? { [key]: value } : {}) as { [P in K]?: string };
+}
+
+/**
+ * One relation of a `repositories/result` remote, keeping only the fields the
+ * capability defines with their types, or `undefined` when it is not one.
+ */
+function relationAnswerOf(value: unknown): RepositoryRelationAnswer | undefined {
+  const v = asObject(value);
+  if (!v || typeof v['kind'] !== 'string' || typeof v['known'] !== 'boolean') return undefined;
+  const count = (n: unknown): number | undefined =>
+    typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : undefined;
+  const ahead = count(v['ahead']);
+  const behind = count(v['behind']);
+  return {
+    kind: v['kind'],
+    ...optionalString('a', v['a']),
+    ...optionalString('b', v['b']),
+    ...optionalString('tip', v['tip']),
+    ...optionalString('commit', v['commit']),
+    known: v['known'],
+    ...(ahead !== undefined ? { ahead } : {}),
+    ...(behind !== undefined ? { behind } : {}),
+    ...(typeof v['contains'] === 'boolean' ? { contains: v['contains'] } : {}),
+  };
+}
+
+/**
+ * One remote of a `repositories/result`, keeping only the fields the
+ * capability defines with their types (anything else the core sent is
+ * dropped), or `undefined` when it is not a remote.
+ */
+function repositoryRemoteOf(value: unknown): PluginRepositoryRemote | undefined {
+  const v = asObject(value);
+  if (!v || typeof v['state'] !== 'string') return undefined;
+  const branches: Record<string, string> = {};
+  for (const [name, tip] of Object.entries(asObject(v['branches']) ?? {})) {
+    if (typeof tip === 'string') branches[name] = tip;
+  }
+  const relations = Array.isArray(v['relations'])
+    ? (v['relations'] as unknown[])
+        .map(relationAnswerOf)
+        .filter((r): r is RepositoryRelationAnswer => r !== undefined)
+    : undefined;
+  return {
+    state: v['state'],
+    ...optionalString('error', v['error']),
+    ...optionalString('defaultBranch', v['defaultBranch']),
+    ...optionalString('defaultTip', v['defaultTip']),
+    ...optionalString('confirmedAt', v['confirmedAt']),
+    branches,
+    ...(v['branchesTruncated'] === true ? { branchesTruncated: true } : {}),
+    ...(relations !== undefined ? { relations } : {}),
+  };
+}
+
+/**
+ * The `repositories/query` → `repositories/result` round-trip (protocol 1.7):
+ * like the sessions one, each query gets a request id the core echoes, and an
+ * answer is accepted only for a pending query of the same tenant and plugin.
+ */
+const REPOSITORIES_ROUND_TRIP: RoundTripSpec<RepositoriesRequest, RepositoriesAnswer> = {
+  requestMethod: 'repositories/query',
+  resultMethod: 'repositories/result',
+  params: request => ({
+    url: request.url,
+    ...(request.relations.length > 0 ? { relations: request.relations } : {}),
+  }),
+  answerOf: p => {
+    const error = asObject(p['error']);
+    if (error || !Array.isArray(p['remotes']) || typeof p['canonical'] !== 'string') {
+      return {
+        ok: false,
+        code: typeof error?.['code'] === 'string' ? error['code'] : 'failed',
+        error:
+          typeof error?.['message'] === 'string' ? error['message'] : 'repositories read refused',
+      };
+    }
+    const state: RepositoryState = {
+      canonical: p['canonical'],
+      fetched: p['fetched'] === true,
+      remotes: (p['remotes'] as unknown[])
+        .map(repositoryRemoteOf)
+        .filter((r): r is PluginRepositoryRemote => r !== undefined),
+    };
+    return { ok: true, state };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the repositories query within ${ms} ms`,
+  }),
+};
+
+/**
+ * The `repositories/register` → `repositories/register-result` round-trip
+ * (protocol 1.7): a plugin's `ctx.repositories.registerInterest`, which the
+ * core accepts only for a repository the plugin's options name.
+ */
+const REPOSITORY_INTEREST_ROUND_TRIP: RoundTripSpec<
+  RepositoryInterestRequest,
+  RepositoryInterestAnswer
+> = {
+  requestMethod: 'repositories/register',
+  resultMethod: 'repositories/register-result',
+  params: request => ({ url: request.url }),
+  answerOf: p => {
+    const error = asObject(p['error']);
+    if (error || typeof p['canonical'] !== 'string') {
+      return {
+        ok: false,
+        code: typeof error?.['code'] === 'string' ? error['code'] : 'failed',
+        error:
+          typeof error?.['message'] === 'string'
+            ? error['message']
+            : 'interest registration refused',
+      };
+    }
+    return { ok: true, canonical: p['canonical'] };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the interest registration within ${ms} ms`,
   }),
 };
 
@@ -510,6 +655,12 @@ async function main(): Promise<void> {
   const roundTripIo = { emit, logErr };
   const sessions = new CoreRoundTrip(SESSIONS_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
   const intents = new CoreRoundTrip(INTENT_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  const repositories = new CoreRoundTrip(REPOSITORIES_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  const interests = new CoreRoundTrip(
+    REPOSITORY_INTEREST_ROUND_TRIP,
+    roundTripIo,
+    sessionsTimeoutMs(),
+  );
   // Protocol 1.6: the core providers the supervisor named, called through the
   // core; a recording the environment selects (tests only) answers in-process.
   const coreCalls = new CoreServiceRoundTrip(serviceTimeoutMs());
@@ -518,6 +669,9 @@ async function main(): Promise<void> {
     caps,
     // Protocol 1.3: a granted plugin's `ctx.sessions.list`, asked of the core.
     sessionsSource: request => sessions.ask(request),
+    // Protocol 1.7: a granted plugin's `ctx.repositories.query`, asked of the core.
+    repositoriesSource: request => repositories.ask(request),
+    repositoryInterestSource: request => interests.ask(request),
     coreProviders: recordedCore?.providers ?? coreProvidersFromEnv(),
     coreServiceSource: recordedCore?.source ?? (request => coreCalls.ask(request)),
     // Protocol 1.5: a plugin's `ctx.intents.run`, decided by the core.
@@ -804,6 +958,11 @@ async function main(): Promise<void> {
     } else if (msg.method === 'sessions/result') {
       // Applied as it arrives: a plugin may read sessions during activation.
       sessions.answer(msg);
+    } else if (msg.method === 'repositories/result') {
+      // Applied as it arrives, like a sessions result.
+      repositories.answer(msg);
+    } else if (msg.method === 'repositories/register-result') {
+      interests.answer(msg);
     } else if (msg.method === 'service/result') {
       // Applied as it arrives: a consumer may call a core provider during activation.
       coreCalls.answer(msg);

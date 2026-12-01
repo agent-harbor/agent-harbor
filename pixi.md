@@ -11,12 +11,15 @@ Shared versions are tracked in `scripts/windows-devenv/toolchain-versions.env` a
 
 ## Install (ARM64 Pixi)
 
-The x64 Pixi binary reports `Platform: win-64` and cannot resolve `win-arm64` packages. Use the
-ARM64 binary:
+`./scripts/bootstrap-windows-devenv.sh --devenv pixi` installs the Pixi release pinned there
+(`PIXI_VERSION`) for the host's architecture and then the environment. The x64 Pixi binary
+reports `Platform: win-64` and cannot resolve `win-arm64` packages, so an ARM64 host needs the
+ARM64 binary, which the script selects. By hand, install the same pinned release:
 
 ```powershell
+$pixiVersion = (Select-String -Path scripts\bootstrap-windows-devenv.sh -Pattern '^PIXI_VERSION="(.+)"').Matches[0].Groups[1].Value
 $pixiZip = "$env:TEMP\pixi-aarch64-pc-windows-msvc.zip"
-Invoke-WebRequest -Uri "https://github.com/prefix-dev/pixi/releases/latest/download/pixi-aarch64-pc-windows-msvc.zip" -OutFile $pixiZip
+Invoke-WebRequest -Uri "https://github.com/prefix-dev/pixi/releases/download/v$pixiVersion/pixi-aarch64-pc-windows-msvc.zip" -OutFile $pixiZip
 
 $pixiDest = "C:\Tools\pixi-aarch64"
 New-Item -ItemType Directory -Force -Path $pixiDest | Out-Null

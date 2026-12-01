@@ -432,11 +432,26 @@ Each batch is one run of `rank-names.sh` on m4, which writes 24 names × 24
 synthetic clips (about 3 s each, 16 kHz, 16-bit: about 60 MB, an estimate)
 under `~/.cache/agent-harbor/voice-poc/recordings/rank-<names>/`. Each run
 needs the operator's approval of the disk it uses while m4 is short of space.
-In order:
+In order (the requirement is `specs/Voice-Activation.md`, "Before the
+naming step ships to users"):
 
-1. Re-rank the whole pool in one run, against a real person's recordings, so
-   that rule 5 is measured across the pool and real speech is measured for
-   every name:
+1. New candidates, 24 per run, read against rules 1 and 2 first. For example,
+   for the styles that are thinnest:
+
+   ```sh
+   PoC/voice-mode/wake-and-voice-id/rank-names.sh Pippin,Mochi,Truffle,Ziggy,Bramble,Pebble,Tinker,Capella,Antares,Spica,Andromeda,Cassius,Percival,Winston,Reginald,Archibald,Thaddeus,Galileo,Hubble,Halley,Fletcher,Nelson,Hawkins,Bligh
+   ```
+
+   Every name that meets the bar is added here, to the batch's table and to
+   the pool, and the pool size in `specs/Voice-Activation.md` is changed to
+   match; `check_name_pool.py` fails until both agree. A batch measures its
+   names against each other only, so it does not settle rule 5 against the
+   names already in the pool.
+
+2. Last, re-rank the whole pool, every name step 1 added included, in one
+   run against a real person's recordings, so that rule 5 is measured across
+   the pool that ships and real speech is measured for every name. A name
+   added after this run needs the run again. With the pool as it stands:
 
    ```sh
    PoC/voice-mode/wake-and-voice-id/rank-names.sh Vega,Electra,Draco,Apollo,Argus,Rigel,Caspian,Wiggles,Rufus,Alfred,Cedric,Leopold,Magnus,Silas,Morgan,Sparrow,Bonny --negatives ~/.cache/agent-harbor/voice-poc/recordings/<a real person's recording session>
@@ -446,17 +461,6 @@ In order:
    on m4 on 2026-11-04, nor on m4 or m1 on 2026-11-12. The Harby run of
    2026-11-12 (on m1) ranked the whole pool in one batch but without real
    recordings, so this run is still needed.
-
-2. New candidates, 24 per run, read against rules 1 and 2 first. For example,
-   for the styles that are thinnest:
-
-   ```sh
-   PoC/voice-mode/wake-and-voice-id/rank-names.sh Pippin,Mochi,Truffle,Ziggy,Bramble,Pebble,Tinker,Capella,Antares,Spica,Andromeda,Cassius,Percival,Winston,Reginald,Archibald,Thaddeus,Galileo,Hubble,Halley,Fletcher,Nelson,Hawkins,Bligh
-   ```
-
-   Every name that meets the bar is added here, to the batch's table and to
-   the pool, and the pool size in `specs/Voice-Activation.md` is changed to
-   match; `check_name_pool.py` fails until both agree.
 
 ## What makes a good name
 

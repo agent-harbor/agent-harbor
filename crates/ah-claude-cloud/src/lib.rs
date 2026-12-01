@@ -25,6 +25,12 @@
 //!   which `ah cloud land` (CLD-AREQ9) and the launcher use (section
 //!   "Design: `land`, patch bundles and several repositories (CLD-M5)").
 //!
+//! * [`login`], [`usage`], [`depletion`], [`preflight`] and [`launcher`]:
+//!   the CLD-M3 launcher (section "Design: preflight, launcher and
+//!   depletion policy (CLD-M3)"): the per-account login trait, usage
+//!   readings and the session-share calibration, the depletion policy, the
+//!   preflight's checks, and the pty launcher with its host gate.
+//!
 //! The client never refreshes a login: refreshing rotates the refresh token,
 //! which belongs to its holder (CLD-AREQ6, CLD-AREQ13).
 
@@ -32,11 +38,16 @@ pub mod api;
 pub mod archive;
 pub mod bundle;
 pub mod client;
+pub mod depletion;
 pub mod error;
+pub mod launcher;
+pub mod login;
 pub mod multi_repo;
+pub mod preflight;
 pub mod repo_url;
 pub mod state;
 pub mod token;
+pub mod usage;
 pub mod watch;
 
 pub use client::CloudClient;
