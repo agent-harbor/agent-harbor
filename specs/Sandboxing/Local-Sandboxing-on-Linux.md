@@ -1,5 +1,5 @@
 <!-- cspell:ignore RMODE -->
-<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost RUNQUOTA PEERCRED -->
 
 # Local Sandboxing on Linux
 
@@ -190,6 +190,61 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 **Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
 
 Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
+
+#### 5.4.2 The host's RunQuota endpoint `[status:proposed]`
+
+> Proposed 2026-12-01. Not yet approved. Verified by experiment
+> on 2026-12-01 with an identity-mapped user namespace, a private `/run` and
+> runquota 0.1.3. A client inside the namespace leased through the carried
+> socket, and the daemon recorded `foreign_pid_namespace = true` with the
+> host-translated pid. The socket could not be unlinked from inside.
+
+When a host runs a RunQuota daemon, the builds in its sandboxes lease from
+that one daemon: CI jobs (sandbox jobs, [Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md#leases-in-the-hosts-runquota-domain-statusproposed))
+and agent sessions alike. Every posture hides the host's `/run` (§5.4.1), so
+the daemon's socket is invisible unless the sandbox carries it in. When the
+host configuration names an endpoint
+([`[sandbox.runquota] endpoint`](../Configuration.md#sandbox-runquota-endpoint)),
+the setup helper carries **that socket and nothing else**:
+
+1. **Where it appears.** It creates `/run/runquota/` in the sandbox's private
+   `/run`. The directory is mode `0750`, owned by the workload's uid and
+   primary gid as the identity map shows them inside.
+2. **How the socket gets there.** It binds the configured socket's **inode**
+   onto `/run/runquota/runquotad.sock`. The source is the configured socket,
+   never its directory, so nothing else in the host's rendezvous directory
+   becomes visible.
+3. **Sealing.** It seals the directory read-only with the other endpoint
+   directories. The workload can `connect(2)` but cannot unlink, rename or
+   bind over the socket.
+4. **The client's environment.** It sets `RUNQUOTA_SOCKET` to that path, and
+   `RUNQUOTA_ENDPOINT_OWNER_UID` and `RUNQUOTA_ENDPOINT_GROUP` to the
+   workload's uid and gid **as numbers**. RunQuota's client checks the
+   directory it connects through against these values. Inside a user
+   namespace, the host's `runquota` account and group show as the overflow
+   ids, so the host defaults would refuse a correctly carried socket.
+   Naming the workload's own ids does not weaken the check: the directory was
+   made by the setup helper in a tmpfs only this sandbox sees, and it is
+   sealed. The configured `class`, when set, becomes `RUNQUOTA_CLASS`.
+
+Why a carried inode and not a forwarding proxy:
+
+- The workload keeps the caller's supplementary groups. The kernel's
+  permission check at `connect(2)` is therefore exactly the host's: a socket
+  of the `runquota` group, or a class socket's group, admits the workload
+  only if the caller is a member.
+- The daemon sees the client itself as the peer. It judges the client's pid
+  and user namespaces from `/proc`, and watches the real process, with no
+  proxy process in between.
+
+The endpoint is **host configuration only**. It is read from the system and
+managed layers, like the other daemon-wide keys
+([Configuration § Key scopes](../Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)).
+Neither a workspace file nor an environment variable nor a REST request can
+name it, so no caller can point a sandbox at another socket. A configured
+endpoint that is missing at launch is reported and not carried, and the
+launch proceeds unleased: a sandbox without RunQuota runs exactly as before
+(§11).
 
 ---
 
@@ -519,6 +574,44 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - Expose usage metrics via procfs/cgroupfs to the supervisor for live charts
   and kill thresholds. Explicit `io.max` policy currently fails closed until
   its production wiring is implemented.
+
+- **With a RunQuota endpoint carried (§5.4.2)** `[status:proposed]`, a
+  runner's width is a lease range, not its size. A tree that holds a lease
+  must run at its granted width, which the sandbox's own limits must not
+  cap. The `sbx-<uuid>/` child is therefore split:
+
+  ```
+  sbx-<uuid>/        pids.max; memory.max = host-relative memory-max; NO cpu.max
+    job/             cpu.max = cpu-max; memory.max = memory-max (when set);
+                     memory.swap.max = 0. The workload starts here.
+    runquota/        empty. RunQuota's placement root for leased trees.
+  ```
+
+  - **The namespace.** The workload gets a cgroup namespace rooted at
+    `sbx-<uuid>/`, and its own cgroupfs mount at `/sys/fs/cgroup`. The mount
+    is sealed read-only like every other mount, except `runquota/`, which is
+    re-opened writable.
+  - **What the workload can and cannot write.** It cannot raise `job/`'s
+    bounds or `sbx-<uuid>/`'s, because those files are on a read-only mount.
+    It can create cgroups under `runquota/`, and move its own processes into
+    them: cgroup v2's delegation rule for a move checks the common ancestor's
+    `cgroup.procs`, whose permission is the owner's and not the mount's.
+  - **The client's placement settings.** The setup helper sets
+    `RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/runquota` and
+    `RUNQUOTA_AGENT_SESSION_SCOPE=job`. RunQuota's client then treats `job/`
+    as the one limited cgroup a leased tree leaves on purpose. It places the
+    tree under `runquota/`, with `cpu.max` = the tree's grant, and the tree's
+    memory cap when it has one.
+  - **The result.** A step that leases runs at the width it is granted. A
+    process that holds no lease stays inside `job/`'s `cpu-max` and
+    `memory-max`, which are now bounds on non-cooperating work, sized from the
+    project's class by the caller. All of it stays under `sbx-<uuid>/`'s
+    `memory.max` and `pids.max`.
+  - **Without an endpoint,** the layout is unchanged: one `sbx-<uuid>/` that
+    holds the workload and every limit.
+  - **Verification.** This layout is to be verified by experiment before it
+    is implemented. If RunQuota's placement does not behave this way inside a
+    cgroup namespace, that is a RunQuota defect, fixed there.
 
 ---
 
