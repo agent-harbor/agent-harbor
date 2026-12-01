@@ -1889,29 +1889,39 @@ later work; durable leases + active-active HA come first.
 
 ## 8. What is in this (open-source) repository
 
-This repository is the **AGPL-3.0 standard server / CLI / dashboard**. The
-work in this document that lives here is the part every self-hosted
-deployment needs for **correctness and single-server operation**:
+This repository is the **AGPL-3.0 standard server / CLI / dashboard**. It
+holds every part of this document's design that a self-hosted deployment
+can run, including the multi-replica pieces. Corrected 2026-12-01: the
+text this section replaced said the clustering coordinator was not in this
+repository; it has been since M4, M5 and M11 landed.
 
 - durable instance leases (M1), the cloud-VM session launcher (M2), the
   reconciler/reaper (M3), and the hot-upgrade salvage window (M6);
-- the team/workspace data model and **single-server multi-team operation**
-  — one replica serving several internal sub-teams, which is sufficient
-  because a team's load is human-bounded.
+- the outbox worker, `shards` and `server_nodes` with database-time leases
+  and the executor epoch fence (M4), the executor gateways and the durable
+  command queue (M5), admission control and read routing (M8), the org→cell
+  directory (M9), and the session isolation defaults (M10);
+- the clustering coordinator (M11): `PostgresShardCoordinator`,
+  `DbClaimedShardExecutor` and `ShardActor` in
+  [`crates/ah-local-db/src/shard_coordinator.rs`](../crates/ah-local-db/src/shard_coordinator.rs);
+- the team/workspace data model and single-server multi-team operation.
 
-Pluggable behavior is isolated behind in-process traits with working
-open-source defaults, following the existing pattern (`VmSessionLauncher`
-in `ah-rest-server`; `IdentityProvider` = files/vault/exec):
+The store layer runs on SQLite and on PostgreSQL; a single-owner server
+selects PostgreSQL with `AH_HUB_POSTGRES_URL`
+([`crates/ah-cli/src/daemon/hub_database.rs`](../crates/ah-cli/src/daemon/hub_database.rs)).
 
-- `ShardCoordinator` — default **`SingleNodeCoordinator`** (this node owns
-  all shards; no clustering).
-- `UsageSink` — default no-op (sessions still run; nothing is metered).
-- `TenantDirectory` — default local config.
+**What is not wired yet.** The M11 coordinator is exercised by
+`crates/ah-local-db/tests/durable_execution_m11.rs` and has no runtime
+caller: the server still runs as the only owner of every shard. There is
+no `ShardCoordinator` trait or `SingleNodeCoordinator` type; choosing the
+mode explicitly is M14. Several server paths also assume a single process
+(startup reconciliation of every running session, the in-memory executor
+router and presence registry, in-process live event fan-out, and state in
+local files). Running two replicas of one server on one database is planned
+in [2026-12-01-Fleet-Hub-HA.milestones.org](../milestones/2026-12-01-Fleet-Hub-HA.milestones.org).
 
-With these defaults the open server is fully functional standalone. The
-**multi-replica clustering coordinator and the managed-service layer are
-not part of this repository**; their design, milestones, and commercial
-positioning are maintained separately and are out of scope here.
+The managed-service layer (admin API, billing, portal, hosted migrations
+and their row-level-security tests) is in the private `platform` repository.
 Contributions to the core are accepted under the project CLA.
 
 <a id="9-how-the-gates-run-local-multi-node-cell-harness"></a>
@@ -1983,7 +1993,7 @@ cases in the milestones all execute here.
 
 ## Implementation
 
-- [`crates/ah-local-db`](../crates/ah-local-db): SQLite-based write-ahead durability, transactions, and session state ledgers
+- [`crates/ah-local-db`](../crates/ah-local-db): the durable stores on SQLite and PostgreSQL, transactions, and session state ledgers; the clustering coordinator in `src/shard_coordinator.rs`
 - [`crates/ah-local-db/src/crash_recovery.rs`](../crates/ah-local-db/src/crash_recovery.rs): Crash recovery routines and uncommitted state reconciliation
 - [`crates/ah-local-db/src/session_fence.rs`](../crates/ah-local-db/src/session_fence.rs): Multi-process concurrency fencing and split-brain prevention
 - [`crates/ah-core`](../crates/ah-core): Task manager state persistence traits and error handling
