@@ -61,6 +61,8 @@ export interface SessionViewerProps {
   /** Whether the LLM view has been shown once (it then stays mounted). */
   llmOpened?: boolean;
   llm?: JSX.Element;
+  /** The hosts' test ids' prefix (`<prefix>-<view>`); none: the centre column's. */
+  testIdPrefix?: string;
   /** Each host element as it mounts (the page keeps the terminal's, to focus and size it). */
   hostRef?: (kind: SessionViewKind, element: HTMLDivElement) => void;
 }
@@ -75,7 +77,7 @@ export function SessionViewer(props: SessionViewerProps): JSX.Element {
         props.hostRef?.(kind, element);
       }}
       aria-hidden={props.view !== kind ? 'true' : undefined}
-      data-testid={COLUMN_TEST_ID[kind]}
+      data-testid={props.testIdPrefix ? `${props.testIdPrefix}-${kind}` : COLUMN_TEST_ID[kind]}
       data-session-view={kind}
       data-size={props.size ?? 'column'}
     >

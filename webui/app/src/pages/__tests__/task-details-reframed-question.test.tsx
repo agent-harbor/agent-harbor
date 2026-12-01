@@ -74,7 +74,6 @@ import {
   embeddedViewStartsCollapsed,
   managerChipKind,
   originalQuestionOf,
-  shownTranscript,
 } from '../../viewmodel/reframed-question-vm';
 
 afterEach(cleanup);
@@ -136,6 +135,12 @@ function renderPage(
   ));
 }
 
+/** Whether the column shows the Manager's transcript (mounted, and not hidden). */
+const managerShown = () => {
+  const host = screen.queryByTestId('center-view-manager-transcript');
+  return !!host && !host.hasAttribute('inert');
+};
+
 /** Alt+] from a field outside the page: the inbox's Next. */
 function pressNext() {
   const field = document.createElement('textarea');
@@ -155,12 +160,6 @@ describe('the reframed question rules (TDP-AREQ26)', () => {
     expect(embeddedViewHeight(Number.NaN)).toBe(320);
     expect(embeddedViewStartsCollapsed(599)).toBe(true);
     expect(embeddedViewStartsCollapsed(600)).toBe(false);
-  });
-
-  it("the centre column shows the Manager's transcript while the form shows the asker, unless the operator picked", () => {
-    expect(shownTranscript({ embeddedViewOpen: true, choice: null })).toBe('manager');
-    expect(shownTranscript({ embeddedViewOpen: false, choice: null })).toBe('asker');
-    expect(shownTranscript({ embeddedViewOpen: true, choice: 'asker' })).toBe('asker');
   });
 
   it('finds the original by its request, else by its session; chips say what the Manager did', () => {
@@ -214,25 +213,41 @@ describe('a reframed question on the task page', () => {
     expect(asker.getAttribute('aria-pressed')).toBe('false');
     const transcript = await screen.findByTestId('center-view-manager-transcript');
     expect(transcript.getAttribute('data-session-id')).toBe(STAND_IN_MANAGER_SESSION);
+    expect(managerShown()).toBe(true);
+    // The Instructions Card follows the Manager's transcript.
+    expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).toBe(
+      'Message the Manager',
+    );
+    // Through the pill's own focus: the Manager's avatar is the focused agent.
+    expect(transcript.querySelector('[data-session-view="activity"]')).not.toBeNull();
     expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(true);
     // The asker's glyph: the asking session's transcript, and it is selected.
     fireEvent.click(asker);
     expect(asker.getAttribute('aria-pressed')).toBe('true');
     expect(manager.getAttribute('aria-pressed')).toBe('false');
-    expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull();
+    expect(managerShown()).toBe(false);
     expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(false);
+    // The Instructions Card follows: it messages the asking agent again.
+    expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).not.toBe(
+      'Message the Manager',
+    );
+    // Switching back shows the same Manager viewer, not a new one.
     fireEvent.click(manager);
     expect(manager.getAttribute('aria-pressed')).toBe('true');
-    expect(await screen.findByTestId('center-view-manager-transcript')).toBeTruthy();
+    expect(managerShown()).toBe(true);
+    expect(screen.getByTestId('center-view-manager-transcript')).toBe(transcript);
   });
 
   it("closing the form brings the column back to the asking agent's transcript", async () => {
     renderPage(reframedFixture());
     await screen.findByTestId('feedback-requests');
     pressNext();
-    await screen.findByTestId('center-view-manager-transcript');
+    await waitFor(() => expect(managerShown()).toBe(true));
+    const transcript = screen.getByTestId('center-view-manager-transcript');
     fireEvent.click(screen.getByTestId(`feedback-request-${REFRAMED}`));
-    await waitFor(() => expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull());
+    await waitFor(() => expect(managerShown()).toBe(false));
+    // Hidden, not unmounted: reopening the form shows the same viewer.
+    expect(screen.getByTestId('center-view-manager-transcript')).toBe(transcript);
     expect(screen.getByTestId('manager-asker-pair-asker').getAttribute('aria-pressed')).toBe(
       'true',
     );
@@ -337,9 +352,9 @@ describe('a reframed question on the task page', () => {
     const show = await screen.findByTestId('embedded-session-view-show');
     expect(show.textContent).toMatch(/^Show /);
     // Collapsed: the column shows the asking agent's transcript.
-    expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull();
+    expect(managerShown()).toBe(false);
     fireEvent.click(show);
-    expect(await screen.findByTestId('center-view-manager-transcript')).toBeTruthy();
+    await waitFor(() => expect(managerShown()).toBe(true));
   });
 
   it("an async request's view shows the history from the request's creation", async () => {

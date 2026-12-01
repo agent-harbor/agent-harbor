@@ -380,7 +380,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleSessionSelection,
     handleStopFocusedSession,
     active,
-    handleSubmitPrompt,
     handleTimelineBranch,
     cancelPendingBranch,
     pendingForkCardId,
@@ -432,6 +431,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     feedbackRequestAsker,
     stopManagerComposing,
     reframed: reframedState,
+    submitComposer,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -617,6 +617,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // per form (the caller does not track it): what it shows follows the
   // question through its own reactive props, so a refresh of the question
   // list never remounts the feed or the terminal's slot.
+  // A view of a session the page does not read (its terminal or LLM
+  // traffic): a way to its own page, where it is (TDP-AREQ26).
+  const openSessionNotice = (sessionId: string, name: string) => (
+    <div class="flex items-center gap-2 px-3 py-2 text-xs text-secondary">
+      <span>This view of {name} is on its own page.</span>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        data-testid="open-session-page"
+        onClick={() => navigate(`/tasks/${encodeURIComponent(sessionId)}`)}
+      >
+        Open {name}
+      </button>
+    </div>
+  );
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
     const askerId = () => reframedState.askerId(reframed());
     const label = () => reframedState.askerLabel(reframed());
@@ -1445,30 +1460,43 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     focusedSessionStatus() !== undefined
                   }
                 >
-                  {/* The Manager's transcript (TDP-AREQ26): while a reframed
-                      question's form shows the asking session, or when the
-                      operator picks the Manager in the top bar's pair. */}
-                  <Show
-                    when={
-                      reframedState.managerTranscriptShown() &&
-                      reframedState.reframedShown()?.sessionId
-                    }
-                    keyed
-                  >
+                  {/* The Manager's transcript (TDP-AREQ26): the same session viewer,
+                      for the Manager's fork, shown while the pill's focus is on
+                      the Manager (while the form shows the asking session, or
+                      the operator's pick). It is mounted while the reframed
+                      question is shown and only hidden in between, so opening
+                      and closing the form never remounts it (TDP-AREQ11). */}
+                  <Show when={reframedState.managerSessionId()} keyed>
                     {managerSessionId => (
                       <div
                         class="flex min-h-0 flex-1 flex-col"
+                        classList={{ hidden: !reframedState.managerTranscriptShown() }}
+                        ref={hiddenWhen(() => !reframedState.managerTranscriptShown())}
+                        aria-hidden={!reframedState.managerTranscriptShown() ? 'true' : undefined}
                         data-testid="center-view-manager-transcript"
                         data-session-id={managerSessionId}
                       >
-                        <ActivityFeed
-                          agentName="Manager"
-                          sessionId={managerSessionId}
-                          subscribeToSessionEvents={events}
-                          sessionStatus={reframedState.sessionStatusOf(managerSessionId)}
-                          class="min-h-0 flex-1"
-                          onOpenFileLink={handleOpenFileLink}
-                          verbosity={verbosity()}
+                        <SessionViewer
+                          view={centerView()}
+                          testIdPrefix="manager-view"
+                          activity={
+                            <ActivityFeed
+                              agentName="Manager"
+                              sessionId={managerSessionId}
+                              subscribeToSessionEvents={events}
+                              sessionStatus={reframedState.sessionStatusOf(managerSessionId)}
+                              class="min-h-0 flex-1"
+                              onOpenFileLink={handleOpenFileLink}
+                              verbosity={verbosity()}
+                            />
+                          }
+                          // The page reads one session's terminal and LLM
+                          // traffic (the focused one's); another session's
+                          // are on its own page until viewers are per session.
+                          terminalOpened
+                          terminal={openSessionNotice(managerSessionId, 'the Manager')}
+                          llmOpened
+                          llm={openSessionNotice(managerSessionId, 'the Manager')}
                         />
                       </div>
                     )}
@@ -1735,7 +1763,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     >
                       <InstructionsCard
                         flush
-                        onSubmit={text => void handleSubmitPrompt(text)}
+                        onSubmit={text => void submitComposer(text)}
                         {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
                         onStop={() => void handleStopFocusedSession()}
                         isProcessing={false}
@@ -1746,7 +1774,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onRevealFork={() => inlineFork()?.reveal()}
                         {...(pendingBranchPoint() !== null
                           ? { placeholder: 'Continue from selected timeline moment...' }
-                          : {})}
+                          : reframedState.managerTranscriptShown()
+                            ? { placeholder: 'Message the Manager' }
+                            : {})}
                         submissionState={promptSubmissionState()}
                         showModelSelector={false}
                         collapsed={centerView() !== 'activity'}

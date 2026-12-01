@@ -21,7 +21,6 @@ import type { InboxContextValue } from '../../contexts/InboxContext';
 import {
   inboxItemForQuestion,
   originalQuestionOf,
-  shownTranscript,
   type ManagerQuestionState,
   type PairedTranscript,
   type SessionViewKind,
@@ -41,6 +40,13 @@ export interface ReframedQuestionDeps {
   managerComposing: Accessor<Readonly<Record<string, string>>>;
   managerProposal: (questionId: string) => unknown;
   activeAgents: Accessor<readonly { id: string; role: SessionRole }[]>;
+  /**
+   * The page's existing session focus: the live-agents pill's focused agent
+   * (`onFocusAgent` / `focusedAgentId`), which the Instructions Card follows.
+   * The pair selects through it; there is no second selection state.
+   */
+  focusedAgentId: Accessor<string | null | undefined>;
+  setFocusedAgentId: (id: string) => void;
   openTerminal: () => void;
   openRawLlm: () => void;
 }
@@ -126,17 +132,54 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     if (embeddedView() === 'raw-llm') deps.openRawLlm();
   });
 
-  // The top bar's pair: the operator's pick, until the form opens or closes.
-  const [transcriptChoice, setTranscriptChoice] = createSignal<PairedTranscript | null>(null);
+  // ── The Manager beside the asker: one session focus ──
+  // The pair's Manager glyph stands for the Manager's event fork that asks;
+  // the pill's focus takes only live agents, so a fork that is not listed is
+  // focused through the Manager it belongs to.
+  const listed = (id: string | undefined) =>
+    !!id && deps.activeAgents().some(agent => agent.id === id);
+  const managerFocusId = (reframed: FeedbackResponseItem): string | undefined => {
+    if (listed(reframed.sessionId)) return reframed.sessionId;
+    return deps.activeAgents().find(agent => agent.role === 'manager')?.id;
+  };
+  /** The session of the Manager's transcript: the fork that asks. */
+  const managerSessionId = () => reframedShown()?.sessionId;
+  // Which of the two the focus is on.
+  const pairedTranscript = (): PairedTranscript => {
+    const reframed = reframedShown();
+    const manager = reframed && managerFocusId(reframed);
+    return manager && deps.focusedAgentId() === manager ? 'manager' : 'asker';
+  };
+  const focusSide = (side: PairedTranscript) => {
+    const reframed = reframedShown();
+    if (!reframed) return;
+    if (side === 'manager') {
+      const manager = managerFocusId(reframed);
+      if (manager) deps.setFocusedAgentId(manager);
+      return;
+    }
+    // The asker, else (an asker no longer live) any other agent than the Manager.
+    const asker = askerId(reframed);
+    const target = listed(asker)
+      ? asker
+      : deps.activeAgents().find(agent => agent.id !== managerFocusId(reframed))?.id;
+    if (target) deps.setFocusedAgentId(target);
+  };
+  // While the form shows the asking session the column shows the Manager;
+  // when it collapses or closes, the asking agent again (TDP-AREQ26, A). The
+  // operator's pick in the pair holds until then.
   createEffect(
     on(
-      () => [reframedShown()?.id, embeddedOpen()] as const,
-      () => setTranscriptChoice(null),
+      // The live agents too: the pill's list may arrive after the form opens.
+      () => [reframedShown()?.id, embeddedOpen(), deps.activeAgents().length > 0] as const,
+      ([id, open, agents], previous) => {
+        if (!id && !previous?.[0]) return;
+        if (open && (!previous?.[1] || agents !== previous[2])) focusSide('manager');
+        else if (!open && previous?.[1]) focusSide('asker');
+      },
       { defer: true },
     ),
   );
-  const pairedTranscript = () =>
-    shownTranscript({ embeddedViewOpen: embeddedOpen(), choice: transcriptChoice() });
   const managerTranscriptShown = () => !!reframedShown() && pairedTranscript() === 'manager';
 
   // The page's own viewer of the asking session (its one feed, terminal and
@@ -177,7 +220,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
       askerLabel: askerLabel(reframed),
       askerRole: agent?.role ?? ('implementation' as const),
       selected: pairedTranscript(),
-      onSelect: (side: PairedTranscript) => setTranscriptChoice(side),
+      onSelect: focusSide,
     };
   };
 
@@ -225,6 +268,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     embeddedView,
     setEmbeddedView,
     managerTranscriptShown,
+    managerSessionId,
     viewerInForm,
     viewerMoment,
     viewerTerminalMoment,

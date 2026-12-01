@@ -2724,6 +2724,8 @@ export function createTaskDetailsPageVM(
     managerComposing,
     managerProposal,
     activeAgents: managerFollowup.activeAgents,
+    focusedAgentId: managerFollowup.focusedAgentId,
+    setFocusedAgentId: managerFollowup.setFocusedAgentId,
     openTerminal: () => setTerminalOpened(true),
     openRawLlm: () => setRawLlmOpened(true),
   });
@@ -2861,6 +2863,15 @@ export function createTaskDetailsPageVM(
     focusedFeedbackRequests,
     stopManagerComposing,
     reframed,
+    /**
+     * The Instructions Card's send: to the Manager while the column shows its
+     * transcript (TDP-AREQ26: the card follows the pair), else to the
+     * focused session.
+     */
+    submitComposer: (text: string) =>
+      reframed.managerTranscriptShown()
+        ? managerFollowup.submitManagerInstruction(text).then(() => undefined)
+        : handleSubmitPrompt(text),
     feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,

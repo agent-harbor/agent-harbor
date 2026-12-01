@@ -115,16 +115,3 @@ export function originalQuestionOf(
 
 /** Which transcript of the Manager-and-asker pair the centre column shows. */
 export type PairedTranscript = 'manager' | 'asker';
-
-/**
- * The centre column's transcript while a reframed question is shown: the
- * operator's own choice in the pair when they made one, else the Manager's
- * while the form shows the embedded session view (which then shows the
- * asker), else the asking agent's.
- */
-export function shownTranscript(input: {
-  embeddedViewOpen: boolean;
-  choice: PairedTranscript | null;
-}): PairedTranscript {
-  return input.choice ?? (input.embeddedViewOpen ? 'manager' : 'asker');
-}
