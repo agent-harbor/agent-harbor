@@ -4350,7 +4350,16 @@ them identically:
   ```json
   {
     "sessions": [
-      { "id": "2b6f0c1e-…", "outcome": "registered", "name": "webui-term-links@agent-upgrades" },
+      {
+        "id": "2b6f0c1e-…",
+        "outcome": "registered",
+        "handle": {
+          "scope": "host",
+          "qualifier": "build-07",
+          "name": "webui-term-links@agent-upgrades",
+          "display": "build-07:webui-term-links@agent-upgrades"
+        }
+      },
       {
         "id": "9d41a7c3-…",
         "outcome": "gone",
@@ -4362,7 +4371,7 @@ them identically:
   ```
 
   - `outcome` is `registered` (written: created or updated), `gone` or `refused`.
-  - `name` is the session's current handle name on this server (the `name` of the per-session route's `handle`) for a `registered` entry, absent from a server that claims no handles and from the other outcomes. The daemon adopts it under the same rules as the per-session route's answer.
+  - `handle` is, for a `registered` entry, the same object the per-session route answers as its `handle` (`scope`, `qualifier`, `name`, `display`): the handle the server gave the session (SH-AREQ5), absent from a server that claims no handles and from the other outcomes. The daemon adopts its `name` under the per-session route's rules (SH-AREQ3), which need its `qualifier`: only a `qualifier` that folds to the registration's `host` scope is adopted.
   - `gone` is the per-session route's `410 Gone`: the session was deleted on this server (`code` `session_deleted`). The daemon treats it as the per-session `410`: it never registers or uploads that session to this server again.
   - `refused` is what the per-session route answers with `400`, `403` or `409`: a malformed entry (`code` naming the rule, as the per-session `400` does), an entry whose session has another origin (`code` `session_conflict`, the per-session `409`), and the per-session route's `403`. `code` and `message` say which, as that route's error body would.
 
