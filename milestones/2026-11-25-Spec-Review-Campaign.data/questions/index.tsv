@@ -478,16 +478,16 @@ Q-1077	reprobuild-pm	inbox re050/new:9	Is M70 a real-host gate, or a sandboxed g
 Q-1078	codetracer-pm	inbox re050/new:10	What does a project diff "equal" over a truncated ABI v2 input mean? (d069 Q1, F05; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1079	codetracer-pm	inbox re050/new:11	`chain-snapshot@3`, or keep the in-place `@1`/`@2` exception? (d069 Q2, F08; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1080	codetracer-pm	inbox re050/new:12	What path layout separates the search index format from its rebuild generation? (d069 Q3, F10; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1081	codetracer-pm	inbox re050/new:13	On indexable transaction pages, does warming yield to the SEO rule? (d069 Q4, F12; codetracer-pm)	open	needs-operator	2026-12-01	
+Q-1081	codetracer-pm	inbox re050/new:13	On indexable transaction pages, does warming yield to the SEO rule? (d069 Q4, F12; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1082	codetracer-pm	inbox re050/new:14	Must block suggestions check published coverage, and is name search exact-token or prefix? (d069 Q5, F11; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1083	codetracer-pm	inbox re050/new:15	Should the anonymous job `GET` return state only? (d069 Q6, F13; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1084	codetracer-pm	inbox re050/new:16	What does `trace events --range S:E` count, and how are threads merged? (d069 Q7, F24; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1085	codetracer-pm	inbox re050/new:17	Does `trace info`'s `supportedReplayModes` stay posture-only, or become host- and engine-aware? (d069 F21; codetracer-pm)	open	needs-operator		
 Q-1086	codetracer-pm	inbox re050/new:18	Should `ct record --backend rr|mcr|ttd` be refused for a target with a dedicated recorder? (d070 Q1, #3; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1087	codetracer-pm	inbox re050/new:19	Which file declares build tasks? (d070 Q2, #9; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1088	codetracer-pm	inbox re050/new:20	Which language is `primary` for a native binary that links two languages? (d070 Q3, #14; codetracer-pm)	open	needs-operator		
-Q-1089	codetracer-pm	inbox re050/new:21	How does a reader tell a qualified interning payload from a bare name? (d070 Q4, #10; codetracer-pm)	open	needs-operator		
-Q-1090	codetracer-pm	inbox re050/new:22	Where do a Noir Studio snapshot's immutable bytes live, given that `/s/<id>` is also the page? (d070 Q5, #19; codetracer-pm)	open	needs-operator		
+Q-1088	codetracer-pm	inbox re050/new:20	Which language is `primary` for a native binary that links two languages? (d070 Q3, #14; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1089	codetracer-pm	inbox re050/new:21	How does a reader tell a qualified interning payload from a bare name? (d070 Q4, #10; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1090	codetracer-pm	inbox re050/new:22	Where do a Noir Studio snapshot's immutable bytes live, given that `/s/<id>` is also the page? (d070 Q5, #19; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1091	agent-harbor	inbox re051/new:1	Hard round limit for the agentic design campaign (d071 Q1, finding F5)	open	needs-operator		
 Q-1092	agent-harbor	inbox re051/new:2	Autonomy class when no operator-latency samples exist (d071 Q2, finding F23)	open	needs-operator		
 Q-1093	agent-harbor	inbox re051/new:3	Does `:external_prereqs:` gate milestone admission? (d071 Q3, finding F27)	open	needs-operator		
