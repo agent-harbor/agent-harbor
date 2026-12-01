@@ -286,6 +286,9 @@ let
       services.agent-harbor.hub-database.backup.enable = false;
       services.agent-harbor.hub-database.restore.fromBackup.enable = true;
     } "needs backup.enable"
+    ++ refusal "a data directory straight in /var/lib" {
+      services.agent-harbor.hub-database.volumes.dataDir = "/var/lib/pgdata";
+    } "directory of their own"
     ++ refusal "a node that is not a member" {
       services.agent-harbor.hub-database.name = lib.mkForce "db-c";
     } "is not a key of"

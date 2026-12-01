@@ -193,6 +193,11 @@ let
   # The hub's role and database
   # ---------------------------------------------------------------------------
 
+  # A SQL string literal (single quotes doubled). lib.escapeShellArg is not
+  # one: it leaves a "safe" string unquoted.
+  sqlLiteral = s: "'" + lib.replaceStrings [ "'" ] [ "''" ] s + "'";
+  sqlIdentifier = s: ''"'' + lib.replaceStrings [ ''"'' ] [ ''""'' ] s + ''"'';
+
   # Creates the hub's login role and database, or sets the role's password to
   # the delivered one. Idempotent. The password is read by psql itself (a
   # backtick in `\set`), so it never appears on a command line.
@@ -200,11 +205,11 @@ let
     set -eu
     ${psql} -h ${socketDir} -p ${toString cfg.port} -U postgres -d postgres -X -v ON_ERROR_STOP=1 <<'SQL'
     \set hub_password `${pkgs.coreutils}/bin/cat ${lib.escapeShellArg cfg.hub.passwordFile}`
-    SELECT format('CREATE ROLE %I LOGIN', ${lib.escapeShellArg cfg.hub.user})
-      WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ${lib.escapeShellArg cfg.hub.user})\gexec
-    ALTER ROLE ${builtins.toJSON cfg.hub.user} WITH LOGIN PASSWORD :'hub_password';
-    SELECT format('CREATE DATABASE %I OWNER %I', ${lib.escapeShellArg cfg.hub.database}, ${lib.escapeShellArg cfg.hub.user})
-      WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = ${lib.escapeShellArg cfg.hub.database})\gexec
+    SELECT format('CREATE ROLE %I LOGIN', ${sqlLiteral cfg.hub.user})
+      WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ${sqlLiteral cfg.hub.user})\gexec
+    ALTER ROLE ${sqlIdentifier cfg.hub.user} WITH LOGIN PASSWORD :'hub_password';
+    SELECT format('CREATE DATABASE %I OWNER %I', ${sqlLiteral cfg.hub.database}, ${sqlLiteral cfg.hub.user})
+      WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = ${sqlLiteral cfg.hub.database})\gexec
     SQL
   '';
 
@@ -500,6 +505,22 @@ let
       exit "$status"
     '';
   };
+
+  # The parents of the data and WAL directories, which postgres must own
+  # (see ah-hub-db-volumes).
+  ownedParents = lib.unique [
+    (builtins.dirOf cfg.volumes.dataDir)
+    (builtins.dirOf cfg.volumes.walDir)
+  ];
+  sharedSystemDirs = [
+    "/"
+    "/var"
+    "/var/lib"
+    "/srv"
+    "/mnt"
+    "/data"
+    "/home"
+  ];
 
   volumeDirs = [
     cfg.volumes.dataDir
@@ -1194,6 +1215,10 @@ in
         message = "services.agent-harbor.hub-database.restore.fromBackup needs backup.enable (the repository to restore from).";
       }
       {
+        assertion = lib.all (p: !(lib.elem p sharedSystemDirs)) ownedParents;
+        message = "services.agent-harbor.hub-database.volumes: dataDir and walDir must each sit in a directory of their own (the module gives their parents to postgres, which Patroni needs to set a failed bootstrap aside), not directly in ${lib.concatStringsSep ", " sharedSystemDirs}.";
+      }
+      {
         assertion = !config.services.postgresql.enable;
         message = "services.agent-harbor.hub-database runs PostgreSQL under Patroni; services.postgresql (and services.agent-harbor.postgresql) must stay off on this host.";
       }
@@ -1254,7 +1279,9 @@ in
           ${lib.optionalString cfg.volumes.requireMounts "--require-mounts"} \
           ${lib.optionalString cfg.volumes.requireEncrypted "--require-encrypted"} \
           ${lib.escapeShellArgs volumeDirs}
-        for d in ${lib.escapeShellArgs volumeDirs} ${lib.escapeShellArg "${cfg.volumes.stagingDir}/pgbackrest-spool"}; do
+        # Patroni renames the data and WAL directories aside after a failed
+        # bootstrap (`<dir>.failed`), so it must own their parents.
+        for d in ${lib.escapeShellArgs ownedParents} ${lib.escapeShellArgs volumeDirs} ${lib.escapeShellArg "${cfg.volumes.stagingDir}/pgbackrest-spool"}; do
           ${pkgs.coreutils}/bin/install -d -m 0700 -o postgres -g postgres "$d"
         done
         ${pkgs.coreutils}/bin/install -d -m 0755 -o postgres -g postgres ${lib.escapeShellArg metricsDir}

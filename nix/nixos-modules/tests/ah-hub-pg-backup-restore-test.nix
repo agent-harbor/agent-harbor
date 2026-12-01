@@ -157,6 +157,8 @@ let
           sftp-host-user = "pgbackrest";
           sftp-private-key-file = "${common.secretsDir}/backup-ssh-key";
           sftp-host-key-check-type = "strict";
+          # Required by pgBackRest even with known-hosts checking.
+          sftp-host-key-hash-type = "sha256";
           sftp-known-host = "${knownHosts}";
         };
         # A single-node cluster drills on its primary.
