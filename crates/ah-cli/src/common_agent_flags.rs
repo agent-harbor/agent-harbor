@@ -436,6 +436,15 @@ pub struct CommonAgentFlags {
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
 
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
+
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
@@ -1114,6 +1123,7 @@ impl CommonAgentFlags {
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
             resume_session_file: self.resume_session_file,
+            resume_recover_cwd: self.resume_recover_cwd,
             seed_dir: None,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
@@ -2578,6 +2588,7 @@ mod tests {
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
+            resume_recover_cwd: None,
             web: false,
             desktop: None,
             browser: None,

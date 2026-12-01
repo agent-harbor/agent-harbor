@@ -196,3 +196,29 @@ describe('the ring stream frames', () => {
     expect(parseVoiceRingEvent('something_else', '{}')).toBeNull();
   });
 });
+
+describe('the answered call routes', () => {
+  it('names the call event stream and the media socket of a surface', () => {
+    const { api } = client();
+    expect(api.voiceCallEventsUrl('call 1')).toBe(
+      'http://example.test/api/v1/voice/calls/call%201/events',
+    );
+    expect(api.voiceCallMediaUrl('call-1', 'web-a b')).toBe(
+      'http://example.test/api/v1/voice/calls/call-1/media?surface=web-a%20b',
+    );
+  });
+
+  it('hangs up, and keeps a refusal an error', async () => {
+    const { api, sent } = client(
+      { status: 202, body: { callId: 'call-1' } },
+      { status: 409, body: { error: 'the call has ended' } },
+    );
+    await expect(api.hangUpVoiceCall('call-1')).resolves.toBeUndefined();
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/calls/call-1/hangup',
+      method: 'POST',
+      body: undefined,
+    });
+    await expect(api.hangUpVoiceCall('call-1')).rejects.toBeInstanceOf(ApiClientError);
+  });
+});
