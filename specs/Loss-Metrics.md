@@ -206,6 +206,33 @@ confirmation; `unknown` stays `unknown` until they do.
   | TimescaleDB          | SQL         | Continuous aggregates and retention policies, in the hub's own Postgres; an adapter of its own.            |
   | InfluxDB, ClickHouse | their own   | An adapter per backend, written on demand.                                                                 |
 
+<a id="loss-areq6"></a>
+
+### LOSS-AREQ6: The exporter never waits on the hub `[status:proposed]`
+
+- _Outcome_: A scrape of the proxy's `/metrics` (and its status document) never waits on a read of the hub's
+  limit history. The exporter serves the loss counters it computed last and, when they are older than the
+  refresh interval (5 minutes), starts one refresh in the background; a second scrape during that refresh
+  starts no other. Before the first refresh has finished the two ULL families have no series
+  ([LOSS-INV1](#loss-invs)). Each history read has its own timeout (5 s) and at most 8 run at once, so a
+  refresh over `n` account-windows ends within `ceil(n / 8) x 5` seconds however slow the hub is; a read that
+  times out is skipped like any failed read. Serving the last values never lowers a counter, because the
+  exporter keeps each series at its maximum. A hub outage stays visible: the exporter carries the time of
+  the last refresh in which a history was read, and counts every read by its result.
+- _Measure_: with a history source that never answers, a scrape after the cache has expired returns within
+  200 ms with the values of the last refresh, and no second refresh starts while the first runs; a read that
+  stalls is cut at its timeout while the other accounts are counted, and the read counter and the refresh
+  timestamp show it ([LOSS-T-21, LOSS-T-22](#loss-tests)).
+- _Rationale_: on 2026-12-01 the hub answered slowly from 01:47:58, the proxy logged `failed=48` timeouts at
+  each refresh, and every `ah_llm_proxy_*` series dropped out of Prometheus for 2 to 3 minutes about every 6
+  minutes: the render awaited the refresh while holding the cache lock, so each scrape after the cache
+  expired waited for 48 reads of up to 10 s each, eight at a time, and the probe's 3-second scrape gave up.
+  A slow or dead hub hid the proxy's own health.
+- _Observation_: `ah_llm_proxy_loss_last_refresh_timestamp_seconds` (gauge, Unix seconds of the end of the
+  last refresh that read at least one history; absent until then) and
+  `ah_llm_proxy_loss_history_reads_total{result}` (counter; `result` is `ok`, `timeout` or `failed`; the three
+  series exist at 0 once a history source is set).
+
 <a id="loss-invs"></a>
 
 ## Invariants
@@ -259,6 +286,11 @@ Every counter never decreases.
   `account-limits:write` token does not read, and the scope opens no other route of the
   [`account-limits` source](Account-Limits-Dashboard.md#rest-api). Without the scope the reads fail, the
   windows are skipped and logged, and the two families have no series (milestone LSM2b).
+- **Background refresh** ([LOSS-AREQ6](#loss-areq6)). `LossFeed::collect`, which the status document and
+  `/metrics` call, returns the last computed status without waiting and, when it is stale and no refresh is
+  running, spawns one; the running refresh is marked by a flag that a drop guard clears, so a refresh that
+  fails or panics never blocks the next one. `LossFeed::refresh_now` waits for the refresh and is for tests
+  and offline use. The per-read timeout is the exporter's, independent of the HTTP client's.
 - **Standing.** The detector reads each account's standing at the rollover from the account standing of the
   Model-Access plan (MAS-AREQ8). Without that source the detector applies the rule LOSS-AREQ1 gives for its
   absence: a window counts as `unreachable` only when an observed account fault held the account back at the
@@ -325,6 +357,8 @@ interleaved conversation is a new prefix and not a loss.
 | LOSS-T-18 | A ledger driven past the segment bound keeps at most two segments and one checkpoint; a restart after the rotation exports the same counters as before it; a session idle past the retention period starts again with `first_turn`.                                                                                                                                                                                                                             | the real feed on a temporary state directory, a fake clock                      |
 | LOSS-T-19 | A real `serve-remote` with a hub verifier and a service token with `account-limits:read` exports both ULL families from the hub's history after the proxy reported a window that ended; with a write-only token it exports none.                                                                                                                                                                                                                                | the real `serve-remote` binary and the real hub in process                      |
 | LOSS-T-20 | A restart after the hub has pruned every reading of a loss window exports the same ULL totals as before it; the same rollover seen twice writes one window-outcome row.                                                                                                                                                                                                                                                                                         | the hub database with its retention run on a fake clock, the real exporter      |
+| LOSS-T-21 | With a history source that stalls, a scrape after the cache expired returns within 200 ms with the last refresh's values, starts one background refresh however many scrapes follow, and the counters fill once the source answers again.                                                                                                                                                                                                                       | a history source that blocks until released, the real exporter                  |
+| LOSS-T-22 | One account's read stalls: the refresh ends at the read timeout, the other accounts are counted, `reads_total{result="timeout"}` counts the stalled read and the refresh timestamp advances; with every read failing it does not.                                                                                                                                                                                                                               | same, with a paused tokio clock                                                 |
 
 **Falsifying mutations.** Each test names one that must turn it red.
 
@@ -342,3 +376,7 @@ interleaved conversation is a new prefix and not a loss.
 | LOSS-MUT-10 | The checkpoint omits the totals: a restart after rotation starts the counters from zero.       | LOSS-T-18            |
 | LOSS-MUT-11 | The segment never rotates.                                                                     | LOSS-T-18            |
 | LOSS-MUT-12 | The ULL totals are summed over the retained readings instead of the window-outcome rows.       | LOSS-T-20            |
+| LOSS-MUT-13 | `collect` awaits the refresh when the cache is stale.                                          | LOSS-T-21            |
+| LOSS-MUT-14 | No single-flight guard: every stale scrape starts a refresh.                                   | LOSS-T-21            |
+| LOSS-MUT-15 | No per-read timeout.                                                                           | LOSS-T-22            |
+| LOSS-MUT-16 | The refresh timestamp advances after a refresh in which every read failed.                     | LOSS-T-22            |

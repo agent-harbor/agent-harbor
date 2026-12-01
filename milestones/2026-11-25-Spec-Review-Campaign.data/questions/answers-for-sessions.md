@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage -->
 
 <!-- cspell:words omnibox -->
 
@@ -1529,3 +1529,79 @@ read` and the chrome title `No known input required`." For `control-center-error
 - Drafted wording, verbatim from `Q-1076.md`:
 
   **Recommendation.** (a): it keeps the store's sharing model simple and matches the 0755/0644 modes already specified. Drafted wording, a new first paragraph of §"ACL And Permission Model": "A system shared store holds only artifacts that every user of the host may read. A realization whose inputs any user may not read (a private source, a credentialed fetch) is refused by the system daemon and realized in the caller's per-user store. `QueryRoots` and `Status` return the caller's own rows, and every user's only to a member of the store's administrators group."
+
+### Q-1077 — Split, as built (2026-12-01)
+
+- Decision: M70 has two parts, as built and run: a sandboxed gate, and a separate real-host qualification that the user starts; the isolation rule keeps no exceptions.
+- Applies to: Inbox entry `re050/new:9` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d068/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1077.md`:
+
+  **Recommendation.** (a): it matches what was built and run, and keeps the isolation rule without exceptions. Drafted §"Purpose" second paragraph: "M70 has two parts. The **gate** runs the whole profile against a fixture home and the `HKCU\Software\Reprobuild-Tests` subkey, under the suite's isolation rules (Test-Suite-Architecture-Guidelines §"Tests Do Not Change the Invoking User's Home"), and runs in every suite. The **real-host qualification** applies the same profile to the user's own host and `~/dotfiles`; it runs only when the user starts it, is never discovered by a suite run, and begins with the recovery proof of §"Pre-Flight"."
+
+### Q-1079 — Bump at next full re-run (2026-12-01)
+
+- Decision: `chain-snapshot@3`, which requires the six facts, is introduced at the next full producer re-run, replacing the in-place `@1`/`@2` exception.
+- Applies to: Inbox entry `re050/new:11` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1079.md`:
+
+  **Drafted wording (option 1), replacing the exception in §5.2a:**
+
+  > The six facts of §5.3 are required from `blocktracer/chain-snapshot@3` on. A reader
+  > accepts `@1` and `@2` without them and refuses a `@3` that lacks one, naming the member
+  > and this rule.
+
+  The gap plan would be a deliverable in `Chain-Producer-Contract.milestones.org`, attached to
+  the next full producer re-run. No issue is needed: the decision is already recorded as open
+  in the document.
+
+### Q-1080 — Format + generation + pointer (2026-12-01)
+
+- Decision: search index paths separate the format from the rebuild generation, `/idx/hash/{format}/{gen}/{prefix}.bin`, with a short-lived `current.json` pointer, and the same layout for names.
+- Applies to: Inbox entry `re050/new:12` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1080.md`:
+
+  **Drafted wording, Search-And-Routing §5:**
+
+  > ```
+  > /idx/hash/current.json                    the generation and the formats it is published in
+  > /idx/hash/{format}/{gen}/{prefix}.bin
+  > ```
+  >
+  > A rebuild publishes a new `{gen}` and then moves `current.json`. A shard URL is never
+  > rewritten. `{format}` changes only when the stored bytes change shape (§5.5).
+
+  The same layout would go in §6 for names, in the Static-Site-Architecture §2.9 registry
+  rows (`/idx/*/current.json` mutable, 0 s / s-maxage 5 + SWR), and in Publishing-And-Caching
+  §4.
+
+### Q-1073 — DPA; new provider off (2026-12-01)
+
+- Decision: the DPA's objection timeline governs a new LLM sub-processor, and a new provider serves no existing SKU configuration until the Partner enables it.
+- Applies to: Inbox entry `re050/new:5` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1073.md`:
+  - **Drafted wording (a)**, program § 13.4 sub-processor bullet: "Changes to this list follow the
+    DPA (§6.4 notice, §6.5 objection). A newly added LLM sub-processor receives no content of an
+    existing SKU until the Partner enables it for that SKU (Schedule L §7.2)." PA § 13.4 says the
+    same and drops its own objection timing. Schedule L § 7.2 gains: "A provider added to Schedule D
+    after a SKU's configuration is disabled for that SKU until the Partner enables it."
+
+### Q-1083 — State only (2026-12-01)
+
+- Decision: the anonymous job `GET` returns only the coarse public state, with no time; `acceptedAt` is returned only in the `POST` response.
+- Applies to: Inbox entry `re050/new:15` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1083.md`:
+
+  **Drafted wording (option 1), §5.3.2 response table:**
+
+  > | `acceptedAt` | Returned to the requester by `POST` only; the anonymous `GET` omits it (Threat-Model BT-25) |
+
+  This finding is waiting in the ledger (F13).
+
+### Q-1082 — block suggestions check coverage; name search gets prefix postings (2026-12-01)
+
+- Decision: options a1 and b2. Block suggestions offer only blocks within published coverage; name search gets prefix
+  postings, so as-you-type autocomplete works.
+- **Wording pending:** the operator asked "but doesn't the spec already define how the prefix postings should be done?". A fork is checking the spec; if it already defines prefix postings,
+  the drafted wording cites that definition instead of restating it. Do not apply the draft in `Q-1082.md` until the
+  fork's result is recorded here.
+- Applies to: Inbox entry `re050/new:14` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
