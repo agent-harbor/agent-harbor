@@ -29,9 +29,9 @@
 //!   ([`crate::history::migration::daemon_database_key_loader`], built by the
 //!   factory the program installed with [`install_daemon_database_key_loader`]),
 //!   happens at most once per file per process, and installs the key here.
-//!   A plaintext file is opened without a key and without a load, and only
-//!   the daemon converts a plaintext file (an installed or loaded key never
-//!   converts one).
+//!   A plaintext file is opened without a key and without a load. No open
+//!   converts a plaintext file, the daemon's included (SDS-AREQ14): that is
+//!   the gated step, [`crate::daemon_db_conversion::convert_database`].
 //!
 //! The key never appears in an environment, an argument, a file this module
 //! writes, or a log line.
@@ -60,8 +60,10 @@ pub const TEST_DAEMON_DB_KEYING_ENV: &str = "AH_TEST_DAEMON_DB_KEYING";
 /// on them, each a separate change to this constant.
 pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool = cfg!(target_os = "linux");
 
-/// Whether `daemon.sqlite` is keyed: the daemon keys it at start (SDS3 step
-/// 4), and an opener that creates it creates it encrypted ([`key_for_open`]).
+/// Whether a new `daemon.sqlite` is created encrypted: the daemon's start
+/// and an opener that creates the file create it under the daemon key (SDS3
+/// step 4, [`key_for_open`]). It never converts an existing plaintext file
+/// (SDS-AREQ14).
 ///
 /// **On in a release build on Linux** ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`],
 /// plan step 6), off in a release build elsewhere. It is a code decision,

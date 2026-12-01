@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-26
-  :current_milestone: CLD-M1
+  :last_updated: 2026-12-01
+  :current_milestone: live checks (all five code milestones are merged)
   :manager: @cloud-mgr
-  :next_steps: CLD-M2: built, tested and merged (agent-harbor PR 708, 717a7ff3b5); partially_completed until the five live checks run on an operator-cleared canary account (approval answer, HTTP create, archive/delete, multi-repo attach, watch), after which it can be marked completed.
+  :next_steps: CLD-M1..M5 are built, tested and merged into =agents= (PRs 708, 711, 712, 713, 714). Open: the live checks on an operator-cleared account (CLD-M1's refresh-token route and live login, CLD-M2's five, CLD-M3's canary push and delete in =cloud.preflight.canary-repository=, a real =claude --cloud= launch and the two GitHub calls, CLD-M4's approval answer, archive and limit follow-up, CLD-M5's multi-attach measurement), and wiring =AccountLogins= to CLD-M1's vault login. They wait for the operator's canary repository and a cleared account.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -20,17 +20,18 @@
 ** Executor table
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
-   | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
-   | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
-   | CLD-M3 preflight + launcher + depletion | nixos-ci-bare-001:cld-launch@cloud-mgr | ~/ah/fixes/cld-launch | M1 (through a login trait), M2 |
-   | CLD-M4 events + waiting states | nixos-ci-bare-002:cld-events@cloud-mgr | ~/ah/fixes/cld-events | M2 |
-   | CLD-M5 land + multi-repo | nixos-ci-bare-002:cld-land@cloud-mgr | ~/ah/fixes/cld-land | M2 |
+   | CLD-M1 login | nixos-ci-bare-001:cld-login@cloud-mgr (done, PR 713) | ~/ah/fixes/cld-login (removed) | none |
+   | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr (done, PR 708) | ~/ah/fixes/cld-registry | none |
+   | CLD-M3 preflight + launcher + depletion | nixos-ci-bare-001:cld-launch@cloud-mgr (done, PR 714) | ~/ah/fixes/cld-launch (removed) | M1 (through a login trait), M2 |
+   | CLD-M4 events + waiting states | nixos-ci-bare-002:cld-events@cloud-mgr (done, PR 711) | ~/ah/fixes/cld-events | M2 |
+   | CLD-M5 land + multi-repo | nixos-ci-bare-002:cld-land@cloud-mgr (done, PR 712) | ~/ah/fixes/cld-land | M2 |
+   | live checks (all five) | to launch when the operator names the canary repository and clears an account | a fleet host with the account's vault login | M1..M5 |
 
 * Milestones
 
 ** CLD-M1: Full-login custody and unattended re-login
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on:
    :complexity: large
    :END:
@@ -51,6 +52,9 @@
       description: hermetic mock of the login mail; the live run is an operator-observed step
       status: passing
       notes: hermetic (crates/ah-cli/tests/credentials_full_login_cld_m1.rs: real Chromium consent through the CLI's ProfileReloginDriver, the real CM5 email-login driver against the sign-in mock; crates/ah-credentials/src/claude_full_relogin_tests.rs). The live run against claude.ai and the dedicated Gmail channel is an operator-observed step.
+
+*** Notes
+    - 2026-12-01, status: =partially_completed=. The mint, custody, refresh and email re-login are merged into =agents= (PR 713, merge commit =8b3c12e154=) with the adversarial review's fixes (the PR's first comment). ah-cli results on head =891c1bab97=: =credentials_full_login_cld_m1= 3/3, =cloud_cli= 1/1, =claude_email_login_m23= 9 of 10 (the real-Chromium end-to-end test ran and passed); the one failure, =test_probe_trigger_driver_requests_sign_in_mail=, is a race in a test this PR does not touch, recorded in =issues/2026-11-26-the-claude-email-login-probe-test-reads-the-relay-record-before-the-relay-writes-it.org=. Still pending: the first deliverable (does a vault refresh token give a working =claude --cloud= login) and the live login, both of which need the operator's one-time login through =fleet-campaign ask-creds=.
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
@@ -126,7 +130,7 @@
 
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on: CLD-M1, CLD-M2
    :END:
 
@@ -137,42 +141,43 @@
     - [X] =ah cloud launch= (CLD-AREQ7): the preflight gate, one launcher per host (slot locks), spacing and load limits, one shared clone per repository per host, the trust entry in the account's own =.claude.json=, the pty runner, the registry record per launch (batch, task key, repository, revision, account, host) and the host's launch log (=cloud_launches=).
     - [X] Depletion policy (CLD-AREQ10) as one pure function (=ah_claude_cloud::depletion::choose_account=) with table tests; a stale reading answers =Refresh= and =launch --account auto= probes it; usage readings from the sessions' =rate_limit_event=s (=status=, =watch=, canary, probe) and =ah account-limits=, shared through the registry; the session share calibrated per account from observed deltas.
     - [ ] Live checks on an operator-cleared account: a real canary push and delete in the canary repository the operator designates; a real =claude --cloud= launch from the shared clone on the local branch =ah-cloud/launch=; the two GitHub calls answered live (the shapes are binary-verified only).
-    - [ ] Wire =AccountLogins= to CLD-M1's vault-held login once it lands.
+    - [ ] Wire =AccountLogins= to CLD-M1's vault-held login (CLD-M1 landed in PR 713, so this is unblocked; a follow-up, not a live check).
 
 *** Verification
     - test_name: preflight_catches_missing_github_connection
       description: a mock account without the GitHub connection fails the named check (=github=), the later checks are skipped and no canary is launched; the GitHub call carries the organization header (crates/ah-claude-cloud/tests/launcher_and_preflight.rs)
-      status: pending
+      status: passing
     - test_name: depletion_policy_table
       description: chosen account for fixed utilization and reset inputs: soonest weekly reset, ties by weekly then five-hour utilization then label, floors per window and per account, rejected windows, no fresh preflight, waiting on the limit, stale readings refreshed and never assumed, every reason named when nothing is usable; the same answer in either input order (crates/ah-claude-cloud/src/depletion.rs)
-      status: pending
+      status: passing
     - test_name: preflight_passes_with_a_fresh_real_reading_and_names_repo_access_failures
       description: over the scrubbed real list and rate-limit captures, a full pass; a 16-minute-old reading fails =headroom=; GitHub not connected and an undetermined app state fail =repo-access=; a canary that waits on the attach approval fails =canary=
-      status: pending
+      status: passing
     - test_name: launcher_reads_the_three_lines_from_a_fake_claude_under_a_pty
       description: a fake =claude= that refuses without a terminal prints the three lines under the launcher's pty; it runs in the clone, as the account's config dir, with the ambient token variables removed; a run without the lines, the trust question and a hang (its process group killed) are refused by name
-      status: pending
+      status: passing
     - test_name: preflight_then_launch_records_the_session_and_gates_the_next
       description: the real =ah= binary with a fake =claude= and local "GitHub" repositories: no preflight refuses (exit 13); a preflight passes with its canary in the canary repository's clone and records itself and the canary's reading; =launch --account auto= drains the preflighted account from the remote's revision and records every launch fact; the spacing, an unchecked repository, an account without a preflight and the load threshold refuse with nothing launched
-      status: pending
+      status: passing
     - test_name: preflight_names_the_failed_check_and_launch_refuses_it
       description: the binary exits 12 naming =github=, the launch is refused as =preflight_failed=, and without a canary repository, or with one that is not =owner/name=, the canary fails closed naming =cloud.preflight.canary-repository=
-      status: pending
+      status: passing
     - test_name: calibration_is_the_median_per_launch_rise_clamped
       description: the session share is the median rise per launch between consecutive readings of one weekly window, clamped, and the configured value with fewer than three samples (crates/ah-claude-cloud/src/usage.rs)
-      status: pending
+      status: passing
     - test_name: cloud_account_records_merge_and_share
       description: the account-record store keeps one row per key, the newer copy wins in any order, a change clears =shared= and the hub's equal answer sets it, an invalid record writes nothing (real SQLite)
-      status: pending
+      status: passing
 
 *** Notes
     - 2026-11-26, decisions of =cloud-mgr=: the defaults =headroom-floor= 0.05 and =session-share= 0.003 are accepted, configurable per account, and stated in the spec as estimates from the manual run, with the calibration rule; preflight results and usage readings go through the registry of CLD-M2 (hub when reachable, local fallback), each record carrying host, account and time.
     - Known limit, accepted for CLD-M3: two hosts can both see headroom on one account and both launch. The policy decides from the freshest API reading, which is the account's global utilization, so the overshoot is bounded by the launches in flight between two readings. Follow-up: a reservation shared through the hub.
     - The launch log =cloud_launches= stays on each host (the host gate's own state); the calibration therefore reads that host's launches. The session records every host sees carry the launch facts.
+    - 2026-12-01, status: =partially_completed=. Merged into =agents= through the landing queue (PR 714, merge commit =b21758bfc7=). Results on the final tree (PR 714): ah-config-types 410/410, ah-claude-cloud 88/88, ah-local-db (=migration_policy= and the cloud tests) 13/13, ah-rest-server =cloud_sessions_api= 2/2, ah-cli cloud_launch, cloud_registry, cloud_watch and cloud_land 14/14, and every commit's hooks with the whole-workspace clippy. The migration is =20261130000100_cloud_launcher= (renumbered after VAM-M4 and M9d landed). Exit codes: CLD-M1 owns 11 (=trusted_device_required=), so this milestone's =preflight_failed= is 12 and =launch_refused= is 13. Open: the live checks (the canary repository name is pending from the operator) and wiring =AccountLogins= to CLD-M1.
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on: CLD-M2
    :END:
 
@@ -186,32 +191,32 @@
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
       description: a session entering waiting-approval is published to fleet-attention with its pending command (CLD-AREQ4, CLD-AREQ11)
-      status: pending
+      status: passing
     - test_name: limit_followup_after_reset
       description: a waiting-limit session gets the follow-up message only after its reset time has passed (CLD-AREQ11)
-      status: pending
+      status: passing
     - test_name: batch_complete_is_published_once
       description: a batch's completion (every session finished, archived or failed) is published once per member count to both sinks; --batch watches only that batch (CLD-AREQ4)
-      status: pending
+      status: passing
     - test_name: a_failed_sink_is_retried_from_its_checkpoint
       description: a failing coordinator command holds its events back and receives them in order at the next pass; fleet-attention is not held back
-      status: pending
+      status: passing
     - test_name: approve_follows_the_repository_policy
       description: ah cloud approve allows only under a matching repository, tool and command rule (a chained command never matches), denies without one, refuses a stale request id or nothing pending with exit 9, posts the binary-shaped control_response and records who approved what (CLD-AREQ3, CLD-AREQ11)
-      status: pending
+      status: passing
     - test_name: auto_rule_answers_once
       description: an auto rule lets the watcher answer a matching request once per request id, recorded as ah-cloud-watch@<host> and routed to the coordinator only
-      status: pending
+      status: passing
     - test_name: the_default_coordinator_needs_no_configuration
       description: with coordinator-command absent each event runs ai --record-event --type=<kind> --summary=<summary> --host=<host> from PATH, once; coordinator-command = [] turns it off; without ai on PATH the watcher warns and still publishes (CLD-AREQ4)
-      status: pending
+      status: passing
     - test_name: archive_after_land_waits_for_a_verified_endpoint
       description: nothing is archived while the endpoint is unverified; once verified only a landed, finished session is archived (mock archiver; the HTTP archiver posts {} to …/archive)
-      status: pending
+      status: passing
 
 ** CLD-M5: Land and multi-repo
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on: CLD-M2
    :END:
 
@@ -231,7 +236,7 @@
       status: passing
     - test_name: land_applies_patch_bundle_on_fleet_host
       description: a session that could push only its issue repository left a two-commit format-patch bundle beside its issue; land --bundle-from-session reads it from the session's branch, applies it with its authorship on a fleet checkout of the other repository, runs that repository's gates and pushes; a bundle named for another repository, a file that is not format-patch output, a missing path, an already-applied bundle and a bundle that no longer applies are refused with nothing pushed (CLD-AREQ8, CLD-AREQ9)
-      status: pending
+      status: passing
     - test_name: cloud_session_lands_are_joined_per_target_and_source
       description: the record's lands entries are joined per (target, branch, source) by the newer updated_at_ms, as a semilattice; lands are validated (sorted, at most 20, one line, no secrets); the SQLite and PostgreSQL stores round-trip them (cloud_sessions_merge_mark_shared_and_refuse_conflicts, cloud_sessions_roundtrip_on_real_postgres)
       status: passing

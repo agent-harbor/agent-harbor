@@ -572,7 +572,10 @@ configurable per capability. A window of `0` is a valid setting: the step
 happens at once and is not announced in the inbox (it is still audited). It is
 never the default for a capability that changes or sends something outside
 Agent Harbor; it is the default for a capability of class `read` or `local`
-(APR-AREQ9).
+(APR-AREQ9). _(For connector capabilities an organization may turn
+windows off with `connectors.cancel_windows = "off"`:
+[Department-SaaS-Connectors.md → Configuration knobs](Department-SaaS-Connectors.md#configuration-knobs);
+approved 2026-12-01 by ZK (drop-in package).)_
 
 ✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16,
 Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-AREQ7
@@ -827,7 +830,10 @@ policy.
    (relayed by fm-mgr))_. A step outside the limits is `approval` and is
    routed to a person.
    A step in another currency than the limits' is outside them; it is not
-   converted. Limits bind only steps the server settles, so a capability of
+   converted _(except, for connector capabilities, where the organization
+   turns on `connectors.currency_conversion`:
+   [Department-SaaS-Connectors.md → Amounts in minor units and other currencies](Department-SaaS-Connectors.md#amounts-in-minor-units-and-other-currencies);
+   approved 2026-12-01 by ZK (drop-in package))_. Limits bind only steps the server settles, so a capability of
    class `read` or `local` takes no limit fields. A limit field that no
    operation the entry's key matches can take (per the registry, for example
    `templates` on a payment, or an amount on a capability with no amount) is

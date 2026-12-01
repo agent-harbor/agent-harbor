@@ -1,0 +1,4401 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* policies-git-branching-landing: updating an existing submission has no complete ref update or retry protocol
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/updating an existing submission has no complete ref update or retry protocol
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: updating an existing submission has no complete ref update or retry protocol
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: upgrade compatibility and rollback are unspecified
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/upgrade compatibility and rollback are unspecified
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: upgrade compatibility and rollback are unspecified
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ops-security-secrets: a compromised edge can turn the installer into a control zone compromise
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/a compromised edge can turn the installer into a control zone compromise
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: a compromised edge can turn the installer into a control zone compromise
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ops-security-secrets: a final cleanup step does not bound bootstrap authority after a crash
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/a final cleanup step does not bound bootstrap authority after a crash
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: a final cleanup step does not bound bootstrap authority after a crash
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #16: spec metacraft-dev-guidelines c8d3ba9 (minimize-manual-operator-steps.md) landed, but gap record owed: ledger L4 (Token Factory token minted with no provider-enforced expiry); ledger-waiting.json drafted the gap record as provisional and it is not filed in metacraft-pm issues/ at latest db61cc63 (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: a public certificate does not make a loopback service reachable by a remote webhook
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/a public certificate does not make a loopback service reachable by a remote webhook
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: a public certificate does not make a loopback service reachable by a remote webhook
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines be99af7 (policies/environment-domains-and-dev-certificates.md); gap: none (rationale text)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-ops-security-secrets: a subscribable stream is treated as a reliable remediation handoff
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/a subscribable stream is treated as a reliable remediation handoff
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: a subscribable stream is treated as a reliable remediation handoff
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #14: spec metacraft-dev-guidelines 3c51a5c (alerting-methodology.md) landed, but gap record owed: ledger L2 (no agent subscriber resumes the ntfy stream); ledger-waiting.json drafted the gap record as provisional and it is not filed in metacraft-pm issues/ at latest db61cc63 (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: a valid edge signature can still be an untrusted identity assertion
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/a valid edge signature can still be an untrusted identity assertion
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: a valid edge signature can still be an untrusted identity assertion
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #17: duplicate of metacraft-pm issues/2026-11-28-the-gateway-threat-model-counts-an-edge-signed-assertion-as-no-trusted-edge-assertion.md (provisional, evidence da6afba); spec metacraft-dev-guidelines 5496ccc (deployment-security-architecture.md, on latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: ci secret delivery has no source trust gate
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/ci secret delivery has no source trust gate
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: ci secret delivery has no source trust gate
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #18: below the bar (low), no record; spec metacraft-dev-guidelines 9b8d051 (dev-credentials.md, on latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: credential set names can collide in their override variable
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/credential set names can collide in their override variable
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: credential set names can collide in their override variable
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 09212fa (policies/dev-credentials.md); implementation gap moved to ledger L2 below the bar
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-ops-security-secrets: evidence sink failure has no specified safe operating state
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/evidence sink failure has no specified safe operating state
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: evidence sink failure has no specified safe operating state
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-921
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: executable path monitoring is not the stated compensating control for interpreted or jit generated code
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/executable path monitoring is not the stated compensating control for interpreted or jit generated code
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: executable path monitoring is not the stated compensating control for interpreted or jit generated code
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #24: spec metacraft-dev-guidelines 514d77c (deployment-security-architecture.md, on latest); gap record metacraft-pm issues/2026-11-30-the-gateway-threat-model-compensates-its-luajit-w-x-exception-with-a-detector-that-cannot-see-in-memory-code.md (open, 4ac4a0e)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: expiry detection is provided without a renewal path for live host services
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/expiry detection is provided without a renewal path for live host services
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: expiry detection is provided without a renewal path for live host services
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re052/new:4
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-ops-security-secrets: full triggering request capture lacks a pre trigger retention mechanism
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/full triggering request capture lacks a pre trigger retention mechanism
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: full triggering request capture lacks a pre trigger retention mechanism
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-920
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: highest number seen does not define revocation freshness or rollback recovery
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/highest number seen does not define revocation freshness or rollback recovery
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: highest number seen does not define revocation freshness or rollback recovery
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #20: spec metacraft-dev-guidelines 1a19e2a (license-signing-operations.md, on latest); gap record: the section's "Status: planned" and metacraft-pm issues/2026-11-28-the-licence-key-compromise-runbook-relies-on-a-root-and-a-key-management-service-that-are-not-built.md (open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: non production tls authority is not separated from production authority
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/non production tls authority is not separated from production authority
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: non production tls authority is not separated from production authority
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #22: spec metacraft-dev-guidelines 397a40f (environment-domains-and-dev-certificates.md, on latest); gap record metacraft-pm issues/2026-11-30-the-development-root-ca-carries-no-name-constraints-so-its-key-can-sign-any-public-name.md (open, 50b5b8e)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: read only production authority does not make analyst prompt injection non actionable
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/read only production authority does not make analyst prompt injection non actionable
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: read only production authority does not make analyst prompt injection non actionable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #23: spec metacraft-dev-guidelines ab35dec (deployment-security-architecture.md) landed; containment planned in metacraft-pm customer-identity-sso.Threat-Model.md G-12 -> SSO-M5c/SSO-M8, but the confidentiality-test gap is owed: ledger L6 (could instead be an SSO-M8 deliverable); ledger-waiting.json drafted the gap record as provisional and it is not filed in metacraft-pm issues/ at latest db61cc63 (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: retirement does not preserve only pre compromise licenses
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/retirement does not preserve only pre compromise licenses
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: retirement does not preserve only pre compromise licenses
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #19: spec metacraft-dev-guidelines ad933bc (license-signing-operations.md) landed, but gap record owed: ledger L5 (no path to reissue honest CTLs after a revocation); ledger-waiting.json drafted the gap record as provisional and it is not filed in metacraft-pm issues/ at latest db61cc63 (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: rotation has no bounded transition from new secret to revoked old secret
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/rotation has no bounded transition from new secret to revoked old secret
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: rotation has no bounded transition from new secret to revoked old secret
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #15: spec metacraft-dev-guidelines a136fe4 (dev-credentials.md) landed, but gap record owed: ledger L3 (infra rotation commands record no retire-by date); ledger-waiting.json drafted the gap record as provisional and it is not filed in metacraft-pm issues/ at latest db61cc63 (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: scheme b does not isolate production cookies from development or staging
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/scheme b does not isolate production cookies from development or staging
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: scheme b does not isolate production cookies from development or staging
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #21: below the bar (low), no record; spec metacraft-dev-guidelines bc19b09 (environment-domains-and-dev-certificates.md, on latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: snapshot failure can block both containment and investigation
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/snapshot failure can block both containment and investigation
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: snapshot failure can block both containment and investigation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #11: spec metacraft-dev-guidelines fd9c01f (deployment-security-architecture.md, on latest); gap record planned: metacraft-pm customer-identity-sso.Threat-Model.md G-12 -> SSO-M5c, SSO-M8
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: the current recovery procedure depends on planned infrastructure
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/the current recovery procedure depends on planned infrastructure
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: the current recovery procedure depends on planned infrastructure
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ops-security-secrets: the dead man s switch does not cover the notification path it relies on
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/the dead man s switch does not cover the notification path it relies on
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: the dead man s switch does not cover the notification path it relies on
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ops-security-secrets: the documented version override does not reach the installer
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/the documented version override does not reach the installer
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: the documented version override does not reach the installer
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 73cb685 (policies/product-install-domains.md); gap: none (no other copy of the command)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-ops-security-secrets: the prescribed egress settings also block incoming public clients
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/the prescribed egress settings also block incoming public clients
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: the prescribed egress settings also block incoming public clients
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #10: spec metacraft-dev-guidelines 949b6bf (deployment-security-architecture.md, on latest); gap record none needed: no public listener uses the CONF-1 lists
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ops-security-secrets: the serialized keyring cannot express its stated verification model
+:PROPERTIES:
+:ID: r1/policies-ops-security-secrets/the serialized keyring cannot express its stated verification model
+:ROUND: r1
+:CLUSTER: policies-ops-security-secrets
+:KEY: the serialized keyring cannot express its stated verification model
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re052/new:3
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: a compilation wide define is presented as a module scoped exemption
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/a compilation wide define is presented as a module scoped exemption
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: a compilation wide define is presented as a module scoped exemption
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 0bcb9c4 (policies/how-to-develop-custom-nim-linters.md); gap: none (nothing sets the define)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: a new repository becomes usable before its protections exist
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/a new repository becomes usable before its protections exist
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: a new repository becomes usable before its protections exist
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d009 #12: spec metacraft-dev-guidelines 52438c7 (how-to-create-new-repositories.md, on latest); gap record none needed: operator procedure, no tool encodes the old order (infra not checked by d009)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: added only checks do not enforce the stated future file restrictions
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/added only checks do not enforce the stated future file restrictions
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: added only checks do not enforce the stated future file restrictions
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 6424e12 (policies/repo-requirements.md); implementation gap moved to ledger L3 below the bar; strict expected-failure test devops-modules agents f96f566
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: exact storage types do not define deterministic charge calculation
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/exact storage types do not define deterministic charge calculation
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: exact storage types do not define deterministic charge calculation
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar (clears_bar false): spec 8433690 on metacraft-dev-guidelines latest (policies/database-design-guidelines.md); money-computing specs already state rounding
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: logging a missing prerequisite can still turn a required test into success
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/logging a missing prerequisite can still turn a required test into success
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: logging a missing prerequisite can still turn a required test into success
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #25: spec metacraft-dev-guidelines e7e1928 (recorder-test-requirements.md, repo-requirements.md, on latest); gap record planned: metacraft-pm milestones/CI-Test-Coverage.milestones.org ground rules and CIC-1/CIC-4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: mandatory transaction pooling and prepared statements lack a compatibility contract
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/mandatory transaction pooling and prepared statements lack a compatibility contract
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: mandatory transaction pooling and prepared statements lack a compatibility contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar (clears_bar false): spec 7a37c91 on metacraft-dev-guidelines latest (policies/database-design-guidelines.md); code matches
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: product default branch requirements contradict the creation and governance procedure
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/product default branch requirements contradict the creation and governance procedure
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: product default branch requirements contradict the creation and governance procedure
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 193e9c0 (policies/how-to-create-new-repositories.md); residual survey of existing product repos in ledger L5
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: release authorization is attached to tag creation not to an approved and verified commit
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/release authorization is attached to tag creation not to an approved and verified commit
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: release authorization is attached to tag creation not to an approved and verified commit
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re036/Q-923; Q-922 (spec fb1fd9d landed; the ancestry check cannot be implemented until Q-923 settles which branch is tagged)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: repository name normalization is not collision safe
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/repository name normalization is not collision safe
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: repository name normalization is not collision safe
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar, moved to ledger L1 (reports/d081/ledger-waiting.json): spec 0a16245 on metacraft-dev-guidelines latest (policies/how-to-create-new-repositories.md); failing test devops-modules provisional/resource-key-collision-rejected ccd7ffb
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: splitting operational stores removes atomicity without requiring a replacement protocol
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/splitting operational stores removes atomicity without requiring a replacement protocol
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: splitting operational stores removes atomicity without requiring a replacement protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-repo-code-quality-testing: tenant movement has no single writer cutover invariant
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/tenant movement has no single writer cutover invariant
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: tenant movement has no single writer cutover invariant
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-repo-code-quality-testing: the blanket remote write recommendation can contradict the declared rpo
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the blanket remote write recommendation can contradict the declared rpo
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the blanket remote write recommendation can contradict the declared rpo
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #28: spec metacraft-dev-guidelines 96f2121 (database-design-guidelines.md, on latest); gap record none needed: back-office harness uses synchronous_commit = on
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: the documented windows symlink failure remains in two required instruction files
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the documented windows symlink failure remains in two required instruction files
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the documented windows symlink failure remains in two required instruction files
+:SEVERITY: LOW
+:STATE: awaiting-decision
+:REF: d109/Q-d109-2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: the event order oracle rejects valid control flow
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the event order oracle rejects valid control flow
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the event order oracle rejects valid control flow
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines b39c8b0 (policies/recorder-test-requirements.md); gap: none (wording)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the isolation requirements cover shard placement but not tenants sharing a shard
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the isolation requirements cover shard placement but not tenants sharing a shard
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the isolation requirements cover shard placement but not tenants sharing a shard
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #29: below the bar (low), no record; spec metacraft-dev-guidelines 0f60058 (database-design-guidelines.md, on latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: the json prohibition makes the named dap boundary nonconformant
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the json prohibition makes the named dap boundary nonconformant
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the json prohibition makes the named dap boundary nonconformant
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: spec fa67eb7 on metacraft-dev-guidelines latest (policies/nim-style-guide.md, DAP boundary); the separate replay-worker JSON question is d081 Q1, not this finding
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the license presence hook never runs under the shown configuration
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the license presence hook never runs under the shown configuration
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the license presence hook never runs under the shown configuration
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 9e8fc09 (policies/repo-requirements.md); gap: none (no repo copies the hook)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the macos benchmark runner retains the scheduling exposure explicitly fixed for linux
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the macos benchmark runner retains the scheduling exposure explicitly fixed for linux
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the macos benchmark runner retains the scheduling exposure explicitly fixed for linux
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec c4883a7 on metacraft-dev-guidelines latest (policies/continuous-benchmarking.md, ci-workflow-standards.md); gap record: open issue metacraft-pm issues/2026-11-30-general-self-hosted-macos-arm64-jobs-take-the-macos-benchmark-runner-because-it-keeps-githubs-default-labels.md (96f962e)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the mandatory hook adoption paths are incompatible for a nix and windows repository
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the mandatory hook adoption paths are incompatible for a nix and windows repository
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the mandatory hook adoption paths are incompatible for a nix and windows repository
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified (spec lags code): metacraft-dev-guidelines 92965df (policies/repo-requirements.md); gap: none (devops-modules already behaves so)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the normative oom example violates the no truncation invariant
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the normative oom example violates the no truncation invariant
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the normative oom example violates the no truncation invariant
+:SEVERITY: HIGH
+:STATE: checked
+:REF: d008 #26: spec metacraft-dev-guidelines 2712202 (nim-style-guide.md) landed, but gap record owed: ledger L7 (GL payload hooks truncate on malloc failure; tracker codetracer-pm); ledger-waiting.json drafted the gap record as provisional and it is not filed in codetracer-pm or metacraft-pm issues/ at latest (it waited for the old per-tracker bound; Q-001 now counts per bundle)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: the privilege boundary guidance rules out a valid mechanism without specifying an equivalent one
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the privilege boundary guidance rules out a valid mechanism without specifying an equivalent one
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the privilege boundary guidance rules out a valid mechanism without specifying an equivalent one
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d009 #9: spec metacraft-dev-guidelines 3ead8a6 (database-design-guidelines.md, on latest); gap record metacraft-pm issues/2026-11-30-six-cloud-database-definer-routines-are-executable-by-every-role-through-public.md (open, f082fd2)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: the promised pr comments and baseline updates lack their required authentication input
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the promised pr comments and baseline updates lack their required authentication input
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the promised pr comments and baseline updates lack their required authentication input
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: spec lags code; spec e367292 on metacraft-dev-guidelines latest (policies/continuous-benchmarking.md); trust-boundary part is a duplicate of an existing metacraft-pm record
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the reclamation proof is not bound to the lifetime of the resource using work
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the reclamation proof is not bound to the lifetime of the resource using work
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the reclamation proof is not bound to the lifetime of the resource using work
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-repo-code-quality-testing: the reference linter test does not load the linter it claims to test
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the reference linter test does not load the linter it claims to test
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the reference linter test does not load the linter it claims to test
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 427a718 (policies/how-to-develop-custom-nim-linters.md); gap: none (no repo carries the test)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-repo-code-quality-testing: the replay fence omits the commit boundary and snapshot boundary
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/the replay fence omits the commit boundary and snapshot boundary
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: the replay fence omits the commit boundary and snapshot boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #27: spec metacraft-dev-guidelines 23fe83e (database-design-guidelines.md, on latest); gap record none needed: no ReadOwnWrites implementation exists
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-repo-code-quality-testing: untrusted pr execution is prescribed without a corresponding runner trust boundary
+:PROPERTIES:
+:ID: r1/policies-repo-code-quality-testing/untrusted pr execution is prescribed without a corresponding runner trust boundary
+:ROUND: r1
+:CLUSTER: policies-repo-code-quality-testing
+:KEY: untrusted pr execution is prescribed without a corresponding runner trust boundary
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-401
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-build-engine-and-incremental-invalidation: a reviewed plan does not bound the mutations it authorizes
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/a reviewed plan does not bound the mutations it authorizes
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: a reviewed plan does not bound the mutations it authorizes
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: a single process memory maximum is learned as a tree reservation estimate
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/a single process memory maximum is learned as a tree reservation estimate
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: a single process memory maximum is learned as a tree reservation estimate
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: binary string inspection cannot prove provider relocation safety
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/binary string inspection cannot prove provider relocation safety
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: binary string inspection cannot prove provider relocation safety
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: cache tiers can discard the restrictions governing the cached bytes
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/cache tiers can discard the restrictions governing the cached bytes
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: cache tiers can discard the restrictions governing the cached bytes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: daemon restart forgets live vm memory reservations
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/daemon restart forgets live vm memory reservations
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: daemon restart forgets live vm memory reservations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: database permissions bypass per user query isolation
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/database permissions bypass per user query isolation
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: database permissions bypass per user query isolation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: direct fallback has no request drain or attempt fencing contract
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/direct fallback has no request drain or attempt fencing contract
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: direct fallback has no request drain or attempt fencing contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: engine death can release a work tree lock while its writer survives
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/engine death can release a work tree lock while its writer survives
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: engine death can release a work tree lock while its writer survives
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: gc lacks a specified reader lifetime interlock
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/gc lacks a specified reader lifetime interlock
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: gc lacks a specified reader lifetime interlock
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: graph identity and execution disagree about path aliases
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/graph identity and execution disagree about path aliases
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: graph identity and execution disagree about path aliases
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: graph production reads bypass the dependency model
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/graph production reads bypass the dependency model
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: graph production reads bypass the dependency model
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: inherited environment can affect outputs without entering any key
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/inherited environment can affect outputs without entering any key
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: inherited environment can affect outputs without entering any key
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: known incomplete level 1 records remain reusable
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/known incomplete level 1 records remain reusable
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: known incomplete level 1 records remain reusable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: nested clients can deadlock behind their own parent reservation
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/nested clients can deadlock behind their own parent reservation
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: nested clients can deadlock behind their own parent reservation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: non cacheability is conflated with freshness and output obligations
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/non cacheability is conflated with freshness and output obligations
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: non cacheability is conflated with freshness and output obligations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: o can still receive a complete evidence grade
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/o can still receive a complete evidence grade
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: o can still receive a complete evidence grade
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: output lock polling is not a reliable build completion signal
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/output lock polling is not a reliable build completion signal
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: output lock polling is not a reliable build completion signal
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: post execution input identities can describe bytes the action never consumed
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/post execution input identities can describe bytes the action never consumed
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: post execution input identities can describe bytes the action never consumed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: provider and interface can disagree while the build proceeds
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/provider and interface can disagree while the build proceeds
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: provider and interface can disagree while the build proceeds
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: republished output evidence can validate the wrong realization
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/republished output evidence can validate the wrong realization
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: republished output evidence can validate the wrong realization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: the level 1 scope proof assumes information the lost batch may contradict
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/the level 1 scope proof assumes information the lost batch may contradict
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: the level 1 scope proof assumes information the lost batch may contradict
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: trust checking races with executable configuration discovery
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/trust checking races with executable configuration discovery
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: trust checking races with executable configuration discovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-build-engine-and-incremental-invalidation: writable root enumeration exclusion drops genuine inputs
+:PROPERTIES:
+:ID: r1/rb-build-engine-and-incremental-invalidation/writable root enumeration exclusion drops genuine inputs
+:ROUND: r1
+:CLUSTER: rb-build-engine-and-incremental-invalidation
+:KEY: writable root enumeration exclusion drops genuine inputs
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md a build that ends in an engine error writing a report does not hold it in memory
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md a build that ends in an engine error writing a report does not hold it in memory
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md a build that ends in an engine error writing a report does not hold it in memory
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md action output
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md action output
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md action output
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md command line flags
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md command line flags
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md command line flags
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md cross targets target
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md cross targets target
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md cross targets target
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md daemon mode
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md daemon mode
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md daemon mode
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md target selection
+:PROPERTIES:
+:ID: r1/rb-cli-surface/build md target selection
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: build md target selection
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: certify md exit codes flags
+:PROPERTIES:
+:ID: r1/rb-cli-surface/certify md exit codes flags
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: certify md exit codes flags
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: ci md decision rules
+:PROPERTIES:
+:ID: r1/rb-cli-surface/ci md decision rules
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: ci md decision rules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gateway md pre receive scope and deferrals
+:PROPERTIES:
+:ID: r1/rb-cli-surface/gateway md pre receive scope and deferrals
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: gateway md pre receive scope and deferrals
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gateway md the forward
+:PROPERTIES:
+:ID: r1/rb-cli-surface/gateway md the forward
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: gateway md the forward
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gc md budget mode cas eviction is opt in
+:PROPERTIES:
+:ID: r1/rb-cli-surface/gc md budget mode cas eviction is opt in
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: gc md budget mode cas eviction is opt in
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gc md responsibilities budget mode
+:PROPERTIES:
+:ID: r1/rb-cli-surface/gc md responsibilities budget mode
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: gc md responsibilities budget mode
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: health md lease reaper
+:PROPERTIES:
+:ID: r1/rb-cli-surface/health md lease reaper
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: health md lease reaper
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: health md modes direnv
+:PROPERTIES:
+:ID: r1/rb-cli-surface/health md modes direnv
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: health md modes direnv
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: health md modes unpublished heads
+:PROPERTIES:
+:ID: r1/rb-cli-surface/health md modes unpublished heads
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: health md modes unpublished heads
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: readme md lock coherence
+:PROPERTIES:
+:ID: r1/rb-cli-surface/readme md lock coherence
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: readme md lock coherence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: remove md removing a package dependency
+:PROPERTIES:
+:ID: r1/rb-cli-surface/remove md removing a package dependency
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: remove md removing a package dependency
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: roots md flags
+:PROPERTIES:
+:ID: r1/rb-cli-surface/roots md flags
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: roots md flags
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: stats md proposed v1 command surface
+:PROPERTIES:
+:ID: r1/rb-cli-surface/stats md proposed v1 command surface
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: stats md proposed v1 command surface
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: test md the dev environment of run edges
+:PROPERTIES:
+:ID: r1/rb-cli-surface/test md the dev environment of run edges
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: test md the dev environment of run edges
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: watch md watch registration
+:PROPERTIES:
+:ID: r1/rb-cli-surface/watch md watch registration
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: watch md watch registration
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: why md optional evidence in build reports
+:PROPERTIES:
+:ID: r1/rb-cli-surface/why md optional evidence in build reports
+:ROUND: r1
+:CLUSTER: rb-cli-surface
+:KEY: why md optional evidence in build reports
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-commercialization-strategy: automated vetting signs safe packages using a test that only establishes build behavior
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/automated vetting signs safe packages using a test that only establishes build behavior
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: automated vetting signs safe packages using a test that only establishes build behavior
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 1cf365fe (Agent-Driven-Bootstrapping.md); no gap record: nothing implemented and no plan schedules the vetting loop (report)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: build graph completeness is incorrectly promoted to exact vulnerability reachability and license obligations
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/build graph completeness is incorrectly promoted to exact vulnerability reachability and license obligations
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: build graph completeness is incorrectly promoted to exact vulnerability reachability and license obligations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm 616c4e5d on latest (Research/Commercialization-Options/Reprobuild-Options-Scrutiny.md, Marketing/Product-One-Pagers.md); no gap record needed: U and V are unimplemented proposals
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: cancellation and nonpayment have no cross product behavior
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/cancellation and nonpayment have no cross product behavior
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: cancellation and nonpayment have no cross product behavior
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: commercial platform promises exceed the stated implementation maturity
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/commercial platform promises exceed the stated implementation maturity
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: commercial platform promises exceed the stated implementation maturity
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (checker clears_bar=false); stale Overview text fixed by reprobuild-pm b14a5e74 on latest (spec/Reprobuild-Overview.md); nothing to build (io-mon Windows backend implemented)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: generation history is sold as rollback without specifying recoverable contents
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/generation history is sold as rollback without specifying recoverable contents
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: generation history is sold as rollback without specifying recoverable contents
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: governance only covers fresh registry resolution not continued use
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/governance only covers fresh registry resolution not continued use
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: governance only covers fresh registry resolution not continued use
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: host history has no concurrency incarnation or authority model
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/host history has no concurrency incarnation or authority model
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: host history has no concurrency incarnation or authority model
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: private cloud s absolute data boundary promise is not composed with support and operations
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/private cloud s absolute data boundary promise is not composed with support and operations
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: private cloud s absolute data boundary promise is not composed with support and operations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); corrected in reprobuild-pm 5b08128b
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: self service assurance and legal escrow are not consistently separated
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/self service assurance and legal escrow are not consistently separated
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: self service assurance and legal escrow are not consistently separated
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re046/Q-974 (open: is escrow part of Option R at launch or a later upgrade; d048 Q4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: tenant authentication is not a cache publication trust model
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/tenant authentication is not a cache publication trust model
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: tenant authentication is not a cache publication trust model
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); corrected in reprobuild-pm cf71fbeb
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: test coordination cannot distinguish current work from stale retries
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/test coordination cannot distinguish current work from stale retries
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: test coordination cannot distinguish current work from stale retries
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the action key contract omits observations needed to justify a cache hit
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the action key contract omits observations needed to justify a cache hit
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the action key contract omits observations needed to justify a cache hit
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reprobuild-pm fdaa57a4 on latest (Research/Commercialization-Options/Deep-Dive-Option-A-Build-Acceleration.md); no gap record needed: engine already implements the identity, hosted cache unbuilt
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the advertised safe rollback does not cover mutable application state or interrupted activation
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the advertised safe rollback does not cover mutable application state or interrupted activation
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the advertised safe rollback does not cover mutable application state or interrupted activation
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the certificate s actual claim is weaker than the product guarantee
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the certificate s actual claim is weaker than the product guarantee
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the certificate s actual claim is weaker than the product guarantee
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the day one profitability conclusion contradicts its own arithmetic and product prices
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the day one profitability conclusion contradicts its own arithmetic and product prices
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the day one profitability conclusion contradicts its own arithmetic and product prices
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-commercialization-strategy: the distinguishing agent workflow cannot be completed through the documented api
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the distinguishing agent workflow cannot be completed through the documented api
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the distinguishing agent workflow cannot be completed through the documented api
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the human hours guardrail is stated but not instantiated
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the human hours guardrail is stated but not instantiated
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the human hours guardrail is stated but not instantiated
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the low friction runner acquisition strategy has no adoption contract
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the low friction runner acquisition strategy has no adoption contract
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the low friction runner acquisition strategy has no adoption contract
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the proposed paid license boundary is not specified coherently
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the proposed paid license boundary is not specified coherently
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the proposed paid license boundary is not specified coherently
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: the sandbox repricing correction compares incompatible billing units
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the sandbox repricing correction compares incompatible billing units
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the sandbox repricing correction compares incompatible billing units
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-commercialization-strategy: the shared billing architecture has no specified reprobuild usage and entitlement contract
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/the shared billing architecture has no specified reprobuild usage and entitlement contract
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: the shared billing architecture has no specified reprobuild usage and entitlement contract
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-006 (open; d048 Q2 merged into it: are Research/Commercialization-Options proposals specs? gap held for the owner, no spec commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: there is no authoritative release gated definition of the sellable portfolio
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/there is no authoritative release gated definition of the sellable portfolio
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: there is no authoritative release gated definition of the sellable portfolio
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re046/Q-973 (open: disposition of Options E, Q and R in the approved portfolio; d048 Q3)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-commercialization-strategy: usage based revenue does not guarantee positive unit economics
+:PROPERTIES:
+:ID: r1/rb-commercialization-strategy/usage based revenue does not guarantee positive unit economics
+:ROUND: r1
+:CLUSTER: rb-commercialization-strategy
+:KEY: usage based revenue does not guarantee positive unit economics
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cra-marketing-legal: blind test fixes do not govern the actual publishing sources
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/blind test fixes do not govern the actual publishing sources
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: blind test fixes do not govern the actual publishing sources
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm bd57af8e, 8dd6d3b0 (marketing context, copy deck, design brief); document fix; residual IA persona map left as a proposed amendment
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: eu residency and tenant confidentiality are not specified across the actual processing path
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/eu residency and tenant confidentiality are not specified across the actual processing path
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: eu residency and tenant confidentiality are not specified across the actual processing path
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-984
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: never blocked builds leaves stale intelligence enforcement undefined
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/never blocked builds leaves stale intelligence enforcement undefined
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: never blocked builds leaves stale intelligence enforcement undefined
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); corrected in reprobuild-pm 971ca73e
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: one promised reporting category has no operational or commercial path
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/one promised reporting category has no operational or commercial path
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: one promised reporting category has no operational or commercial path
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cra-marketing-legal: procurement and legal readiness are sequenced after services that need them
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/procurement and legal readiness are sequenced after services that need them
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: procurement and legal readiness are sequenced after services that need them
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-983
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: rebuild assurance does not establish that the escrow deposit is the thing verified
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/rebuild assurance does not establish that the escrow deposit is the thing verified
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: rebuild assurance does not establish that the escrow deposit is the thing verified
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm d32ccee9 (Product-One-Pagers.md); plan reprobuild-pm c2c32c36 (Reprobuild-Com-Rollout.milestones.org W4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: rebuild assurance has incompatible billing units
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/rebuild assurance has incompatible billing units
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: rebuild assurance has incompatible billing units
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: draft Marketing copy for website phase W4, not started; proposed correction (pricing decision before W4) listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: rebuilding an identical binary does not prove that its sbom is complete or that a vulnerability is reachable
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/rebuilding an identical binary does not prove that its sbom is complete or that a vulnerability is reachable
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: rebuilding an identical binary does not prove that its sbom is complete or that a vulnerability is reachable
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm ecaaa9a0 (four CRA/marketing documents); gap: W-phase deliverables in milestones/Reprobuild-Com-Rollout.milestones.org
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: responsibility between approval and successful filing is contradictory
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/responsibility between approval and successful filing is contradictory
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: responsibility between approval and successful filing is contradictory
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cra-marketing-legal: shared dependency research is incorrectly treated as shared applicability analysis
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/shared dependency research is incorrectly treated as shared applicability analysis
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: shared dependency research is incorrectly treated as shared applicability analysis
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); amendment proposed in d054 report, no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: simulated commercial convergence is being used beyond what it establishes
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/simulated commercial convergence is being used beyond what it establishes
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: simulated commercial convergence is being used beyond what it establishes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); amendment proposed in d054 report, no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the approved lead service has no specified acquisition to pilot handoff
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the approved lead service has no specified acquisition to pilot handoff
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the approved lead service has no specified acquisition to pilot handoff
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the capped offer is not backed by a capacity model
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the capped offer is not backed by a capacity model
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the capped offer is not backed by a capacity model
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: reviewer capacity is already an open founder decision gating rollout; no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the free tier promise and paid model do not form a coherent entitlement contract
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the free tier promise and paid model do not form a coherent entitlement contract
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the free tier promise and paid model do not form a coherent entitlement contract
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-981
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the lead product still requires the later optional add on
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the lead product still requires the later optional add on
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the lead product still requires the later optional add on
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm fc8aac84 (Managed-PSIRT-Service.md); no gap record: nothing built, Rollout-Roadmap.md P1 is the plan (report)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the pilot lacks purchasable terms and a reliable acceptance procedure
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the pilot lacks purchasable terms and a reliable acceptance procedure
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the pilot lacks purchasable terms and a reliable acceptance procedure
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the rate card cannot deterministically produce an invoice or credit
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the rate card cannot deterministically produce an invoice or credit
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the rate card cannot deterministically produce an invoice or credit
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: Research/ document nothing conforms to (README.md); proposed correction listed in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the regulatory classification model can produce the wrong offer and conformity route
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the regulatory classification model can produce the wrong offer and conformity route
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the regulatory classification model can produce the wrong offer and conformity route
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 74bcf15a (CRA-Compliance-Offering.md, Legal-Readiness.md); gap: existing Com-Rollout W4 item 'CRA manufacturer-conformity program started'
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the savings claim remains mathematically wrong and measures the wrong total
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the savings claim remains mathematically wrong and measures the wrong total
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the savings claim remains mathematically wrong and measures the wrong total
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 2556ca9f (TCO-Model.md, Website-IA.md); document fix, nothing implemented
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: the service can meet its sla while the customer misses the reporting deadline
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the service can meet its sla while the customer misses the reporting deadline
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the service can meet its sla while the customer misses the reporting deadline
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cra-marketing-legal: the termination remedy can interrupt the regulated function it is meant to protect
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/the termination remedy can interrupt the regulated function it is meant to protect
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: the termination remedy can interrupt the regulated function it is meant to protect
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (corrections list); amendment proposed in d054 report, no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-cra-marketing-legal: w0 s activation promise exceeds its stated capability boundary
+:PROPERTIES:
+:ID: r1/rb-cra-marketing-legal/w0 s activation promise exceeds its stated capability boundary
+:ROUND: r1
+:CLUSTER: rb-cra-marketing-legal
+:KEY: w0 s activation promise exceeds its stated capability boundary
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-982
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: a cache can avoid every timeout while monopolizing substitution service resources
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/a cache can avoid every timeout while monopolizing substitution service resources
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: a cache can avoid every timeout while monopolizing substitution service resources
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: metacraft-labs/reprobuild-pm:issues/2026-11-30-the-daemon-holds-its-single-substitute-lock-across-network-fetches-so-one-slow-cache-stalls-every-client.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: a trusted publisher can attest to an incomplete input set produced by untrusted action code
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/a trusted publisher can attest to an incomplete input set produced by untrusted action code
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: a trusted publisher can attest to an incomplete input set produced by untrusted action code
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (T9/G42 open owner decision); evidence added to metacraft-labs/reprobuild-pm:issues/2026-11-12-remote-path-sets-come-from-a-monitor-inside-the-lease-that-the-lease-can-bypass-the-threat.md in c61be1df
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: a verified gitlink is not a materialized submodule
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/a verified gitlink is not a materialized submodule
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: a verified gitlink is not a materialized submodule
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-912
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: certificate acceptance does not specify the source to test artifact provenance check
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/certificate acceptance does not specify the source to test artifact provenance check
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: certificate acceptance does not specify the source to test artifact provenance check
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: metacraft-labs/reprobuild-pm:issues/2026-11-30-a-reachgoal-input-artifact-is-accepted-by-digest-with-no-proof-its-predecessor-node-produced-it.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: host authentication does not establish tenant authorization
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/host authentication does not establish tenant authorization
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: host authentication does not establish tenant authorization
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-distributed-cache-and-peer-cache: independently regenerated indexes are not deterministically identical as specified
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/independently regenerated indexes are not deterministically identical as specified
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: independently regenerated indexes are not deterministically identical as specified
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm latest beb751a4 (spec/Federation-And-Mirroring.md, spec/Algorithms-And-Complexity.md); gap: reprobuild-pm latest 52ac286d milestones/2026-11-05-Federation-And-Mirroring.milestones.org FM-M3 deliverable and test_fm_m3_index_derivation_is_deterministic
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: message count limits do not bound admitted resource consumption
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/message count limits do not bound admitted resource consumption
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: message count limits do not bound admitted resource consumption
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-915
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: pinning does not specify preservation of the dependency closure
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/pinning does not specify preservation of the dependency closure
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: pinning does not specify preservation of the dependency closure
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit reprobuild e3456b906 (recipes/cache/EVICTION-POLICY.md, on agents) + gap record metacraft-labs/reprobuild-pm:issues/2026-11-30-binary-cache-pins-protect-only-the-direct-payloads-of-an-entry-and-the-shipped-pin-list-is-placeholders.md (confirmed, dd158368)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: recovery destroys the live instance before establishing that the backup is usable
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/recovery destroys the live instance before establishing that the backup is usable
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: recovery destroys the live instance before establishing that the backup is usable
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: metacraft-labs/reprobuild-pm:issues/2026-11-30-binary-cache-restore-destroys-the-live-distro-before-it-knows-the-snapshot-is-usable.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: remote goals have no specified reconnect retry cancellation or completion recovery protocol
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/remote goals have no specified reconnect retry cancellation or completion recovery protocol
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: remote goals have no specified reconnect retry cancellation or completion recovery protocol
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-distributed-cache-and-peer-cache: scanning descendants at timeout cannot establish the promised process tree termination guarantee
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/scanning descendants at timeout cannot establish the promised process tree termination guarantee
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: scanning descendants at timeout cannot establish the promised process tree termination guarantee
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-distributed-cache-and-peer-cache: sequence numbers lack a restart epoch
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/sequence numbers lack a restart epoch
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: sequence numbers lack a restart epoch
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm latest 51e97ef5 (spec/Peer-Cache-Scale.md, spec/Peer-Cache.md); gap: reprobuild-pm latest 58a360e2 milestones/Peer-Cache-Scale.milestones.org M6 item "Restarts under that transport"
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: several completion conclusions exceed or contradict the supplied measurements
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/several completion conclusions exceed or contradict the supplied measurements
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: several completion conclusions exceed or contradict the supplied measurements
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild agents ff2b6530c (recipes/cache/CLIENT-DESIGN.md, A4-OBSERVATIONS.md); gap: reprobuild-pm latest dba0a4db issues/2026-11-30-binary-cache-client-milestone-a2-5-is-done-while-its-nix-wall-clock-gates-never-ran.md (open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: standalone substitution bypasses the protection added for declaration only edge keys
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/standalone substitution bypasses the protection added for declaration only edge keys
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: standalone substitution bypasses the protection added for declaration only edge keys
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss; duplicate of metacraft-labs/reprobuild-pm:issues/2026-11-05-a-substitute-only-entry-key-does-not-identify-the-bytes-published-under-it.md; evidence ba9f5b1c
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: swim has contradictory transport and authentication contracts
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/swim has contradictory transport and authentication contracts
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: swim has contradictory transport and authentication contracts
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit reprobuild-pm d8976e56 (spec/Peer-Cache-Scale.md, Peer-Cache-BearSSL.md, on latest) + gap record milestones/Peer-Cache-Scale.milestones.org M6 deliverable (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: the advertised automatic central cache fallback crosses an undefined identity boundary
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the advertised automatic central cache fallback crosses an undefined identity boundary
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the advertised automatic central cache fallback crosses an undefined identity boundary
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm latest 869eac40 (spec/Peer-Cache.md, spec/Peer-Cache-Scale.md); gap: none needed, the remote memo plane exists opt-in (reprobuild portable_cache.nim lookupRemoteMemo, memoRemoteFromEnv) and no binary cache is on the action path (Binary-Caches status)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: the backup procedure does not create a consistent snapshot
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the backup procedure does not create a consistent snapshot
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the backup procedure does not create a consistent snapshot
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: metacraft-labs/reprobuild-pm:issues/2026-11-30-binary-cache-backup-snapshots-are-copied-from-live-state-with-no-common-point-in-time-and-no-verification.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: the default trust profile permits windows work that can acquire the daemon s credentials
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the default trust profile permits windows work that can acquire the daemon s credentials
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the default trust profile permits windows work that can acquire the daemon s credentials
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-distributed-cache-and-peer-cache: the documented derivation does not satisfy the identity completeness invariant
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the documented derivation does not satisfy the identity completeness invariant
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the documented derivation does not satisfy the identity completeness invariant
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit reprobuild d735eaf91 (recipes/cache/CACHE-KEY-SCHEMA.md, on agents) + gap record metacraft-labs/reprobuild-pm:issues/2026-11-30-bootstrap-phase-cache-keys-omit-the-patches-and-vendored-archives-their-build-scripts-apply.md (confirmed, 5a683abf)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: the evidence sink budget omits admitted control traffic
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the evidence sink budget omits admitted control traffic
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the evidence sink budget omits admitted control traffic
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-914
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: the in flight sentinel has no failure state contract
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the in flight sentinel has no failure state contract
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the in flight sentinel has no failure state contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-distributed-cache-and-peer-cache: the linux execution model excludes common build actions without a placement or lowering rule
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/the linux execution model excludes common build actions without a placement or lowering rule
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: the linux execution model excludes common build actions without a placement or lowering rule
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of metacraft-labs/reprobuild-pm:issues/2026-10-27-lease-output-dirs-documented-executable-but-noexec-on-linux.md; evidence 5da80569 (on latest); its placement decision is Q-911 (open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-distributed-cache-and-peer-cache: verification has an explicitly unanchored fallback
+:PROPERTIES:
+:ID: r1/rb-distributed-cache-and-peer-cache/verification has an explicitly unanchored fallback
+:ROUND: r1
+:CLUSTER: rb-distributed-cache-and-peer-cache
+:KEY: verification has an explicitly unanchored fallback
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of metacraft-labs/reprobuild-pm:issues/2026-11-12-index-metadata-has-no-rollback-or-freeze-protection.md and issues/2026-11-12-the-default-interactive-acquisition-mode-runs-bytes-vouched-for-only-by-the-untrusted.md; evidence bef6b812
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: accepted validate blocks do not enforce their constraints
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/accepted validate blocks do not enforce their constraints
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: accepted validate blocks do not enforce their constraints
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-dsl-package-model-and-stdlib: changing managed block priority does not change the rematerialization fingerprint
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/changing managed block priority does not change the rematerialization fingerprint
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: changing managed block priority does not change the rematerialization fingerprint
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm b69fd71d (spec); gap: reprobuild-pm/issues/2026-11-30-a-priority-only-change-to-a-managed-block-leaves-the-host-file-fingerprint-unchanged-so-the-old-block-order-stays.md (dc98826f)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: compilation is not ordered after generation of repro paths
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/compilation is not ordered after generation of repro paths
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: compilation is not ordered after generation of repro paths
+:SEVERITY: HIGH
+:STATE: checked
+:REF: spec reprobuild-pm 2fe46a7a landed (Nim-Package-Path-Handling.md), but the code gap has no issue or milestone: only d054 ledger-waiting.json F22 (bound full)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: content identity is specified but version constraint satisfaction is not
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/content identity is specified but version constraint satisfaction is not
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: content identity is specified but version constraint satisfaction is not
+:SEVERITY: HIGH
+:STATE: checked
+:REF: spec reprobuild-pm 99143b9a landed (Package-Model.md), but the code gap has no issue or milestone: only d054 ledger-waiting.json F27 (bound full)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: correctly rebuilding the provider does not make runtime graph evaluation fresh
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/correctly rebuilding the provider does not make runtime graph evaluation fresh
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: correctly rebuilding the provider does not make runtime graph evaluation fresh
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: deferred membership cannot be represented by the specified persisted schema
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/deferred membership cannot be represented by the specified persisted schema
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: deferred membership cannot be represented by the specified persisted schema
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re047/new:2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: depends on erases dependency roles that the design promises to support
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/depends on erases dependency roles that the design promises to support
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: depends on erases dependency roles that the design promises to support
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d099/questions-d099.md Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: incremental finalization has no contribution retraction contract
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/incremental finalization has no contribution retraction contract
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: incremental finalization has no contribution retraction contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-dsl-package-model-and-stdlib: library slices from external build systems lack the path information required by generic linking
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/library slices from external build systems lack the path information required by generic linking
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: library slices from external build systems lack the path information required by generic linking
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 61097d04 (spec); gap: reprobuild-pm/issues/2026-11-30-a-library-sliced-from-a-meson-cmake-or-autotools-build-gives-a-link-no-directory-to-find-it-in.md (29dce230)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: per binary test selection contradicts pure alias rewriting
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/per binary test selection contradicts pure alias rewriting
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: per binary test selection contradicts pure alias rewriting
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 8eeb4f41 (code already matches: plainTestBuild)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: qualified collection selection confuses contributor ownership with target ownership
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/qualified collection selection confuses contributor ownership with target ownership
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: qualified collection selection confuses contributor ownership with target ownership
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 2521dec9 (spec); gap: reprobuild-pm/issues/2026-11-30-a-qualified-collection-selector-could-drop-a-foreign-target-its-package-enrolled.md (6546666c)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: repeated module instances lack distinct persistent identities
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/repeated module instances lack distinct persistent identities
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: repeated module instances lack distinct persistent identities
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-dsl-package-model-and-stdlib: resource dispatch is selected by an unowned overwriteable string
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/resource dispatch is selected by an unowned overwriteable string
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: resource dispatch is selected by an unowned overwriteable string
+:SEVERITY: HIGH
+:STATE: checked
+:REF: spec reprobuild-pm cc011e6e landed (Composable-Resource-Types.md), but the code gap has no issue or milestone: only d054 ledger-waiting.json F28; the report's promised 'F28 test' section is missing, so the test's fate is unknown
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: resource produced values are represented as already known strings
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/resource produced values are represented as already known strings
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: resource produced values are represented as already known strings
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-dsl-package-model-and-stdlib: sibling cloning does not verify equivalent realization transforms
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/sibling cloning does not verify equivalent realization transforms
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: sibling cloning does not verify equivalent realization transforms
+:SEVERITY: HIGH
+:STATE: checked
+:REF: spec reprobuild-pm 4f15c9be landed (Dependency-Provisioning-In-Build-Graph.md), but the code gap has no issue or milestone: only d054 ledger-waiting.json F25 (bound full)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: solved version compile time checking contradicts the specified stage order
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/solved version compile time checking contradicts the specified stage order
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: solved version compile time checking contradicts the specified stage order
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: already specified: reviewer miss (Project-Provider-Runtime-Protocol.md, Project-Interface-Artifacts-And-Import-Modes.md)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: the default provider substitute cache retains an acknowledged incomplete key
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/the default provider substitute cache retains an acknowledged incomplete key
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: the default provider substitute cache retains an acknowledged incomplete key
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm bd7a3aae (Compiles-Are-Normal-Edges.md); gap: existing plan ReproOS-Campaign-Completion.milestones.org M17
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: the documented exception workaround does not cover arbitrary author expressions
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/the documented exception workaround does not cover arbitrary author expressions
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: the documented exception workaround does not cover arbitrary author expressions
+:SEVERITY: HIGH
+:STATE: checked
+:REF: holds; held in d054 ledger-waiting.json F19 (bound full), no record filed, no spec commit; amendment needs a Nim compiler experiment (nim-lang/Nim#22623) first; no decision asked
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: the proposed test template selects compilation not execution
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/the proposed test template selects compilation not execution
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: the proposed test template selects compilation not execution
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm ac42ef3e (Reprobuild-Standard-Library.md); no gap record needed: repro.nim already enrols the run edge
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: the return type contract depends on runtime state
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/the return type contract depends on runtime state
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: the return type contract depends on runtime state
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: already specified: spec lags code
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: the unindexed prefix exception leaves an indexed runtime collectible
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/the unindexed prefix exception leaves an indexed runtime collectible
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: the unindexed prefix exception leaves an indexed runtime collectible
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar; wording corrected in reprobuild-pm 518d8a5c; code matches
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: toml type
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/toml type
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: toml type
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm cbf092b0 (spec); gap: renderConfig block form planned in milestones/Shared-Development-Services.milestones.org (L2/L5)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-dsl-package-model-and-stdlib: variant solving can weaken force into a preference
+:PROPERTIES:
+:ID: r1/rb-dsl-package-model-and-stdlib/variant solving can weaken force into a preference
+:ROUND: r1
+:CLUSTER: rb-dsl-package-model-and-stdlib
+:KEY: variant solving can weaken force into a preference
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: algorithms and complexity md closure index lookup
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/algorithms and complexity md closure index lookup
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: algorithms and complexity md closure index lookup
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: algorithms and complexity md download scheduling and verification
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/algorithms and complexity md download scheduling and verification
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: algorithms and complexity md download scheduling and verification
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: algorithms and complexity md incremental resolve for add remove upgrade sync
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/algorithms and complexity md incremental resolve for add remove upgrade sync
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: algorithms and complexity md incremental resolve for add remove upgrade sync
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: algorithms and complexity md install realization
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/algorithms and complexity md install realization
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: algorithms and complexity md install realization
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: algorithms and complexity md optimistic parallel acquisition with async verification streams 1 2 and verification gate
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/algorithms and complexity md optimistic parallel acquisition with async verification streams 1 2 and verification gate
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: algorithms and complexity md optimistic parallel acquisition with async verification streams 1 2 and verification gate
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: configuration storage principles md authoritative operational state
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/configuration storage principles md authoritative operational state
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: configuration storage principles md authoritative operational state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: domain types md dependency gathering policy
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/domain types md dependency gathering policy
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: domain types md dependency gathering policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: domain types md monitor observations and finalized evidence
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/domain types md monitor observations and finalized evidence
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: domain types md monitor observations and finalized evidence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: domain types md observation records and the operation class mapping table
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/domain types md observation records and the operation class mapping table
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: domain types md observation records and the operation class mapping table
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: domain types md ssz envelopes and partial reads and workspace vcs evidence
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/domain types md ssz envelopes and partial reads and workspace vcs evidence
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: domain types md ssz envelopes and partial reads and workspace vcs evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: interactive ux and progress md every failure teaches the remedy
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/interactive ux and progress md every failure teaches the remedy
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: interactive ux and progress md every failure teaches the remedy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: repro for experienced developers md replaced systems
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/repro for experienced developers md replaced systems
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: repro for experienced developers md replaced systems
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: retired names md analytics store paths and schema ids
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/retired names md analytics store paths and schema ids
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: retired names md analytics store paths and schema ids
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: validation criteria md build engine and scheduler
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/validation criteria md build engine and scheduler
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: validation criteria md build engine and scheduler
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-foundations-and-invariants: validation criteria md local monitored build cache
+:PROPERTIES:
+:ID: r1/rb-foundations-and-invariants/validation criteria md local monitored build cache
+:ROUND: r1
+:CLUSTER: rb-foundations-and-invariants
+:KEY: validation criteria md local monitored build cache
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: a dependency walk plus payload mounting does not reproduce an installed distro environment
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/a dependency walk plus payload mounting does not reproduce an installed distro environment
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: a dependency walk plus payload mounting does not reproduce an installed distro environment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: configure and compile violate the default output ownership model
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/configure and compile violate the default output ownership model
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: configure and compile violate the default output ownership model
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: cross target isolation covers publication paths but not build workspaces
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/cross target isolation covers publication paths but not build workspaces
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: cross target isolation covers publication paths but not build workspaces
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: image assembly pre populates a machine identity that clones will share
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/image assembly pre populates a machine identity that clones will share
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: image assembly pre populates a machine identity that clones will share
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: manifest identity is order independent while overlapping installation destinations are not
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/manifest identity is order independent while overlapping installation destinations are not
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: manifest identity is order independent while overlapping installation destinations are not
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: network ownership and interface selection are incorrect
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/network ownership and interface selection are incorrect
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: network ownership and interface selection are incorrect
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: one manifest generator replaces upstream integrity verification with a newly computed digest
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/one manifest generator replaces upstream integrity verification with a newly computed digest
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: one manifest generator replaces upstream integrity verification with a newly computed digest
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: payload architecture is absent while the cache identity is labeled with the consumer host s platform
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/payload architecture is absent while the cache identity is labeled with the consumer host s platform
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: payload architecture is absent while the cache identity is labeled with the consumer host s platform
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: privatelinks loses dependencies required to link static library consumers
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/privatelinks loses dependencies required to link static library consumers
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: privatelinks loses dependencies required to link static library consumers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: read only root has no transition to the writable state required by later services
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/read only root has no transition to the writable state required by later services
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: read only root has no transition to the writable state required by later services
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: recursive dependency hashes are undefined for valid package cycles
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/recursive dependency hashes are undefined for valid package cycles
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: recursive dependency hashes are undefined for valid package cycles
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: session behavior and leaves reproducibility untested
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/session behavior and leaves reproducibility untested
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: session behavior and leaves reproducibility untested
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the documented initial key delivery procedure is circular
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the documented initial key delivery procedure is circular
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the documented initial key delivery procedure is circular
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the garbage collection demo creates no demonstrated orphan payload
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the garbage collection demo creates no demonstrated orphan payload
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the garbage collection demo creates no demonstrated orphan payload
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the guest never receives the package manager required by the demo
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the guest never receives the package manager required by the demo
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the guest never receives the package manager required by the demo
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the image input list is not a complete executable runtime closure
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the image input list is not a complete executable runtime closure
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the image input list is not a complete executable runtime closure
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the normal cold build path stops before it can materialize its own source
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the normal cold build path stops before it can materialize its own source
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the normal cold build path stops before it can materialize its own source
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the proposed topological order still contains the cycle it claims to break
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the proposed topological order still contains the cycle it claims to break
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the proposed topological order still contains the cycle it claims to break
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the replay defense rejects intentionally historical snapshots
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the replay defense rejects intentionally historical snapshots
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the replay defense rejects intentionally historical snapshots
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the simulation real build graduation rule does not cover the actual change of bootstrap lineage
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the simulation real build graduation rule does not cover the actual change of bootstrap lineage
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the simulation real build graduation rule does not cover the actual change of bootstrap lineage
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the specified kernel command line cannot locate the root filesystem
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the specified kernel command line cannot locate the root filesystem
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the specified kernel command line cannot locate the root filesystem
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the ssh service is neither valid for the pinned supervisor nor connected to the boot graph
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the ssh service is neither valid for the pinned supervisor nor connected to the boot graph
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the ssh service is neither valid for the pinned supervisor nor connected to the boot graph
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the stated kernel determinism inputs are incomplete
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the stated kernel determinism inputs are incomplete
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the stated kernel determinism inputs are incomplete
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-from-source-recipes-and-bootstrap: the storage schema cannot represent the promised independent rebuilder quorum
+:PROPERTIES:
+:ID: r1/rb-from-source-recipes-and-bootstrap/the storage schema cannot represent the promised independent rebuilder quorum
+:ROUND: r1
+:CLUSTER: rb-from-source-recipes-and-bootstrap
+:KEY: the storage schema cannot represent the promised independent rebuilder quorum
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-hcr-and-codetracer-integration: a completed macos gate does not establish fail closed publication
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/a completed macos gate does not establish fail closed publication
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: a completed macos gate does not establish fail closed publication
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: already specified (reviewer miss): Trampoline-Mechanics §4.3; code half tracked by reprobuild-pm issues/2026-11-12-macos-hcr-agent-patches-without-quiescence-when-thread-suspension-fails.md and issues/2026-11-18-macos-hcr-agent-skips-icache-maintenance-when-the-target-environment-says-so.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: a failed target lookup can patch a different function
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/a failed target lookup can patch a different function
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: a failed target lookup can patch a different function
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of reprobuild-pm issues/2026-11-17-hcr-agent-wire-request-names-patch-target-by-bare-symbol-name.md (v1 retry case added in 667c88d1)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: a patch is neither consistently atomic nor consistently partial
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/a patch is neither consistently atomic nor consistently partial
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: a patch is neither consistently atomic nor consistently partial
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-hcr-and-codetracer-integration: byte zero relocation normalization can erase meaningful aarch64 instructions
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/byte zero relocation normalization can erase meaningful aarch64 instructions
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: byte zero relocation normalization can erase meaningful aarch64 instructions
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 9195ef07 (Binary-Diffing-And-Symbol-Resolution.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: callback introspection and failure metadata can prevent state restoration
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/callback introspection and failure metadata can prevent state restoration
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: callback introspection and failure metadata can prevent state restoration
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm a637c3ba (HCR-Overview.md); no gap record needed: repro_hcr_agent.c already latches
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: changes confined to referenced constant data can disappear
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/changes confined to referenced constant data can disappear
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: changes confined to referenced constant data can disappear
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm e7f03f17 (Binary-Diffing-And-Symbol-Resolution.md, Incremental-Linker-Algorithm.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: coalescing and retries lack an authoritative applied generation contract
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/coalescing and retries lack an authoritative applied generation contract
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: coalescing and retries lack an authoritative applied generation contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-hcr-and-codetracer-integration: debug object pass through does not define the mapping needed after function packing
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/debug object pass through does not define the mapping needed after function packing
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: debug object pass through does not define the mapping needed after function packing
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 17160e8b (code already matches: Linux provider refuses shared-section bodies)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: elf got slot addresses omit the loaded image s bias
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/elf got slot addresses omit the loaded image s bias
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: elf got slot addresses omit the loaded image s bias
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 860f6f90 (Binary-Diffing-And-Symbol-Resolution.md, Dispatch-Table-Patching.md); no gap record needed: repro_hcr_dispatch_table.c:523 adds the bias
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: fitting within padded capacity is not sufficient for in place layout migration
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/fitting within padded capacity is not sufficient for in place layout migration
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: fitting within padded capacity is not sufficient for in place layout migration
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 79cad281 (HCR-Overview.md); plan reprobuild-pm 0ffd9b24 (HAX-M4); scope stays open as HLX-OQ-11
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: function call abi compatibility is not checked
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/function call abi compatibility is not checked
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: function call abi compatibility is not checked
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm f5c93839 (Binary-Diffing-And-Symbol-Resolution.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: independently computed shard plans can omit tests while every shard passes
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/independently computed shard plans can omit tests while every shard passes
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: independently computed shard plans can omit tests while every shard passes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of reprobuild-pm issues/2026-11-12-by-default-each-ci-shard-computes-its-own-partition-from-history-stored-on-that-host.md (note 401761ea)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: portable source level replay has no complete artifact retention contract
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/portable source level replay has no complete artifact retention contract
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: portable source level replay has no complete artifact retention contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec f7d961a6 (Debugger-Integration §8.7, HCR-In-CodeTracer test design); gap: drafted provisional record in ledger-waiting.json (no plan owns the CodeTracer HCR gate)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: region layout is incompatible with its page protection plan
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/region layout is incompatible with its page protection plan
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: region layout is incompatible with its page protection plan
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 13a1bcfc (Incremental-Linker-Algorithm.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: repatching does not preserve the promised behavior of escaped function pointers
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/repatching does not preserve the promised behavior of escaped function pointers
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: repatching does not preserve the promised behavior of escaped function pointers
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-hcr-and-codetracer-integration: repatching unregisters debug information for code that remains live
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/repatching unregisters debug information for code that remains live
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: repatching unregisters debug information for code that remains live
+:SEVERITY: MEDIUM
+:STATE: provisional
+:REF: reprobuild-pm/issues/2026-11-30-re-patching-a-function-unregisters-the-debug-info-of-a-body-that-live-frames-still-run.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: required unwind metadata is registered after code becomes executable by other threads
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/required unwind metadata is registered after code becomes executable by other threads
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: required unwind metadata is registered after code becomes executable by other threads
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-hcr-and-codetracer-integration: same user authentication is not tenant or target session authorization
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/same user authentication is not tenant or target session authorization
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: same user authentication is not tenant or target session authorization
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: already specified (reviewer miss): HCR-Overview §5.2; Distributed-Execution-Threat-Model
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: shared library fallback does not implement preserved global and initializer semantics
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/shared library fallback does not implement preserved global and initializer semantics
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: shared library fallback does not implement preserved global and initializer semantics
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm d464afdf (HCR-Overview.md, Patch-Loading-Lifecycle.md); plan reprobuild-pm 6f72f758 (HCR-Linux-ELF-Provider HLX-M8 note)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: the full integration gate forbids the replay boundary mechanism the implementation requires
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/the full integration gate forbids the replay boundary mechanism the implementation requires
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: the full integration gate forbids the replay boundary mechanism the implementation requires
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 4bf717cd (Test-Designs/Reprobuild-HCR-In-CodeTracer.md); gap: existing plan HCR-Per-Platform-Handoff HX-S-2, HX-S-8
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: the layout comparator can declare incompatible c objects compatible
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/the layout comparator can declare incompatible c objects compatible
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: the layout comparator can declare incompatible c objects compatible
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm bd7a2c80 (Binary-Diffing-And-Symbol-Resolution.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: the reverse index records input relocations rather than the fixups actually emitted
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/the reverse index records input relocations rather than the fixups actually emitted
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: the reverse index records input relocations rather than the fixups actually emitted
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm fb6c07b4 (Incremental-Linker-Algorithm.md); plan reprobuild-pm 0ffd9b24 (HAX-M4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-hcr-and-codetracer-integration: there is no patch progress protocol for a debugger stopped process
+:PROPERTIES:
+:ID: r1/rb-hcr-and-codetracer-integration/there is no patch progress protocol for a debugger stopped process
+:ROUND: r1
+:CLUSTER: rb-hcr-and-codetracer-integration
+:KEY: there is no patch progress protocol for a debugger stopped process
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d100/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-home-profile-and-system-management: a locked realization can change behavior without relocking
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/a locked realization can change behavior without relocking
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: a locked realization can change behavior without relocking
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: add on phase ordering contradicts the documented group dependency
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/add on phase ordering contradicts the documented group dependency
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: add on phase ordering contradicts the documented group dependency
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: an unknown host bypasses system management safety gates
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/an unknown host bypasses system management safety gates
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: an unknown host bypasses system management safety gates
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: authoritative supplementary groups are not actually enforced
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/authoritative supplementary groups are not actually enforced
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: authoritative supplementary groups are not actually enforced
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: completion status is ahead of the clean machine acceptance path
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/completion status is ahead of the clean machine acceptance path
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: completion status is ahead of the clean machine acceptance path
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: deactivation depends on the current renderer and can silently discard user edits
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/deactivation depends on the current renderer and can silently discard user edits
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: deactivation depends on the current renderer and can silently discard user edits
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: distinct realization hashes can alias one mutable installation
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/distinct realization hashes can alias one mutable installation
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: distinct realization hashes can alias one mutable installation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: host local lock state is placed inside the syncable source directory
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/host local lock state is placed inside the syncable source directory
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: host local lock state is placed inside the syncable source directory
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: launcher verification checks kind not identity
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/launcher verification checks kind not identity
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: launcher verification checks kind not identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: legacy roots can be misclassified as exclusively owned
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/legacy roots can be misclassified as exclusively owned
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: legacy roots can be misclassified as exclusively owned
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: metadata only state changes have no distinct generation identity rule
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/metadata only state changes have no distinct generation identity rule
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: metadata only state changes have no distinct generation identity rule
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: one observed execution cannot establish the promised runtime integrity coverage
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/one observed execution cannot establish the promised runtime integrity coverage
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: one observed execution cannot establish the promised runtime integrity coverage
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: permission only changes neither converge nor roll back correctly
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/permission only changes neither converge nor roll back correctly
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: permission only changes neither converge nor roll back correctly
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: recovery loses the distinction between completed operations and external edits
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/recovery loses the distinction between completed operations and external edits
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: recovery loses the distinction between completed operations and external edits
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: renaming an address can destroy the object newly claimed under its replacement address
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/renaming an address can destroy the object newly claimed under its replacement address
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: renaming an address can destroy the object newly claimed under its replacement address
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: reviewed plans lose their protection before the actual writes
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/reviewed plans lose their protection before the actual writes
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: reviewed plans lose their protection before the actual writes
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: same project reactivation has no defined original baseline preservation
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/same project reactivation has no defined original baseline preservation
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: same project reactivation has no defined original baseline preservation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: the decision table omits the ordinary desired state update
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/the decision table omits the ordinary desired state update
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: the decision table omits the ordinary desired state update
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: the preferred dll binding strategy configures the wrong process
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/the preferred dll binding strategy configures the wrong process
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: the preferred dll binding strategy configures the wrong process
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: the required multi tenant execution boundary is explicitly absent
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/the required multi tenant execution boundary is explicitly absent
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: the required multi tenant execution boundary is explicitly absent
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: the solver locks versions that acquisition does not select
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/the solver locks versions that acquisition does not select
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: the solver locks versions that acquisition does not select
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: trust does not cover the executable source closure it claims to approve
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/trust does not cover the executable source closure it claims to approve
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: trust does not cover the executable source closure it claims to approve
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: uncached requests still inherit another caller s evaluation environment
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/uncached requests still inherit another caller s evaluation environment
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: uncached requests still inherit another caller s evaluation environment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-home-profile-and-system-management: warm cache identity excludes configuration that selects the result
+:PROPERTIES:
+:ID: r1/rb-home-profile-and-system-management/warm cache identity excludes configuration that selects the result
+:ROUND: r1
+:CLUSTER: rb-home-profile-and-system-management
+:KEY: warm cache identity excludes configuration that selects the result
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: a build can succeed without dispatching to any convention
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/a build can succeed without dispatching to any convention
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: a build can succeed without dispatching to any convention
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: accepted link features are silently omitted or have no producer
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/accepted link features are silently omitted or have no producer
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: accepted link features are silently omitted or have no producer
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: cgo has contradictory routing and environment requirements
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/cgo has contradictory routing and environment requirements
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: cgo has contradictory routing and environment requirements
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: cross project edges lack a safe interim contract
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/cross project edges lack a safe interim contract
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: cross project edges lack a safe interim contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: declared compiler selection does not control the build
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/declared compiler selection does not control the build
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: declared compiler selection does not control the build
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: depends on conflates incompatible dependency roles
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/depends on conflates incompatible dependency roles
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: depends on conflates incompatible dependency roles
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: depfile only caching misses newly shadowing headers
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/depfile only caching misses newly shadowing headers
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: depfile only caching misses newly shadowing headers
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: direct test compilation omits the test program construction contract
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/direct test compilation omits the test program construction contract
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: direct test compilation omits the test program construction contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: dry run discovery can execute project code before classification
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/dry run discovery can execute project code before classification
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: dry run discovery can execute project code before classification
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: failed assertions are not converted into process failure
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/failed assertions are not converted into process failure
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: failed assertions are not converted into process failure
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: fallback has no reproducible dependency acquisition contract
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/fallback has no reproducible dependency acquisition contract
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: fallback has no reproducible dependency acquisition contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: fallback omits the very hooks that triggered fallback
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/fallback omits the very hooks that triggered fallback
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: fallback omits the very hooks that triggered fallback
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: findlib options are passed to the raw compiler
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/findlib options are passed to the raw compiler
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: findlib options are passed to the raw compiler
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: graph generating environment inputs remain unkeyed
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/graph generating environment inputs remain unkeyed
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: graph generating environment inputs remain unkeyed
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: independent delegated actions mutate the same native build tree
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/independent delegated actions mutate the same native build tree
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: independent delegated actions mutate the same native build tree
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: installer destdir does not install into the newly created virtual environment
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/installer destdir does not install into the newly created virtual environment
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: installer destdir does not install into the newly created virtual environment
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: managed executables have no complete runnable artifact pipeline
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/managed executables have no complete runnable artifact pipeline
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: managed executables have no complete runnable artifact pipeline
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: multi config rewriting loses per argument configuration identity
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/multi config rewriting loses per argument configuration identity
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: multi config rewriting loses per argument configuration identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: native cache freshness can override a changed reprobuild tool identity
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/native cache freshness can override a changed reprobuild tool identity
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: native cache freshness can override a changed reprobuild tool identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: project controlled output discovery is not explicitly confined before destructive cleanup
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/project controlled output discovery is not explicitly confined before destructive cleanup
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: project controlled output discovery is not explicitly confined before destructive cleanup
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: protocol incompatibility becomes a false feature detection result
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/protocol incompatibility becomes a false feature detection result
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: protocol incompatibility becomes a false feature detection result
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: renaming backend produced wheels can falsify artifact identity
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/renaming backend produced wheels can falsify artifact identity
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: renaming backend produced wheels can falsify artifact identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: separately cached actions overwrite the same outputs
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/separately cached actions overwrite the same outputs
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: separately cached actions overwrite the same outputs
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: shared imports acquire multiple output owners
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/shared imports acquire multiple output owners
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: shared imports acquire multiple output owners
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: sorting search and link arguments destroys semantic identity
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/sorting search and link arguments destroys semantic identity
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: sorting search and link arguments destroys semantic identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: spec only units have no real compilation producer
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/spec only units have no real compilation producer
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: spec only units have no real compilation producer
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T19:04:34
+:END:
+* rb-language-conventions-and-cmake: text reparsing bypasses evaluated dsl semantics
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/text reparsing bypasses evaluated dsl semantics
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: text reparsing bypasses evaluated dsl semantics
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: the claimed dependency isolation switch is incorrect
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/the claimed dependency isolation switch is incorrect
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: the claimed dependency isolation switch is incorrect
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: the dependency scan cannot establish correct cold build ordering
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/the dependency scan cannot establish correct cold build ordering
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: the dependency scan cannot establish correct cold build ordering
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: the native extension output has no specified handoff to the wheel backend
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/the native extension output has no specified handoff to the wheel backend
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: the native extension output has no specified handoff to the wheel backend
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: the proposed graph is reconstructed from an interface that is not a build contract
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/the proposed graph is reconstructed from an interface that is not a build contract
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: the proposed graph is reconstructed from an interface that is not a build contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: the standard test surface has no completeness contract
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/the standard test surface has no completeness contract
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: the standard test surface has no completeness contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-language-conventions-and-cmake: unsupported target options silently become a native build
+:PROPERTIES:
+:ID: r1/rb-language-conventions-and-cmake/unsupported target options silently become a native build
+:ROUND: r1
+:CLUSTER: rb-language-conventions-and-cmake
+:KEY: unsupported target options silently become a native build
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: a pathspec commit can cause the next commit to restore older pins
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/a pathspec commit can cause the next commit to restore older pins
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: a pathspec commit can cause the next commit to restore older pins
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: ci s single store selection cannot reconstruct a tier partitioned lock
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/ci s single store selection cannot reconstruct a tier partitioned lock
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: ci s single store selection cannot reconstruct a tier partitioned lock
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: clone only dependencies lose their non transitive meaning at the publication boundary
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/clone only dependencies lose their non transitive meaning at the publication boundary
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: clone only dependencies lose their non transitive meaning at the publication boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: cross ref immutability is not atomic
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/cross ref immutability is not atomic
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: cross ref immutability is not atomic
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: current regression behavior and acceptance expectations disagree
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/current regression behavior and acceptance expectations disagree
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: current regression behavior and acceptance expectations disagree
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: custom in tree backends bypass the revision lifecycle rule
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/custom in tree backends bypass the revision lifecycle rule
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: custom in tree backends bypass the revision lifecycle rule
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: destructive updates outside the single head path escape the rewrite algorithm
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/destructive updates outside the single head path escape the rewrite algorithm
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: destructive updates outside the single head path escape the rewrite algorithm
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: evidence refresh ignores state changes that do not change head
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/evidence refresh ignores state changes that do not change head
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: evidence refresh ignores state changes that do not change head
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: explicit platform can label host derived inputs as another platform s solve
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/explicit platform can label host derived inputs as another platform s solve
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: explicit platform can label host derived inputs as another platform s solve
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: filtered version observations omit changes to the optimization order
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/filtered version observations omit changes to the optimization order
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: filtered version observations omit changes to the optimization order
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: mandatory governing lock identity makes the bootstrap solve circular
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/mandatory governing lock identity makes the bootstrap solve circular
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: mandatory governing lock identity makes the bootstrap solve circular
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: named and rebound locks have no end to end publication contract
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/named and rebound locks have no end to end publication contract
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: named and rebound locks have no end to end publication contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: published is proved against the wrong authority
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/published is proved against the wrong authority
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: published is proved against the wrong authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: the certificate lock update barrier precedes tests but not necessarily the build they test
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/the certificate lock update barrier precedes tests but not necessarily the build they test
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: the certificate lock update barrier precedes tests but not necessarily the build they test
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: the hard recipe consistency rule succeeds with unchecked constraints
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/the hard recipe consistency rule succeeds with unchecked constraints
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: the hard recipe consistency rule succeeds with unchecked constraints
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: url canonicalization changes repository identity and invents acquisition endpoints
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/url canonicalization changes repository identity and invents acquisition endpoints
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: url canonicalization changes repository identity and invents acquisition endpoints
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: version based co linkage rules do not enforce instance compatibility
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/version based co linkage rules do not enforce instance compatibility
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: version based co linkage rules do not enforce instance compatibility
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: whole lock action keys contradict promised per package sharing
+:PROPERTIES:
+:ID: r1/rb-locking-and-lock-files/whole lock action keys contradict promised per package sharing
+:ROUND: r1
+:CLUSTER: rb-locking-and-lock-files
+:KEY: whole lock action keys contradict promised per package sharing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: a runtime pid fixes fingerprint stability not privileged scratch file safety
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/a runtime pid fixes fingerprint stability not privileged scratch file safety
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: a runtime pid fixes fingerprint stability not privileged scratch file safety
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: a system image caller does not establish that entropy is harmless startup noise
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/a system image caller does not establish that entropy is harmless startup noise
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: a system image caller does not establish that entropy is harmless startup noise
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: an extraction marker is not a complete output tree contract
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/an extraction marker is not a complete output tree contract
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: an extraction marker is not a complete output tree contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: arbitrary commands are assigned no runtime dependencies while remaining cacheable
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/arbitrary commands are assigned no runtime dependencies while remaining cacheable
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: arbitrary commands are assigned no runtime dependencies while remaining cacheable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: cleanup and vm reuse lack exclusive ownership
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/cleanup and vm reuse lack exclusive ownership
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: cleanup and vm reuse lack exclusive ownership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: completeness is claimed without evidence capable of detecting the stated omissions
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/completeness is claimed without evidence capable of detecting the stated omissions
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: completeness is claimed without evidence capable of detecting the stated omissions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: disposable wsl does not provide the claimed host containment
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/disposable wsl does not provide the claimed host containment
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: disposable wsl does not provide the claimed host containment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: done is published before the work it claims is finished
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/done is published before the work it claims is finished
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: done is published before the work it claims is finished
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: forwarding public fork through a raw syscall changes program semantics
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/forwarding public fork through a raw syscall changes program semantics
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: forwarding public fork through a raw syscall changes program semantics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: guest to host export uses an unsupported api direction
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/guest to host export uses an unsupported api direction
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: guest to host export uses an unsupported api direction
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: ignoring new keys is unsafe for execution semantics
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/ignoring new keys is unsafe for execution semantics
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: ignoring new keys is unsafe for execution semantics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: incomplete capture does not stop descendants from corrupting subsequent work
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/incomplete capture does not stop descendants from corrupting subsequent work
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: incomplete capture does not stop descendants from corrupting subsequent work
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: intentional muting can remove required evidence without being treated as loss
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/intentional muting can remove required evidence without being treated as loss
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: intentional muting can remove required evidence without being treated as loss
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: mandatory backend requirements can silently become an incompatible fallback
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/mandatory backend requirements can silently become an incompatible fallback
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: mandatory backend requirements can silently become an incompatible fallback
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: plan omits operations that apply executes
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/plan omits operations that apply executes
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: plan omits operations that apply executes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: read and write access are incorrectly made mutually exclusive
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/read and write access are incorrectly made mutually exclusive
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: read and write access are incorrectly made mutually exclusive
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: requireselevation does not specify a demonstrated windows elevation transition
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/requireselevation does not specify a demonstrated windows elevation transition
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: requireselevation does not specify a demonstrated windows elevation transition
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: shared writable runtime state is not a tenant boundary
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/shared writable runtime state is not a tenant boundary
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: shared writable runtime state is not a tenant boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the advertised uses only dev environment still requires an unrelated build body
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the advertised uses only dev environment still requires an unrelated build body
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the advertised uses only dev environment still requires an unrelated build body
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the execution order violates the documented resource dependencies
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the execution order violates the documented resource dependencies
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the execution order violates the documented resource dependencies
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the minimum os requirement does not cover the apis required for correctness
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the minimum os requirement does not cover the apis required for correctness
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the minimum os requirement does not cover the apis required for correctness
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the normative acceptance command contradicts the validated invocation
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the normative acceptance command contradicts the validated invocation
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the normative acceptance command contradicts the validated invocation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the original open is not necessarily inside the capture
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the original open is not necessarily inside the capture
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the original open is not necessarily inside the capture
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the privileged hand off loses the tool identity contract
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the privileged hand off loses the tool identity contract
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the privileged hand off loses the tool identity contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: the proposed real systemd gate cannot run in the stated environment
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/the proposed real systemd gate cannot run in the stated environment
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: the proposed real systemd gate cannot run in the stated environment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: toolchain selection is neither reliably refreshed nor established as a pre lookup dependency
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/toolchain selection is neither reliably refreshed nor established as a pre lookup dependency
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: toolchain selection is neither reliably refreshed nor established as a pre lookup dependency
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: verified and publishes now yes exceed the demonstrated acceptance boundary
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/verified and publishes now yes exceed the demonstrated acceptance boundary
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: verified and publishes now yes exceed the demonstrated acceptance boundary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-platform-monitoring-backends: wine exec is resolved against the wrong base
+:PROPERTIES:
+:ID: r1/rb-platform-monitoring-backends/wine exec is resolved against the wrong base
+:ROUND: r1
+:CLUSTER: rb-platform-monitoring-backends
+:KEY: wine exec is resolved against the wrong base
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: adoption gate
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/adoption gate
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: adoption gate
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: concept bazel vs reprobuild md concept mapping hermetic action identity and visibility
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/concept bazel vs reprobuild md concept mapping hermetic action identity and visibility
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: concept bazel vs reprobuild md concept mapping hermetic action identity and visibility
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: concept buck2 vs reprobuild md concept mapping dice and staged evaluation
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/concept buck2 vs reprobuild md concept mapping dice and staged evaluation
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: concept buck2 vs reprobuild md concept mapping dice and staged evaluation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: concept buildxl vs reprobuild md concept mapping convergence on strong fingerprint results
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/concept buildxl vs reprobuild md concept mapping convergence on strong fingerprint results
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: concept buildxl vs reprobuild md concept mapping convergence on strong fingerprint results
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: concept buildxl vs reprobuild md concept mapping observed inputs action identity filesystem policy
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/concept buildxl vs reprobuild md concept mapping observed inputs action identity filesystem policy
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: concept buildxl vs reprobuild md concept mapping observed inputs action identity filesystem policy
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: content store split
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/content store split
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: content store split
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: finalizers
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/finalizers
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: finalizers
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: readme md status legend devenv nix spack tup and terraform command tables
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/readme md status legend devenv nix spack tup and terraform command tables
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: readme md status legend devenv nix spack tup and terraform command tables
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool bazel vs reprobuild md and tool buck2 vs reprobuild md cquery mappings
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool bazel vs reprobuild md and tool buck2 vs reprobuild md cquery mappings
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool bazel vs reprobuild md and tool buck2 vs reprobuild md cquery mappings
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool bazel vs reprobuild md tool buck2 vs reprobuild md and tool nix vs reprobuild md run resolution
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool bazel vs reprobuild md tool buck2 vs reprobuild md and tool nix vs reprobuild md run resolution
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool bazel vs reprobuild md tool buck2 vs reprobuild md and tool nix vs reprobuild md run resolution
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool devenv vs reprobuild md devenv test tool process compose vs reprobuild md readiness and session control
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool devenv vs reprobuild md devenv test tool process compose vs reprobuild md readiness and session control
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool devenv vs reprobuild md devenv test tool process compose vs reprobuild md readiness and session control
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool direnv vs reprobuild md command mapping and main takeaway
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool direnv vs reprobuild md command mapping and main takeaway
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool direnv vs reprobuild md command mapping and main takeaway
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool nix vs reprobuild md nix why depends
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool nix vs reprobuild md nix why depends
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool nix vs reprobuild md nix why depends
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool nix vs reprobuild md profile history wipe history and store gc
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool nix vs reprobuild md profile history wipe history and store gc
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool nix vs reprobuild md profile history wipe history and store gc
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-prior-art-comparisons: tool nixos vs reprobuild md test and rollback rows
+:PROPERTIES:
+:ID: r1/rb-prior-art-comparisons/tool nixos vs reprobuild md test and rollback rows
+:ROUND: r1
+:CLUSTER: rb-prior-art-comparisons
+:KEY: tool nixos vs reprobuild md test and rollback rows
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: a changed provider binary can reuse a process running the old binary
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/a changed provider binary can reuse a process running the old binary
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: a changed provider binary can reuse a process running the old binary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: a global string keyed registry allows incompatible codecs to overwrite each other
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/a global string keyed registry allows incompatible codecs to overwrite each other
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: a global string keyed registry allows incompatible codecs to overwrite each other
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: a live but hung provider can block a shared engine indefinitely
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/a live but hung provider can block a shared engine indefinitely
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: a live but hung provider can block a shared engine indefinitely
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: adding one executable removes the package s composition namespace
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/adding one executable removes the package s composition namespace
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: adding one executable removes the package s composition namespace
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: compile visible lock facts are not reliably represented in provider identity
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/compile visible lock facts are not reliably represented in provider identity
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: compile visible lock facts are not reliably represented in provider identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: concurrent refreshes have no publication generation fence
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/concurrent refreshes have no publication generation fence
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: concurrent refreshes have no publication generation fence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: cross project build exports have no specified representation across the provider boundary
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/cross project build exports have no specified representation across the provider boundary
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: cross project build exports have no specified representation across the provider boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: dependency rebinding lacks a state transition contract
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/dependency rebinding lacks a state transition contract
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: dependency rebinding lacks a state transition contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: early cutoff does not explicitly commit refreshed dependency evidence
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/early cutoff does not explicitly commit refreshed dependency evidence
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: early cutoff does not explicitly commit refreshed dependency evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: export storage publishes the wrong value and has no invocation lifetime
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/export storage publishes the wrong value and has no invocation lifetime
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: export storage publishes the wrong value and has no invocation lifetime
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: extension presence changes graph semantics without a specified cache input boundary
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/extension presence changes graph semantics without a specified cache input boundary
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: extension presence changes graph semantics without a specified cache input boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: hoisting typeof rhs breaks expressions that depend on build local bindings
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/hoisting typeof rhs breaks expressions that depend on build local bindings
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: hoisting typeof rhs breaks expressions that depend on build local bindings
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: named output strings lose the dependency provenance the examples promise
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/named output strings lose the dependency provenance the examples promise
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: named output strings lose the dependency provenance the examples promise
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: ownership comparison uses inconsistent notions of path identity
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/ownership comparison uses inconsistent notions of path identity
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: ownership comparison uses inconsistent notions of path identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: per member refresh does not specify how parent aggregates and captured state are refreshed
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/per member refresh does not specify how parent aggregates and captured state are refreshed
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: per member refresh does not specify how parent aggregates and captured state are refreshed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: provider execution receives the engine s ambient credentials
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/provider execution receives the engine s ambient credentials
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: provider execution receives the engine s ambient credentials
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: session reuse crosses launch directory boundaries that remain semantically significant
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/session reuse crosses launch directory boundaries that remain semantically significant
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: session reuse crosses launch directory boundaries that remain semantically significant
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: shared cache correctness is treated as write coordination rather than trust
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/shared cache correctness is treated as write coordination rather than trust
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: shared cache correctness is treated as write coordination rather than trust
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: target roots use the wrong or at least unmapped identity domain
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/target roots use the wrong or at least unmapped identity domain
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: target roots use the wrong or at least unmapped identity domain
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: the declared dependency gate is unresolved despite the completed implementation claim
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/the declared dependency gate is unresolved despite the completed implementation claim
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: the declared dependency gate is unresolved despite the completed implementation claim
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: the implementation grade v2 blueprint is not byte complete
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/the implementation grade v2 blueprint is not byte complete
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: the implementation grade v2 blueprint is not byte complete
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: the stated fragment digest projection omits target exports
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/the stated fragment digest projection omits target exports
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: the stated fragment digest projection omits target exports
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: type lifting does not explain how an already built cli acquires third party codecs
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/type lifting does not explain how an already built cli acquires third party codecs
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: type lifting does not explain how an already built cli acquires third party codecs
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-provider-protocols-and-composition: unsupported schema behavior is contradictory
+:PROPERTIES:
+:ID: r1/rb-provider-protocols-and-composition/unsupported schema behavior is contradictory
+:ROUND: r1
+:CLUSTER: rb-provider-protocols-and-composition
+:KEY: unsupported schema behavior is contradictory
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: elevation and privileged operations md failure and partial apply
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/elevation and privileged operations md failure and partial apply
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: elevation and privileged operations md failure and partial apply
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: elevation and privileged operations md what guards the window between plan and apply
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/elevation and privileged operations md what guards the window between plan and apply
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: elevation and privileged operations md what guards the window between plan and apply
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: in process monitor hosting md a bound or a documented reason there is none
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/in process monitor hosting md a bound or a documented reason there is none
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: in process monitor hosting md a bound or a documented reason there is none
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: io mon dependency flush robustness md constructor initialization
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/io mon dependency flush robustness md constructor initialization
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: io mon dependency flush robustness md constructor initialization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: io mon dependency flush robustness md invariant work items and done criteria
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/io mon dependency flush robustness md invariant work items and done criteria
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: io mon dependency flush robustness md invariant work items and done criteria
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: io mon lossless event capture md lf 7 and 4 5 e
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/io mon lossless event capture md lf 7 and 4 5 e
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: io mon lossless event capture md lf 7 and 4 5 e
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: m11 fs snoop audit md root cause and the inline hook comparison table
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/m11 fs snoop audit md root cause and the inline hook comparison table
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: m11 fs snoop audit md root cause and the inline hook comparison table
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: manifest format md bind mount lines
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/manifest format md bind mount lines
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: manifest format md bind mount lines
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-sandbox-and-io-monitor: manifest format md build user credential drop
+:PROPERTIES:
+:ID: r1/rb-sandbox-and-io-monitor/manifest format md build user credential drop
+:ROUND: r1
+:CLUSTER: rb-sandbox-and-io-monitor
+:KEY: manifest format md build user credential drop
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

@@ -1,0 +1,1233 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* runquota-observation-store: database md what exists today
+:PROPERTIES:
+:ID: r4/runquota-observation-store/database md what exists today
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: database md what exists today
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md capture completeness invariants os 2
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md capture completeness invariants os 2
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md capture completeness invariants os 2
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md cpu profiles sizing data and replay macos amendment
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md cpu profiles sizing data and replay macos amendment
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md cpu profiles sizing data and replay macos amendment
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md implementation status and api documentation
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md implementation status and api documentation
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md implementation status and api documentation
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md retention sizing data and replay merge
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md retention sizing data and replay merge
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md retention sizing data and replay merge
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay capture completeness
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md sizing data and replay capture completeness
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay capture completeness
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay step 10 ambient samples
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md sizing data and replay step 10 ambient samples
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay step 10 ambient samples
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay steps 4 9
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md sizing data and replay steps 4 9
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay steps 4 9
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md users merge and the company wide knowledge base
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota observation store md users merge and the company wide knowledge base
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md users merge and the company wide knowledge base
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota protocol and client libraries md completion observation messages
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota protocol and client libraries md completion observation messages
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota protocol and client libraries md completion observation messages
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota protocol and client libraries md querysizing
+:PROPERTIES:
+:ID: r4/runquota-observation-store/runquota protocol and client libraries md querysizing
+:ROUND: r4
+:CLUSTER: runquota-observation-store
+:KEY: runquota protocol and client libraries md querysizing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: benchmark and test conventions
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/benchmark and test conventions
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: benchmark and test conventions
+:SEVERITY: UNKNOWN
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high a connection that disconnects before hello can crash the host wide daemon
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high a connection that disconnects before hello can crash the host wide daemon
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high a connection that disconnects before hello can crash the host wide daemon
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high candidate withdrawal and admission lack a precise linearization contract
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high candidate withdrawal and admission lack a precise linearization contract
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high candidate withdrawal and admission lack a precise linearization contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high cross user inspection authorization is incomplete
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high cross user inspection authorization is incomplete
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high cross user inspection authorization is incomplete
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high daemon restart semantics can cause host wide over admission
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high daemon restart semantics can cause host wide over admission
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high daemon restart semantics can cause host wide over admission
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high macos process tree cleanup can release leases while descendants remain alive
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high macos process tree cleanup can release leases while descendants remain alive
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high macos process tree cleanup can release leases while descendants remain alive
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high new daemon can break older clients through unsolicited protocol extensions
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high new daemon can break older clients through unsolicited protocol extensions
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high new daemon can break older clients through unsolicited protocol extensions
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high pid namespace identification is not trustworthy across forwarded connections
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high pid namespace identification is not trustworthy across forwarded connections
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high pid namespace identification is not trustworthy across forwarded connections
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: high vm process identity has an acknowledged pid reuse race
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/high vm process identity has an acknowledged pid reuse race
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: high vm process identity has an acknowledged pid reuse race
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: medium flow control is not a complete resource exhaustion contract
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/medium flow control is not a complete resource exhaustion contract
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: medium flow control is not a complete resource exhaustion contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: medium request correlation does not define duplicate id or retry semantics
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/medium request correlation does not define duplicate id or retry semantics
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: medium request correlation does not define duplicate id or retry semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: medium reservation classes are not an authorization boundary in the implemented design
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/medium reservation classes are not an authorization boundary in the implemented design
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: medium reservation classes are not an authorization boundary in the implemented design
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: medium the c abi does not expose the protocol capabilities required by serious external clients
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/medium the c abi does not expose the protocol capabilities required by serious external clients
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: medium the c abi does not expose the protocol capabilities required by serious external clients
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: medium the completed performance validation story does not cover the production ipc substrate
+:PROPERTIES:
+:ID: r4/runquota-protocol-and-admission/medium the completed performance validation story does not cover the production ipc substrate
+:ROUND: r4
+:CLUSTER: runquota-protocol-and-admission
+:KEY: medium the completed performance validation story does not cover the production ipc substrate
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: atomicity and ledger consistency
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/atomicity and ledger consistency
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: atomicity and ledger consistency
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: concurrency and crash recovery
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/concurrency and crash recovery
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: concurrency and crash recovery
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: cross subsystem correctness
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/cross subsystem correctness
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: cross subsystem correctness
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: cross user confidentiality
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/cross user confidentiality
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: cross user confidentiality
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: feasibility and release qualification
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/feasibility and release qualification
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: feasibility and release qualification
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: implementation feasibility known gap
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/implementation feasibility known gap
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: implementation feasibility known gap
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: lock free data structure liveness known gap
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/lock free data structure liveness known gap
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: lock free data structure liveness known gap
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: multi process ownership
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/multi process ownership
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: multi process ownership
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: progress guarantee and admission semantics
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/progress guarantee and admission semantics
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: progress guarantee and admission semantics
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: shared memory safety verification
+:PROPERTIES:
+:ID: r4/runquota-shared-memory-transport/shared memory safety verification
+:ROUND: r4
+:CLUSTER: runquota-shared-memory-transport
+:KEY: shared memory safety verification
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* session-core: high distributed session ownership and fencing are under specified
+:PROPERTIES:
+:ID: r4/session-core/high distributed session ownership and fencing are under specified
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: high distributed session ownership and fencing are under specified
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Task-Resource-Management.md §8, Agent-Session-Supervision.md §4, Session-Leadership-Migration.md)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: high dormant does not distinguish resumable sessions from permanently ended sessions
+:PROPERTIES:
+:ID: r4/session-core/high dormant does not distinguish resumable sessions from permanently ended sessions
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: high dormant does not distinguish resumable sessions from permanently ended sessions
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit landed: agent-harbor 47e6a4a42 (specs/Session-Lifecycle.md; verified on agents; Q-102 answered-by-spec); gap record agent-harbor/agent-harbor issues/2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-at-any-time-while-the-glossary-says-completed-failed-and-cancelled-end-the-work.org (e19cdd613, 4f60eb59e; status open)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-core: high revocation of participant authority has no sufficiently explicit enforcement point
+:PROPERTIES:
+:ID: r4/session-core/high revocation of participant authority has no sufficiently explicit enforcement point
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: high revocation of participant authority has no sufficiently explicit enforcement point
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (y4ah8 F7, clears_bar=false, not filed); drive_shared re-checks authority per message; correction to Session-Sharing.md proposed, not made
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-core: high session resume does not adequately specify immutable execution policy preservation
+:PROPERTIES:
+:ID: r4/session-core/high session resume does not adequately specify immutable execution policy preservation
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: high session resume does not adequately specify immutable execution policy preservation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Execution-Profiles.md immutable execution contract; edits only narrow)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: high share tokens are stored in plaintext
+:PROPERTIES:
+:ID: r4/session-core/high share tokens are stored in plaintext
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: high share tokens are stored in plaintext
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (y4ah8 F9; owner decision 2026-09-24 in milestones/Hosted-Tenant-Isolation.milestones.org)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-core: medium external session sharing functionality exceeds the implemented redaction coverage
+:PROPERTIES:
+:ID: r4/session-core/medium external session sharing functionality exceeds the implemented redaction coverage
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: medium external session sharing functionality exceeds the implemented redaction coverage
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: already specified: spec lags code
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: medium input idempotency and sequencing are insufficiently specified for multiple concurrent clients
+:PROPERTIES:
+:ID: r4/session-core/medium input idempotency and sequencing are insufficiently specified for multiple concurrent clients
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: medium input idempotency and sequencing are insufficiently specified for multiple concurrent clients
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F06: spec agent-harbor 9688f4d3e (on agents) RunningAgent.md; gap record milestones/RunningAgent.milestones.org M1/M2 (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: medium session event implementation milestones are marked complete despite material functional gaps
+:PROPERTIES:
+:ID: r4/session-core/medium session event implementation milestones are marked complete despite material functional gaps
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: medium session event implementation milestones are marked complete despite material functional gaps
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: medium the session lifecycle event model does not cover the full status taxonomy
+:PROPERTIES:
+:ID: r4/session-core/medium the session lifecycle event model does not cover the full status taxonomy
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: medium the session lifecycle event model does not cover the full status taxonomy
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-core: tenant identifier contract
+:PROPERTIES:
+:ID: r4/session-core/tenant identifier contract
+:ROUND: r4
+:CLUSTER: session-core
+:KEY: tenant identifier contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: spec lags code (share_grants migration and share_grants.rs use org_id and store the token); note: the record-sketch wording sync 81236dff225 (Session-Sharing.md) was never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: cli documentation mixes implemented options with future behavior
+:PROPERTIES:
+:ID: r4/session-import-search-archive/cli documentation mixes implemented options with future behavior
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: cli documentation mixes implemented options with future behavior
+:SEVERITY: LOW
+:STATE: resolved
+:REF: agent-harbor b5d7acbe2 (landed in agents 2dc2a09f7); gap: milestones/2026-09-25-Federated-Session-Search.milestones.org M6
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: deduplication identity is not stable across re enrollment or source relocation
+:PROPERTIES:
+:ID: r4/session-import-search-archive/deduplication identity is not stable across re enrollment or source relocation
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: deduplication identity is not stable across re enrollment or source relocation
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F11: holds in part, below the bar (re-enrollment keeps the executor id by design); no edit; residue is a proposed amendment in reports/d063/report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: embedding provider failure semantics contradict one another
+:PROPERTIES:
+:ID: r4/session-import-search-archive/embedding provider failure semantics contradict one another
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: embedding provider failure semantics contradict one another
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: federated executor search has no defined authorization boundary
+:PROPERTIES:
+:ID: r4/session-import-search-archive/federated executor search has no defined authorization boundary
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: federated executor search has no defined authorization boundary
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: new:3 (search scope and native-store attribution on pool/managed executors; record agent-harbor/agent-harbor issues/2026-11-29-federated-search-fans-a-query-out-to-every-connected-executor-with-no-requester-or-scope-while-executors-can-serve-several-teams.org, status open, e19cdd613)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-import-search-archive: federated ranking cannot guarantee meaningful global ordering
+:PROPERTIES:
+:ID: r4/session-import-search-archive/federated ranking cannot guarantee meaningful global ordering
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: federated ranking cannot guarantee meaningful global ordering
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F10: spec agent-harbor ede9d0f2e (on agents) Federated-Session-Search.md §5; gap record FSS milestone M3 deliverable + verification entry (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: federated result delivery lacks a complete distributed query lifecycle
+:PROPERTIES:
+:ID: r4/session-import-search-archive/federated result delivery lacks a complete distributed query lifecycle
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: federated result delivery lacks a complete distributed query lifecycle
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Federated-Session-Search.md §3.1/§3.3 edit (closing the stream cancels on both tiers; per-node completed/timed_out/failed; done counts failed_nodes) plus FSS M1/M3 deliverables, from 675d16f49f6, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: fidelity reporting and incremental identity do not account sufficiently for truncated records
+:PROPERTIES:
+:ID: r4/session-import-search-archive/fidelity reporting and incremental identity do not account sufficiently for truncated records
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: fidelity reporting and incremental identity do not account sufficiently for truncated records
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F18: spec agent-harbor 2ba7100e2 (on agents) Fleet-Session-Archive.md §5; gap record issues/2026-11-30-a-resume-from-an-import-with-cut-frames-reports-lossless.org (agent-harbor 95071b693, present)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: filesystem replacement and database mutation are incorrectly treated as one atomic transaction
+:PROPERTIES:
+:ID: r4/session-import-search-archive/filesystem replacement and database mutation are incorrectly treated as one atomic transaction
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: filesystem replacement and database mutation are incorrectly treated as one atomic transaction
+:SEVERITY: HIGH
+:STATE: checked
+:REF: holds (clears the bar) but no outcome landed: the open record issues/2026-11-30-a-reimport-removes-the-recording-file-inside-a-transaction-that-can-still-roll-back-so-the-row-outlives-its-bytes.org (7632aa17ba8) was never pushed, and the spec fix is undecided (report proposed a per-generation recording file but 'could not settle the crash-recovery details'; no operator question was asked)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: fork safety is based on session type rather than actual snapshot availability
+:PROPERTIES:
+:ID: r4/session-import-search-archive/fork safety is based on session type rather than actual snapshot availability
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: fork safety is based on session type rather than actual snapshot availability
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Federated-Session-Search.md §7.2 edit (fork warning follows snapshot availability, not session_kind; CLI/session.md points to it) plus FSS M5 deliverable, from 8c7159fffe7, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: import identity does not distinguish different users on the same executor
+:PROPERTIES:
+:ID: r4/session-import-search-archive/import identity does not distinguish different users on the same executor
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: import identity does not distinguish different users on the same executor
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: does not hold: already specified: reviewer miss (y4ah8 F2; origin_node derives from the device id, which hashes the OS user id)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-import-search-archive: import tokens permit unrestricted archive creation within an executor s scope
+:PROPERTIES:
+:ID: r4/session-import-search-archive/import tokens permit unrestricted archive creation within an executor s scope
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: import tokens permit unrestricted archive creation within an executor s scope
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (clears_bar=false): no edit; on the proposed-corrections list in reports/d034/report.md § Proposed amendments (F21)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: imported sessions lack an explicit team ownership contract
+:PROPERTIES:
+:ID: r4/session-import-search-archive/imported sessions lack an explicit team ownership contract
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: imported sessions lack an explicit team ownership contract
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: Q-214 (visibility of an imported session; handed over to fsa-mgr, unanswered; record agent-harbor/agent-harbor issues/2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org, open (awaiting decision))
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-import-search-archive: incremental import can permanently skip a rewritten file
+:PROPERTIES:
+:ID: r4/session-import-search-archive/incremental import can permanently skip a rewritten file
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: incremental import can permanently skip a rewritten file
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F12: holds in part, below the bar (documented quick-check trade-off); no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: live native file scanning has no consistency or resource limit contract
+:PROPERTIES:
+:ID: r4/session-import-search-archive/live native file scanning has no consistency or resource limit contract
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: live native file scanning has no consistency or resource limit contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F09: below the bar; spec agent-harbor 9ce14345f (on agents) Federated-Session-Search.md; gap record FSS milestone M2 deliverable (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: prefix stability is asserted across converters without a complete dependency contract
+:PROPERTIES:
+:ID: r4/session-import-search-archive/prefix stability is asserted across converters without a complete dependency contract
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: prefix stability is asserted across converters without a complete dependency contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (clears_bar=false): no edit; on the proposed-corrections list in reports/d034/report.md § Proposed amendments (F16)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: retention cannot be guaranteed from chunk deletion alone
+:PROPERTIES:
+:ID: r4/session-import-search-archive/retention cannot be guaranteed from chunk deletion alone
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: retention cannot be guaranteed from chunk deletion alone
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F17: spec agent-harbor 4711c4a76 (on agents) Screen-Activity-Archive.md; gap record SDS16 deliverable + pending verification test_sweep_interrupted_before_file_removal_keeps_ingest_working (same commit); the run that demonstrates the code defect still waits in reports/d063/ledger-waiting.json F17
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: search results are not sufficient to identify and safely reopen a native session
+:PROPERTIES:
+:ID: r4/session-import-search-archive/search results are not sufficient to identify and safely reopen a native session
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: search results are not sufficient to identify and safely reopen a native session
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Federated-Session-Search.md §6 edit (GET /api/v1/native-sessions/events keyed by executor, agent, id and path; authorized per request; 404 native_session_not_found) plus FSS M4 deliverable, from 23f6b715795, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: sensitive source inheritance is specified for capture but not fully propagated into search indexes
+:PROPERTIES:
+:ID: r4/session-import-search-archive/sensitive source inheritance is specified for capture but not fully propagated into search indexes
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: sensitive source inheritance is specified for capture but not fully propagated into search indexes
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F16: spec agent-harbor 370725a58 (on agents) Screen-Activity-Archive.md; gap record SDS27 deliverable in milestones/2026-10-16-Sensitive-Data-Sources.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-import-search-archive: successful finalize does not guarantee that an imported session becomes searchable
+:PROPERTIES:
+:ID: r4/session-import-search-archive/successful finalize does not guarantee that an imported session becomes searchable
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: successful finalize does not guarantee that an imported session becomes searchable
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Fleet-Session-Archive.md §4 edit (startup catch-up for every tenant; search reports pending_sessions) from a8f8367f03a, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER; the below-bar code gap waits in reports/d034/ledger-waiting.json F18, which cites that unlanded text
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: the index does not satisfy the promise to search every recorded session in full
+:PROPERTIES:
+:ID: r4/session-import-search-archive/the index does not satisfy the promise to search every recorded session in full
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: the index does not satisfy the promise to search every recorded session in full
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: Federated-Session-Search.md §3.3 and Fleet-Session-Archive.md goal edit (index covers sessions within its §4 bounds; a PR URL always finds its session) from c5a217f3a78, never pushed: SHA absent on GitHub, no d034 branch, report Landing = LANDING-PLACEHOLDER; no gap record needed (code matches)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* session-import-search-archive: the resume capability advertised to users exceeds the implemented agent support
+:PROPERTIES:
+:ID: r4/session-import-search-archive/the resume capability advertised to users exceeds the implemented agent support
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: the resume capability advertised to users exceeds the implemented agent support
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F15: spec agent-harbor a72cc67fc (on agents) Federated-Session-Search.md; gap record FSS milestone M3 deliverable + verification entry (same commit)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* session-import-search-archive: the search backend s authoritative ranking contract is unresolved
+:PROPERTIES:
+:ID: r4/session-import-search-archive/the search backend s authoritative ranking contract is unresolved
+:ROUND: r4
+:CLUSTER: session-import-search-archive
+:KEY: the search backend s authoritative ranking contract is unresolved
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F14: duplicate of d063 F10 within the batch (cross-source merge rule); covered by spec agent-harbor ede9d0f2e (on agents) + FSS M3
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: a claimed fire has no specified takeover protocol the runner marks a row running dispatches and only then records the target id other hosts skip an existing claim the ordinary task path has an occurrence derived admission key but the delegated inbound message shown has no such identity scenario the delegated agent accepts a message the runner dies before recording its session id skipping the claim strands the run while resending can deliver a second turn a stranded run can also suppress future forbid fires fix persist a dispatch intent with immutable target inputs a renewable claim and a takeover rule require both task admission and delegated ingress to return the original receipt for the occurrence key test crashes immediately before and after downstream acceptance
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/a claimed fire has no specified takeover protocol the runner marks a row running dispatches and only then records the target id other hosts skip an existing claim the ordinary task path has an occurrence derived admission key but the delegated inbound message shown has no such identity scenario the delegated agent accepts a message the runner dies before recording its session id skipping the claim strands the run while resending can deliver a second turn a stranded run can also suppress future forbid fires fix persist a dispatch intent with immutable target inputs a renewable claim and a takeover rule require both task admission and delegated ingress to return the original receipt for the occurrence key test crashes immediately before and after downstream acceptance
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: a claimed fire has no specified takeover protocol the runner marks a row running dispatches and only then records the target id other hosts skip an existing claim the ordinary task path has an occurrence derived admission key but the delegated inbound message shown has no such identity scenario the delegated agent accepts a message the runner dies before recording its session id skipping the claim strands the run while resending can deliver a second turn a stranded run can also suppress future forbid fires fix persist a dispatch intent with immutable target inputs a renewable claim and a takeover rule require both task admission and delegated ingress to return the original receipt for the occurrence key test crashes immediately before and after downstream acceptance
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (z4ah11 WF4) of agent-harbor issues/2026-11-08-a-scheduled-run-orphaned-between-its-claim-and-its-dispatch-record-blocks-forbid-for-ever.org (open; its 2026-11-29 addendum covers it)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: a pinned graph does not pin the full behavior of its commands or its completion gate a workflow node pins program bytes a commandgate only has to name a registered command hosted placement matches name program digest although registrations also declare interpreter fixed arguments schemas and retry behavior scenario a run waits overnight for ci the gate registration changes before the gate is created or failover selects an executor with identical bytes and different arguments the same graph digest can now approve a different result fix pin the entire semantic command registration including its idempotency declaration and pin the gate at run admission require the complete registration digest at placement and refuse mismatches
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/a pinned graph does not pin the full behavior of its commands or its completion gate a workflow node pins program bytes a commandgate only has to name a registered command hosted placement matches name program digest although registrations also declare interpreter fixed arguments schemas and retry behavior scenario a run waits overnight for ci the gate registration changes before the gate is created or failover selects an executor with identical bytes and different arguments the same graph digest can now approve a different result fix pin the entire semantic command registration including its idempotency declaration and pin the gate at run admission require the complete registration digest at placement and refuse mismatches
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: a pinned graph does not pin the full behavior of its commands or its completion gate a workflow node pins program bytes a commandgate only has to name a registered command hosted placement matches name program digest although registrations also declare interpreter fixed arguments schemas and retry behavior scenario a run waits overnight for ci the gate registration changes before the gate is created or failover selects an executor with identical bytes and different arguments the same graph digest can now approve a different result fix pin the entire semantic command registration including its idempotency declaration and pin the gate at run admission require the complete registration digest at placement and refuse mismatches
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F14 (holds): spec commit agent-harbor caaf2d2e8 (specs/Graph-Workflows.md, on agents); gap record GW14 in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: a scheduled graph has three competing sources of execution authority the scheduler describes an ah lib reference resolved at materialization and a repository workflow toml graph workflows specifies canonical json plus assets explicitly registered as an immutable revision the scheduler also calls for a server side runner whereas hosted tenant programs run on organization executors scenario a repository edit changes the file between scheduling and firing it is unclear which bytes execute or where fix normalize every authoring form to one published revision and asset digest persist those pins with the schedule occurrence specify that the hosted server orchestrates while authorized tenant executors run programs reject unsupported node kinds before acceptance
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/a scheduled graph has three competing sources of execution authority the scheduler describes an ah lib reference resolved at materialization and a repository workflow toml graph workflows specifies canonical json plus assets explicitly registered as an immutable revision the scheduler also calls for a server side runner whereas hosted tenant programs run on organization executors scenario a repository edit changes the file between scheduling and firing it is unclear which bytes execute or where fix normalize every authoring form to one published revision and asset digest persist those pins with the schedule occurrence specify that the hosted server orchestrates while authorized tenant executors run programs reject unsupported node kinds before acceptance
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: a scheduled graph has three competing sources of execution authority the scheduler describes an ah lib reference resolved at materialization and a repository workflow toml graph workflows specifies canonical json plus assets explicitly registered as an immutable revision the scheduler also calls for a server side runner whereas hosted tenant programs run on organization executors scenario a repository edit changes the file between scheduling and firing it is unclear which bytes execute or where fix normalize every authoring form to one published revision and asset digest persist those pins with the schedule occurrence specify that the hosted server orchestrates while authorized tenant executors run programs reject unsupported node kinds before acceptance
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d066 F03: spec agent-harbor 9a53f6287 (on agents) Scheduled-Tasks.md, Manager-Agent.md; gap record GW9 deliverable and EP5 deliverable (same commit)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: a wait event can satisfy the wrong run of the right task the implemented buffer deterministically gives an event to the earliest eligible task level wait by name and correlation the proposed trigger contract instead addresses a binding and run scenario two runs in one task await ci finished correlation main a receipt intended for the newer run goes to the older wait neither task authorization nor fifo detects the mistake fix address each trigger delivery to an immutable org binding revision run subscription source event identity verify publisher authority and match that identity at consumption give explicit fan out subscribers separate delivery records including cancellation expiry replay and buffer full outcomes
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/a wait event can satisfy the wrong run of the right task the implemented buffer deterministically gives an event to the earliest eligible task level wait by name and correlation the proposed trigger contract instead addresses a binding and run scenario two runs in one task await ci finished correlation main a receipt intended for the newer run goes to the older wait neither task authorization nor fifo detects the mistake fix address each trigger delivery to an immutable org binding revision run subscription source event identity verify publisher authority and match that identity at consumption give explicit fan out subscribers separate delivery records including cancellation expiry replay and buffer full outcomes
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: a wait event can satisfy the wrong run of the right task the implemented buffer deterministically gives an event to the earliest eligible task level wait by name and correlation the proposed trigger contract instead addresses a binding and run scenario two runs in one task await ci finished correlation main a receipt intended for the newer run goes to the older wait neither task authorization nor fifo detects the mistake fix address each trigger delivery to an immutable org binding revision run subscription source event identity verify publisher authority and match that identity at consumption give explicit fan out subscribers separate delivery records including cancellation expiry replay and buffer full outcomes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F11 (holds in part): spec commit agent-harbor 75ffb54b5 (specs/Trigger-Bindings.md, on agents); gap record GW9 deliverable in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: an http response is treated as stronger evidence than it is an ordinary integration records any received non 2xx as effect performed plus execution failure a reconciliation lookup returning 404 permits another send the same section recognizes that a connector gateway s 502 504 may conceal a performed write scenario a provider commits a ticket its gateway times out and its lookup index has not caught up resending after 404 creates a second ticket fix separate transport result from effect verdict retry only under provider enforced idempotency or a documented authoritative final negative that also excludes an outstanding write otherwise retain effect ambiguous apply the same rule to ordinary integrations and connector proposals hosted task integrations are already refused retain that restriction
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/an http response is treated as stronger evidence than it is an ordinary integration records any received non 2xx as effect performed plus execution failure a reconciliation lookup returning 404 permits another send the same section recognizes that a connector gateway s 502 504 may conceal a performed write scenario a provider commits a ticket its gateway times out and its lookup index has not caught up resending after 404 creates a second ticket fix separate transport result from effect verdict retry only under provider enforced idempotency or a documented authoritative final negative that also excludes an outstanding write otherwise retain effect ambiguous apply the same rule to ordinary integrations and connector proposals hosted task integrations are already refused retain that restriction
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: an http response is treated as stronger evidence than it is an ordinary integration records any received non 2xx as effect performed plus execution failure a reconciliation lookup returning 404 permits another send the same section recognizes that a connector gateway s 502 504 may conceal a performed write scenario a provider commits a ticket its gateway times out and its lookup index has not caught up resending after 404 creates a second ticket fix separate transport result from effect verdict retry only under provider enforced idempotency or a documented authoritative final negative that also excludes an outstanding write otherwise retain effect ambiguous apply the same rule to ordinary integrations and connector proposals hosted task integrations are already refused retain that restriction
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F15 (holds in part): spec commit agent-harbor 69e0a177a (specs/Graph-Workflows.md, specs/Department-SaaS-Connectors.md, on agents); gap record GW15 in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: an operation s signed origin limits nesting depth not what it may change elsewhere in the task a registered command inherits the starter s role and can reconcile operations deliver wait events and cancel runs the documented mutation check is the task role not ownership of the target subtree scenario a registered reporting command running under a manager started graph resolves a sibling s ambiguous external write as performed providing schema valid but false evidence an etag only proves it read the current record fix default execution tokens to mutation of their own descendants require separate explicit authority for cross run signaling cancellation and effect reconciliation bind that authority to a live execution attempt and record the principal and evidence used to resolve ambiguity
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/an operation s signed origin limits nesting depth not what it may change elsewhere in the task a registered command inherits the starter s role and can reconcile operations deliver wait events and cancel runs the documented mutation check is the task role not ownership of the target subtree scenario a registered reporting command running under a manager started graph resolves a sibling s ambiguous external write as performed providing schema valid but false evidence an etag only proves it read the current record fix default execution tokens to mutation of their own descendants require separate explicit authority for cross run signaling cancellation and effect reconciliation bind that authority to a live execution attempt and record the principal and evidence used to resolve ambiguity
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: an operation s signed origin limits nesting depth not what it may change elsewhere in the task a registered command inherits the starter s role and can reconcile operations deliver wait events and cancel runs the documented mutation check is the task role not ownership of the target subtree scenario a registered reporting command running under a manager started graph resolves a sibling s ambiguous external write as performed providing schema valid but false evidence an etag only proves it read the current record fix default execution tokens to mutation of their own descendants require separate explicit authority for cross run signaling cancellation and effect reconciliation bind that authority to a live execution attempt and record the principal and evidence used to resolve ambiguity
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F12, decision Q-950 applied: agent-harbor aebd527d5b (specs/Graph-Workflows.md) and 0c9bfbf3f8 (GW17 in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org), both on agents
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: bounded recurrence cannot be reconstructed unambiguously and the dst test contradicts its rule rrule contains only a rule string count is supported but the contract does not define the recurrence start or whether skipped occurrences consume the count verification point 10 says the same berlin 09 00 schedule should fire at both 09 00 local and 10 00 on spring forward scenario after one of two occurrences is skipped and history is pruned two implementations disagree whether another fire remains fix persist a recurrence start and ordinal per revision define counting across skips holds and edits replace the dst assertion with separate fixed instant fixtures for an unaffected hour a nonexistent local time and a repeated local time
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/bounded recurrence cannot be reconstructed unambiguously and the dst test contradicts its rule rrule contains only a rule string count is supported but the contract does not define the recurrence start or whether skipped occurrences consume the count verification point 10 says the same berlin 09 00 schedule should fire at both 09 00 local and 10 00 on spring forward scenario after one of two occurrences is skipped and history is pruned two implementations disagree whether another fire remains fix persist a recurrence start and ordinal per revision define counting across skips holds and edits replace the dst assertion with separate fixed instant fixtures for an unaffected hour a nonexistent local time and a repeated local time
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: bounded recurrence cannot be reconstructed unambiguously and the dst test contradicts its rule rrule contains only a rule string count is supported but the contract does not define the recurrence start or whether skipped occurrences consume the count verification point 10 says the same berlin 09 00 schedule should fire at both 09 00 local and 10 00 on spring forward scenario after one of two occurrences is skipped and history is pruned two implementations disagree whether another fire remains fix persist a recurrence start and ordinal per revision define counting across skips holds and edits replace the dst assertion with separate fixed instant fixtures for an unaffected hour a nonexistent local time and a repeated local time
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d066 F01: spec agent-harbor d9f176b52 (on agents) Scheduled-Tasks.md; gap record milestones/Scheduled-Tasks.milestones.org S.3 two pending verification entries (same commit)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: controller verdict and its evidence treat terminal without verdict as unresolved or explicitly failed after reconciliation preserve the separate operator decision that an interrupted scheduled execution alerts do not infer success from silence
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/controller verdict and its evidence treat terminal without verdict as unresolved or explicitly failed after reconciliation preserve the separate operator decision that an interrupted scheduled execution alerts do not infer success from silence
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: controller verdict and its evidence treat terminal without verdict as unresolved or explicitly failed after reconciliation preserve the separate operator decision that an interrupted scheduled execution alerts do not infer success from silence
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F10 (holds): spec commit agent-harbor 596d3947d (specs/Scheduled-Tasks.md, on agents); gap record S.9 in milestones/Scheduled-Tasks.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: deadline policy and apply it both after restart and after a live runner stalls
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/deadline policy and apply it both after restart and after a live runner stalls
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: deadline policy and apply it both after restart and after a live runner stalls
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F30: spec agent-harbor d2b684775 (on agents) Scheduled-Tasks.md (+TUI-PRD.md, WebUI-PRD.md); gap record issues/2026-11-30-the-scheduler-has-no-skip-misfire-policy-and-reconciles-missed-fires-only-at-startup.org (agent-harbor e7014b075, present)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: filter evaluation lacks a reproducible input contract the examples use path selectors comparisons and an away condition whose authoritative value comes from a live endpoint preview correctly must not perform network calls scenario a schedule event has no away field preview treats it as missing dispatch reads current fleet state replay sees a different answer fix specify a versioned expression grammar and the distinctions between missing null false unknown and type error treat external observations as separate revisioned inputs preview reports a missing observation or accepts a supplied fixture dispatch persists the observation and filter decision before acting
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/filter evaluation lacks a reproducible input contract the examples use path selectors comparisons and an away condition whose authoritative value comes from a live endpoint preview correctly must not perform network calls scenario a schedule event has no away field preview treats it as missing dispatch reads current fleet state replay sees a different answer fix specify a versioned expression grammar and the distinctions between missing null false unknown and type error treat external observations as separate revisioned inputs preview reports a missing observation or accepts a supplied fixture dispatch persists the observation and filter decision before acting
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: filter evaluation lacks a reproducible input contract the examples use path selectors comparisons and an away condition whose authoritative value comes from a live endpoint preview correctly must not perform network calls scenario a schedule event has no away field preview treats it as missing dispatch reads current fleet state replay sees a different answer fix specify a versioned expression grammar and the distinctions between missing null false unknown and type error treat external observations as separate revisioned inputs preview reports a missing observation or accepts a supplied fixture dispatch persists the observation and filter decision before acting
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F28: spec agent-harbor b36728f76 (on agents) Trigger-Bindings.md; gap record GW8 deliverable in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit); Away-Hours away-state residue left as a proposed amendment in reports/d063/report.md
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: head values on merge and cleanup so recovery cannot act on a replacement branch
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/head values on merge and cleanup so recovery cannot act on a replacement branch
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: head values on merge and cleanup so recovery cannot act on a replacement branch
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F18 (holds in part): spec commit agent-harbor b1e8f0d94 (specs/Server-Initiated-Workflows.md, on agents); gap record EP9 deliverables in milestones/2026-10-06-Enabled-Practices.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: join exports define the winner for any the ordered evidence set for quorum and behavior for skipped or failed inputs validate these mappings identically in both sdks and on the server
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/join exports define the winner for any the ordered evidence set for quorum and behavior for skipped or failed inputs validate these mappings identically in both sdks and on the server
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: join exports define the winner for any the ordered evidence set for quorum and behavior for skipped or failed inputs validate these mappings identically in both sdks and on the server
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F27: spec agent-harbor 70efe52ff (on agents) Graph-Workflows.md (output expression); gap record none needed (WorkflowDefinition.output implemented); branch/any-join result residue left as a proposed amendment in reports/d063/report.md
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: nested runs have lineage but no specified inheritance of resource limits the scheduler accounts for fan out inside one run and checks workspace writers that may overlap there a registered router can start additional runs in the same task the explicit cross run constraint is depth scenario a parent with maxconcurrency 1 starts several child runs before returning each passes its own checks yet their writers overlap in the same workspace or jointly exceed the parent s intended token budget fix reserve concurrency cost and workspace write rights against every applicable ancestor before admission define how parent cancellation and budget exhaustion affect children already running test sibling child runs not just parallel branches lowered into one scheduler document
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/nested runs have lineage but no specified inheritance of resource limits the scheduler accounts for fan out inside one run and checks workspace writers that may overlap there a registered router can start additional runs in the same task the explicit cross run constraint is depth scenario a parent with maxconcurrency 1 starts several child runs before returning each passes its own checks yet their writers overlap in the same workspace or jointly exceed the parent s intended token budget fix reserve concurrency cost and workspace write rights against every applicable ancestor before admission define how parent cancellation and budget exhaustion affect children already running test sibling child runs not just parallel branches lowered into one scheduler document
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: nested runs have lineage but no specified inheritance of resource limits the scheduler accounts for fan out inside one run and checks workspace writers that may overlap there a registered router can start additional runs in the same task the explicit cross run constraint is depth scenario a parent with maxconcurrency 1 starts several child runs before returning each passes its own checks yet their writers overlap in the same workspace or jointly exceed the parent s intended token budget fix reserve concurrency cost and workspace write rights against every applicable ancestor before admission define how parent cancellation and budget exhaustion affect children already running test sibling child runs not just parallel branches lowered into one scheduler document
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F16 (holds): spec commit agent-harbor 943f292da (specs/Graph-Workflows.md, on agents); gap record GW13 in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: quarantine disposition that can advance past a poison entry and leave capacity refusals explicitly retryable
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/quarantine disposition that can advance past a poison entry and leave capacity refusals explicitly retryable
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: quarantine disposition that can advance past a poison entry and leave capacity refusals explicitly retryable
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d063 F29: spec agent-harbor f37377649 (on agents) Trigger-Bindings.md; gap record GW8 deliverable + verification entry (same commit)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: rearm transitions and deliberate stop marker until then refuse generic level triggered activation rather than approximating it with per event runs
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/rearm transitions and deliberate stop marker until then refuse generic level triggered activation rather than approximating it with per event runs
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: rearm transitions and deliberate stop marker until then refuse generic level triggered activation rather than approximating it with per event runs
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: owed: specs/Trigger-Bindings.md § Dispatch semantics defines the level-triggered campaign record (unique per tenant/binding/scope, starting observation revision, lease epoch, start/resume/clear/rearm transitions, stop marker) and Server-Initiated-Workflows.md § Deferred: Generic Level-Triggered Controllers points to it (z4ah11 proposed amendment; ownership settled). Not landed on agents. Record agent-harbor issues/2026-11-29-trigger-bindings-sends-level-triggered-ownership-to-server-initiated-workflows-which-defers-the-controller-back-to-trigger-bindings.org (open, c6e2c002f)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: receiving a human response is not an approval decision the scheduled workflow design presents a feedback wait as a human approval gate the implemented wait correctly handles nonce expiry withdrawal and races but returns the recorded answer it does not establish that the answer authorizes the next write scenario a reviewer answers reject a sequence modeled as wait publish gets a successful wait and advances fix define a typed approval gate binding an authorized approver decision run and digest of the proposed action only an affirmative decision on that exact proposal enables the write rejection timeout cancellation and a changed proposal must have explicit non approval transitions
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/receiving a human response is not an approval decision the scheduled workflow design presents a feedback wait as a human approval gate the implemented wait correctly handles nonce expiry withdrawal and races but returns the recorded answer it does not establish that the answer authorizes the next write scenario a reviewer answers reject a sequence modeled as wait publish gets a successful wait and advances fix define a typed approval gate binding an authorized approver decision run and digest of the proposed action only an affirmative decision on that exact proposal enables the write rejection timeout cancellation and a changed proposal must have explicit non approval transitions
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: receiving a human response is not an approval decision the scheduled workflow design presents a feedback wait as a human approval gate the implemented wait correctly handles nonce expiry withdrawal and races but returns the recorded answer it does not establish that the answer authorizes the next write scenario a reviewer answers reject a sequence modeled as wait publish gets a successful wait and advances fix define a typed approval gate binding an authorized approver decision run and digest of the proposed action only an affirmative decision on that exact proposal enables the write rejection timeout cancellation and a changed proposal must have explicit non approval transitions
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F19 (holds in part): spec commit agent-harbor 8a444ee19 (specs/Scheduled-Tasks.md, on agents); gap record FM7 deliverable in milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: some blocked runs have no transition that can resolve the blocker condition unknown may arise from immutable input exhausted wall clock or cost budgets freeze decisions the published run api offers start read wait and cancel reusing a key with changed input conflicts and migration is deferred scenario a required decision depends on an absent optional field after an earlier node has already performed an external effect waiting cannot change the input and starting over risks repeating the effect fix distinguish transient blockers from invalid immutable input and exhausted hard limits for each specify terminal failure an authorized checkpoint amendment or a linked successor that explicitly adopts prior effect receipts never present an irreparable blocker as retryable
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/some blocked runs have no transition that can resolve the blocker condition unknown may arise from immutable input exhausted wall clock or cost budgets freeze decisions the published run api offers start read wait and cancel reusing a key with changed input conflicts and migration is deferred scenario a required decision depends on an absent optional field after an earlier node has already performed an external effect waiting cannot change the input and starting over risks repeating the effect fix distinguish transient blockers from invalid immutable input and exhausted hard limits for each specify terminal failure an authorized checkpoint amendment or a linked successor that explicitly adopts prior effect receipts never present an irreparable blocker as retryable
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: some blocked runs have no transition that can resolve the blocker condition unknown may arise from immutable input exhausted wall clock or cost budgets freeze decisions the published run api offers start read wait and cancel reusing a key with changed input conflicts and migration is deferred scenario a required decision depends on an absent optional field after an earlier node has already performed an external effect waiting cannot change the input and starting over risks repeating the effect fix distinguish transient blockers from invalid immutable input and exhausted hard limits for each specify terminal failure an authorized checkpoint amendment or a linked successor that explicitly adopts prior effect receipts never present an irreparable blocker as retryable
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re049/new:9
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: source deduplication does not define which bindings own the event the deduplication key is per source event the execution promise is per event and binding revision there is no acceptance rule for one source feeding several bindings particularly when one filters the event out or fails to map it scenario a delivery matches a and b a s receipt commits the worker dies and b is edited before redelivery dropping the duplicate loses b matching against live configuration can run the wrong b fix at acceptance persist the source receipt content digest and immutable set of candidate binding revisions record a unique disposition per candidate mapped filtered or rejected and recover unfinished dispositions without rematching define the acknowledgement boundary and the lifetime of deduplication records independently of payload retention
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/source deduplication does not define which bindings own the event the deduplication key is per source event the execution promise is per event and binding revision there is no acceptance rule for one source feeding several bindings particularly when one filters the event out or fails to map it scenario a delivery matches a and b a s receipt commits the worker dies and b is edited before redelivery dropping the duplicate loses b matching against live configuration can run the wrong b fix at acceptance persist the source receipt content digest and immutable set of candidate binding revisions record a unique disposition per candidate mapped filtered or rejected and recover unfinished dispositions without rematching define the acknowledgement boundary and the lifetime of deduplication records independently of payload retention
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: source deduplication does not define which bindings own the event the deduplication key is per source event the execution promise is per event and binding revision there is no acceptance rule for one source feeding several bindings particularly when one filters the event out or fails to map it scenario a delivery matches a and b a s receipt commits the worker dies and b is edited before redelivery dropping the duplicate loses b matching against live configuration can run the wrong b fix at acceptance persist the source receipt content digest and immutable set of candidate binding revisions record a unique disposition per candidate mapped filtered or rejected and recover unfinished dispositions without rematching define the acknowledgement boundary and the lifetime of deduplication records independently of payload retention
+:SEVERITY: HIGH
+:STATE: checked
+:REF: z4ah11 WF2 holds in part (gap, medium): held in z4ah11 ledger-waiting.json (bound full at 8b3c12e15); no agent-harbor issues/ record filed on agents as of 2026-11-30; outcome not established
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: the default capability predicate can hide the regression it is meant to catch requiresmode includes an agent only if it has a non none entry mechanism playback skips excluded agents before its hard failure case for a mode that should exist but has no usable mechanism scenario a supported agent still has plan mode but its entry mechanism becomes unknown the shared scenario skips the check instead of failing ci fix resolve three states separately absent expected but undriveable and verifiably driveable skip only absent fail expected but undriveable include transport in the result and report restart required for a launch only mechanism requested on a running session
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/the default capability predicate can hide the regression it is meant to catch requiresmode includes an agent only if it has a non none entry mechanism playback skips excluded agents before its hard failure case for a mode that should exist but has no usable mechanism scenario a supported agent still has plan mode but its entry mechanism becomes unknown the shared scenario skips the check instead of failing ci fix resolve three states separately absent expected but undriveable and verifiably driveable skip only absent fail expected but undriveable include transport in the result and report restart required for a launch only mechanism requested on a running session
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: the default capability predicate can hide the regression it is meant to catch requiresmode includes an agent only if it has a non none entry mechanism playback skips excluded agents before its hard failure case for a mode that should exist but has no usable mechanism scenario a supported agent still has plan mode but its entry mechanism becomes unknown the shared scenario skips the check instead of failing ci fix resolve three states separately absent expected but undriveable and verifiably driveable skip only absent fail expected but undriveable include transport in the result and report restart required for a launch only mechanism requested on a running session
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d066 F05: holds in part, below the bar (spec lags code); spec agent-harbor baed8e009 (on agents) Agent-Capability-Model.md, Scenario-Format.md; gap record none needed (EnterModeData::dispatch matches)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: the occurrence unique index does not implement forbid or replace it arbitrates two claimants for the same fire at it does not serialize different fires of one schedule the shown forbid skip also executes continue before advancing next fire at scenario a manual trigger and a timer fire at different instants both see no in flight run and both launch under forbid conversely an already busy schedule can keep polling the same skipped occurrence fix serialize admission per schedule in one transaction re read its state decide overlap record the run or skip and advance the timer cursor where applicable give manual triggers a caller idempotency key for replace distinguish a requested cancellation from confirmation that the old run can no longer write
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/the occurrence unique index does not implement forbid or replace it arbitrates two claimants for the same fire at it does not serialize different fires of one schedule the shown forbid skip also executes continue before advancing next fire at scenario a manual trigger and a timer fire at different instants both see no in flight run and both launch under forbid conversely an already busy schedule can keep polling the same skipped occurrence fix serialize admission per schedule in one transaction re read its state decide overlap record the run or skip and advance the timer cursor where applicable give manual triggers a caller idempotency key for replace distinguish a requested cancellation from confirmation that the old run can no longer write
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: the occurrence unique index does not implement forbid or replace it arbitrates two claimants for the same fire at it does not serialize different fires of one schedule the shown forbid skip also executes continue before advancing next fire at scenario a manual trigger and a timer fire at different instants both see no in flight run and both launch under forbid conversely an already busy schedule can keep polling the same skipped occurrence fix serialize admission per schedule in one transaction re read its state decide overlap record the run or skip and advance the timer cursor where applicable give manual triggers a caller idempotency key for replace distinguish a requested cancellation from confirmation that the old run can no longer write
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: agent-harbor issues/2026-11-29-concurrency-admission-of-a-scheduled-task-is-check-then-insert-so-a-trigger-racing-a-fire-admits-two-runs-under-forbid.org (duplicate, evidence c6e2c002f; status provisional). Pseudocode half fixed by 21bd7b762 on agents (spec lags code)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: the periodic check and the durable campaign need different completion lifetimes promotion uses forbid the next fire is supposed to re evaluate blocked work an ordinary task fire however stays running until its target task ends and every later fire is supposed to adopt the same durable promotion task scenario the promotion waits for required checks under a direct schedule to campaign mapping forbid skips precisely the fires needed to notice that ci is now green fix make the scheduled occurrence a short reconciliation pass that ends after it creates adopts or wakes the campaign give the campaign its own durable identity and wait state prove by test that several skipped or duplicate ticks neither strand ci completion nor launch another agent
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/the periodic check and the durable campaign need different completion lifetimes promotion uses forbid the next fire is supposed to re evaluate blocked work an ordinary task fire however stays running until its target task ends and every later fire is supposed to adopt the same durable promotion task scenario the promotion waits for required checks under a direct schedule to campaign mapping forbid skips precisely the fires needed to notice that ci is now green fix make the scheduled occurrence a short reconciliation pass that ends after it creates adopts or wakes the campaign give the campaign its own durable identity and wait state prove by test that several skipped or duplicate ticks neither strand ci completion nor launch another agent
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: the periodic check and the durable campaign need different completion lifetimes promotion uses forbid the next fire is supposed to re evaluate blocked work an ordinary task fire however stays running until its target task ends and every later fire is supposed to adopt the same durable promotion task scenario the promotion waits for required checks under a direct schedule to campaign mapping forbid skips precisely the fires needed to notice that ci is now green fix make the scheduled occurrence a short reconciliation pass that ends after it creates adopts or wakes the campaign give the campaign its own durable identity and wait state prove by test that several skipped or duplicate ticks neither strand ci completion nor launch another agent
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F17 (holds): spec commit agent-harbor af277e79d (specs/Server-Initiated-Workflows.md, specs/Enabled-Practices.md, on agents); gap record EP9 in milestones/2026-10-06-Enabled-Practices.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: the stated runner restrictions do not enforce prompt program purity an empty working directory a small environment a deadline and an output limit do not themselves prevent clock absolute path or network reads scenario a fragment reads the time or configuration at an absolute path a fork gets different system prefix bytes from identical declared inputs a readable host value can enter a prompt fix enforce allowed reads and denied capabilities in the execution substrate persist the assembled fragment by input and extension digest and reuse its exact bytes for the session and forks distinguish reproducible reuse from a stronger claim that arbitrary code was pure
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/the stated runner restrictions do not enforce prompt program purity an empty working directory a small environment a deadline and an output limit do not themselves prevent clock absolute path or network reads scenario a fragment reads the time or configuration at an absolute path a fork gets different system prefix bytes from identical declared inputs a readable host value can enter a prompt fix enforce allowed reads and denied capabilities in the execution substrate persist the assembled fragment by input and extension digest and reuse its exact bytes for the session and forks distinguish reproducible reuse from a stronger claim that arbitrary code was pure
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: the stated runner restrictions do not enforce prompt program purity an empty working directory a small environment a deadline and an output limit do not themselves prevent clock absolute path or network reads scenario a fragment reads the time or configuration at an absolute path a fork gets different system prefix bytes from identical declared inputs a readable host value can enter a prompt fix enforce allowed reads and denied capabilities in the execution substrate persist the assembled fragment by input and extension digest and reuse its exact bytes for the session and forks distinguish reproducible reuse from a stronger claim that arbitrary code was pure
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d066 F04: already specified (reviewer miss): Enabled-Practices.md § Prompt assembly
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: wa5 as not landed trigger bindings marks the wa4 binding body schema complete scheduled tasks marks wa5 in process admission complete server initiated workflows still says the operation store executes only session operations these may be different slices of work but the status text does not say so consistently scenario an integrator treats wa5 complete as evidence that hosted credential release or forge writes are available fix publish acceptance status by capability and deployment mode with the exact contract version negative test and passing run at the reviewed commit keep schema availability runnable behavior and hosted authorization separate
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/wa5 as not landed trigger bindings marks the wa4 binding body schema complete scheduled tasks marks wa5 in process admission complete server initiated workflows still says the operation store executes only session operations these may be different slices of work but the status text does not say so consistently scenario an integrator treats wa5 complete as evidence that hosted credential release or forge writes are available fix publish acceptance status by capability and deployment mode with the exact contract version negative test and passing run at the reviewed commit keep schema availability runnable behavior and hosted authorization separate
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: wa5 as not landed trigger bindings marks the wa4 binding body schema complete scheduled tasks marks wa5 in process admission complete server initiated workflows still says the operation store executes only session operations these may be different slices of work but the status text does not say so consistently scenario an integrator treats wa5 complete as evidence that hosted credential release or forge writes are available fix publish acceptance status by capability and deployment mode with the exact contract version negative test and passing run at the reviewed commit keep schema availability runnable behavior and hosted authorization separate
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: d066 F06: holds in part, below the bar (stale status); spec agent-harbor befa8ea81 (on agents) Graph-Workflows.md, Server-Initiated-Workflows.md; gap record none needed for the text; forge-write kind is the open EP9 deliverable
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workflow-graphs-and-triggers: workflows fix carry literal input separately from trusted directives through task creation follow ups and initial prompt rendering never reparse external text as workflow syntax restrict legacy command names and enforce containment on the file actually opened as the graph asset reader already does
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/workflows fix carry literal input separately from trusted directives through task creation follow ups and initial prompt rendering never reparse external text as workflow syntax restrict legacy command names and enforce containment on the file actually opened as the graph asset reader already does
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workflows fix carry literal input separately from trusted directives through task creation follow ups and initial prompt rendering never reparse external text as workflow syntax restrict legacy command names and enforce containment on the file actually opened as the graph asset reader already does
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F13 (holds in part): spec commit agent-harbor 08a4bd51b (specs/Workflows.md, on agents); gap record GW16 in milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: workspace ownership in one service used by rest manager tools and internal callers test list history override prompt trigger pause delete and cancel against a second team in the same organization gate hosted mutation on those tests
+:PROPERTIES:
+:ID: r4/workflow-graphs-and-triggers/workspace ownership in one service used by rest manager tools and internal callers test list history override prompt trigger pause delete and cancel against a second team in the same organization gate hosted mutation on those tests
+:ROUND: r4
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workspace ownership in one service used by rest manager tools and internal callers test list history override prompt trigger pause delete and cancel against a second team in the same organization gate hosted mutation on those tests
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: Q-105 answered 2026-11-30 (new scheduled_task.read/.admin request categories), no Applied line; owed: rows in specs/Organizational-Context.md § Request categories and replacement of specs/Scheduled-Tasks.md "not enforced yet" text (still at line 541 on agents) per answers-for-sessions.md. Duplicate record agent-harbor issues/2026-11-29-scheduled-task-endpoints-check-only-the-tenant-so-any-member-of-an-organization-can-change-trigger-or-delete-another-teams-schedules.org (open (awaiting decision))
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: a deleted uid can be presented again while history still names it
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/a deleted uid can be presented again while history still names it
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: a deleted uid can be presented again while history still names it
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F29 (holds): spec commit agent-harbor eb5582c8b (specs/Workspaces.md, on agents); gap record WA10 in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: a parent id used for event routing can suppress the child s workspace preparation
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/a parent id used for event routing can suppress the child s workspace preparation
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: a parent id used for event routing can suppress the child s workspace preparation
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: Q-216 (handed over to the Workspace-and-Execution-Profiles plan owner); duplicate record agent-harbor issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org (needs product decision; evidence c6e2c002f)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: a repository grant has no specified physical enforcement when projects is absent
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/a repository grant has no specified physical enforcement when projects is absent
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: a repository grant has no specified physical enforcement when projects is absent
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (z4ah11 WS3) of agent-harbor issues/2026-11-29-admission-checks-the-repository-grant-only-when-a-launch-names-projects-so-an-inline-repository-source-or-a-starting-point-is-not-held-to-it.org (open; evidence c6e2c002f)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: a tenant scoped clone cache is not a repository access boundary
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/a tenant scoped clone cache is not a repository access boundary
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: a tenant scoped clone cache is not a repository access boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F20 (holds in part): spec commit agent-harbor f70237ef2 (specs/Workspace-Repositories.md, on agents); gap record WA9 in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: cleanup tests whether another session has ended not whether it has released its claim
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/cleanup tests whether another session has ended not whether it has released its claim
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: cleanup tests whether another session has ended not whether it has released its claim
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F27 (holds in part): spec commit agent-harbor 12e7dc9bb (specs/Workspace-Repositories.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: declared local membership and actual enumeration disagree
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/declared local membership and actual enumeration disagree
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: declared local membership and actual enumeration disagree
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d047 F18: duplicate of open issues/2026-11-29-enumerate-repos-ignores-the-repos-list-of-ah-workspace-…org (addendum 11da289b9, on agents)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: enrollment has no complete hosted path from a fresh catalog entry to a runnable workspace
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/enrollment has no complete hosted path from a fresh catalog entry to a runnable workspace
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: enrollment has no complete hosted path from a fresh catalog entry to a runnable workspace
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d047 F19 holds in part: spec commit agent-harbor 915ea5aec (Workspace-Repositories.md, Named-Starting-Points.md, on agents); gap records: milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org WA3 and addendum to issues/2026-11-29-a-new-hosted-workspace-has-no-specified-operation-that-records-its-first-resolution-snapshot.org (11da289b9)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: focus mode contraction can authorize an account that must not see code still readable by the agent
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/focus mode contraction can authorize an account that must not see code still readable by the agent
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: focus mode contraction can authorize an account that must not see code still readable by the agent
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-202 (open, needs-operator); record agent-harbor issues/2026-11-29-on-a-developer-machine-parking-a-repository-unlocks-accounts-its-policy-forbids-while-its-live-checkout-stays-readable.org (open (awaiting decision), c6e2c002f)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: head and its tree do not verify the working files that the agent will execute
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/head and its tree do not verify the working files that the agent will execute
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: head and its tree do not verify the working files that the agent will execute
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F26 (holds): spec commit agent-harbor c890da33b (specs/Workspace-Repositories.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: highest epoch accepted does not fence an old writer when a new epoch is issued
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/highest epoch accepted does not fence an old writer when a new epoch is issued
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: highest epoch accepted does not fence an old writer when a new epoch is issued
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F24 (holds): spec commit agent-harbor 08031e77b (specs/Task-Resource-Management.md, on agents); gap record M21 in milestones/Task-Resource-Management.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: hosted account and transcript checks depend on how the caller spells the launch
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/hosted account and transcript checks depend on how the caller spells the launch
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: hosted account and transcript checks depend on how the caller spells the launch
+:SEVERITY: HIGH
+:STATE: checked
+:REF: z4ah11 WS5 holds in part (gap, medium): held in z4ah11 ledger-waiting.json (bound full at 8b3c12e15); no agent-harbor issues/ record filed on agents as of 2026-11-30; outcome not established
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: hosted git fetching can reach destinations outside the repository grant even without credentials
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/hosted git fetching can reach destinations outside the repository grant even without credentials
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: hosted git fetching can reach destinations outside the repository grant even without credentials
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F23 (holds): spec commit agent-harbor 225aadd4a (specs/Workspace-Repositories.md, specs/Hosted-Tenant-Isolation.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: offline fallback is not bound to the authenticated principal and its expiry does not expire file trust
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/offline fallback is not bound to the authenticated principal and its expiry does not expire file trust
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: offline fallback is not bound to the authenticated principal and its expiry does not expire file trust
+:SEVERITY: HIGH
+:STATE: edit-pending
+:REF: d047 F17 holds in part: spec commit agent-harbor a4e967248 (Workspaces.md, on agents) and open record issues/2026-11-30-the-cached-db-workspace-layer-is-shared-between-accounts-and-survives-a-403-that-refuses-the-caller.org (11da289b9) cover the cache half; the file-trust half was decided by Q-971 (suspend trust on 403) but its Applied commits 04231bfbb0a 6e3ced74754 are not on agent-harbor (gh api: no commit found). Owed: land the Q-971 wording in Workspaces.md § Where enrollment state lives and the record addendum
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: restore cannot reconstruct tenant ownership from the mandatory substrate tags
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/restore cannot reconstruct tenant ownership from the mandatory substrate tags
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: restore cannot reconstruct tenant ownership from the mandatory substrate tags
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F28 (holds in part): spec commit agent-harbor 4f1d0fe23 (specs/Task-Resource-Management.md, on agents); gap record M22 in milestones/Task-Resource-Management.milestones.org (reaper half already tracked in Hosted-Tenant-Isolation) (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: switching templates can retain the old template s autonomous behavior
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/switching templates can retain the old template s autonomous behavior
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: switching templates can retain the old template s autonomous behavior
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d047 F20 holds: spec commit agent-harbor 9f4d2da6f (Workspace-Templates.md, CLI/workspace.md, on agents); gap record: issues/2026-11-30-applying-another-workspace-template-keeps-the-old-templates-question-automation-roles-schedules-and-triggers.org (open, 11da289b9)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: tenant configuration authority is not distinguished from authority to select code executed by the server
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/tenant configuration authority is not distinguished from authority to select code executed by the server
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: tenant configuration authority is not distinguished from authority to select code executed by the server
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F22 (holds): spec commit agent-harbor 2683ab9da (specs/Workspace-Repositories.md, specs/Configuration.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: the documented cache key omits dirty content
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/the documented cache key omits dirty content
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the documented cache key omits dirty content
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F25 (holds in part): spec commit agent-harbor ec28b7805 (specs/Workspace-Repositories.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: the path migration verifies the marker s organization not the historical row s owning team
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/the path migration verifies the marker s organization not the historical row s owning team
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the path migration verifies the marker s organization not the historical row s owning team
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F30 (holds): spec commit agent-harbor cbd9cffc4 (specs/Workspace-Repositories.md, on agents); gap record WA10 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workspaces-and-execution-profiles: the plan requesting a credential also determines where the broker will send it
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/the plan requesting a credential also determines where the broker will send it
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the plan requesting a credential also determines where the broker will send it
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: z4ah11 WS2 holds (design, medium): held in z4ah11 ledger-waiting.json (bound full at 8b3c12e15); no agent-harbor issues/ record filed on agents as of 2026-11-30; outcome not established
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* workspaces-and-execution-profiles: the server s snapshot lookup can select a valid snapshot for the wrong workspace configuration
+:PROPERTIES:
+:ID: r4/workspaces-and-execution-profiles/the server s snapshot lookup can select a valid snapshot for the wrong workspace configuration
+:ROUND: r4
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the server s snapshot lookup can select a valid snapshot for the wrong workspace configuration
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d037 F21 (holds): spec commit agent-harbor 7782cf1d6 (specs/Workspace-Repositories.md, on agents); gap record WA9 deliverable in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:

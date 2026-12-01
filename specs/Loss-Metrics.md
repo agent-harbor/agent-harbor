@@ -228,8 +228,8 @@ confirmation; `unknown` stays `unknown` until they do.
   minutes: the render awaited the refresh while holding the cache lock, so each scrape after the cache
   expired waited for 48 reads of up to 10 s each, eight at a time, and the probe's 3-second scrape gave up.
   A slow or dead hub hid the proxy's own health.
-- _Observation_: `ah_llm_proxy_loss_last_refresh_timestamp_seconds` (gauge, Unix seconds of the end of the
-  last refresh that read at least one history; absent until then) and
+- _Observation_: `ah_llm_proxy_loss_last_refresh_timestamp_seconds` (gauge, the Unix time, in seconds, at
+  which the last refresh that read at least one history began; absent until then) and
   `ah_llm_proxy_loss_history_reads_total{result}` (counter; `result` is `ok`, `timeout` or `failed`; the three
   series exist at 0 once a history source is set).
 
@@ -380,6 +380,6 @@ interleaved conversation is a new prefix and not a loss.
 | LOSS-MUT-11 | The segment never rotates.                                                                     | LOSS-T-18            |
 | LOSS-MUT-12 | The ULL totals are summed over the retained readings instead of the window-outcome rows.       | LOSS-T-20            |
 | LOSS-MUT-13 | `collect` awaits the refresh when the cache is stale.                                          | LOSS-T-21            |
-| LOSS-MUT-14 | No single-flight guard: every stale scrape starts a refresh.                                   | LOSS-T-21            |
+| LOSS-MUT-14 | Neither the single-flight flag nor the refresh lock: every stale scrape reads the hub.         | LOSS-T-21            |
 | LOSS-MUT-15 | No per-read timeout.                                                                           | LOSS-T-22            |
 | LOSS-MUT-16 | The refresh timestamp advances after a refresh in which every read failed.                     | LOSS-T-22            |

@@ -122,7 +122,7 @@ const DraftTaskCardContent = (props: {
       onRemove: () => {
         void state.removeDraft();
       },
-      launchExtras: state.launchExtras(),
+      launchExtensions: state.launchExtensions(),
       ...(state.launchFleet() !== undefined ? { launchFleet: state.launchFleet()! } : {}),
       ...(state.launchAccounts() !== undefined ? { launchAccounts: state.launchAccounts()! } : {}),
       ...(state.launchScheduling !== undefined ? { launchScheduling: state.launchScheduling } : {}),

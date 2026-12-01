@@ -307,8 +307,8 @@
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
    :PROPERTIES:
-   :status: planned
-   :depends_on: RA-M1a; HHP-M3's =/account-limits/events= stream shape (hub-perf-roster)
+   :status: in-progress
+   :depends_on: RA-M1a; HHP-M3's =/account-limits/events= stream shape (hub-perf-roster); for the usage deliverable, HHP-M4's usage-bus subscription (not yet assigned)
    :complexity: medium
    :END:
 
@@ -318,13 +318,23 @@
    =account-limits/sync/windows= at 279/min. The hub's harness now models 300
    polling wrappers and 70 stream holders.
 
+   Landed on =agents= as d1b2dd84a5e8 (=ra-cli-start@8f18120a9088=,
+   2026-11-29): the account-limits feed through the daemon, the relay's
+   single-flight, the fallback stream's cursor and usage filter, and RA-M11's
+   pacing on both reads. Two deliverables stay open, each on a hub item: the
+   usage subscription (HHP-M4's usage-bus subscription, scoped by
+   hub-perf-lead and assigned by agent-upgrades) and the replay of id-less
+   remote-proxy usage frames (HHP-M3). The isolated bench has no hub, so this
+   milestone is checked in production: =ss= on a fleet host and the hub's
+   =GET /account-limits= rate, after the next pin.
+
 *** Deliverables
     - [X] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
       Fallback to the hub only when no daemon is reachable, the relay's origin is =local_only=, or its hub is not this launch's hub. A 429 or 503 from the daemon is not "no relay": the wrapper backs off (honouring =Retry-After=) and asks the daemon again (ruling, 2026-11-27).
       The account picker's alternates and the account switch stay direct hub calls: they run only when the operator opens the picker or confirms a switch, so they add no idle traffic.
       Done: the feed (=crates/ah-cli/src/agent/remote_llm_proxy/daemon_account_source.rs=) pushes the relay's lists into the model (=AccountSource::live=), which does not poll while the source is fed and polls on RA-M11's =PollPacer= every 5 minutes on the hub fallback; the feed's own reconnects use RA-M11's =StreamPacer=. For RA-M4: =AccountModel::answers()= (=Changed::arrived()=) and =next_look(has_account, now_ms)=.
     - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
-      Residual (2026-11-27): the hub has no stream that carries usage for more than one session (hub-perf-lead, read from agents 0a98ff9745: =llm_usage= is served only on the per-session stream; the usage bus is keyed by org and session), so one daemon subscription per hub cannot be built on the client. It depends on a new hub item: one subscription over the usage bus, filtered to a list of session ids or an owner, with an id cursor. hub-perf-lead offers to scope it as an HHP item; agent-upgrades assigns it. HTTP/2 is ruled out: the hub serves HTTP/1.1 and h2c with prior knowledge only, the load balancer forwards each stream as its own HTTP/1.1 request and allows 128 streams on a connection, and the hub would still hold one subscription per session and replay each after a restart.
+      Residual (2026-11-27): the hub has no stream that carries usage for more than one session (hub-perf-lead, read from agents 0a98ff9745: =llm_usage= is served only on the per-session stream; the usage bus is keyed by org and session), so one daemon subscription per hub cannot be built on the client. It depends on a new hub item: one subscription over the usage bus, filtered to a list of session ids or an owner, with an id cursor. hub-perf-lead offers to scope it as an HHP item; agent-upgrades assigns it. It is written as the last deliverable of HHP-M4 (=2026-11-24-Hub-Hot-Path-Performance.milestones.org=), unassigned; the client side here starts when it lands. HTTP/2 is ruled out: the hub serves HTTP/1.1 and h2c with prior knowledge only, the load balancer forwards each stream as its own HTTP/1.1 request and allows 128 streams on a connection, and the hub would still hold one subscription per session and replay each after a restart.
     - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side is HHP-M3, hub-perf-roster).
       Client side done: =from== the last event id and =kinds=llm_usage=; a replay from a hub that ignores them is dropped on (event id, request id). The hub keeps the cursor and the filter since HHP-M4 (be2c267589). Open on the hub (HHP-M3, hub-perf-roster): the remote proxy's usage frames carry no id, so a reconnect is sent the hub's backlog of them again, and only the recorder's ledger removes them.
     - [X] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
@@ -341,26 +351,31 @@
 
 ** RA-M4: An idle session wakes only on events
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The question-pipe safety tick (=native_tui_question_pipe.rs:416-431=) builds no parser and replays nothing while no PTY bytes arrived since its last check.
-    - [ ] The checkpoint tick (=record.rs:12953=) classifies the screen when the PTY settles after output, not every second.
-    - [ ] The relay heartbeat (=live_relay.rs:42=) and its watchdog (=:452=) wake at the 2 s stall threshold, not at 4 Hz, or run on the event loop's own progress.
-    - [ ] The background-control accept loop (=ah-background-proc/src/control.rs:599-608=) blocks on the listener and an eventfd, with no 250 ms timeout.
-    - [ ] Anti-halting (=live_anti_halting.rs:1341=) sleeps to its next deadline while no command runs; the fusion flush (=record.rs:13446=) is armed only while something is pending.
+    - [X] The question-pipe safety tick (=native_tui_question_pipe.rs:416-431=) builds no parser and replays nothing while no PTY bytes arrived since its last check.
+    - [X] The checkpoint tick (=record.rs:12953=) classifies the screen when the PTY settles after output, not every second.
+    - [X] The relay heartbeat (=live_relay.rs:42=) and its watchdog (=:452=) wake at the 2 s stall threshold, not at 4 Hz, or run on the event loop's own progress. (Done as: the watchdog sleeps to the stall deadline; the loop beats at 1 Hz, 4 Hz only while terminal output is held. The 1 Hz beat is what RA-M4b removes.)
+    - [X] The background-control accept loop (=ah-background-proc/src/control.rs:599-608=) blocks on the listener and an eventfd, with no 250 ms timeout.
+    - [X] Anti-halting (=live_anti_halting.rs:1341=) sleeps to its next deadline while no command runs; the fusion flush (=record.rs:13446=) is armed only while something is pending. (Done as: the flush runs every second while there was an event in the last 30 s, a tracker deadline stands, or exactly at a Codex settle deadline, and every 5 s otherwise; it is never off, because the watcher threads that fill the state feed and the attribution log tell the loop nothing.)
+
+    - [X] (3b, =ra-idle-floor=) The recorder's injection offer follows the daemon's queue wait (RA-M7a's =tui-inject= route); the 500 ms poll stays as the fallback when the session has no daemon token, the daemon refuses or does not support the wait, or it is away.
+    - [ ] (RA-M4b, =ra-idle-floor=, after RA-M3 and RA-M11 land) The 1 Hz relay heartbeat is gone: the recorder loop is marked parked while it waits and the watchdog flags a stall only when it is not (one mechanism around the loop's =select!=, so a branch added later cannot miss it); the account tick is a deadline (=AccountModel::next_look=, RA-M3/RA-M11); the test below asserts its target of 2 a second.
+
+    Measured (bench method, one idle =ah claude= wrapper around the stand-in agent, isolated home, the same probe on the merge base and on this branch): 28.6 wakeups/s before (ah-worker 12.4, ah-main 5.6, relay watchdog 4.0, background control 4.0, worker 2.4); 5.4 to 6.1 after. What is left: one aligned 1 Hz wake of the loop (the relay beat and the account tick, about 4 context switches a wake: timer worker, =ah-main=, parking) and the 15 s checkpoint heartbeat. The two bench tables are in the commit message of =1c3cacafdc=.
 
 *** Verification
     - test_name: an_idle_wrapper_has_no_periodic_wakeups_of_its_own
-      description: An `ah claude` wrapper around a stand-in agent, idle for 60 s, wakes fewer than 2 times a second in total, excluding R3's poll while it is still there (counted per thread from /proc/<pid>/task/*/status).
+      description: An `ah claude` wrapper around a stand-in agent, idle for 60 s, wakes fewer than 2 times a second in total, excluding R3's poll while it is still there (counted per thread from /proc/<pid>/task/*/status). INTERIM: the test asserts 9 a second today (measured 5.4 to 7.5 under load, 28.6 before RA-M4) and holds the gain; RA-M4b tightens it to 2.
       status: pending
     - test_name: a_safety_prompt_is_still_recognized_after_an_idle_hour
       description: A stand-in agent prints a safety prompt after a long idle period (the clock advanced in the test); the recognizer reports it within its deadline.
-      status: pending
-    - bench: per-thread wakeups of an idle wrapper, before and after.
+      status: passed
+    - bench: per-thread wakeups of an idle wrapper, before and after. Done for RA-M4 (see Measured above).
 
 ** RA-M5: The proxy is quiet when nothing passes through it
    :PROPERTIES:
