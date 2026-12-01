@@ -1530,7 +1530,10 @@ data; what SDS30 removes is what the blind-index design left beside it:
 - **Schema.** A migration drops `chat_blind_index` (with
   `idx_chat_blind_index_session` and `idx_chat_blind_index_org_token`),
   `history_blind_index` and `chat_fts_snapshots` from SQLite databases.
-  `K_idx` (the blind-index HKDF subkey) is no longer derived.
+  `K_idx` (the blind-index HKDF subkey) stays only in its other role: it is
+  the key that mints adapter conversation ids (`adapter_store::keyed`, and
+  `Fts5HistoryStore::adopt_adapter_id_key`), so migrated conversations keep
+  their ids; it keys no index.
 - **The chat-history candidate rule** ("The chat-history candidate rule"
   above) stops checking candidates against the blind index's tokens
   (`for_each_session_token`): a chat-history search takes its candidates from
@@ -3218,22 +3221,37 @@ builds since 2026-11-30).**
   connections keeps. Another process could then delete `-wal` and `-shm`
   under those connections (stale reads, short reads, a
   corrupted file; `ah-local-db` `tests/in_process_open_keeps_sqlite_locks.rs`).
-- **Tests.** In `ah-local-db`, `tests/sds3_daemon_db_keying.rs`:
-  - a file held by another process (this test binary started again) is left
-    plaintext and served, then converted at the next open;
-  - the converted file and the replaced inode hold no plaintext;
+- **Tests** (amended 2026-12-01 for SDS-AREQ14). In `ah-local-db`,
+  `tests/sds3_daemon_db_keying.rs`:
+  - the daemon's start-time open leaves an existing plaintext file
+    plaintext and serves it, at every start, and an explicitly keyed open
+    refuses it and leaves it byte-identical; a new file is created
+    encrypted (`a_daemon_start_never_converts_an_existing_plaintext_database`);
   - an opener without the key is refused and the file is byte-identical
     afterwards;
   - an installed key keys every open of that file only;
   - a child handed the key opens the file, and one without it cannot;
   - the switch is off in release builds.
 
+  `tests/sds30_gated_conversion.rs` measures the gated step: each refusal
+  (no escrow, an escrow inside the directory or linked into it, an escrow
+  with another key, an existing backup path, a file another process holds
+  open, a file already encrypted) leaves the database byte-identical and no
+  backup; a conversion writes a plaintext backup that passes
+  `integrity_check` with every row, then an encrypted file with no plaintext
+  that opens under the key, and reports every phase in order; and the
+  replaced inode holds no plaintext.
+
   In `ah-cli`, `tests/sds3_daemon_db_keying.rs` drives `ah server start`
-  three times. A held file is left plaintext and the daemon still serves;
-  the next start encrypts it, with no opener in the daemon refused; a third
-  start serves the keyed file. The file then reads back under the daemon key
-  through the test helper (`tests/common/history_db.rs`, whose `ATTACH` of
-  `daemon.sqlite` is now keyed when the file is).
+  twice on a plaintext file, which stays plaintext and is served with no
+  opener refused; `ah server encrypt-database` refuses without
+  `--server-is-stopped` and with an escrow inside the database's directory,
+  then converts it with a verified backup; and the next start serves the
+  keyed file with no opener refused. The file then reads back under the
+  daemon key through the test helper (`tests/common/history_db.rs`, whose
+  `ATTACH` of `daemon.sqlite` is now keyed when the file is). The fleet
+  hub's start with `--db-path` leaves a plaintext file plaintext and creates
+  a new one encrypted.
 
 **Openers outside the daemon (inventory, 2026-11-19; the open items are
 decided in [Who loads the daemon key](#who-loads-the-daemon-key)).** About 75
@@ -3623,8 +3641,9 @@ one `daemon.sqlite`, found no opener refused; no opener had to change. `ah-cli`
 `the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file`,
 with the debug test hook on and keys injected:
 
-1. `ah server start` encrypts a plaintext file a previous build left and
-   serves on it.
+1. `ah server encrypt-database` (the gated step; since 2026-12-01 no start
+   converts a file, SDS-AREQ14) encrypts a plaintext file a previous build
+   left, and `ah server start` serves on it.
 2. A direct `ah claude --non-interactive` launch (the stand-in agent through
    `AH_CLAUDE_BINARY`), in the real Linux sandbox, loads the key itself,
    registers its session in the file, serves its agent's monitor endpoint
@@ -3659,22 +3678,22 @@ plaintext row. The run made two choices that are part of the rule:
 
 The open items under this decision:
 
-| Item                                      | Route                                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Configuration-time opens               | Load the key. Inside a sandbox the local layer is skipped as when the file is absent.                                                                                                                                                                                                                           |
-| 2. Direct launches and the launch process | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 3. Offline fallbacks                      | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 4. Interactive consent writes             | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 5. The CLI's local branch ledger          | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 6. Commands that work with no daemon      | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 7. `llm-api-proxy`                        | Load the key (it runs outside the sandbox).                                                                                                                                                                                                                                                                     |
-| 8. Snapshots from agent hooks             | Outside a sandbox, load the key. Inside one, a daemon endpoint allocates and closes the snapshot's intent (option a).                                                                                                                                                                                           |
-| 9. Readers in the agent's sandbox         | A daemon endpoint for the queue drain and presence (option b); the file fallback inside the sandbox is removed.                                                                                                                                                                                                 |
-| 10. An isolated daemon's sessions         | Load that daemon's key (its own key file on Linux).                                                                                                                                                                                                                                                             |
-| 11. The fleet-hub backup                  | The unit runs an `ah` command that loads the key and writes the copy with `VACUUM INTO` on a keyed connection, so the backup is encrypted under the same key; `sqlite3` alone cannot read the file. The access point's `open_fleet_database` moves after the daemon's start-time keying, so conversion can run. |
-| 12. The standalone `ah-rest-server`       | Its opens of `daemon.sqlite` (the resource-intent ledger) load the key. Its own `--database` file is not `daemon.sqlite` and stays unkeyed (option a), as today.                                                                                                                                                |
-| 13. TUI session lineage                   | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 14. The recorder's injection claimer      | Load the key (the recorder runs outside the sandbox).                                                                                                                                                                                                                                                           |
+| Item                                      | Route                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Configuration-time opens               | Load the key. Inside a sandbox the local layer is skipped as when the file is absent.                                                                                                                                                                                                                                                              |
+| 2. Direct launches and the launch process | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 3. Offline fallbacks                      | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 4. Interactive consent writes             | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 5. The CLI's local branch ledger          | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 6. Commands that work with no daemon      | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 7. `llm-api-proxy`                        | Load the key (it runs outside the sandbox).                                                                                                                                                                                                                                                                                                        |
+| 8. Snapshots from agent hooks             | Outside a sandbox, load the key. Inside one, a daemon endpoint allocates and closes the snapshot's intent (option a).                                                                                                                                                                                                                              |
+| 9. Readers in the agent's sandbox         | A daemon endpoint for the queue drain and presence (option b); the file fallback inside the sandbox is removed.                                                                                                                                                                                                                                    |
+| 10. An isolated daemon's sessions         | Load that daemon's key (its own key file on Linux).                                                                                                                                                                                                                                                                                                |
+| 11. The fleet-hub backup                  | The unit runs an `ah` command that loads the key and writes the copy with `VACUUM INTO` on a keyed connection, so the backup is encrypted under the same key; `sqlite3` alone cannot read the file. The access point's `open_fleet_database` moves after the daemon's start-time keying (since 2026-12-01 that keying never converts, SDS-AREQ14). |
+| 12. The standalone `ah-rest-server`       | Its opens of `daemon.sqlite` (the resource-intent ledger) load the key. Its own `--database` file is not `daemon.sqlite` and stays unkeyed (option a), as today.                                                                                                                                                                                   |
+| 13. TUI session lineage                   | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 14. The recorder's injection claimer      | Load the key (the recorder runs outside the sandbox).                                                                                                                                                                                                                                                                                              |
 
 The "handed (to wire)" rows above (`ah branch create --branch-id`, the
 `ah sandbox` jobs, the executor's `ah agent record`) load the key themselves

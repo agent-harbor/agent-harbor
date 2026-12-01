@@ -30,6 +30,7 @@ pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -209,14 +210,21 @@ pub enum Error {
         reason: String,
     },
 
-    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
-    /// encrypted one because another connection has it open. Nothing changed.
-    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
-    DatabaseInUse {
+    /// SDS-AREQ14: an open with a key found the existing SQLite file still
+    /// plaintext. No open converts an existing file to encryption at rest;
+    /// that is the gated, operator-run step
+    /// ([`daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`). Nothing was opened or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Converting an existing
+    /// database is a gated step").
+    #[error(
+        "{} is plaintext; an open never converts it (it is converted only by `ah server \
+         encrypt-database`, run by an operator with a verified backup and a key escrow)",
+        path.display()
+    )]
+    PlaintextNotConverted {
         /// The file left plaintext.
         path: std::path::PathBuf,
-        /// What SQLite reported.
-        reason: String,
     },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
