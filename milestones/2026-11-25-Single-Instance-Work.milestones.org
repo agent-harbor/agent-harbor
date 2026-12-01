@@ -488,8 +488,9 @@
       =account_limits=, =rate_limit_wait=, =daemon_access=) hold no timer or loop. In the proxy one presence read per
       session at its first boundary, a queue read per injection boundary, a limit-window read per rate-limit
       occurrence, a ledger write per switch or wait; in the wrapper a read per published notification that needs one (the
-      wait gate's log, the retraction lookup). The count per hour at idle and with one injection in flight is measured
-      by =ah-redundancy-audit= (an =strace -e openat= of one proxy and one wrapper, 10 minutes idle).
+      wait gate's log, the retraction lookup). Measured on xps-nixos (see Verification): no open at
+      idle; the reads come at a session's first boundary and its end. The count with an injection in flight is not
+      measured (the bench publishes none).
     - [ ] (RA-M7b residual, named) No read at all. The proxy and the wrapper still open =daemon.sqlite= for the instant of
       a read: the proxy for presence, the injection queue and the cached limit windows, the wrapper for the wait gate's
       read of the durable log and the retraction lookup. What closes it: RA-M3's account-limits stream (=ra-hub-relay=)
@@ -516,11 +517,26 @@
     - test_name: the_proxy_holds_no_descriptor_on_daemon_sqlite_when_idle
       description: After a read through the proxy's read pool, no descriptor on =daemon.sqlite= is left once the pool's 5 s idle timeout has passed; the pool never creates or migrates the file and refuses a write.
       status: passed
-      note: =llm-api-proxy/src/daemon_access.rs= (=the_read_pool_holds_no_descriptor_when_idle=, =the_read_pool_reads_and_refuses_a_write=), nixos-ci-bare-001, 2026-11-27. =descriptors.sh= checks the wrappers, and the proxy when the session starts one; the stand-in session starts none on nixos-ci-bare-001, and one on xps (=ah-redundancy-audit=, 2026-11-27), so the run on xps is the one that includes it.
+      note: =llm-api-proxy/src/daemon_access.rs= (=the_read_pool_holds_no_descriptor_when_idle=, =the_read_pool_reads_and_refuses_a_write=), nixos-ci-bare-001, 2026-11-27. =descriptors.sh= checks the wrappers, and the proxy when the session starts one; the stand-in session starts none on nixos-ci-bare-001, and on xps it started one in the S4 run and none in the RA-M7b run (=ah-redundancy-audit=, 2026-11-27), so the proxy's side rests on these tests.
     - test_name: a_daemon_that_answers_and_refuses_is_not_gone_around
       description: A proxy writes the file itself only when no daemon was reached or it declined as version skew; a typed refusal opens no writable pool, and a host launch whose daemon refused the limit-ingest mint records no limits.
       status: passed
       note: =llm-api-proxy daemon_access::a_refusal_from_a_daemon_that_answers_opens_no_writable_pool= (the three non-skew refusals open nothing, the five skew kinds fall back and write), =ah-cli a_host_launch_records_through_the_daemon_and_falls_back_to_the_database= (refused records nothing), =ah-server session_capability=.
+    - bench: RA-M7b on xps-nixos, 2026-11-27, =ah-release= built at 4547be4deaad (=i125j7wa=) against 73d4702ccb4a
+      (S4, =138fnfzh=), every process of each run from the binary under test (=ah-redundancy-audit=).
+      Opens: =driver.sh 2= run under =strace -f -e openat= (=ptrace_scope= 1 allows only descendants), 16 minutes.
+      The wrappers and proxies open =daemon.sqlite= read-only at the session's first boundary (6 s) and at its end
+      (977 s), and not at all in between: no open while idle. The only opens while idle are the daemon's own
+      read-write ones (3 in 16 minutes, its pool reconnecting).
+      =descriptors.sh= (VERBOSE=1): =ok: 3 wrapper process(es) hold no descriptor on daemon.sqlite=; its session
+      started no proxy in that run (it had in the S4 run on the same host), so the proxy's claim rests on
+      =the_read_pool_holds_no_descriptor_when_idle=.
+      Idle cost, N=50, interleaved in one session (xps' baseline moves by more than this between sessions), wrapper
+      CPU-s/min median and daemon CPU-s/min: S4 0.098, 1.58; RA-M7b 0.110, 1.78; S4 0.080, 1.38; then RA-M7b 0.065,
+      1.25; S4 0.065, 1.46. No regression shown: in the first set RA-M7b read above both S4 runs, by less than the
+      host drifted between them (13-18 %); in the second it read equal (wrapper) and lower (daemon).
+      Wakeups (29 per wrapper, 235-255 daemon), rw syscalls (3, 134-140) and threads (17) are equal; proxies 0.
+      status: passed
     - test_name: the_proxy_and_the_wrapper_hold_no_descriptor_even_during_a_read
       description: The RA-M7b residual: with the daemon routes it names, a session that publishes one notification leaves no descriptor on =daemon.sqlite= in the proxy or the wrapper at any instant.
       status: pending
