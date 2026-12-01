@@ -31,6 +31,7 @@ pub mod retention;
 pub mod scheduler;
 pub mod settings;
 pub mod sync;
+pub mod sync_windows;
 pub mod view;
 
 /// Whether `error` says this server's database login cannot reach the

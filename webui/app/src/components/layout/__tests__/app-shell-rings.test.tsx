@@ -23,7 +23,8 @@ import { FakeInboxProvider } from '../../../stand-ins/inbox';
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFakeWorkspaceSwitcher } from '../../../stand-ins/workspaces';
 import { createStandInExecutorSummary } from '../../../stand-ins/executors';
-import { createStandInCalls, STORY_URGENT_RING } from '../../../stand-ins/calls';
+import { createStandInCall, createStandInCalls, STORY_URGENT_RING } from '../../../stand-ins/calls';
+import type { AnsweredCallServices } from '~/lib/voice/calls/answered';
 import type { AnsweredCall, CallsServices } from '~/lib/voice/calls/rings';
 
 vi.mock('@solidjs/router', () => ({
@@ -44,6 +45,7 @@ afterEach(() => {
 function renderShell(options: {
   navbar?: boolean;
   calls?: CallsServices;
+  answeredCalls?: AnsweredCallServices;
   onCallAnswered?: (call: AnsweredCall) => void;
 }) {
   return render(() => (
@@ -57,6 +59,7 @@ function renderShell(options: {
         sidebar={createStandInWorkspaceSidebarServices({ fleet: false })}
         {...(options.calls ? { calls: options.calls } : {})}
         {...(options.onCallAnswered ? { onCallAnswered: options.onCallAnswered } : {})}
+        {...(options.answeredCalls ? { answeredCalls: options.answeredCalls } : {})}
       >
         <p data-testid="page">page</p>
       </AppShellView>
@@ -106,5 +109,44 @@ describe('the ring in the app shell (WCALL-AREQ1)', { timeout: 20_000 }, () => {
     expect(answered[0]?.callId).toBe('call-42');
     expect(answered[0]?.ring.ringId).toBe(STORY_URGENT_RING.ringId);
     await waitFor(() => expect(screen.queryByTestId('call-ring-toast')).toBeNull());
+  });
+
+  it('wcall_areq4_an_answered_call_opens_its_panel_in_the_shell', async () => {
+    const rings = createStandInCalls({
+      rings: [STORY_URGENT_RING],
+      respond: () => ({ won: true, outcome: 'answered', callId: 'call-42' }),
+    });
+    const call = createStandInCall();
+    renderShell({ calls: rings.services, answeredCalls: { call: call.services } });
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    const panel = await screen.findByTestId('active-call-panel');
+    expect(panel.textContent).toContain(STORY_URGENT_RING.title);
+    expect(call.log).toContain('subscribe call-42');
+    // No media here: the answer's microphone is released at once.
+    expect(rings.log).toContain('release');
+    expect(screen.getByTestId('page')).toBeTruthy();
+  });
+
+  it('wcall_areq4_the_panel_collapses_into_the_bar_and_reopens', async () => {
+    const rings = createStandInCalls({ rings: [STORY_URGENT_RING] });
+    renderShell({ calls: rings.services, answeredCalls: { call: createStandInCall().services } });
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    fireEvent.click(await screen.findByTestId('call-collapse'));
+    expect(screen.queryByTestId('active-call-panel')).toBeNull();
+    expect(screen.getByTestId('call-bar')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('call-bar-open'));
+    expect(screen.getByTestId('active-call-panel')).toBeTruthy();
+  });
+
+  it('wcall_areq4_an_ended_call_stays_until_closed', async () => {
+    const rings = createStandInCalls({ rings: [STORY_URGENT_RING] });
+    const call = createStandInCall();
+    renderShell({ calls: rings.services, answeredCalls: { call: call.services } });
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    fireEvent.click(await screen.findByTestId('call-hang-up'));
+    await waitFor(() => expect(screen.getByTestId('call-ended').textContent).toBe('You hung up.'));
+    expect(screen.queryByTestId('call-collapse')).toBeNull();
+    fireEvent.click(screen.getByTestId('active-call-close'));
+    expect(screen.queryByTestId('active-call-panel')).toBeNull();
   });
 });

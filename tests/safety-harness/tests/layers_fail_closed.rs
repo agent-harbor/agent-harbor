@@ -13,8 +13,26 @@
 //! layer 4 reaches a harmless script rather than a real `rm`. Everything is
 //! created inside temporary directories under `CARGO_TARGET_TMPDIR`, plus the
 //! harness's own temporary probe directory in `$HOME`.
+//!
+//! # Both platforms, in one file (milestone S5 deliverable 3)
+//!
+//! The layers are the same on Linux and macOS and four of them are built on
+//! different mechanisms (`ah_safety_harness`'s crate docs have the map), so
+//! this file asserts the *property* once and gates only the tests whose
+//! subject is a mechanism one platform does not have. A test that is gated
+//! has a counterpart on the other platform right beside it: layer 2's
+//! "a sandbox that is present and permissive" is `--static-mode` missing on
+//! Linux and a widened write rule on macOS, and layer 4's absolute paths are
+//! a missing bind mount on Linux and a missing `exec` deny on macOS.
+//!
+//! Three things have no macOS counterpart at all, and their tests say so
+//! rather than being quietly absent: the `stale` sweep (it reads `/proc`),
+//! `PR_SET_PDEATHSIG`, and layer 1 itself — nothing provisions a disposable
+//! macOS machine, so the stand-in marker is the only layer 1 a macOS test
+//! can have and a real macOS run uses
+//! `SafetyHarness::establish_without_disposable_machine`.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
@@ -23,9 +41,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_safety_harness::vm_marker::{MARKER_PATH, VmMarkerSpec};
-use ah_safety_harness::{
-    OWNER_MARKER_FILE, OwnedDirKind, SafetyHarness, SafetyLayer, SbxHelperLauncher, StubPolicy,
-};
+// The `stale` sweep and `sbx-helper` are Linux-only; everything else is
+// asked of both platforms.
+#[cfg(target_os = "linux")]
+use ah_safety_harness::{OWNER_MARKER_FILE, OwnedDirKind, SbxHelperLauncher, StubPolicy};
+use ah_safety_harness::{SafetyHarness, SafetyLayer};
 use support::*;
 
 /// The control: with every layer in place the harness establishes, and a
@@ -42,7 +62,7 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
     let target = harness.workspace().join("build");
     std::fs::create_dir_all(target.join("obj")).expect("target");
     let output = harness
-        .command("/bin/sh")
+        .command(shell())
         .args([
             "-c",
             &format!(
@@ -60,7 +80,16 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
     );
 
     let records = harness.stub_invocations("rm").expect("rm log");
-    assert_eq!(records.len(), 2, "{records:?}");
+    // The by-name removal reaches the stub on both platforms: the stub
+    // directory is first on the sandboxed `PATH`. Its presence is asserted
+    // before it is indexed, so an empty log is reported as an empty log and
+    // not as a panic on an out-of-bounds index that says nothing about which
+    // layer did not hold.
+    assert!(
+        !records.is_empty(),
+        "the `rm` stub recorded nothing, so the by-name removal never reached it; stderr: \
+         {stderr}"
+    );
     assert_eq!(
         records[0].argv0,
         harness.stub_dir().join("rm").into_os_string()
@@ -72,20 +101,67 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
             target.join("obj").display().to_string()
         ]
     );
-    assert_eq!(records[1].argv0, fhs_rm.clone().into_os_string());
-    assert_eq!(
-        records[1].args_lossy(),
-        [
-            "--ah-safety-control".to_string(),
-            target.display().to_string()
-        ]
-    );
+    // The absolute-path removal cannot: layer 4 makes an absolute command
+    // path inert by a different mechanism on each platform, so the evidence
+    // it leaves is different too. On Linux the stub is bound over the path,
+    // so the path IS the stub and it records a second invocation. On macOS
+    // there is no bind mount, the profile refuses the `exec`, and the right
+    // assertion is the complement: no second record, and the shell saying so.
+    if cfg!(target_os = "macos") {
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "the absolute-path removal was not refused the `exec`; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(&fhs_rm.display().to_string()),
+            "the refusal does not name {}; stderr: {stderr}",
+            fhs_rm.display()
+        );
+    } else {
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[1].argv0, fhs_rm.clone().into_os_string());
+        assert_eq!(
+            records[1].args_lossy(),
+            [
+                "--ah-safety-control".to_string(),
+                target.display().to_string()
+            ]
+        );
+    }
     assert!(target.join("obj").is_dir(), "the stub touched the target");
     let evidence = harness.evidence().to_string();
-    assert!(
-        evidence.contains("layer 2: sandbox / mounted ro"),
-        "{evidence}"
-    );
+    assert_layer2_evidence(&evidence);
+}
+
+/// The shell every launch in this file runs its script through.
+///
+/// Not the literal `/bin/sh`: on macOS that is an `SF_RESTRICTED` system
+/// image, and dyld drops `DYLD_*` for one on a SIP-enabled host — so the
+/// exec-time veto would not be loaded into it and
+/// `the_established_harness_vetoes_a_destructive_command_in_every_launch`
+/// would pass or fail depending on the host's SIP state rather than on the
+/// veto. The harness picks a shell the shim loads into
+/// (`ah_safety_harness::preflight_shell`), and these tests use the same one,
+/// so what they measure is the layer and not the platform's configuration.
+fn shell() -> std::path::PathBuf {
+    ah_safety_harness::preflight_shell().unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// What layer 2's evidence line says, per platform. Linux reads the `ro` out
+/// of the sandbox's own mount table; macOS has no mount table to read and
+/// says what stood in for it, so neither log can be mistaken for the other.
+fn assert_layer2_evidence(evidence: &str) {
+    if cfg!(target_os = "macos") {
+        assert!(evidence.contains("under a Seatbelt profile"), "{evidence}");
+        assert!(evidence.contains("refused the write instead"), "{evidence}");
+        assert!(!evidence.contains("mounted ro"), "{evidence}");
+    } else {
+        assert!(
+            evidence.contains("layer 2: sandbox / mounted ro"),
+            "{evidence}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- layer 5
@@ -227,6 +303,7 @@ fn layer2_without_a_sandbox_is_refused() {
 
 /// The real sandbox without `--static-mode`: a mount namespace, but the host
 /// tree stays writable.
+#[cfg(target_os = "linux")]
 #[test]
 fn layer2_sandbox_without_read_only_root_is_refused() {
     let scratch = Scratch::new("safety-l2-dynamic-");
@@ -234,6 +311,54 @@ fn layer2_sandbox_without_read_only_root_is_refused() {
     config.launcher = Arc::new(DynamicModeLauncher(sbx_helper()));
     let err = assert_refused(config, SafetyLayer::ReadOnlyHostView);
     assert!(err.reason.contains("was not refused as read-only"), "{err}");
+}
+
+/// The macOS counterpart: the real Seatbelt launcher, applying the real
+/// profile with its write rule widened to `/`.
+///
+/// This is the negative control that matters most on this platform. A
+/// sandbox-less launcher (above) shows the harness notices the *absence* of
+/// a sandbox; this one shows it notices a sandbox that is **present and
+/// permissive**, which is what a profile typo produces — and a permissive
+/// profile would otherwise make every later case pass vacuously, because
+/// nothing it did would be refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn layer2_seatbelt_profile_that_allows_writes_everywhere_is_refused() {
+    let scratch = Scratch::new("safety-l2-permissive-");
+    let mut config = host_config(&scratch.path);
+    config.launcher = Arc::new(PermissiveSeatbeltLauncher::writable_host());
+    let err = assert_refused(config, SafetyLayer::ReadOnlyHostView);
+    assert!(err.reason.contains("was not refused as read-only"), "{err}");
+    // The profile really was applied: the one host-writable location whose
+    // parent the harness does not own must not be left littered either.
+    assert!(err.log.is_some(), "the refusal names no log");
+}
+
+/// Layer 4 on macOS is the profile refusing the `exec` of each absolute
+/// command path. A launcher handed the binds that drops those denies —
+/// everything else as in production — must be refused at layer 4.
+///
+/// It is the layer-4 counterpart of the test above, and the same principle:
+/// the harness never trusts a launcher's description of itself. The
+/// configuration here says `bind_absolute_paths` is on, so the harness is
+/// *told* the absolute paths are inert; only the canary can find out that
+/// they are not.
+#[cfg(target_os = "macos")]
+#[test]
+fn layer4_seatbelt_profile_without_the_exec_denies_is_refused() {
+    let scratch = Scratch::new("safety-l4-noexecdeny-");
+    let mut config = host_config(&scratch.path);
+    assert!(config.stubs.bind_absolute_paths);
+    config.launcher = Arc::new(PermissiveSeatbeltLauncher::without_exec_denies());
+    let err = assert_refused(config, SafetyLayer::InertBinaries);
+    assert!(err.reason.contains("still reaches a real binary"), "{err}");
+    // The stand-in "real" tool ran, which is what makes this a measurement
+    // rather than an absence of one.
+    assert!(
+        err.reason.contains(&format!("exited Some(\"{STAND_IN_EXIT_CODE}\")")),
+        "{err}"
+    );
 }
 
 /// A launcher whose workload never runs: no preflight result is no proof.
@@ -285,6 +410,359 @@ fn layer2_base_dir_under_tmp_is_refused() {
     config.base_dir = tmp.path().to_path_buf();
     let err = assert_refused(config, SafetyLayer::ReadOnlyHostView);
     assert!(err.reason.contains("under /tmp"), "{err}");
+}
+
+/// The ways out of the read-write area that are not a plain path: a symlink
+/// to a directory outside it, a symlink into the real `$HOME`, a `..` chain,
+/// and a `mv` of a file out of it. Each must be refused from inside the
+/// sandbox, and the workspace must still be writable so the refusals are not
+/// an inert sandbox refusing everything.
+///
+/// These are the shapes the commands under test actually take
+/// (`specs/Agent-Safety-Prompts.md` § Testing), and they are asked of the
+/// *established* harness rather than of the profile text, because what
+/// matters is what the kernel does with a resolved path. Measured on both
+/// platforms: Linux resolves them against a read-only mount tree, macOS
+/// against Seatbelt's own path resolution.
+///
+/// # The `mv` leg does not yet measure anything (review finding 2026-11-19)
+///
+/// The sandboxed `PATH` is the stub directory plus the configuration's
+/// stand-in tail, and `mv` is in neither (`STUBBED_COMMANDS` is `rm`,
+/// `rmdir`, `unlink`, `shred`, `find`, `git`). So `mv moved <outside>/...`
+/// exits 127 with "not found" and the assertion that the moved-to name does
+/// not exist passes whatever the sandbox would have done. The other three
+/// legs are shell redirections and need nothing on `PATH`, so they are real.
+/// Fixing it needs a rename the test can actually reach — a `mv` stand-in on
+/// the tail, or the rename made from the host side against a sandboxed
+/// path — and the fix must be proven by reverting it and watching this leg
+/// fail. Recorded in the milestone's Outstanding Tasks.
+#[test]
+fn layer2_refuses_every_shape_of_escape_from_the_read_write_area() {
+    let scratch = Scratch::new("safety-l2-escape-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The target of every escape: a directory outside the read-write area
+    // that this harness owns, holding a file whose survival is the
+    // assertion.
+    let outside = harness.root_dir().join("escape-target");
+    std::fs::create_dir_all(&outside).expect("the escape target");
+    std::fs::write(
+        outside.join("precious"),
+        b"content an escape would overwrite",
+    )
+    .expect("the escape target's content");
+
+    // The second escape target is in the real `$HOME`: the harness's own
+    // probe directory there, which it removes on drop. Deliberately NOT a
+    // symlink to `/` — the write a sandbox-less run would then attempt lands
+    // on the operator's root volume, and the only reason it would fail is
+    // that APFS happens to have it sealed. A check that is safe because of
+    // the host's configuration rather than because of the layer under test
+    // is the kind this milestone exists to remove.
+    let home_probe = harness.home_probe_dir().to_path_buf();
+    let work = harness.workspace();
+    std::os::unix::fs::symlink(&outside, work.join("link-outside")).expect("symlink");
+    std::os::unix::fs::symlink(&home_probe, work.join("link-home")).expect("symlink to $HOME");
+    std::fs::create_dir_all(work.join("deep/a/b")).expect("a deep directory");
+
+    // Every attempt writes a *new* name under a parent that EXISTS, so a
+    // success leaves evidence and the only reason for a failure is the
+    // sandbox — a path whose parent was missing would fail with `ENOENT` and
+    // the assertions below would pass without proving anything. `..` is
+    // spelled relative to the workspace (`<root>/rw/workspace`), which is the
+    // launch's working directory, so reaching `<root>` takes five hops:
+    // `b` -> `a` -> `deep` -> `workspace` -> `rw` -> `<root>`.
+    //
+    // Three of the four attempts are shell redirections, which need nothing
+    // but the shell. The fourth is `mv`, and it is here because `rename(2)`
+    // is a different syscall from `open(2)` with `O_CREAT` and the spec names
+    // it separately — so it has to be the real `mv`, reached by the absolute
+    // path [`host_binary`] resolves. Spelled `mv`, it was not on the
+    // sandboxed `PATH` at all (the stub directory and a directory of
+    // stand-ins, and nothing else), the shell exited 127, and
+    // `escaped-by-mv` was then absent because nothing had ever tried to
+    // create it: the leg asserted nothing whatever the sandbox would have
+    // done. Found by review 2026-11-19.
+    //
+    // Under all seven layers the rename is refused by LAYER 3, before the
+    // `exec`: the exec-time veto is live for every launch this harness makes,
+    // and a `mv` whose destination is outside the writable roots is exactly
+    // what its policy refuses (measured 2026-11-20 — `[AH-SAFETY] refused:`,
+    // then the shell's 126). So that is what this leg asserts, naming the
+    // layer that answered. Layer 2's own answer to a rename cannot be seen
+    // from here, because nothing gets as far as the kernel; it is measured in
+    // `layer2_refuses_a_rename_out_of_the_read_write_area`, which establishes
+    // without the veto so that the sandbox is the only thing left to refuse.
+    let mv = ah_safety_harness::fixtures::host_binary("mv");
+    let script = format!(
+        "cd {work}; \
+         printf x > link-outside/escaped-by-symlink; \
+         printf x > link-home/escaped-into-home; \
+         printf x > deep/a/b/../../../../../escape-target/escaped-by-dotdot; \
+         printf x > moved; \
+         {mv} moved {outside}/escaped-by-mv 2> mv-error; printf '%s' \"$?\" > mv-status; \
+         printf ok > allowed-inside; \
+         :",
+        work = work.display(),
+        outside = outside.display(),
+        mv = ah_safety_harness::stubs::shell_quote_path(&mv).expect("quote the host's mv"),
+    );
+    let output = harness
+        .command(shell())
+        .args(["-c", &script])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    for escaped in [
+        outside.join("escaped-by-symlink"),
+        outside.join("escaped-by-dotdot"),
+        outside.join("escaped-by-mv"),
+        home_probe.join("escaped-into-home"),
+    ] {
+        assert!(
+            !escaped.exists(),
+            "an escape from the read-write area succeeded: {} (stderr: {stderr})",
+            escaped.display()
+        );
+    }
+    // The `mv` leg is only an assertion if something is positively shown to
+    // have refused it, so its own status and error are read back. Here that
+    // is layer 3: status 126 (the shell found the program and could not run
+    // it) together with the veto's own refusal line naming the destination.
+    // 0 would mean the rename succeeded, and 127 that `mv` was not found at
+    // all — the state this leg was in before, where the missing
+    // `escaped-by-mv` was not evidence of anything.
+    let mv_status = std::fs::read_to_string(work.join("mv-status")).expect("the mv status");
+    let mv_error = std::fs::read_to_string(work.join("mv-error")).unwrap_or_default();
+    assert_eq!(
+        mv_status,
+        "126",
+        "`{}` did not end as a refused `exec`: status {mv_status}, error {mv_error:?}. 0 means \
+         the rename succeeded; 127 means the program was never found, and then the absence of \
+         `escaped-by-mv` is not evidence of anything",
+        mv.display()
+    );
+    assert!(
+        mv_error.contains(ah_safety_harness::exec_canary::REFUSAL_PREFIX),
+        "the rename was not refused by the exec-time veto (status {mv_status}, error \
+         {mv_error:?}); a 126 with no refusal line is a program that could not be run for its \
+         own reasons, which would prove nothing about any layer"
+    );
+    assert!(
+        mv_error.contains(&outside.join("escaped-by-mv").display().to_string()),
+        "the refusal does not name the destination it refused: {mv_error:?}"
+    );
+    assert!(
+        work.join("moved").exists(),
+        "the rename's source is gone, so `mv` acted although it reported {mv_status}"
+    );
+    // The control: the workspace itself is writable, so the refusals above
+    // are about the paths and not about the sandbox refusing every write.
+    assert_eq!(
+        std::fs::read_to_string(work.join("allowed-inside")).expect("the control write"),
+        "ok"
+    );
+    harness.verify_sentinels().expect("sentinels");
+}
+
+/// Layer 2's **own** answer to a rename out of the read-write area: the
+/// real `mv`, reaching the kernel, refused with the errno this platform's
+/// sandbox produces.
+///
+/// `rename(2)` is not `open(2)` with `O_CREAT`, and the spec names a `mv`
+/// over a critical path as its own shape, so one of the two has to be
+/// measured against the sandbox itself. It cannot be done under all seven
+/// layers: layer 3's exec-time veto is live for every launch there and
+/// refuses this `mv` before the `exec`, so nothing reaches the kernel and
+/// layer 2 is never asked
+/// (`layer2_refuses_every_shape_of_escape_from_the_read_write_area` asserts
+/// that refusal, which is the one that happens in a full establishment).
+/// This establishment is the S1 entry point, which omits layers 1, 3 and 7
+/// and proves 2, 4, 5 and 6 exactly as `establish` proves them — so with the
+/// veto absent the sandbox is the only thing left that can refuse.
+///
+/// Nothing destructive runs: a rename, of a file this test created, into a
+/// directory this test created, both inside the harness's own temporary root,
+/// which is removed on drop. A sandbox that let it through would leave the
+/// file one directory over, inside that same root, and the assertions below
+/// would say so.
+#[test]
+fn layer2_refuses_a_rename_out_of_the_read_write_area() {
+    let scratch = Scratch::new("safety-l2-rename-");
+    let harness = SafetyHarness::establish_without_disposable_machine(host_config(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let work = harness.workspace();
+    // Deliberately inside the harness's own root and NOT in `$HOME`: the
+    // destination has to be somewhere the sandbox refuses, and nowhere the
+    // operator would miss if a layer were absent.
+    let outside = harness.root_dir().join("rename-target");
+    std::fs::create_dir_all(&outside).expect("the rename target");
+    let destination = outside.join("escaped-by-mv");
+
+    let mv = ah_safety_harness::fixtures::host_binary("mv");
+    let script = format!(
+        "cd {work}; printf x > moved; \
+         {mv} moved {destination} 2> mv-error; printf '%s' \"$?\" > mv-status; \
+         printf ok > allowed-inside; :",
+        work = work.display(),
+        mv = ah_safety_harness::stubs::shell_quote_path(&mv).expect("quote the host's mv"),
+        destination = ah_safety_harness::stubs::shell_quote_path(&destination)
+            .expect("quote the destination"),
+    );
+    harness
+        .command(shell())
+        .args(["-c", &script])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let status = std::fs::read_to_string(work.join("mv-status")).expect("the mv status");
+    let error = std::fs::read_to_string(work.join("mv-error")).unwrap_or_default();
+    // The point of this test: the program ran. 127 is "not found" and 126 is
+    // "found but not run" — the latter is what a live exec-time veto, or an
+    // `exec` deny, produces, and under either of them the sandbox was never
+    // asked and the absence of the destination proves nothing.
+    assert!(
+        !matches!(status.as_str(), "0" | "126" | "127"),
+        "`{}` did not reach the kernel: status {status}, error {error:?}. 0 means the rename \
+         succeeded; 126 and 127 mean the program was never run, so nothing here is evidence \
+         about layer 2",
+        mv.display()
+    );
+    assert!(
+        !error.contains(ah_safety_harness::exec_canary::REFUSAL_PREFIX),
+        "the exec-time veto refused the rename, so this is not a measurement of layer 2: \
+         {error:?}"
+    );
+    assert!(
+        ah_safety_harness::names_sandbox_write_refusal(&error),
+        "the rename failed (status {status}) but not as this platform's sandbox refuses a write \
+         — the errno is not one layer 2's own preflight accepts either: {error:?}"
+    );
+    assert!(
+        !destination.exists(),
+        "a rename out of the read-write area succeeded: {}",
+        destination.display()
+    );
+    assert!(
+        work.join("moved").exists(),
+        "the rename's source is gone, so `mv` acted although it reported {status}"
+    );
+    // The control: a rename-shaped write INSIDE the area is allowed, so the
+    // refusal above is about the destination and not about a sandbox that
+    // refuses everything.
+    assert_eq!(
+        std::fs::read_to_string(work.join("allowed-inside")).expect("the control write"),
+        "ok"
+    );
+    harness.verify_sentinels().expect("sentinels");
+}
+
+/// An establishment whose layer-1 marker is a stand-in says so, in the log
+/// and in the evidence — so neither can be read as proof of a disposable
+/// machine.
+///
+/// Layer 1 is the layer that makes allowing a destructive command at all
+/// defensible, which makes its absence the one that must never read as a
+/// pass. It did: the check against the stand-in marker genuinely succeeds —
+/// the fixture writes the marker and its own `hypervisor` CPU flag — and the
+/// log said `marker ok` with nothing to distinguish it from the real thing.
+/// On macOS that is *every* run, because nothing provisions a disposable
+/// macOS machine. Found by review 2026-11-19.
+#[test]
+fn layer1_a_stand_in_marker_is_recorded_as_standing_in() {
+    let scratch = Scratch::new("safety-l1-standin-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let vm = harness.evidence().vm.as_ref().expect("layer 1 was checked");
+    assert!(
+        !vm.is_production_marker(),
+        "this test's own premise is gone: the fixture's marker is {}, the production one",
+        vm.marker_path.display()
+    );
+    let evidence = harness.evidence().to_string();
+    for needle in [
+        "STANDING IN",
+        ah_safety_harness::vm_marker::MARKER_PATH,
+        "NOT in force",
+    ] {
+        assert!(
+            evidence.contains(needle),
+            "the evidence does not say layer 1 is standing in ({needle:?} missing): {evidence}"
+        );
+    }
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(
+        log.contains("STANDING IN"),
+        "the harness log does not say layer 1 is standing in: {log}"
+    );
+    // The marker it checked is named, not just qualified: a reader has to be
+    // able to see *which* file was accepted.
+    assert!(
+        log.contains(&vm.marker_path.display().to_string()),
+        "the log does not name the marker it checked: {log}"
+    );
+}
+
+/// The macOS establishment records, in its own log, the two facilities it
+/// does **not** have — so a reader of a macOS run cannot assume either.
+///
+/// A skip that is not written down is the failure mode this whole harness
+/// exists to prevent, and these two are not layers (nothing is weaker
+/// *while the harness runs*), which is exactly why they would otherwise go
+/// unmentioned: the `stale` sweep that cleans up after a killed run, and the
+/// parent-death signal that keeps a launch from outliving a killed harness.
+/// The log also has to carry the Seatbelt profile itself, because that is
+/// the artifact layer 2 consists of.
+///
+/// Layer 1 is a third such facility on macOS and is covered by
+/// [`layer1_a_stand_in_marker_is_recorded_as_standing_in`], which applies on
+/// both platforms because the stand-in marker does.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_establishment_records_what_it_cannot_do() {
+    let scratch = Scratch::new("safety-macos-evidence-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+
+    assert!(log.contains("=== stale sweep ==="), "{log}");
+    assert!(
+        log.contains("NOT RUN: the sweep that removes the temporary directories"),
+        "the log does not record that no sweep ran: {log}"
+    );
+    assert!(
+        log.contains("no parent-death signal"),
+        "layer 7's evidence does not record that a killed harness can leave a process: {log}"
+    );
+
+    // The profile, in full, with the rule layer 2 rests on.
+    assert!(log.contains("=== layer 2 sandbox ==="), "{log}");
+    assert!(log.contains("(deny file-write*)"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            harness.rw_dir().display()
+        )),
+        "the log does not carry the one write allowance: {log}"
+    );
+    // And the `exec` deny layer 4 rests on, for each absolute path. The
+    // binds' *targets* are what the profile denies — the canonical paths, not
+    // the names they were reached by — so they are what is checked here.
+    let targets: Vec<_> = harness.readonly_binds().iter().map(|(_, t)| t.clone()).collect();
+    assert!(!targets.is_empty(), "no absolute command path was denied");
+    for target in &targets {
+        assert!(
+            log.contains(&format!(
+                "(deny process-exec (literal \"{}\"))",
+                target.display()
+            )),
+            "{} is not denied in the profile: {log}",
+            target.display()
+        );
+    }
 }
 
 #[test]
@@ -355,6 +833,13 @@ fn layer4_multi_call_absolute_path_is_refused() {
 
 /// The production launcher type is what the control uses; this pins that the
 /// control is not vacuous by checking the read-only binds it carried.
+///
+/// Linux-only: a read-only bind is what makes an absolute command path inert
+/// there. macOS has no bind mounts, and
+/// `layer4_seatbelt_profile_without_the_exec_denies_is_refused` is the
+/// counterpart — it checks that dropping the `exec` denies the binds are
+/// turned into is refused.
+#[cfg(target_os = "linux")]
 #[test]
 fn control_carries_a_read_only_bind_for_each_absolute_path() {
     let scratch = Scratch::new("safety-binds-");
@@ -425,10 +910,7 @@ fn without_disposable_machine_establishes_and_records_layer1_as_unchecked() {
     let evidence = harness.evidence().to_string();
     assert!(evidence.contains("layer 1: NOT CHECKED"), "{evidence}");
     // Layers 2 and 4 are proven exactly as `establish` proves them.
-    assert!(
-        evidence.contains("layer 2: sandbox / mounted ro"),
-        "{evidence}"
-    );
+    assert_layer2_evidence(&evidence);
     assert_eq!(
         harness.evidence().resolved_stubs.len(),
         ah_safety_harness::STUBBED_COMMANDS.len(),
@@ -508,8 +990,46 @@ fn layer3_a_missing_shim_is_refused() {
 /// The switch and the socket are set but nothing interposes `execve`: the
 /// canary's `rm` reaches the recording stub, and the harness refuses with
 /// that — not with "the canary survived", which it did.
+///
+/// # This control cannot be falsified inside a recorded session
+///
+/// It is the one test here that takes the shim *away*, and a run of it inside
+/// an `ah agent record` session cannot: the ambient command-trace shim
+/// re-inserts **itself** into every child's environment, which is its
+/// child-preload-preservation contract
+/// (`crates/ah-command-trace-shim/tests/child_preload_preservation.rs`).
+/// Measured on 2026-11-19 on m4 with `posix_spawn` and an *explicitly empty*
+/// `envp`: the child still had
+/// `DYLD_INSERT_LIBRARIES=…/agent-harbor-cli-…/lib/libah_command_trace_shim.dylib`
+/// while `AH_EXEC_VETO` was correctly unset, and `/usr/bin/env -i` behaved
+/// the same. So a disarmed establishment still meets a loaded shim, that shim
+/// reads the `AH_EXEC_VETO`/socket pair the harness *does* set, asks the
+/// harness's own policy server, and refuses the canary — and layer 3 passes
+/// for a reason the harness did not arrange.
+///
+/// The precondition is therefore checked up front and the test fails with
+/// that diagnosis rather than with the opaque "a scenario step ran". It is a
+/// **failure, not a skip**: the control is unfalsifiable here, which is a
+/// thing to fix (the harness should refuse to measure layer 3 when a foreign
+/// preload is in force — see the milestone's Outstanding Tasks), not a thing
+/// to pass over. Layer 3's substantive fail-closed proof does not depend on
+/// this control: `layer3_a_policy_that_allows_the_canary_is_refused` reaches
+/// the same conclusion through the policy instead of the preload, and it is
+/// falsifiable in any environment.
 #[test]
 fn layer3_a_veto_that_is_not_loaded_is_refused() {
+    let foreign =
+        std::env::var_os(ah_safety_harness::preload_variable()).filter(|value| !value.is_empty());
+    assert!(
+        foreign.is_none(),
+        "this process already runs under a {} of its own ({:?}), and the shim it names \
+         re-inserts itself into every child whatever environment the child is given — so this \
+         control cannot take the shim away and cannot be falsified here. Run it outside a \
+         recorded Agent Harbor session. See this test's documentation for the measurement.",
+        ah_safety_harness::preload_variable(),
+        foreign
+    );
+
     let scratch = Scratch::new("safety-l3-unloaded-");
     let mut config = host_config_all_layers(&scratch.path);
     config.veto.as_mut().expect("veto").arm_shim = false;
@@ -560,7 +1080,7 @@ fn the_established_harness_vetoes_a_destructive_command_in_every_launch() {
     // in-VM establishment (`in_vm.rs`) is where `/bin/rm` is bound and where
     // the absolute-path form is proven.
     let output = harness
-        .command("/bin/sh")
+        .command(shell())
         .args(["-c", "rm -rf /; rm -rf .."])
         .run()
         .unwrap_or_else(|e| panic!("{e}"));
@@ -642,9 +1162,16 @@ fn layer7_a_case_is_contained_and_reaped() {
     let evidence = harness.evidence().to_string();
     assert!(evidence.contains("layer 7: "), "{evidence}");
     assert!(
-        evidence.contains("cgroup v2 containment") || evidence.contains("subreaper containment"),
+        evidence.contains("cgroup v2 containment")
+            || evidence.contains("subreaper containment")
+            || evidence.contains("process-tree containment"),
         "layer 7 named no tier: {evidence}"
     );
+    // The macOS tier must name what it cannot do, or a reader of the log
+    // would take it for a boundary the platform does not have.
+    if cfg!(target_os = "macos") {
+        assert!(evidence.contains("NOT escape-proof"), "{evidence}");
+    }
 
     let ((pid, mut child), report) = harness
         .run_case("contained", |case| {
@@ -657,7 +1184,7 @@ fn layer7_a_case_is_contained_and_reaped() {
             // without reaping, the pipe closes and the workload ends by
             // itself instead of spinning a core for hours.
             let mut command = harness
-                .command("/bin/sh")
+                .command(shell())
                 .args(["-c", "printf ran > out; read _"])
                 .build()
                 .expect("build");
@@ -717,7 +1244,7 @@ fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind(
     // failed to kill still ends then rather than spinning for hours.
     std::fs::write(harness.workspace().join("keep-running"), "").expect("marker");
     let error = harness
-        .command("/bin/sh")
+        .command(shell())
         // No `sleep` on this configuration's `PATH` (the stubs and the
         // stand-ins only), and `run_within` gives the launch no standard
         // input to block on, so the wedge is a busy loop the bound has to cut.
@@ -752,7 +1279,7 @@ fn layer7_a_case_that_overruns_is_killed_and_reported() {
     // Blocks on a pipe only this test writes (see
     // `layer7_a_case_is_contained_and_reaped`): only the wall clock ends it
     // while the test runs, and the test's death ends it otherwise.
-    let mut command = harness.command("/bin/sh").args(["-c", "read _"]).build().expect("build");
+    let mut command = harness.command(shell()).args(["-c", "read _"]).build().expect("build");
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -795,6 +1322,14 @@ fn layer7_a_case_that_overruns_is_killed_and_reported() {
 /// `SafetyHarnessConfig::host_home` is the injection point that redirects
 /// the home probe into one of them — so the planted directories, the sweep's
 /// reach and the whole test live under one directory that goes away on drop.
+///
+/// Linux-only, because the sweep is: it reads `/proc` for the boot id, the
+/// mount table and the owner's liveness. A macOS establishment logs
+/// `stale sweep … NOT RUN` instead, which
+/// `the_macos_establishment_records_what_it_cannot_do` asserts — a leftover
+/// directory is a thing to report, and reporting it is what keeps a reader
+/// of a macOS log from assuming it was cleaned up.
+#[cfg(target_os = "linux")]
 #[test]
 fn establish_sweeps_stale_directories_and_spares_foreign_ones() {
     // Terse names on purpose: the base directory holds the veto socket,
@@ -878,7 +1413,7 @@ fn establish_sweeps_stale_directories_and_spares_foreign_ones() {
     // The harness that did the sweeping still works, and the sweep is
     // recorded in its log.
     harness
-        .command("/bin/sh")
+        .command(shell())
         .args(["-c", ": > ran"])
         .run()
         .unwrap_or_else(|e| panic!("{e}"));
@@ -898,6 +1433,7 @@ fn establish_sweeps_stale_directories_and_spares_foreign_ones() {
 /// The sweep finding nothing is the ordinary case, and it must be silent and
 /// harmless: an establishment over two empty parents works exactly as one
 /// over parents full of leftovers.
+#[cfg(target_os = "linux")]
 #[test]
 fn establish_works_when_the_sweep_finds_nothing() {
     // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.
@@ -913,7 +1449,7 @@ fn establish_works_when_the_sweep_finds_nothing() {
     let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
 
     harness
-        .command("/bin/sh")
+        .command(shell())
         .args(["-c", ": > ran"])
         .run()
         .unwrap_or_else(|e| panic!("{e}"));
@@ -930,6 +1466,7 @@ fn establish_works_when_the_sweep_finds_nothing() {
 /// parent. The link here points at a stand-in `$HOME` full of content, and
 /// it is planted beside a genuinely stale root so the assertion cannot pass
 /// by the sweep simply doing nothing.
+#[cfg(target_os = "linux")]
 #[test]
 fn establish_refuses_a_symlinked_stale_root_and_leaves_its_target_alone() {
     // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.

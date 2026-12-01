@@ -16,6 +16,8 @@
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 # - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
+# - checks.ah-fleet-hub-no-idle-exit-eval-test: evaluation test that the hub never idles out
+#   and its unit restarts on a clean exit
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 # - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
@@ -54,6 +56,13 @@
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
       ah-fleet-hub = ./nixos-modules/ah-fleet-hub.nix;
+      # The hub's highly available PostgreSQL pair (specs/Durable-Execution-
+      # State-and-HA.md § 10, FHA-M6): a database node (Patroni, pgBackRest),
+      # an etcd member (database hosts and the witness) and the router a hub
+      # replica host runs. Paths, like ah-fleet-hub, which imports the router.
+      ah-hub-database = ./nixos-modules/ah-hub-database.nix;
+      ah-hub-etcd = ./nixos-modules/ah-hub-etcd.nix;
+      ah-hub-database-router = ./nixos-modules/ah-hub-database-router.nix;
       ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
       # The inference node (specs/Inference-Node.md): a control unit and one
       # unit per engine.
@@ -154,6 +163,14 @@
             inherit pkgs system;
           };
 
+          # Evaluation test (no VM, a stub binary): the hub never idles out
+          # (`--idle-timeout 0`) and its unit restarts on a clean exit.
+          ah-fleet-hub-no-idle-exit-eval-test =
+            import ./nixos-modules/tests/ah-fleet-hub-no-idle-exit-eval-test.nix
+              {
+                inherit pkgs system;
+              };
+
           # Evaluation test (no VM, a stub binary) of the fleet hub's appliance
           # mode: the /var/lib/ah hierarchy, RequiresMountsFor on every unit
           # that touches the volume, the sqlite/postgresql profiles, the
@@ -202,6 +219,33 @@
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
             inherit pkgs;
             inherit system;
+          };
+
+          # The hub's PostgreSQL pair (FHA-M6, t_hub_pg_failover): Patroni with
+          # etcd, synchronous replication, the router; the primary powered off.
+          ah-hub-pg-failover-test = import ./nixos-modules/tests/ah-hub-pg-failover-test.nix {
+            inherit pkgs system;
+          };
+
+          # The hub database's backups (FHA-M6, t_hub_pg_backup_restore): WAL
+          # archiving and a full backup into an encrypted SFTP repository from a
+          # node on LUKS, the restore drill, and a point-in-time restore onto a
+          # fresh node behind the restore-barrier hook.
+          ah-hub-pg-backup-restore-test = import ./nixos-modules/tests/ah-hub-pg-backup-restore-test.nix {
+            inherit pkgs system;
+          };
+
+          # The hub database's alert rules (FHA-M6): promtool's syntax check
+          # and unit tests, a firing and a quiet case for every alert.
+          ah-hub-database-alerts-test = import ./nixos-modules/tests/ah-hub-database-alerts-test.nix {
+            inherit pkgs;
+          };
+
+          # Evaluation test (no VM) of the hub database modules (FHA-M6): the
+          # settings the requirements fix, the refusals, the router and the
+          # fleet hub's postgresql-cluster profile.
+          ah-hub-database-eval-test = import ./nixos-modules/tests/ah-hub-database-eval-test.nix {
+            inherit pkgs system;
           };
 
           # Test the load balancer service module

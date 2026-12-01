@@ -98,6 +98,8 @@ pub mod show_launcher;
 pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod encrypt_database;
+pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
 pub mod tls_internal;
@@ -265,6 +267,18 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Convert an existing plaintext `daemon.sqlite` to encryption at rest
+    /// under the daemon key: the gated, operator-run step (no start converts
+    /// a database). Needs a new backup path, a key escrow outside the
+    /// database's directory, and the server stopped.
+    #[command(name = "encrypt-database")]
+    EncryptDatabase(encrypt_database::EncryptDatabaseArgs),
+    /// Write the daemon key age-encrypted to the given recipients, with its
+    /// fingerprint beside it: the escrow a workstation commits to the infra
+    /// repository as an agenix secret before `encrypt-database
+    /// --key-escrow-declared` (SDS-AREQ15).
+    #[command(name = "export-key")]
+    ExportKey(export_key::ExportKeyArgs),
     /// Write an online, consistent copy of a hub's `history.sqlite` with
     /// `VACUUM INTO`, encrypted under the same history key, derived from the
     /// master key file given with `--key-file` (read only; never printed).
@@ -363,6 +377,8 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::EncryptDatabase(args)) => args.run().await,
+            Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
