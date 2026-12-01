@@ -37,6 +37,9 @@ function services(overrides: Partial<NewNotePageServices> = {}) {
       remove: async id => void notes.delete(id),
     },
     upload: vi.fn(async () => undefined),
+    uploadFrom: vi.fn(async () => undefined),
+    ensurePersistence: async () => true,
+    whenOnline: () => () => undefined,
     now: () => clock,
     newId: () => '0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f',
     vibrate: vi.fn(),
@@ -111,5 +114,41 @@ describe('/notes/new', () => {
     fireEvent.click(screen.getByTestId('new-note-record'));
     expect((await screen.findByTestId('new-note-error')).textContent).toContain('NotAllowedError');
     expect(screen.getByTestId('new-note-record').textContent).toBe('Record');
+  });
+});
+
+describe('/notes/new durability', () => {
+  it('warns while notes wait and storage is not persistent', async () => {
+    const s = renderPage('shortcut', { ensurePersistence: async () => false });
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    await vi.waitFor(() => expect(screen.getByTestId('new-note-record').textContent).toBe('Stop'));
+    s.feed(new Float32Array(4_800).fill(0.1));
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    expect((await screen.findByTestId('new-note-waiting')).textContent).toContain(
+      '1 note is waiting',
+    );
+  });
+
+  it('says a note was not saved when the queue write fails, and does not say Noted', async () => {
+    const s = renderPage('shortcut', {
+      store: {
+        put: async () => {
+          throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        },
+        list: async () => [],
+        remove: async () => undefined,
+      },
+      uploadFrom: async () => {
+        throw new Error('offline');
+      },
+    });
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    await vi.waitFor(() => expect(screen.getByTestId('new-note-record').textContent).toBe('Stop'));
+    s.feed(new Float32Array(4_800).fill(0.1));
+    fireEvent.click(screen.getByTestId('new-note-record'));
+    expect((await screen.findByTestId('new-note-unsaved')).textContent).toContain(
+      'QuotaExceededError',
+    );
+    expect(screen.queryByTestId('new-note-noted')).toBeNull();
   });
 });

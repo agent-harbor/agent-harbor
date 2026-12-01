@@ -10,7 +10,7 @@
 import { createContext, useContext, type JSX } from 'solid-js';
 
 import { uploadNowOrLater } from '../../lib/notes/background-upload';
-import { createIndexedDbNoteStore } from '../../lib/notes/note-queue';
+import { createIndexedDbNoteStore, uploadPendingNotes } from '../../lib/notes/note-queue';
 import { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { NewNotePageServices } from './new-note-page-vm';
 
@@ -35,6 +35,18 @@ function liveServices(): NewNotePageServices {
     store,
     // Now, or by the worker once the network returns.
     upload: () => uploadNowOrLater(store),
+    // The unsaved notes live only in this page, so the worker cannot help.
+    uploadFrom: other => uploadPendingNotes(other),
+    ensurePersistence: async () => {
+      // https://storage.spec.whatwg.org/#dom-storagemanager-persist
+      const storage = navigator.storage;
+      if (!storage?.persist) return false;
+      return (await storage.persisted()) || storage.persist();
+    },
+    whenOnline: fn => {
+      window.addEventListener('online', fn);
+      return () => window.removeEventListener('online', fn);
+    },
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
     vibrate: ms => {
