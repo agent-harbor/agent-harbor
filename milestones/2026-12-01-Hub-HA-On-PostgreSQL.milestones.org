@@ -530,7 +530,7 @@
 
 ** FHA-M6: The PostgreSQL pair is a supported NixOS configuration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: FHA-M0
    :complexity: medium
    :END:
@@ -539,17 +539,17 @@
    deployment's work.
 
 *** Deliverables
-    - [ ] The NixOS hub-database module: PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
-    - [ ] The local router on each replica host (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
-    - [ ] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age.
+    - [X] The NixOS hub-database module (=nix/nixos-modules/ah-hub-database.nix=, with the etcd member =ah-hub-etcd.nix=; 2026-12-01, branch hub-ha-nixos): PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
+    - [X] The local router on each replica host (=ah-hub-database-router.nix=; =services.agent-harbor.fleet-hub.database.backend = "postgresql-cluster"= turns it on; 2026-12-01) (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
+    - [X] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age (=hub-database/alert-rules.nix=, =monitoring.rulesFile=; also no primary, member down, WAL archive failing or stale, restore drill failed or stale; promtool unit tests in =ah-hub-database-alerts-test=; 2026-12-01).
 
 *** Verification
     - test_name: t_hub_pg_failover (NixOS VM test)
       description: Two database nodes plus etcd; killing the primary promotes the standby within 30 s, a write committed before the kill is present after it, and a client through the local router reconnects.
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: writes through the router resumed 20.0 s after the primary was powered off; the hub's sqlx connects with verify-full and PGPASSWORD and is refused with a wrong CA, a wrong name or no password)
     - test_name: t_hub_pg_backup_restore (NixOS VM test)
       description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node, and restored replicas start behind the M20 restore barrier.
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: the point-in-time restore, the restore-barrier hook running before the router routes to the node, and a failing hook keeping it out; restore and recovery 17.9 s in the quietest run. The assertion that restored replicas start behind M20's barrier moves to a test added with M20, decided by the lead on 2026-12-01)
 
 ** FHA-M8: A replica starts, stops and runs singletons as one of two
    :PROPERTIES:
