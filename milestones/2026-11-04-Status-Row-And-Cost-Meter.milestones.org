@@ -1275,20 +1275,22 @@
 
    Governing text: Intents.md § Where the layer runs ("Dispatch", authoritative 2026-11-29); Plugin-Framework.md § Per-viewer slot content (protocol 1.4); Handling-AH-URL-Scheme.md § Intent delivery to session viewers.
 
+   Status (2026-12-01): in_progress. Landed: the viewed path (deliverable 1), as 6320f24a00f9 on agents. Its evidence: plugin_intent_grants 4/4 and ah-tui account_switch_picker 9/9, both on the merged base ce965cf7cf. Deliverable 2 (the any path) is built on the existing daemon channel (REST-Service/API.md, kind =viewerIntent=; Intents.md § Where the layer runs), and its unit tests pass. Open: the M9d end-to-end test (=plugin_intent_end_to_end=) runs the real host and the HTTP routes, including the grant revocation through =POST /extensions/{name}/grants/revoke=; its result is recorded in the verification items below.
+
 *** Deliverables
-    - [ ] 1. The viewed path. The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
+    - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
     - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
     - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
-      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension installed through the one install path (M9f)
+      file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
       status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
-      file: =crates/ah-rest-server= and =crates/ah-cli= tests with the real daemon and a real session viewer
+      file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
       status: pending
       vacuity_guard: The other session's viewer is asserted unchanged.
