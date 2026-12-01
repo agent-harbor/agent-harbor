@@ -123,16 +123,20 @@
     - [X] The notification settings: a user action asks for permission (iOS requires that), subscribes with the hub's VAPID public key, and registers the subscription through the Push sink's endpoint (Settings → Notifications → "This device", 91da5972bc; the routes are Notification-Routing's, af4b366aa3)
     - [X] Push display: a title, a plain-words body, a tag for collapsing and retraction, and action buttons where the platform has them (Android); a tap opens the target page (the worker, e169ec2327; checked by phn_m1_worker_push_e2e)
     - [X] Retraction: a "retract" push closes the shown notification with the same tag (e169ec2327; checked by phn_m1_worker_push_e2e)
-    - [ ] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here). Unsubscribe is built (Turn off and Remove, 91da5972bc, checked by phn_m2_settings_e2e); the expiry on a 404 or 410 is the sink's and still to be checked end to end here
+    - [X] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here). Unsubscribe is built (Turn off and Remove, 91da5972bc, checked by phn_m2_settings_e2e); the expiry on a 410 is checked end to end by phn_m2_subscription_expiry (d2528e7dd5)
 
 *** Verification
     - test_name: phn_m2_settings_e2e
       file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
       description: Playwright Chromium, Pixel 7: Settings → Notifications → Turn on registers the device under its name with a real hub (generated VAPID key); a test notification reaches the device's push endpoint encrypted (aes128gcm) and VAPID-signed; Turn off removes it. The push service is a local RFC 8030 endpoint (allowed_mocks below)
       status: passing (2026-12-01, phone-android profile at 91da5972bc)
+    - test_name: phn_m2_subscription_expiry
+      file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
+      description: When the push service answers 410 Gone to a test push, the hub drops the subscription; the page says the device no longer accepts notifications and lists it no more
+      status: passing (2026-12-01, phone-android profile at d2528e7dd5)
     - test_name: phn_m2_push_e2e
       description: Playwright Chromium: a real service worker gets a push through CDP ServiceWorker.deliverPushMessage; it shows the notification with the right tag, a click opens the target URL, and a retract push closes it. The hub's RFC 8291 encryption is checked against a local push endpoint that decrypts it
-      status: pending (the worker half passes as phn_m1_worker_push_e2e; the hub's RFC 8030 half needs the Push sink)
+      status: passing (2026-12-01: the hub's half, decrypting the hub's push with the device's keys and showing it through the worker, in webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts at d2528e7dd5; the worker's click and retract in phn_m1_worker_push_e2e)
       allowed_mocks: the push service (FCM, APNs web push) is replaced by CDP delivery and by a local RFC 8030 endpoint, because Playwright cannot receive a vendor push; the real-device run in PHN-M6 covers the vendor path
 
 ** PHN-M3: The call on the phone
