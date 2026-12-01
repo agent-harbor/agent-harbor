@@ -23,12 +23,21 @@
 
 use sqlx::AnyPool;
 
-/// Returns `true` when the pool's backend is PostgreSQL. Detected from a live
-/// connection's `backend_name()` (sqlx reports `"PostgreSQL"` / `"SQLite"`),
-/// which works regardless of which `sqlx` cargo features the facade re-exports.
+/// Returns `true` when the pool's backend is PostgreSQL. Read from the
+/// pool's connect options (its database URL's scheme), which acquires no
+/// connection: every [`crate::dialect::portable`] statement asks this, and a
+/// live `backend_name()` probe made each of them take two pool acquisitions
+/// instead of one (Hub Hot-Path Performance HHP-M6, trace12: a catch-up's
+/// three queries took six). Still async, as callers await it.
 pub async fn backend_is_postgres(pool: &AnyPool) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    Ok(conn.as_mut().backend_name().eq_ignore_ascii_case("PostgreSQL"))
+    Ok(url_is_postgres(
+        pool.connect_options().database_url.scheme(),
+    ))
+}
+
+/// Whether a database URL scheme names PostgreSQL (`postgres`, `postgresql`).
+fn url_is_postgres(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
 }
 
 /// Like [`backend_is_postgres`] but reads the backend directly from a live
@@ -106,6 +115,148 @@ pub async fn db_now_plus(pool: &AnyPool, offset_secs: i64) -> Result<String, sql
 
 #[cfg(test)]
 mod tests {
+
+    /// The backend is told from the pool's URL without connecting: a lazy
+    /// pool, which never opened a connection, of each scheme.
+    #[tokio::test]
+    async fn the_backend_is_told_from_the_pool_url_without_connecting() {
+        sqlx::any::install_default_drivers();
+        for (url, postgres) in [
+            ("postgres://user@127.0.0.1:1/db", true),
+            ("postgresql://user@127.0.0.1:1/db", true),
+            ("sqlite::memory:", false),
+        ] {
+            let pool = sqlx::any::AnyPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy(url)
+                .expect("a lazy pool");
+            assert_eq!(
+                super::backend_is_postgres(&pool).await.expect("backend"),
+                postgres,
+                "{url}"
+            );
+            assert_eq!(pool.size(), 0, "{url}: nothing was connected");
+        }
+    }
+
+    /// On PostgreSQL (the ephemeral cluster the test recipes export as
+    /// DATABASE_URL), portable() still rewrites the placeholders, and the
+    /// rewritten statement runs. Skipped without a PostgreSQL DATABASE_URL.
+    #[tokio::test]
+    async fn portable_statements_still_run_on_postgres() {
+        let Some(url) = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|url| url.starts_with("postgres://") || url.starts_with("postgresql://"))
+        else {
+            eprintln!("no PostgreSQL DATABASE_URL: skipped");
+            return;
+        };
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("the ephemeral PostgreSQL");
+        let sql = crate::dialect::portable(&pool, "SELECT CAST(? AS BIGINT) + CAST(? AS BIGINT)")
+            .await
+            .expect("sql");
+        assert_eq!(sql, "SELECT CAST($1 AS BIGINT) + CAST($2 AS BIGINT)");
+        let sum: i64 = sqlx::query_scalar(&sql)
+            .bind(40_i64)
+            .bind(2_i64)
+            .fetch_one(&pool)
+            .await
+            .expect("the rewritten statement runs");
+        assert_eq!(sum, 42);
+        pool.close().await;
+    }
+
+    /// HHP-M6 (trace12): a portable store call takes ONE pool acquisition,
+    /// the statement's own; telling the backend borrows none (it took a
+    /// second one per call before). Counted by the pool's own hooks: every
+    /// acquisition of an idle connection runs before_acquire, and a new
+    /// connection runs after_connect. The store is CloudWatchStore::head,
+    /// of the usual shape (portable(pool) then a fetch on the pool).
+    #[tokio::test]
+    async fn a_portable_store_call_takes_one_pool_acquisition() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        sqlx::any::install_default_drivers();
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let (on_reuse, on_connect) = (Arc::clone(&acquisitions), Arc::clone(&acquisitions));
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(2)
+            .before_acquire(move |_conn, _meta| {
+                let acquisitions = Arc::clone(&on_reuse);
+                Box::pin(async move {
+                    acquisitions.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                })
+            })
+            .after_connect(move |_conn, _meta| {
+                let acquisitions = Arc::clone(&on_connect);
+                Box::pin(async move {
+                    acquisitions.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            // One database for every connection of the pool (a plain
+            // `sqlite::memory:` is a new, empty database per connection, and
+            // the store's statement may run on another than the CREATE's).
+            .connect("sqlite:file:a_portable_store_call_takes_one_pool_acquisition?mode=memory&cache=shared")
+            .await
+            .expect("pool");
+        sqlx::query("CREATE TABLE cloud_session_events (org_id TEXT, seq INTEGER)")
+            .execute(&pool)
+            .await
+            .expect("table");
+        let before = acquisitions.load(Ordering::SeqCst);
+        let head = crate::cloud_session_watch::CloudWatchStore::new(&pool)
+            .head("org-a")
+            .await
+            .expect("head");
+        assert_eq!(head, 0);
+        assert_eq!(
+            acquisitions.load(Ordering::SeqCst) - before,
+            1,
+            "one acquisition per call"
+        );
+    }
+
+    /// HHP-M6 (trace12): telling the backend acquires no pool connection,
+    /// so a portable statement costs one acquisition, not two. With the only
+    /// connection of a one-connection pool held, the check still answers.
+    #[tokio::test]
+    async fn the_backend_check_acquires_no_connection() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        let held = pool.acquire().await.expect("the only connection");
+        let postgres = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::backend_is_postgres(&pool),
+        )
+        .await
+        .expect("answered without a free connection")
+        .expect("backend");
+        assert!(!postgres);
+        let sql = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::dialect::portable(&pool, "SELECT ? WHERE ? = 1"),
+        )
+        .await
+        .expect("portable answered without a free connection")
+        .expect("sql");
+        assert_eq!(sql, "SELECT ? WHERE ? = 1");
+        drop(held);
+        assert!(super::url_is_postgres("postgres") && super::url_is_postgres("PostgreSQL"));
+        assert!(!super::url_is_postgres("sqlite"));
+    }
+
     use super::*;
     use crate::connection::Database;
 
