@@ -1,6 +1,6 @@
 # PostgreSQL Production Deployment Guide
 
-<!-- cspell:words ahpr libpq -->
+<!-- cspell:words ahpr libpq LUKS Patroni KMIP -->
 
 This document describes the configuration and deployment requirements for running Agent Harbor
 with PostgreSQL as the backend database in production environments.
@@ -369,6 +369,43 @@ pg_basebackup -D /backup/path -Ft -z -P
 - Enable SSL/TLS for all backup transfers
 - Encrypt backup files at rest using AES-256
 - Store encryption keys in a secure key management system
+
+## Encryption at rest
+
+**Recommended for high-availability setups: PostgreSQL without
+database-level encryption, on dedicated hosts.** In an HA setup, the hub
+replicas and the database run on dedicated hosts where no user runs other
+software. The threat that database-level encryption addresses, other
+software on the same machine reading the hub's data, is absent there, so
+the database is not encrypted at the database level, and search uses
+PostgreSQL's own full-text search. What such a deployment still needs:
+
+- disk encryption (LUKS2) under the data directory, the WAL and the backup
+  staging, unlocked at boot from a key the host holds;
+- backups encrypted by the backup tool (pgBackRest `repo-cipher`) with a
+  separate key;
+- TLS with `verify-full` between the hub and the database, for replication
+  and for backups.
+
+**Single-host setups keep SQLCipher.** A self-hosted, single-node hub on
+SQLite shares its machine with the user's other software. There SQLCipher
+encrypts the database pages, so other software that can read the file still
+cannot read the data without the hub's key.
+
+**Optional: storage-level encryption, for HA deployments that cannot
+dedicate their database hosts.** Percona Server for PostgreSQL with the
+`pg_tde` extension is the SQLCipher analogue on PostgreSQL. Tables using the
+`tde_heap` access method, their indexes and the WAL are encrypted on disk,
+and the keyed server reads plaintext. It works with Patroni streaming
+replication, with pgBackRest (using Percona's `pg_tde_archive_decrypt` and
+`pg_tde_restore_encrypt` wrappers, plus repository encryption) and with
+PostgreSQL's full-text search. Its limits: the system catalogs and the
+temporary files that spill past `work_mem` stay unencrypted, it needs
+Percona's patched server, and Percona recommends an external key manager
+(Vault, OpenBao or KMIP) over its key-file provider for production.
+
+The requirements are FHA-AREQ6 and FHA-AREQ15 in
+[`specs/Durable-Execution-State-and-HA.md` § 10](../specs/Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql).
 
 ## Monitoring
 

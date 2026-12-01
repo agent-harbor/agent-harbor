@@ -37,6 +37,10 @@ export interface NewNotePageVM {
   /** The latest level, 0–1. */
   level: Accessor<number>;
   error: Accessor<string | null>;
+  /** Why the last note was not saved on the phone, when it was not. */
+  saveError: Accessor<string | null>;
+  /** The eviction warning, while notes wait and storage is not persistent. */
+  waitingWarning: Accessor<string | null>;
   /** One tap: start, or stop when recording. */
   toggle(): void;
 }
@@ -45,6 +49,16 @@ export interface NewNotePageVM {
 export function formatElapsed(ms: number): string {
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+/**
+ * What the page says while notes wait on a phone whose storage is not
+ * persistent (Phone-PWA.md § Voice Notes on the Phone), or null.
+ */
+export function waitingWarning(waiting: number, persisted: boolean): string | null {
+  if (persisted || waiting === 0) return null;
+  const notes = waiting === 1 ? '1 note is' : `${waiting} notes are`;
+  return `${notes} waiting to upload. They may be lost if the phone runs low on storage.`;
 }
 
 /** The note's surface for the page's `source` (Communication-Channels § Rough Notes). */
@@ -63,7 +77,7 @@ export function createNewNotePageVM(
   onCleanup(() => {
     stopTimer();
     // Leaving the page mid-recording keeps what was said.
-    void capture.stop();
+    void capture.stop().finally(() => capture.dispose());
   });
   const recording = () => capture.state() === 'recording';
   return {
@@ -72,6 +86,8 @@ export function createNewNotePageVM(
     elapsed: () => (tick(), formatElapsed(capture.elapsedMs())),
     level: capture.level,
     error: capture.error,
+    saveError: capture.saveError,
+    waitingWarning: () => waitingWarning(capture.waiting(), capture.persisted()),
     toggle: () => void (recording() ? capture.stop() : capture.start()),
   };
 }

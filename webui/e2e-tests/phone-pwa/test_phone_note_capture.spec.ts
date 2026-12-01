@@ -29,6 +29,15 @@
  * the worker upload the note, and the phone's copy is gone. The sync is fired
  * through CDP `ServiceWorker.dispatchSyncEvent`, the event the browser fires.
  *
+ * `phn_m4_note_queue_write_failure` (§ Voice Notes on the Phone, durability):
+ * the control note, with a working queue, is "Noted" and queued; then, with
+ * queue writes failing, a second note is not "Noted": the page says it was not
+ * saved and keeps it in memory. When the network returns both reach the hub
+ * and the page says "Noted". The failing writes are this test's one stand-in:
+ * a script added before the page loads makes `IDBObjectStore.put` throw
+ * `QuotaExceededError` once the test sets a flag, because no browser setting
+ * fills the quota on demand.
+ *
  * Chromium only: WebKit has no fake capture device that reads a file and no
  * Background Sync; the iPhone's microphone and its next-launch upload are part
  * of the real-device run (PHN-M6).
@@ -318,6 +327,81 @@ test('phn_m1_worker_note_upload_e2e', async ({ browserName }) => {
     await page.goto(`${base}/manifest.webmanifest`);
     expect(await pendingNotes(page)).toBe(0);
     log.record('the worker uploaded the queued note on its sync');
+    await context.close();
+  } finally {
+    await browser.close();
+    await workstation?.proc.stop();
+    removeRoot(root);
+  }
+});
+
+test('phn_m4_note_queue_write_failure', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', 'WebKit has no fake microphone that reads a file');
+  const log = new TestLog('phn_m4_note_queue_write_failure', 'phone-pwa');
+  const root = tempRoot('phone-pwa-note-durability');
+  const wavPath = path.join(root, 'note.wav');
+  fs.writeFileSync(wavPath, toneWav());
+  let workstation: Awaited<ReturnType<typeof startWorkstation>> | undefined;
+  const browser = await launchWithFakeMicrophone(wavPath);
+  try {
+    workstation = await startWorkstation(root, undefined, log, {
+      AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT: 'a note that survived a full quota',
+      XDG_DATA_HOME: path.join(root, 'xdg-data'),
+    });
+    const base = workstation.restUrl;
+    const context = await browser.newContext({
+      ...devices['Pixel 7'],
+      permissions: ['microphone'],
+    });
+    // The stand-in: queue writes fail as a full quota does, once the flag is set.
+    await context.addInitScript(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (
+        this: IDBObjectStore,
+        ...args: [unknown, IDBValidKey?]
+      ) {
+        if ((globalThis as { __failNoteWrites?: boolean }).__failNoteWrites) {
+          throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        }
+        return put.apply(this, args);
+      };
+    });
+    const page = await context.newPage();
+    page.on('pageerror', error => log.record(`pageerror: ${String(error)}`));
+    await page.goto(await workstation.loginUrl());
+    await page.goto(`${base}/notes/new`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 120_000,
+    });
+    const listed = async () =>
+      (await (await page.request.get(`${base}/api/v1/voice/notes?status=all`)).json()).notes
+        .length as number;
+
+    // Control: with a working queue, a note recorded offline is Noted and queued.
+    await context.setOffline(true);
+    await recordNote(page);
+    expect(await pendingNotes(page)).toBe(1);
+    await expect(page.getByTestId('new-note-unsaved')).toHaveCount(0);
+
+    // The queue write fails: not Noted; the page says it was not saved.
+    await page.evaluate(() => {
+      (globalThis as { __failNoteWrites?: boolean }).__failNoteWrites = true;
+    });
+    await page.getByTestId('new-note-record').click();
+    await expect(page.getByTestId('new-note-elapsed')).toBeVisible();
+    await page.waitForTimeout(1_500);
+    await page.getByTestId('new-note-record').click();
+    await expect(page.getByTestId('new-note-unsaved')).toContainText('QuotaExceededError');
+    await expect(page.getByTestId('new-note-noted')).toHaveCount(0);
+    expect(await pendingNotes(page)).toBe(1);
+
+    // The network returns: the queued note and the one held in memory both
+    // reach the hub, and the page now says Noted.
+    await context.setOffline(false);
+    await expect.poll(listed, { timeout: 60_000 }).toBe(2);
+    await expect(page.getByTestId('new-note-noted')).toHaveText('Noted');
+    await expect(page.getByTestId('new-note-unsaved')).toHaveCount(0);
+    log.record('control queued; the unsaved note was kept in memory and uploaded');
     await context.close();
   } finally {
     await browser.close();
