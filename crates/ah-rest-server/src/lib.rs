@@ -284,6 +284,7 @@ pub mod vcs_activity_consumer;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod voice_engine;
+pub mod voice_notes;
 pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;

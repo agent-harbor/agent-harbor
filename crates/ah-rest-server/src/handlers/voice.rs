@@ -1148,7 +1148,7 @@ async fn build_context_snapshot(
     })
 }
 
-async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
+pub(crate) async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
     validate_audio_size(wav_data)?;
     let (samples, sample_rate) = decode_non_empty_wav(wav_data)?;
 
@@ -2585,7 +2585,7 @@ fn voice_pipeline_error(err: VoiceError) -> ServerError {
     }
 }
 
-fn is_wav_content_type(content_type: &str) -> bool {
+pub(crate) fn is_wav_content_type(content_type: &str) -> bool {
     let mime = content_type.split(';').next().unwrap_or("").trim();
     matches!(
         mime,
