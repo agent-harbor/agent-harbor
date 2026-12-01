@@ -32,7 +32,7 @@ ChatGPT Pro (`--deep-think`) reviewed {{N_CLUSTERS}} clusters of this project's 
 
 ## Rules
 
-- **Heavy-build lock** (main-manager, dotfiles `docs/old-school-tmux-home-fleet-development.md`): a heavy step runs under `flock ~/.promote-heavy.lock timeout 90m <one step>`, one package, one test binary or one nix build per hold, at most 90 minutes; never a loop or a whole suite under one hold. A `git commit` or `git push` whose hooks run only changed-file checks does not take the lock; one whose hooks run a whole-workspace clippy or test suite does, and is never made light with `--no-verify`.
+- **Heavy-build lock** (main-manager, dotfiles `docs/old-school-tmux-home-fleet-development.md`): a heavy step runs under `~/dotfiles/bin/heavy-slot -- <one step>` (main-manager, 2026-12-01: same lock, 90 minute timeout built in, first come first served; plain `flock` jumps the queue), one package, one test binary or one nix build per hold, at most 90 minutes; never a loop or a whole suite under one hold. A `git commit` or `git push` whose hooks run only changed-file checks does not take the lock; one whose hooks run a whole-workspace clippy or test suite does, and is never made light with `--no-verify`.
 
 - **No online reviews.** You run no `ah ask`, no browser reviews of any kind. Only `--deep-think` reviews are ever allowed in this campaign, and they are the manager's.
 - Check claims before relaying them; a failed `git diff` prints an empty list.
