@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened ROSHM ROSMCAT ROSMOB shuold -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier -->
 
 <!-- cspell:words omnibox -->
 
@@ -1843,6 +1843,11 @@ read` and the chrome title `No known input required`." For `control-center-error
   for the user's own devices. The patch may be published; the patched binary never leaves the
   user's store; the agent refuses a patch that ROSMCAT-I2 forbids."
 
+- **Operator note, 2026-12-01:** "Please note that one of the goals of ReproOS would be to build open-source versions of
+  app that are too difficult to patch due to thier licenses or other restrictions". Goal: where a closed app cannot
+  reasonably be patched (its licence, integrity checks or other restrictions), ReproOS builds an open-source
+  alternative for its catalog. This extends the patched-APK rule above. Sent to spec-writing-d3.
+
 ### Q-1306 — Play binaries through the user's own account, as a disclosed opt-in (2026-12-01)
 
 - Decision (operator: "3, but if there is real risk, we shuold make the risky choice an opt-in and disclose the risk"): the catalog's default sources stay non-Play (F-Droid, upstream releases, source builds,
@@ -1857,3 +1862,111 @@ read` and the chrome title `No known input required`." For `control-center-error
   > account. Before the opt-in is enabled, ReproOS states its risks: it breaks Google Play's terms of service, it can
   > get the user's Google account suspended, and it cannot obtain paid apps legitimately. The opt-in can be turned off
   > at any time, and it applies only to the account the user names.
+
+### Q-1308 — Both; own domain preferred (2026-12-01)
+
+- Decision: a public personal-cloud site may use a Metacraft-provided domain name or the user's own domain, and the user's own domain is preferred. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1308.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1308.md`:
+
+  **Drafted wording (option 3):** "A public service uses a domain the user owns or, if the user
+  prefers, a name under Metacraft's dedicated personal-site domain; beside the latter the UI states
+  that Metacraft controls the name, though not the site."
+
+### Q-1309 — Research milestone now (2026-12-01)
+
+- Decision: the decentralised group VPN technology is chosen by a research milestone started now. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1309.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1309.md`:
+
+  **Drafted wording for option 1** (metacraft-pm `milestones/Shared-VPN-Service.milestones.org`,
+  new milestone): "Decentralised group transport study: evaluate candidates against ROAM-AREQ7's
+  observation and VPN-A6/A7, measure latency and bandwidth cost on the reference desk, and record
+  one recommendation for the operator. No implementation."
+
+- **Operator note, 2026-12-01:** "I also have some existing research on VPNs and metadata-resistant messaging in the chat
+  history of my chatgpt account which can probably be accessed". This is input for the VPN research milestone: the
+  manager retrieves it. It is private and is never quoted in the public reproos repository.
+
+### Q-1095 — separately built stackable-hooks shims chain their hooks (2026-12-01)
+
+- Decision (operator: "The stackable hooks cooperation protocol should be designed the apps to chaind their hooks. A removed hook then just removes one step from the chain"): nim-stackable-hooks gets a cross-image cooperation protocol. Shims built separately and
+  loaded into one process share one chain per hooked function: each hook calls the next step, and the last step is
+  the original function. Removing a hook unlinks only its own step, in any order, and the chain keeps working; the
+  patch is removed only with the last hook.
+- Applies to: Inbox entry `re051/new:5` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d072/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. Deliverables: a ☐ Planned section in `docs/contributors/architecture.md`, a reprobuild-pm
+  milestone for the protocol, and a test that loads two separately built shims hooking one function and removes them
+  in both orders.
+- Drafted wording, option 1 from `Q-1095.md` (it already describes the chain; the session adds the operator's removal
+  rule where the draft is silent):
+
+  **Drafted wording for option 1** (`docs/contributors/architecture.md`, new section after "Core Components"):
+
+  > ## Cross-image cooperation ☐ Planned
+  >
+  > Shims built separately on this framework and loaded into one process share one hook chain per target function. The first shim to hook a target installs the patch. Every later shim joins that target's chain at its priority and installs no patch of its own. `callReal` reaches the original function whichever image installed the patch. A shim may leave the chain in any order. The patch is removed only when the last hook leaves. An image is unloaded only after no thread is executing any of its hook bodies. The chain is published through a process-wide registry whose ABI is versioned. A shim that finds an incompatible registry version does not install, and says so.
+
+### Q-1096 — Serialize, refuse conflicts (2026-12-01)
+
+- Decision: concurrent first consumers of a leased state serialize materialization under a per-record lock, and a conflicting request is refused with an error.
+- Applies to: Inbox entry `re051/new:6` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1096.md`:
+
+  **Drafted wording** (new bullet in §4.6 after "The in-use lock"):
+
+  > - **The materialize lock** (`<record>.materialize`, exclusive, held across the provider calls of one create, update or replace). A consumer whose reuse decision is not "reuse" (no record, or a digest that does not match) takes it before calling the provider, then re-reads the record under it: a record another consumer completed meanwhile is reused. A consumer that would update or replace a state another consumer holds in use does not: it fails, naming the state and the holder. Lock order: in-use, then materialize, then record.
+
+### Q-1097 — Bind to repro (2026-12-01)
+
+- Decision: a run-edge's command dies with `repro` (a process-exit watch or Job Object), so the state's protection ends when the workload ends.
+- Applies to: Inbox entry `re051/new:7` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1097.md`:
+
+  **Drafted wording** (replaces the paragraph "The hold is the `repro` process's, not the command's" in §4.6):
+
+  > The hold is the `repro` process's, and the command does not outlive it: `repro` starts a run-edge's command so that the command is killed when `repro` exits for any reason (Linux `PR_SET_PDEATHSIG` on a process group of its own, macOS a process-exit watch, Windows a Job Object closed with `repro`). So no command runs against a state whose hold has gone. A process the command detaches from that group is not a consumer (above).
+
+### Q-1099 — Own provider, rooted (2026-12-01)
+
+- Decision: a leased record is cleaned up by the provider of the build that made it, and the record is rooted so it stays reapable for its whole life.
+- Applies to: Inbox entry `re051/new:9` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1099.md`:
+
+  **Drafted wording** (replaces the resolution-order sentence in §4.2):
+
+  > **Resolution order per record:** the provider artifact the record carries first — it is the build that made the resource — then a registration from this session whose attrs fingerprint matches the record's, then neither. A record roots the provider artifact it carries for as long as the record exists, so the artifact cannot be collected while a resource it made is unreaped.
+
+### Q-1101 — Accept the LqStress A/B (2026-12-01)
+
+- Decision: the LqStress A/B (5 of 10 base, 0 of 10 with the rule, 2 of 10 with the mutation) is accepted as the fail-first evidence for the class-initialisation rule.
+- Applies to: Inbox entry `re051/new:11` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d074/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1101.md`:
+
+  **Drafted wording for option 1** (§10a.11.6, first bullet): "A fail-first row: a generic class initialised from many threads at once, stopping on 796c665572 by this cause with the rule disabled by the knob. Where no such program replays to the burst, an A/B on a runnable program that counts this stop per arm, with n stated, stands in for it." Status line: "The class-initialisation state rule (§10a.11) is on recorder `agents` (`5dd000ebfd`)."
+
+### Q-1102 — Signed SHA256SUMS (2026-12-01)
+
+- Decision: a Linux portable tarball is authenticated by a `SHA256SUMS` file signed with the existing release key.
+- Applies to: Inbox entry `re052/new:1` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d076/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1102.md`:
+
+  **Drafted wording** (Packaging.md, channel 3, and the Content Security table of the repositories guide):
+
+  > Each release publishes `SHA256SUMS` for its portable tarballs and `SHA256SUMS.asc`, a detached signature with the release GPG key (`gpg-key.asc`). A client verifies the signature, then the tarball's digest, before unpacking. `latest/` carries the same two files as the version it points to.
+
+### Q-1100 — the remote dev-session control API requires TLS (2026-12-01)
+
+- Decision: option 2, not the recommendation. `--http-allow-remote` binding stays, but a non-loopback listener
+  serves only TLS; plain `http://` is allowed on loopback only, so the bearer token never crosses the network in
+  clear. **The certificate details are the drafter's proposal:** by default the session generates a self-signed
+  certificate and prints its SHA-256 fingerprint for the client to pin; `--tls-cert` and `--tls-key` supply a
+  user-provided certificate instead.
+- Applies to: Inbox entry `re051/new:10` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The control API server, the CLI flags, and the IDE clients that connect remotely (they pin the
+  fingerprint).
+- Drafted wording (replaces the Bind restriction paragraph's last two sentences):
+
+  > Any other host, including `0.0.0.0` and `::`, is refused unless the command also carries
+  > `--http-allow-remote`, and then the listener serves only TLS (`https://`); plain HTTP is never served on a
+  > non-loopback address. Without `--tls-cert` and `--tls-key`, the session generates a self-signed certificate at
+  > start and prints its SHA-256 fingerprint, which a remote client pins; with them, it uses the user's certificate.
+  > The bearer token therefore never crosses the network unencrypted.
