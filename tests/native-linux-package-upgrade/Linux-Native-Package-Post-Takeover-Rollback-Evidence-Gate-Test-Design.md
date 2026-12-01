@@ -99,6 +99,11 @@ For all eight proofs, the gate validates:
 - Current metadata after installing N, after the post-takeover fault, and after
   repair. The fault must leave current on N; repair must advance current to
   N+1.
+- The `current` pointer itself, read without following it (`lstat` and
+  `readlink`), after installing N and after repair. Each time it must be a
+  symlink whose target is the installed-version root that `current.json` names
+  at that moment: a valid `current.json` beside a missing, dangling or
+  non-symlink `current` fails the proof.
 - Daemon rollback evidence under version N after the fault, with a restored
   daemon PID different from the pre-fault N daemon PID, plus daemon handoff to
   N+1 after repair.

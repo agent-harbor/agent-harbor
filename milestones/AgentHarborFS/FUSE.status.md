@@ -305,13 +305,14 @@ Approach: The core FUSE adapter implementation is now complete and compiles succ
   - **T8.1 Extended Attributes**: Test xattr get/set/list operations through FUSE interface
   - **T8.2 mknod Testing**: Test creation of special files including FIFOs (mknod my_fifo p) and verify they appear correctly in stat and readdir
   - **T8.3 Mount Option Testing**: Verify key FUSE mount options including allow_other, default_permissions, and custom cache TTLs (attr_timeout, entry_timeout, negative_timeout) from F1 are correctly passed to FsCore
-  - **T8.4 Advanced I/O Testing**: Test optional core features like fallocate (for both preallocation and punching holes) and copy_file_range (if implemented)
+  - **T8.4 Advanced I/O Testing**: Test optional core features like fallocate (for both preallocation and punching holes) and copy_file_range. The adapter implements copy_file_range, so the harness's call must reach it and succeed, and the copied region must match. A kernel that refuses the call before it reaches the adapter makes the case `unsupported`, recorded with the kernel version and the errno, never `passed`; a userspace copy proves nothing about the operation and never counts.
 
 - **Verification Results**:
   - [x] Extended attribute harness (`scripts/test-fuse-xattrs.sh`, `just test-fuse-xattrs`) covers user/trusted namespaces with set/list/remove flows. Latest run: `logs/fuse-xattrs-20251119-171957/summary.json`.
   - [x] Special node harness (`scripts/test-fuse-mknod.sh`, `just test-fuse-mknod`) validates FIFO creation and stat metadata. Latest run: `logs/fuse-mknod-20251119-172003/summary.json`.
   - [x] Mount option harness (`scripts/test-fuse-mount-options.sh`, `just test-fuse-mount-options`) exercises `allow_other`, kernel `default_permissions`, and cache TTL propagation. Latest run: `logs/fuse-mount-options-20251119-172010/summary.json`.
-  - [x] Advanced I/O harness (`scripts/test-fuse-advanced-io.sh`, `just test-fuse-advanced-io`) verifies posix_fallocate, punch-hole fallocate, and copy_file_range semantics. On this kernel `copy_file_range` returns `EINVAL/EBADF`, so the harness records a fallback manual copy while logging the kernel limitation. Latest run: `logs/fuse-advanced-io-20251119-171929/summary.json`.
+  - [x] Advanced I/O harness (`scripts/test-fuse-advanced-io.sh`, `just test-fuse-advanced-io`) verifies posix_fallocate and punch-hole fallocate. Latest run: `logs/fuse-advanced-io-20251119-171929/summary.json`.
+  - [ ] copy_file_range as T8.4 requires. `test_copy_file_range` records `passed` ("fallback copy emulated") when the call fails with `EINVAL`, `EBADF`, `ENOSYS` or `EOPNOTSUPP` and a userspace copy then matches, so an adapter whose `copy_file_range` is missing or broken passes. The harness must record that failure as `failed`, or as `unsupported` when the kernel never forwarded the call to the adapter, and must drop the fallback copy.
 
 **F9. Cross-Version Compatibility Testing** (2–3d)
 

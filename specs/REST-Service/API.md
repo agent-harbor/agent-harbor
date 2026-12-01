@@ -342,6 +342,57 @@ publishes the table (step summary and artifact) and a `REGRESSION` line, but
 does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
 it blocking.
 
+##### HPA-AREQ4: A steady-state CPU budget, held by continuous profiling `☐ Proposed 2026-11-30`
+
+Asked for by the operator on 2026-11-30 (relayed by agent-upgrades). The hub is
+a chat server: a connected client that does nothing costs almost nothing, and
+the work a request does is proportional to what it returns, not to the hub's
+history. HPA-AREQ2's whole-hub CPU target (≤ 0.5 core at the reference
+workload) is the sum; this budget is its parts, so a regression shows which
+part grew. Each line is CPU time on the reference hardware, measured by the
+load harness of HPA-AREQ3 with only that dimension varied, and checked in
+production from the continuous profiler.
+
+| Budget line                                                                          | Value                         | What a chat server meets it with                                                                  |
+| ------------------------------------------------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Idle floor**: no clients, no sessions running, all timers and background jobs      | ≤ 0.01 core (1 %)             | timers that sleep; background work paced and done once                                            |
+| **Idle followers**: per 1,000 connected SSE followers that receive nothing           | ≤ 0.02 core                   | a parked task per connection; keep-alive frames every ≥ 15 s                                      |
+| **Idle long-lived connections**: per 1,000 daemon/executor channels between messages | ≤ 0.02 core                   | as above                                                                                          |
+| **Append**: per appended event accepted (≤ 4 KB)                                     | ≤ 50 µs                       | one write, one in-memory topic update, no re-read                                                 |
+| **Fan-out**: per event delivered to one live subscriber                              | ≤ 10 µs                       | the frame encoded once per event, written per socket                                              |
+| **List running**: per `GET /sessions` for the running sessions                       | ≤ 0.5 ms                      | served from the roster in memory, `O(running)`                                                    |
+| **List history page**: per page of 50                                                | ≤ 2 ms                        | an indexed keyset page, `O(page)`, never `O(history)`                                             |
+| **Poll**: per account-limits, inbox or registration poll that finds nothing new      | ≤ 0.2 ms                      | answered from memory against a version the client already holds                                   |
+| **Catch-up**: per follower that reconnects already at the head                       | ≤ 0.1 ms                      | the at-head fast path: no read of the store or the recording                                      |
+| **Start-up**: from process start to every budget line above holding                  | ≤ 60 s at the reference shape | no eager rebuild of history; deploy-time work paced, live sessions first, the rest lazily on read |
+
+At the reference workload these sum to well under HPA-AREQ2's 0.5 core.
+Production on 2026-11-30 (0.6.17, about 600 mostly idle clients) ran at
+1.9–2.8 cores, throttled at its CPU quota: one to two orders of magnitude over.
+
+**Process.** One hub-performance lane works from the hub's continuous profile
+(the fleet monitoring host's profiler, the `agent-harbor-profile`
+dashboard) in two phases:
+
+1. _Continuous_, while any budget line is missed: rank the hub's self-time
+   frames over a steady hour, file each unnecessary one as an issue with its
+   frame and its share, fix the largest, re-rank after the fix lands, and
+   repeat until every line holds.
+2. _Scheduled_, once every line holds: a periodic flame-graph review, and one
+   after every hub deploy, expecting new code to bring a regression now and
+   then. Each finding is filed and fixed. A finding that breaks a budget line
+   puts the lane back in phase 1 until the line holds again.
+
+The switch is mechanical: the same harness numbers and production profile
+decide it, not a judgment call.
+
+**Format changes.** A change to a stored, derived format (a fold version, a
+summary or wait-state schema) states which older versions stay readable. Rows
+of those versions are resumed, not rebuilt. When a rebuild is unavoidable, it
+is eager only for live sessions; ended and imported sessions are rebuilt
+lazily, when someone lists or opens them, newest first, so a format change
+costs nothing for the long tail nobody reads (PIN 25.3, 2026-11-30).
+
 #### The enrollment channel (server ⇄ executor)
 
 The bidirectional channel between server and executor is **the
@@ -1467,6 +1518,10 @@ Returns the task records visible to the current tenant. Filters are optional:
 - `limit`: maximum records to return, 0 to 10000.
 - `offset`: pagination offset.
 
+The server reads the sessions only of the tasks it returns, or of those a
+filter must examine, never every session of the tenant: an unfiltered page
+costs the same however long the tenant's history is.
+
 Response `200 OK`:
 
 ```json
@@ -2101,7 +2156,7 @@ with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
 A task's agent gets its account from the same selection as every other mode
-(approved 2026-11-12 by Zahary Karadjov;
+(approved 2026-11-12 by ZK;
 [ACP.md § Credentials](../ACP.md#credentials)): the executor starts the agent
 with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
@@ -6484,37 +6539,43 @@ updates. Interventions record consent-aware proposed actions; consented
 - `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); ☐ proposed, approval pending, 2026-11-27).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
-_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+_Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
-- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
+- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions, and optionally the talker's `summary` of the brief and its `identifiers` (the call's STT prompt); returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
-- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call. The body names the answering surface (`{ "surface": { "id": "...", "label": "Firefox on Linux" } }`); the response gives the call's `callId`. Only the first response to a ringing call request or urgent call wins: a later one gets `409` with the outcome and the surface that gave it.
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call. The body names the answering surface, with its capabilities ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)): `{ "surface": { "id": "...", "label": "Firefox on Linux", "kind": "browser", "mic": true, "speaker": true, "screen": "desktop", "inputs": ["keyboard", "pointer"], "shared": false } }`; the response gives the call's `callId`. Only the first response to a ringing call request or urgent call wins: a later one gets `409` with the outcome and the surface that gave it.
 - `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later". It names the surface, as accept does.
 - `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
-- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
+- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief, and optionally the talker's `summary` and the `identifiers`, as for a call request; refused over budget.
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
 - `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
-- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision`, `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number and state). On connect it replays the call's events so far.
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and confidence). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its text and state (`to_confirm`, `confirmed`, `discarded`, `delegated`).
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm is a no-op.
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
+- `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
+- `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)).
+- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); `GET /api/v1/voice/surfaces` lists the user's, with when each was last seen.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
 
 _The rings, the first response winning, the service-worker responses, the call's
 event stream and media socket, hang-up, the verdicts, the inbox voice mode and the
-call records: approved 2026-11-27 by Zahary Karadjov (call-surfaces question 1, D1;
-relayed by voice-mgr)._
+call records: approved 2026-11-27 by ZK (call-surfaces question 1, D1)._
 
 _The prepared opening's `openingReady`, its share of `ring_updated`, and the call's
-`first_audio` timing with `prepared`: approved 2026-11-28 by Zahary Karadjov
-(call-demo question 17, A2; relayed by voice-mgr)._
+`first_audio` timing with `prepared`: approved 2026-11-28 by ZK
+(call-demo question 17, A2)._
+
+_The talker's `summary` and `identifiers`, the events' `reported`, `source`, text and
+confidence, the surface's capabilities, the inbox voice mode's commands, the companion
+display and the surfaces: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and

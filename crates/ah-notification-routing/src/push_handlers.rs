@@ -312,7 +312,8 @@ async fn test_push(
     let test_id = Uuid::now_v7();
     let payload = serde_json::to_vec(&json!({
         "v": 1,
-        "kind": "notify",
+        // A kind the PWA's service worker shows (Phone-PWA.md § Push).
+        "kind": "notification",
         "id": test_id.to_string(),
         "tag": test_id.to_string(),
         "title": "Agent Harbor test notification",

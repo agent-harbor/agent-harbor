@@ -17,7 +17,7 @@ human-factors rules, evaluation criteria),
 
 **Implements:**
 [Activity-Feed-Presentation.md](../../Activity-Feed-Presentation.md)
-(AFP-AREQ1..AFP-AREQ6: hiding, coalescing, merging, verbosity, the patterns
+(AFP-AREQ1..AFP-AREQ6: hiding, coalescing, merging, the GUI styles, the patterns
 adopted from Claude Code and Grok),
 [TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (question rows at the top),
@@ -49,7 +49,7 @@ DomainApproval, LoginRequired, Suggestion, StartingPoint),
 `HarnessActivityCards.tsx` (sub-agent, delegation, orchestration),
 `HeroCard.tsx`, `BranchInsertionPoint.tsx`,
 `webui/shared/src/lib/activity-presentation.ts` (the rows: kinds, coalescing,
-clamps, verbosity), `webui/shared/src/lib/model-display-name.ts` (friendly
+clamps, styles), `webui/shared/src/lib/model-display-name.ts` (friendly
 model names), `webui/app/src/components/task-details/VerbosityControl.tsx`,
 `ConversationFeed.tsx` with `webui/app/src/lib/conversation-events.ts` (a
 conversation, the home page's Manager conversation and the task page's chat
@@ -78,7 +78,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
    without being pulled back (TDP-AREQ25).
 5. **Branch or edit**: branch from a point between rows, or edit an earlier
    instruction to fork (PRD Forking Behavior, Edit-to-Branch).
-6. **Change verbosity**: Summary, Default, Detailed, Everything (AFP-AREQ4),
+6. **Change the GUI style**: Executive, Compact, Detailed, Full (AFP-AREQ4),
    keeping the reading position.
 
 ## 2. Elements and states
@@ -112,14 +112,17 @@ The feed has five author roles. Every row belongs to exactly one.
   the waiting amber, the warning orange or the running blue
   (`--status-active`) of
   [Design-System.md → Status](../Design-System.md#status).
-- **FEED-4** **Other operators** each get a distinct, stable colour derived
-  from a hash of their identity (account id, not display name), from a
-  palette of at least 8 hues that excludes the `self`, agent, sub-agent and
-  status hues. The same operator has the same colour on every page, in both
+- **FEED-4** **Other operators** each get a colour of the operator palette
+  (eight colours: four hues, each at two lightness levels; activity-feed-gui.md FST-3),
+  which excludes the `self`, agent, sub-agent and status hues. The colour is
+  derived from the operator's identity (account id, not display name; the
+  rule is FST-4), so the operator has it on every page of a session, in both
   themes (the theme picks the shade), and across reloads. Two operators in
-  one session never share a colour while the palette has unused hues
-  (collision: the second takes the next free hue). The colour is paired with
-  the operator's name or initials (FEED-1).
+  one session never share a colour while the palette has unused colours: the
+  one who appears later in the session takes the next free colour, so in a
+  session where its colour is taken an operator shows another colour than
+  elsewhere. The colour is paired with the operator's name or initials
+  (FEED-1).
 - **FEED-5** `self` is distinguishable from every other operator at a
   glance by more than hue (for example "You" as the label, or a different
   alignment or rail side), so a screenshot of a three-person session shows
@@ -199,9 +202,9 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Kind (component)                                                                                                                      | Spec                                   | Today at 1280                                                                       |
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------- |
 | Hidden-event marker `· N hidden ·` (`ActivityHiddenMarker`)                                                                           | AFP-AREQ2                              | 21 px; 11 px text at `text-muted/80`                                                |
-| Technical row (`ActivityTechnicalRow`, verbosity 3)                                                                                   | AFP-AREQ2, AREQ4                       | ~20 px; 11 px mono, muted                                                           |
+| Technical row (`ActivityTechnicalRow`, Full style)                                                                                    | AFP-AREQ2, AREQ4                       | ~20 px; 11 px mono, muted                                                           |
 | Coalesced group header `● Read 4 files · a, b, +2 ▸` (`ActivityGroupHeader`)                                                          | AFP-AREQ3                              | 32 px                                                                               |
-| Turn summary (verbosity 0) `Worked 2m · read 6 files · …`                                                                             | AFP-AREQ4                              | 32 px (same header)                                                                 |
+| Turn summary (Executive style) `Worked 2m · read 6 files · …`                                                                         | AFP-AREQ4                              | 32 px (same header)                                                                 |
 | Thought stub `✻ Thinking ⎿ … +N lines (show all)` (`ActivityCompactRow`)                                                              | AFP-AREQ5                              | 72–84 px (three lines: title, stub, show all)                                       |
 | Compact tool row `● Read(path) ⎿ 4 output lines … +N lines`                                                                           | AFP-AREQ5                              | 116–132 px                                                                          |
 | Agent message (`ThoughtCard` as message)                                                                                              | PRD THOUGHT card                       | 67 px for 1 line, 90 px for 2 lines (32 px of it the model-name header)             |
@@ -213,7 +216,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Sub-agent / delegation / orchestration cards (`HarnessActivityCards`)                                                                 | PRD, AFID                              | card per event, emoji type labels (`🤖`, `📡`, `🎯`)                                |
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
-| LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
+| LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card in the Full style                                                   |
 | Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
@@ -295,7 +298,7 @@ Requirements per kind (all styles):
   ≥ 4.5:1 text (today `text-muted/80` at 11 px fails). The row menu's
   "Show hidden events here (N)" (AFP-AREQ2) exists on every row that has a
   hidden run after it.
-- **FEED-30 Technical rows** (verbosity 3 or revealed) are one line ≤ 20 px
+- **FEED-30 Technical rows** (Full style, or revealed) are one line ≤ 20 px
   each, monospace, muted but ≥ 4.5:1, never styled like an authored event.
 - **FEED-31 Sub-agents.** A sub-agent row shows its task and, while
   running, its latest step live (`→ Read src/lib.rs`, `+N more tool uses`)
@@ -321,7 +324,7 @@ Requirements per kind (all styles):
 - **FEED-34 Task completed.** A completion summary is a message with a
   success cue (a check glyph and the word "Done" or "Completed"), never a
   saturated green block.
-- **FEED-35 LLM requests** (verbosity 3, or a technical reveal) are one
+- **FEED-35 LLM requests** (Full style, or a technical reveal) are one
   line: model mark, `N in / M out`, duration, and "Open in LLM" as a
   hover action or link (LTV-AREQ7). Today `unknown 0 in / 0 out` with a 🔮
   emoji has been seen: an unknown model shows the fallback monogram and the
@@ -354,8 +357,11 @@ Requirements per kind (all styles):
   strip, FB-27). Disabled (`--disabled`) it shows nothing or a
   disabled cursor with a tooltip saying why.
 - **FEED-40 Fork state.** While a fork is pending, the rows after its point
-  are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and
-  the point holds the page's Instructions Card itself, in the sticky
+  are dimmed (`.af[data-dimmed]`): their text is drawn in `--text-muted`,
+  which keeps it ≥ 4.5:1 on the page in every theme (THM-6), and their
+  marks, avatars, rails and card fills fade to 45 %; the row as a whole is
+  never faded with `opacity`, which would take its text under 3:1. The
+  point holds the page's Instructions Card itself, in the sticky
   `.af-fork-slot` (the operator, 2026-11-25: "clicking fork here was
   supposed to move the insturction card to the position where the fork
   starts [...] If the user scrolls the timeline in such a way that the fork
@@ -383,22 +389,21 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
   look like links (underline on hover at least, link colour ≥ 4.5:1), open
   in the right sidebar on click, and show what they do in a tooltip.
 
-### 2.4 Verbosity levels
+### 2.4 GUI styles
 
-- **FEED-43** Each level of AFP-AREQ4 produces a visibly different and
-  intentional feed on the same recording
-  (`components-taskdetails-activityfeed--<recording>-<level>`): Summary has
-  only messages and one turn line per turn; Default has groups and clamps;
-  Detailed has a row per call, longer clamps and `· N hidden ·` markers;
-  Everything shows technical rows inline. No level shows the same fact twice
-  (AFP-AREQ3b).
-- **FEED-44** The verbosity control is visible in the GUI view, shows the
-  current level's name, is reachable by keyboard and `⌥V`/`Alt+V`, and is
-  not a native `<select>` (today it is: an OS dropdown that ignores the
-  theme). "Save as default" appears only when the level differs from the
-  saved one. Its placement is the instruction card's bottom row or the
-  feed's own header ([instruction-card.md](instruction-card.md)).
-- **FEED-45** Changing the level keeps the row at the top of the viewport
+- **FEED-43** Each GUI style of AFP-AREQ4 (ETS-AREQ1) produces a visibly
+  different and intentional feed on the same recording
+  (`components-taskdetails-activityfeed--<recording>-<style>`): Executive
+  has one closing message and one work line per turn; Compact has groups and
+  clamps; Detailed has a row per call, longer clamps and `· N hidden ·`
+  markers; Full shows technical rows inline. No style shows the same fact
+  twice (AFP-AREQ3b).
+- **FEED-44** The style control is the view switch's `[[E] GUI]` box
+  (ETS-AREQ2 owns its look, menu, `⌥V`/`Alt+V` key and accessible names;
+  its placement is in [instruction-card.md](instruction-card.md)), never a
+  native `<select>`. "Save as default" (ETS-AREQ3) appears only when the
+  style differs from the saved one.
+- **FEED-45** Changing the style keeps the row at the top of the viewport
   in place (± 4 px) and never scrolls to the bottom (AFP-AREQ4).
 
 ### 2.5 Hover actions, selection and anchors
@@ -485,7 +490,7 @@ feed must work from 340 px to 1100 px of column width.
 
 ### 3.1 Vertical economy budgets
 
-Measured today (1280, dark, default verbosity, both sidebars) and the
+Measured today (1280, dark, the default Compact style, both sidebars) and the
 budget every style must meet. A row's height includes its own padding and
 the gap to the next row.
 
@@ -510,8 +515,8 @@ the gap to the next row.
   light, measured with the probe on the three reference recordings. A
   style may trade within a kind (a taller message for a much shorter tool
   row) only if the transcript totals of FEED-59 still hold.
-- **FEED-59** Transcript totals (the feed's `scrollHeight` at 1280, default
-  verbosity, measured today): `claude_code_all_events` 3148 px,
+- **FEED-59** Transcript totals (the feed's `scrollHeight` at 1280, the
+  default Compact style, measured today): `claude_code_all_events` 3148 px,
   `codex_all_events` 3850 px, `webui_feed_coverage` 1580 px. Each style
   shall reach **≤ 65 %** of today (≤ 2046, ≤ 2502, ≤ 1027 px), target
   ≤ 55 %, with every fact of today still reachable (AFP-AREQ1).
@@ -523,7 +528,7 @@ the gap to the next row.
   author change adds ≤ 12 px more. No row has more than 8 px of empty
   padding below its last line.
 - **FEED-62** At 1280 × 1000 (a 790 px high feed) the viewport shows at
-  least 12 rows of `claude_code_all_events` at default verbosity (today
+  least 12 rows of `claude_code_all_events` in the Compact style (today
   about 7.5, an average of 105 px per row); at 1920 at least 30 % more rows
   than today at the same height.
 
@@ -642,7 +647,7 @@ the gap to the next row.
   tinted card); borders as the first thing the eye sees.
 - Hover actions that move text; actions available only on hover (not on
   focus); targets smaller than 24 px.
-- Native `<select>` for verbosity; native radio or checkbox styling inside
+- Native `<select>` for the GUI style; native radio or checkbox styling inside
   question cards.
 - A feed that jumps when content streams in while the user scrolled up; a
   Jump to latest button that lets text show through.
@@ -754,7 +759,7 @@ The three GUI stories at 1600, dark vs light side by side.
   measurement table meets §3.1.
 - **Escalate** to the operator with before/after screenshots after 4 rounds
   without reaching the target, or when a fix would change a spec decision
-  (the verbosity default, the coalescing rules, the cardless direction).
+  (the default style, the coalescing rules, the cardless direction).
 - Findings are fixed in the shared row components and tokens
   (`ActivityRows.tsx`, `ActivityCard.tsx`, the card family, the author and
   model-mark tokens), and the whole `feed` group is re-captured.

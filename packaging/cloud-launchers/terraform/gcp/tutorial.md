@@ -53,11 +53,16 @@ On the VM (`ssh admin@EXTERNAL_IP`, with the key you passed as `ssh_public_key`)
 sudo ah server bootstrap-token
 ```
 
-On your workstation:
+On your workstation, log in at the name the hub's certificate covers: the
+domain when you passed `public_domain`, the address otherwise. The `hub_url`
+output is that URL.
 
 ```bash
-ah login --server https://EXTERNAL_IP --bootstrap-token TOKEN
+ah login --server "$(terraform output -raw hub_url)" --bootstrap-token TOKEN
 ```
+
+With the internal CA, the token carries the fingerprint of the hub's root
+certificate, and `ah login` checks the hub against it.
 
 ## Without Cloud Shell
 
