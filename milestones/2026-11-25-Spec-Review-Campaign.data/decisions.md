@@ -297,3 +297,16 @@ what is practical as cross-OS portability. Rule: questions raised while writing 
 the question broker with higher priority than the review backlog, because the operator wants new specs finalized for
 planning sooner. A spec-writing session works from `experiment/filing-briefs/new-specs-reproos.md`; the manager
 turns the new files into review bundles afterwards.
+
+- 2026-12-01 — Q-1091: the agentic design campaign has a hard cap on review rounds and cost, beside its stall rule.
+- 2026-12-01 — Q-1092: with no operator-latency samples, the Manager's autonomy class is Moderate.
+- 2026-12-01 — Q-1093: `:external_prereqs:` gates milestone admission; the scheduler and `ah milestone check` enforce it.
+- 2026-12-01 — Q-1094: reopening a milestone notifies its dependents and returns its own verification to pending.
+- 2026-12-01 — Q-1300: ReproOS v1 is the desktop edition; the other new capabilities follow in order (sent to spec-writing-d3).
+- 2026-12-01 — Q-1301: the ReproOS phone is built on plain AOSP by ReproOS itself, not the recommendation (sent to spec-writing-d3).
+- 2026-12-01 — Q-1302: the phone aims for the broadest app compatibility; repackaged apps are preferred, any deterministically managed source is supported, nothing from Google is forced, and the user decides (sent to spec-writing-d3).
+- 2026-12-01 — Q-1303: ReproOS hardened mode is built on KVM with a minimal Rust VMM (sent to spec-writing-d3).
+- 2026-12-01 — Q-1304: a personal ReproOS server's cloud account can be Metacraft-held or user-held, behind one provisioning interface (sent to spec-writing-d3).
+- 2026-12-01 — Q-1305: modified apps on a user's iPhone are signed with the user's own Apple identity (sent to spec-writing-d3).
+- 2026-12-01 — Q-1306: Play binaries may be fetched with the user's own Google account only as a disclosed opt-in; the default stays non-Play sources (sent to spec-writing-d3).
+- 2026-12-01 — Q-1307: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices (sent to spec-writing-d3).
