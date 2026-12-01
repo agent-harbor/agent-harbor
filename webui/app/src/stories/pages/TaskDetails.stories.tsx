@@ -44,6 +44,7 @@ import {
 } from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
 import {
+  createStandInCall,
   createStandInCalls,
   STORY_CALL_REQUEST_RING,
   STORY_URGENT_RING,
@@ -1253,5 +1254,26 @@ export const RingMicrophoneBlocked: Story = {
     await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
     await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toBeVisible();
     await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
+  },
+};
+
+/** Answered here: the call panel opens over the page, and collapses into the call bar (WCALL-AREQ4). */
+export const RingAnsweredCallPanel: Story = {
+  tags: ['calls'],
+  render: () =>
+    page(
+      defaultTaskDetailsFixture(),
+      {},
+      {
+        calls: createStandInCalls({ rings: [STORY_URGENT_RING] }).services,
+        answeredCalls: { call: createStandInCall().services },
+      },
+    ),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    await userEvent.click(screen.getByTestId('call-collapse'));
+    await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
   },
 };
