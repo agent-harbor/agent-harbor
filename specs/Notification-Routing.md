@@ -1357,16 +1357,21 @@ the resolver, and the **inbox tables**, `notifications` and
 delivery bookkeeping. They keep the same columns and the same mandatory `org_id`
 predicate on every query (PostgreSQL types: `bytea` for the JSON blobs, `boolean`
 and `bigint` for flags and counters, RFC 3339 text for timestamps), and the SQLite
-copies of those tables in the per-host file are then never read or written. The
-crate creates and validates the PostgreSQL tables itself from `pg-migrations/`
-under an advisory lock and refuses a table that lost a column.
+copies of those tables are never read or written. The crate creates and
+validates the PostgreSQL tables itself from `pg-migrations/` under an advisory
+lock and refuses a table that lost a column.
 
 The **agent-notification queue** (`agent_session_events` and its reader cursors,
-see [Agent-Notification-Channel](Agent-Notification-Channel.md)) stays in the
-host's local SQLite file in that mode, by design: it is per-machine daemon state
-addressed by file path (as are the recorder's own database and the account-limits
-snapshot import), not part of the hub's shared state. No data flows from that
-queue into the inbox: the router writes the inbox when it publishes, and the
+see [Agent-Notification-Channel](Agent-Notification-Channel.md)) is in the hub's
+PostgreSQL in that mode too, and the store opens no per-host SQLite file (amended
+2026-12-01 for FHA-AREQ3, "The hub holds no state outside its database",
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql);
+it was per-machine daemon state by design before). Its writers on PostgreSQL are
+serialized per session by a transaction-scoped advisory lock, the role SQLite's
+writer lock plays on a daemon; a daemon on SQLite keeps the queue in its file.
+[One-Click-Cloud-Launchers.md § Single-owner PostgreSQL mode](One-Click-Cloud-Launchers.md#single-owner-postgresql-mode)
+lists what of the hub still lives on its volume. No data flows from the queue
+into the inbox: the router writes the inbox when it publishes, and the
 agent-session sink writes the queue as one delivery of that notification.
 
 The hosted multi-tenant deployment carries no notification table, so it serves

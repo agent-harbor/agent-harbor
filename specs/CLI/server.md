@@ -554,12 +554,14 @@ ENVIRONMENT (hub database)
                               keeps its durable state in the same
                               database, `--db-url` is refused, and
                               `--db-path` stops naming the hub's
-                              database: it names the machine's own
-                              SQLite file, which keeps only per-machine
-                              state (the agent-notification queue, the
-                              recorder's database, the account-limits
-                              import). The notification routing store
-                              and inbox are in the PostgreSQL database.
+                              database: it locates the state
+                              directory, whose SQLite file keeps only the
+                              state not yet moved into the database
+                              (the recorder's database, the
+                              account-limits import; FHA-M4). The
+                              notification routing store, the inbox and
+                              the agent-notification queue are in the
+                              PostgreSQL database.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients

@@ -244,29 +244,44 @@ fm-mgr; `approval: approved 2026-11-17` in the milestone's Spec Changes):
   what the owner answered. The routing configuration behind
   `/api/v1/notification-routes` (the `notification_routes` table; the resolver reads
   it too) and the inbox tables behind `/api/v1/notifications` (`notifications` and
-  `notification_deliveries`) are tables of the single-owner PostgreSQL database,
-  split out of the agent-notification queue's SQLite file. The route and inbox
-  endpoints answer as they do on SQLite instead of `503`, every query keeps the
-  mandatory `org_id` predicate, and the SQLite copies of these three tables are
-  never read or written (they remain in the per-host file only because its
-  genesis migration creates them, empty). The crate that owns the tables
+  `notification_deliveries`) are tables of the single-owner PostgreSQL database.
+  The route and inbox endpoints answer as they do on SQLite instead of `503`,
+  and every query keeps the mandatory `org_id` predicate. The store's SQLite
+  code paths still need a SQLite pool; in this mode it is a private in-memory
+  database holding the genesis schema, which nothing reads or writes. The crate that owns the tables
   (`ah-notification-routing`) creates and validates them itself on every start
   (`pg-migrations/`, under a PostgreSQL advisory lock, refusing a table that lost
   a column), so the hosted multi-tenant schema and its tenant-isolation
   classification are unchanged. A hub that cannot create them stops the start; it
-  never falls back to SQLite. Nothing flows from the per-host queue into the hub
-  inbox: the router writes the inbox itself when a notification is published, and
+  never falls back to SQLite. Nothing flows from the queue into the inbox: the
+  router writes the inbox itself when a notification is published, and
   the agent-session sink writes the queue as one of that notification's
   deliveries.
-- **Per-host daemon state stays on local SQLite, by design.** The
-  agent-notification queue writer (`agent_session_events` and its reader cursors),
-  the recorder's own database and the account-limits snapshot import address a
-  file path on the machine that runs the daemon: they describe that machine (its
-  agent sessions, its recordings, the accounts logged in on it), not the hub's
-  shared configuration, so they are per-machine state by design and an intended
-  property of the profile, not a gap in it. The file is the daemon database
-  path (`--db-path` / `AH_DAEMON_DB_PATH`); the server refuses to build in this
-  mode without it.
+- **The agent-notification queue is in the hub's PostgreSQL** (amended
+  2026-12-01 for FHA-AREQ3, approved by the operator on 2026-12-01:
+  [Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql),
+  "The hub holds no state outside its database"; plan milestone FHA-M4). The
+  queue (`agent_session_events` and its reader cursors, which also carry the
+  monitor's presence) was per-host state by design, because the processes that
+  read and write it run on the daemon's machine. A hub replica that can be
+  killed and replaced must hold nothing the other replica cannot read, so in
+  this mode the queue is a pair of tables of the single-owner PostgreSQL
+  database (`ah-notification-routing`'s `pg-migrations/`), and the server
+  opens no per-host SQLite file for the notification store at all. Writers on
+  the hub's own machine reach it through the daemon: the daemon performs their
+  forwarded queue writes on PostgreSQL, and the session-queue route serves
+  their reads. Two replicas' writers are serialized per session by a
+  transaction-scoped advisory lock, the role SQLite's single writer lock plays
+  on a daemon. A daemon on SQLite, which is every host that is not such a hub,
+  keeps its queue in its own file as before.
+- **What still stays on the volume, until FHA-M4 moves it.** The recorder's
+  own database, the account-limits snapshot import and the files listed in
+  "What stays on the volume" above still address the daemon's state directory
+  in this mode. FHA-AREQ3 makes each of them a table, or a shared secret the
+  deployment delivers to every replica; the plan's milestone FHA-M4 tracks
+  them, and this section is amended as each one moves. Until then the daemon
+  database path (`--db-path` / `AH_DAEMON_DB_PATH`) still locates that
+  directory.
 
 The NixOS module `services.agent-harbor.fleet-hub` selects the profile and the layout with
 `dataVolume.enable`, `dataVolume.device` (declares the `ext4`, `nosuid,nodev` mount),
