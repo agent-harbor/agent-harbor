@@ -285,6 +285,14 @@ body. They start from prepared guest artifacts:
   code-signing or installer prerequisites where applicable, and enough cached
   dependencies to build or install the package artifacts under test.
 
+A recipe that downloads distribution packages into a local repository for a
+guest verifies each one on the host against the distribution's signing keys,
+pinned in the recipe, before it enters the repository, and records the
+verified package names, versions and digests in its preparation evidence. A
+package that fails verification fails the preparation. The local repository's
+own index may be unsigned, since only verified packages enter it; the Agent
+Harbor packages under test are the only unsigned packages a guest installs.
+
 The host-side controller follows this lifecycle for every prepared guest run:
 
 1. Acquire an execution slot or exclusive lease for a guest matching the

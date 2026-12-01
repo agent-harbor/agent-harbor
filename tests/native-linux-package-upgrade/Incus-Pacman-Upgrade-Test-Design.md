@@ -50,7 +50,11 @@ rewritten to disable the default `core`, `extra`, and `multilib` Arch
 mirrors and enable only the local `[agent-harbor-local-prereqs]` repo with
 `SigLevel = Optional TrustAll` and `Server =
 file:///opt/agent-harbor-pacman-prereq-repo`, so the proof does not depend
-on guest-side remote pacman mirrors through the Incus bridge.
+on guest-side remote pacman mirrors through the Incus bridge. Before
+`repo-add`, the host verifies each downloaded package's detached `.sig`
+against the Arch Linux packager keys pinned in the recipe, as
+[Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires;
+`TrustAll` then trusts only packages the host verified.
 
 The requested prerequisite packages are `jq`, `procps-ng`, `ca-certificates`,
 `tar`, `bash`, `fuse3` and `tmux`. The staged set is their dependency closure
