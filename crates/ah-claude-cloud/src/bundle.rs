@@ -120,7 +120,9 @@ pub enum BundleError {
     #[error("the bundle is larger than {MAX_BUNDLE_BYTES} bytes")]
     TooLarge,
     /// No `From <commit> Mon Sep 17 00:00:00 2001` line opens it.
-    #[error("the bundle is not git format-patch output (it does not start with a `From <commit>` line)")]
+    #[error(
+        "the bundle is not git format-patch output (it does not start with a `From <commit>` line)"
+    )]
     NotFormatPatch,
 }
 
@@ -224,10 +226,16 @@ mod tests {
         assert_eq!(bundle.patches[1].subject, "engine: refuse to serve");
         assert_eq!(bundle.base_commit.as_deref(), Some(C2));
         let no_base = parse_bundle(two_patch_bundle(None).as_bytes()).unwrap();
-        assert_eq!(no_base.base_commit, None, "the manual run's bundles had none");
+        assert_eq!(
+            no_base.base_commit, None,
+            "the manual run's bundles had none"
+        );
         let mut latin1 = two_patch_bundle(None).into_bytes();
         latin1.extend_from_slice(b"+caf\xe9\n");
-        assert!(parse_bundle(&latin1).is_ok(), "file contents need not be UTF-8");
+        assert!(
+            parse_bundle(&latin1).is_ok(),
+            "file contents need not be UTF-8"
+        );
     }
 
     #[test]
@@ -254,11 +262,21 @@ mod tests {
         assert_eq!(plain.variant_for("reprobuild-cmake"), None);
         assert_eq!(plain.variant_for("io-mon"), None);
         let variant = BundleName::parse("2026-11-12-io-mon-es.io-mon-option-a.patch").unwrap();
-        assert_eq!(variant.variant_for("io-mon"), Some(Some("option-a".to_string())));
-        assert_eq!(variant.variant_for("i"), None, "a prefix must end at a hyphen");
+        assert_eq!(
+            variant.variant_for("io-mon"),
+            Some(Some("option-a".to_string()))
+        );
+        assert_eq!(
+            variant.variant_for("i"),
+            None,
+            "a prefix must end at a hyphen"
+        );
         let hyphenated = BundleName::parse("x.nim-stackable-hooks.patch").unwrap();
         assert_eq!(hyphenated.variant_for("nim-stackable-hooks"), Some(None));
-        assert_eq!(hyphenated.variant_for("nim"), Some(Some("stackable-hooks".to_string())));
+        assert_eq!(
+            hyphenated.variant_for("nim"),
+            Some(Some("stackable-hooks".to_string()))
+        );
         for bad in ["x.patch", ".r.patch", "x..patch", "x.r.diff", "a/x.r.patch"] {
             assert_eq!(BundleName::parse(bad), None, "{bad}");
         }
@@ -270,7 +288,10 @@ mod tests {
             bundle_path_for("issues/2026-11-12-x.md", "reprobuild").as_deref(),
             Some("issues/2026-11-12-x.reprobuild.patch")
         );
-        assert_eq!(bundle_path_for("x.md", "io-mon").as_deref(), Some("x.io-mon.patch"));
+        assert_eq!(
+            bundle_path_for("x.md", "io-mon").as_deref(),
+            Some("x.io-mon.patch")
+        );
         for (issue, repo) in [
             ("/abs/x.md", "r"),
             ("../x.md", "r"),
