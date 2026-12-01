@@ -6532,7 +6532,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement.
-- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: ☐ proposed 2026-11-29 (PHN-M4), approval pending._
+- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
@@ -9387,7 +9387,13 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
   client moves:
   - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
     for the deployed agent-harbor.com website, whose marketplace browser calls
-    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+    it. This alias is temporary: the website's source calls the new route, and
+    the alias is removed once that build is deployed (M9g of the Status Row
+    plan;
+    issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
+    Until then the browse response also carries its catalog under the old
+    field name, `extras`, beside `extensions`; clients read `extensions`, and
+    the old field goes with the alias;
   - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
     platform serves (the `platform` workspace), keeps its name for the deployed
     platform clients

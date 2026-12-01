@@ -238,22 +238,22 @@
 
 ** VCP-M1d: The in-call panel and the call bar
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: VCP-M1b, VCP-M1c
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up
-    - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's
-    - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code
+    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Done over the call's ViewModel (=lib/voice/calls/call.ts=): all but the activation mode, which comes with the media socket
+    - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket
+    - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement
     - [ ] The call bar: the call continues across in-app navigation
-    - [ ] The developer view of per-turn timings, off by default
+    - [X] The developer view of per-turn timings, off by default (=showTimings=)
 
 *** Verification
     - test_name: vcp_1d_call_panel_tests
-      description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason
-      status: pending
+      description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason (=call.test.ts=, =call-panel.test.tsx=)
+      status: passing
     - test_name: vcp_1d_call_survives_navigation
       description: Playwright against the hub and the conductor with the fake talker: answer, navigate to three pages, the audio frames keep flowing and the call bar stays; Hang up ends it
       status: pending

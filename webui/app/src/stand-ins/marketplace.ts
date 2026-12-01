@@ -31,7 +31,7 @@ import {
 
 export const MARKETPLACE_CATALOG: MarketplaceBrowseResponse = {
   registry: '/srv/market',
-  extras: [
+  extensions: [
     {
       name: 'figma-wireframing',
       title: 'Figma Wireframing',
@@ -72,7 +72,7 @@ export function planOf(
   catalog: MarketplaceBrowseResponse | 'pending' | 'fails' = MARKETPLACE_CATALOG,
 ): ExtensionInstallPlanResponse {
   const offered = typeof catalog === 'string' ? MARKETPLACE_CATALOG : catalog;
-  const entry = offered.extras?.find(extra => extra.name === name);
+  const entry = offered.extensions?.find(extra => extra.name === name);
   return {
     extension: name,
     version: entry?.latestVersion ?? '1.0.0',
@@ -126,7 +126,7 @@ const FIGMA = {
  *  running its code, and whose MCP server connects to Figma. */
 export const ACME_COST_CATALOG: MarketplaceBrowseResponse = {
   registry: '/srv/market',
-  extras: [
+  extensions: [
     {
       name: 'acme-cost',
       title: 'Acme Cost Widget',
