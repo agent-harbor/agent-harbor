@@ -378,6 +378,17 @@ export interface TaskDetailsPageOptions {
   progressOpen?: boolean;
   /** The feedback request whose form opens with the page (a story's). */
   openFeedbackId?: string;
+  /**
+   * The questions a Manager's fork is composing a reframed question for, by
+   * question id, with that fork's session id (its Stop stops it). The API
+   * carries no such state yet (TDP-AREQ26 "Composing"); a story's.
+   */
+  managerComposing?: Readonly<Record<string, string>>;
+  /**
+   * The Manager's proposed answers (**Send draft**), by question id. The API
+   * carries no draft yet (FM-AREQ55 "Pass on"); a story's.
+   */
+  managerProposals?: Readonly<Record<string, unknown>>;
   /** The model dialog opens with the page, at a step (a story's). */
   modelDialog?: ModelSwitchVMOptions;
   /** The centre group's spend or context popup opens with the page (a story's). */
@@ -442,6 +453,26 @@ export function createTaskDetailsPageVM(
   const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(
     options.openFeedbackId ?? null,
   );
+  /** The questions a Manager's fork composes a reframed question for: question id → fork. */
+  const [managerComposing, setManagerComposing] = createSignal<Readonly<Record<string, string>>>(
+    options.managerComposing ?? {},
+  );
+  const managerProposal = (questionId: string): unknown => options.managerProposals?.[questionId];
+  /**
+   * Stops the Manager's fork composing a reframed question for `questionId`
+   * (FM-AREQ55: the operator always sees the Manager at work and can act
+   * first): the fork's session is stopped, and the row stops saying so.
+   */
+  const stopManagerComposing = async (questionId: string) => {
+    const fork = managerComposing()[questionId];
+    if (!fork) return;
+    try {
+      await services.api.stopSession(fork);
+      setManagerComposing(({ [questionId]: _stopped, ...rest }) => rest);
+    } catch (error) {
+      console.error('Failed to stop the Manager composing:', error);
+    }
+  };
   /** The composer's attachments: picked files and recorded voice clips. */
   const composer = createComposerAttachments(services.voice);
   /**
@@ -1861,8 +1892,14 @@ export function createTaskDetailsPageVM(
   /** The focused session's open feedback requests (a request naming no session is the task's). */
   const focusedFeedbackRequests = createMemo((): FeedbackResponseItem[] => {
     const focused = focusedSessionId();
+    // A Manager's reframed question is the asking session's (TDP-AREQ26): it
+    // stands in its original's place on that session's page.
     return pendingFeedbackItems().filter(
-      item => !item.sessionId || !focused || item.sessionId === focused,
+      item =>
+        !item.sessionId ||
+        !focused ||
+        item.sessionId === focused ||
+        item.reframes?.sessionId === focused,
     );
   });
 
@@ -2801,6 +2838,13 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    managerComposing,
+    managerProposal,
+    stopManagerComposing,
+    /** Mounts the focused session's terminal without showing it (a question's embedded TUI). */
+    openTerminal: () => setTerminalOpened(true),
+    /** Loads the focused session's LLM traffic without showing it (a question's embedded LLM view). */
+    openRawLlm: () => setRawLlmOpened(true),
     feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,

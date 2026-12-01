@@ -21,6 +21,7 @@ import {
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
+import { ManagerAskerPair, type ManagerAskerPairProps } from './ManagerAskerPair.js';
 import { BAR_ICON_TONE_CLASS } from './bar-icon-button.js';
 import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
@@ -367,6 +368,12 @@ export interface ActiveAgentsPillProps {
   onToggleManagerPopup?: () => void;
   onCloseManagerPopup?: () => void;
   renderManagerPopup?: () => JSX.Element;
+  /**
+   * The shown item is a Manager's reframed question (TDP-AREQ26): the
+   * Manager's fork is drawn directly before the asking session's glyph, the
+   * pair in its place among the agents (`askerId`, when it is live).
+   */
+  pair?: (ManagerAskerPairProps & { askerId?: string }) | undefined;
 }
 
 /**
@@ -410,7 +417,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
   });
 
   const managerAgent = () => props.agents.find(a => a.role === 'manager');
-  const leafAgents = () => props.agents.filter(a => a.role !== 'manager');
+  // The asker of a paired question is drawn in the pair, not again among the leaves.
+  const leafAgents = () =>
+    props.agents.filter(a => a.role !== 'manager' && a.id !== props.pair?.askerId);
   // Past LIVE_AGENTS_SHOWN avatars, a "+N" shows the rest on a click.
   const [showAll, setShowAll] = createSignal(false);
   const shownLeaves = () => {
@@ -437,6 +446,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
+      <Present when={props.pair}>{pair => <ManagerAskerPair {...pair()} />}</Present>
       {/* Below 1024 px only the first avatar and a "+N" count stay, so the
           title keeps its room (TOP-37). */}
       <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">

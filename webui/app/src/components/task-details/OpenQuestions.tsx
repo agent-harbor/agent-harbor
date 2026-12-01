@@ -7,13 +7,26 @@
  * (TDP-AREQ22; FB-1..FB-8). One definition for the task page (the focused
  * session's questions) and the home page (a Manager conversation's, FB-8), so
  * the two read the same (WHOME-AREQ7).
+ *
+ * A Manager's work on a question shows on it (TDP-AREQ26; FM-AREQ55): what
+ * the Manager did as one chip on the row, "Manager composing" with its Stop
+ * while a fork composes a reframed question, a passed-on item's note above
+ * the agent's question with **Send draft** when it has a proposal, and, in a
+ * reframed question's form, the original question and the asking session.
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Show, untrack, type JSX } from 'solid-js';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 
+import {
+  managerChipKind,
+  originalQuestionOf,
+  type ManagerQuestionState,
+} from '../../viewmodel/reframed-question-vm';
 import { FeedbackResponse } from './FeedbackResponse';
+import { ManagerComposing, ManagerDispositionChip, ManagerNote } from './ManagerDisposition';
 import { QuestionStrip } from './QuestionStrip';
+import { ReframedOriginal } from './ReframedOriginal';
 
 export interface OpenQuestionsProps {
   questions: readonly FeedbackResponseItem[];
@@ -29,9 +42,43 @@ export interface OpenQuestionsProps {
   onRetry: (id: string) => Promise<boolean>;
   /** Sends an answer; true once the server recorded it. */
   onRespond: (id: string, response: unknown) => Promise<boolean>;
+  /** The question whose form takes the focus when it opens (the inbox's Next). */
+  focusFormOf?: string | null;
+  onFormFocused?: () => void;
+  /** The Manager's state on a question (TDP-AREQ26); none: no Manager drawn. */
+  manager?: (item: FeedbackResponseItem) => ManagerQuestionState | undefined;
+  /** Stops the Manager composing a reframed question for `item`. */
+  onStopComposing?: (item: FeedbackResponseItem) => void;
+  /** "Ask the agent's question instead" on a reframed question. */
+  onAskOriginal?: (reframed: FeedbackResponseItem) => void;
+  /**
+   * The original question's text when it is no open request here (a blocked
+   * question the inbox names), for a reframed question's header.
+   */
+  originalText?: (reframed: FeedbackResponseItem) => string | undefined;
+  /**
+   * The asking session's view inside a reframed question's form, built once
+   * per open form (untracked: it follows the question through `reframed`).
+   */
+  sessionView?: (reframed: () => FeedbackResponseItem) => JSX.Element;
 }
 
 export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
+  const rowExtras = (item: FeedbackResponseItem): JSX.Element => {
+    const state = props.manager?.(item);
+    if (state?.composing)
+      return (
+        <ManagerComposing
+          {...(props.onStopComposing ? { onStop: () => props.onStopComposing!(item) } : {})}
+        />
+      );
+    const chip = managerChipKind(state);
+    return chip ? (
+      <span class="flex h-7 flex-none items-center">
+        <ManagerDispositionChip kind={chip} />
+      </span>
+    ) : undefined;
+  };
   return (
     <Show when={props.questions.length > 0}>
       <QuestionStrip
@@ -45,36 +92,84 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
         onRetry={async id => {
           if (await props.onRetry(id)) props.onOpen(null);
         }}
-        form={item => (
-          <>
-            <Show when={props.error?.id === item().id}>
-              <p
-                class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-2 py-2 text-xs text-status-error-text"
-                role="alert"
-                data-testid="feedback-request-error"
-              >
-                The answer was not sent: {props.error?.message}
-              </p>
-            </Show>
-            <Show when={item().id} keyed>
-              <FeedbackResponse
-                feedbackId={item().id}
-                taskId={item().taskId}
-                feedbackType={item().type}
-                question={item().question}
-                {...(item().options != null ? { options: item().options! } : {})}
-                {...(item().attachments != null ? { attachments: item().attachments! } : {})}
-                {...(item().context != null ? { context: item().context } : {})}
-                {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
-                {...(item().links?.content != null ? { contentUrl: item().links!.content! } : {})}
-                onRespond={async (feedbackId, response) => {
-                  if (await props.onRespond(feedbackId, response)) props.onOpen(null);
-                }}
-                onCancel={() => props.onOpen(null)}
-              />
-            </Show>
-          </>
-        )}
+        {...(props.manager ? { rowExtras } : {})}
+        focusFormOf={props.focusFormOf ?? null}
+        {...(props.onFormFocused ? { onFormFocused: props.onFormFocused } : {})}
+        form={item => {
+          const respond = async (feedbackId: string, response: unknown) => {
+            if (await props.onRespond(feedbackId, response)) props.onOpen(null);
+          };
+          const state = () => props.manager?.(item());
+          const original = () =>
+            item().reframes ? originalQuestionOf(item(), props.questions) : undefined;
+          const note = () => {
+            const disposition = state()?.disposition;
+            return disposition?.kind === 'passed_on' || disposition?.kind === 'proposed'
+              ? disposition.reason
+              : undefined;
+          };
+          return (
+            <>
+              <Show when={props.error?.id === item().id}>
+                <p
+                  class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-2 py-2 text-xs text-status-error-text"
+                  role="alert"
+                  data-testid="feedback-request-error"
+                >
+                  The answer was not sent: {props.error?.message}
+                </p>
+              </Show>
+              {/* A passed-on item: the Manager's note, one plain line above the
+                  agent's question. */}
+              <Show when={note()}>{text => <ManagerNote note={text()} />}</Show>
+              {/* A reframed question: the original, collapsed, and the asking
+                  session (TDP-AREQ26). */}
+              <Show when={item().reframes}>
+                <ReframedOriginal
+                  asker={original() ? props.asker(original()!) : 'The agent'}
+                  question={original()?.question ?? props.originalText?.(item()) ?? ''}
+                  options={original()?.options}
+                  onAskInstead={
+                    props.onAskOriginal ? () => props.onAskOriginal!(item()) : undefined
+                  }
+                />
+                {untrack(() => props.sessionView?.(item))}
+              </Show>
+              <div class="contents" data-question-controls="">
+                <Show when={item().id} keyed>
+                  <FeedbackResponse
+                    feedbackId={item().id}
+                    taskId={item().taskId}
+                    feedbackType={item().type}
+                    question={item().question}
+                    {...(item().options != null ? { options: item().options! } : {})}
+                    {...(item().attachments != null ? { attachments: item().attachments! } : {})}
+                    {...(item().context != null ? { context: item().context } : {})}
+                    {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
+                    {...(item().links?.content != null
+                      ? { contentUrl: item().links!.content! }
+                      : {})}
+                    onRespond={respond}
+                    onCancel={() => props.onOpen(null)}
+                  />
+                </Show>
+              </div>
+              <Show when={state()?.proposal !== undefined}>
+                <div class="flex justify-end px-2 pb-2">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    data-testid="manager-send-draft"
+                    title="Send the Manager's proposed answer"
+                    onClick={() => void respond(item().id, state()!.proposal)}
+                  >
+                    Send draft
+                  </button>
+                </div>
+              </Show>
+            </>
+          );
+        }}
       />
     </Show>
   );

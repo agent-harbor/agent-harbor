@@ -1,0 +1,381 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * A Manager's reframed question on the task page
+ * (specs/WebUI-Task-Details-Page.md TDP-AREQ26, "Observed by"): the inbox's
+ * Next opens the question's form with the focus in it; the top bar pairs the
+ * Manager with the asking agent, and its glyphs switch the centre column's
+ * transcript and show which is selected; the form's embedded session view
+ * switches GUI / TUI / LLM without a second terminal, the one terminal moving
+ * into the form and back.
+ *
+ * The page is the production View over the stand-in services
+ * (`stand-ins/task-details.ts`), as in `task-details-questions.test.tsx`.
+ * Mocks: `@xterm/xterm` and its fit addon are replaced, because jsdom has no
+ * canvas for xterm to draw on; the replacement counts the terminals created,
+ * which is what "no second terminal" is about. Nothing else is mocked.
+ */
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { Suspense } from 'solid-js';
+import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const terminals = vi.hoisted(() => ({ created: 0 }));
+vi.mock('@xterm/xterm', () => ({
+  // A constructor (`new Terminal(...)`): every member the panel may touch is a
+  // no-op; the count of terminals created is what matters.
+  Terminal: function Terminal() {
+    terminals.created += 1;
+    const own: Record<PropertyKey, unknown> = {};
+    return new Proxy(own, {
+      get: (target, key) =>
+        key in target
+          ? target[key]
+          : key === 'buffer'
+            ? { active: { length: 0, getLine: () => undefined, viewportY: 0, baseY: 0 } }
+            : key === 'cols' || key === 'rows'
+              ? 24
+              : key === 'options'
+                ? {}
+                : () => ({ dispose: () => {} }),
+    });
+  },
+}));
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    activate = () => {};
+    dispose = () => {};
+    fit = () => {};
+    proposeDimensions = () => ({ cols: 80, rows: 24 });
+  },
+}));
+vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
+
+import { StorybookProviders } from '../../stories/MockProviders';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
+import {
+  STAND_IN_MANAGER_SESSION,
+  passedOnQuestionExample,
+  reframedQuestionExamples,
+} from '../../stories/fixtures/feedback';
+import {
+  agentsTaskDetailsFixture,
+  createMockTaskDetailsServices,
+  type TaskDetailsFixture,
+} from '../../stand-ins/task-details';
+import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
+import type { TaskDetailsPageOptions } from '../task-details/task-details-page-vm';
+import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
+import {
+  embeddedViewHeight,
+  embeddedViewStartsCollapsed,
+  managerChipKind,
+  originalQuestionOf,
+  shownTranscript,
+  terminalPlace,
+} from '../../viewmodel/reframed-question-vm';
+
+afterEach(cleanup);
+beforeEach(() => {
+  terminals.created = 0;
+  // A window tall enough that the embedded view starts open (600 px and up).
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+});
+
+const REFRAMED = 'fb-reframed-token-store';
+const ORIGINAL = 'fb-original-token-store';
+
+function reframedFixture(): TaskDetailsFixture {
+  const base = agentsTaskDetailsFixture(2);
+  return { ...base, feedback: reframedQuestionExamples(base.session.id) };
+}
+
+/** The inbox the Manager's ownership leaves: the reframed question in the original's place. */
+function inboxFor(fixture: TaskDetailsFixture, kind: InboxItem['kind']): InboxItem[] {
+  return [
+    {
+      id: 'inbox-token-store',
+      kind,
+      session: { id: fixture.session.id, agent: 'codex', status: 'running' },
+      priority: 'normal',
+      effectivePriority: 'normal',
+      position: 1,
+      explanation: 'Normal priority · with the Manager',
+      enteredAt: '2026-01-26T10:24:00Z',
+      requestId: REFRAMED,
+    },
+  ];
+}
+
+function renderPage(
+  fixture: TaskDetailsFixture,
+  options: TaskDetailsPageOptions = {},
+  items: InboxItem[] = inboxFor(fixture, 'blocked_question'),
+) {
+  const history = createMemoryHistory();
+  history.set({ value: `/tasks/${fixture.taskId}` });
+  render(() => (
+    <StorybookProviders>
+      <FakeInboxProvider items={items}>
+        <MemoryRouter history={history}>
+          <Route
+            path="/tasks/:id"
+            component={() => (
+              <Suspense fallback={<p>loading</p>}>
+                <TaskDetailsPageView
+                  vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
+                />
+              </Suspense>
+            )}
+          />
+        </MemoryRouter>
+      </FakeInboxProvider>
+    </StorybookProviders>
+  ));
+}
+
+/** Alt+] from a field outside the page: the inbox's Next. */
+function pressNext() {
+  const field = document.createElement('textarea');
+  document.body.append(field);
+  try {
+    fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
+  } finally {
+    field.remove();
+  }
+}
+
+describe('the reframed question rules (TDP-AREQ26)', () => {
+  it('the embedded view: the larger of 320 px and 40% of the form; collapsed below 600 px', () => {
+    expect(embeddedViewHeight(500)).toBe(320);
+    expect(embeddedViewHeight(800)).toBe(320);
+    expect(embeddedViewHeight(1000)).toBe(400);
+    expect(embeddedViewHeight(Number.NaN)).toBe(320);
+    expect(embeddedViewStartsCollapsed(599)).toBe(true);
+    expect(embeddedViewStartsCollapsed(600)).toBe(false);
+  });
+
+  it("the centre column shows the Manager's transcript while the form shows the asker, unless the operator picked", () => {
+    expect(shownTranscript({ embeddedViewOpen: true, choice: null })).toBe('manager');
+    expect(shownTranscript({ embeddedViewOpen: false, choice: null })).toBe('asker');
+    expect(shownTranscript({ embeddedViewOpen: true, choice: 'asker' })).toBe('asker');
+    expect(terminalPlace({ embeddedViewOpen: true, embeddedView: 'terminal' })).toBe('form');
+    expect(terminalPlace({ embeddedViewOpen: true, embeddedView: 'activity' })).toBe('column');
+    expect(terminalPlace({ embeddedViewOpen: false, embeddedView: 'terminal' })).toBe('column');
+  });
+
+  it('finds the original by its request, else by its session; chips say what the Manager did', () => {
+    const [original, reframed] = reframedQuestionExamples('s1');
+    expect(originalQuestionOf(reframed!, [original!, reframed!])?.id).toBe(ORIGINAL);
+    const { requestId: _dropped, ...noRequest } = reframed!.reframes!;
+    const bySession: FeedbackResponseItem = { ...reframed!, reframes: noRequest };
+    expect(originalQuestionOf(bySession, [original!, bySession])?.id).toBe(ORIGINAL);
+    expect(managerChipKind(undefined)).toBeNull();
+    expect(managerChipKind({ reframedBy: true })).toBe('reframed');
+    expect(managerChipKind({ answeredInTerminal: true, reframedBy: true })).toBe(
+      'answered_in_terminal',
+    );
+  });
+});
+
+describe('a reframed question on the task page', () => {
+  it("Next lands on the reframed question's form, the focus on its first control", async () => {
+    renderPage(reframedFixture());
+    await screen.findByTestId('feedback-requests');
+    pressNext();
+    const form = await screen.findByTestId(`feedback-request-form-${REFRAMED}`);
+    await waitFor(() => expect(form.contains(document.activeElement)).toBe(true));
+    // The question's own controls, not the original's header or the session view.
+    const controls = form.querySelector('[data-question-controls]')!;
+    expect(controls.contains(document.activeElement)).toBe(true);
+    // Both questions on screen: the original, collapsed to its text and options.
+    const original = within(form).getByTestId('reframed-original');
+    expect(original.textContent).toContain('Should I store the refresh tokens');
+    expect(original.textContent).toContain('Postgres');
+    expect(within(form).getByTestId('reframed-ask-original').className).toContain('btn-secondary');
+  });
+
+  it("the original's row says the Manager reframed it, with the MG glyph in one chip", async () => {
+    renderPage(reframedFixture());
+    const row = await screen.findByTestId(`feedback-request-row-${ORIGINAL}`);
+    const chip = within(row).getByTestId('manager-disposition-chip');
+    expect(chip.textContent).toBe('MGReframed by the Manager');
+    expect(chip.classList).toContain('chip');
+  });
+
+  it('the paired glyphs switch the transcript and show which is selected', async () => {
+    renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
+    const pair = await screen.findByTestId('manager-asker-pair');
+    const manager = within(pair).getByRole('button', { name: "Show the Manager's transcript" });
+    const asker = within(pair).getByTestId('manager-asker-pair-asker');
+    expect(asker.getAttribute('aria-label')).toMatch(/^Show .+'s transcript$/);
+    // The form shows the asking session, so the column shows the Manager's.
+    await screen.findByTestId('embedded-session-view-box');
+    await waitFor(() => expect(manager.getAttribute('aria-pressed')).toBe('true'));
+    expect(asker.getAttribute('aria-pressed')).toBe('false');
+    const transcript = await screen.findByTestId('center-view-manager-transcript');
+    expect(transcript.getAttribute('data-session-id')).toBe(STAND_IN_MANAGER_SESSION);
+    expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(true);
+    // The asker's glyph: the asking session's transcript, and it is selected.
+    fireEvent.click(asker);
+    expect(asker.getAttribute('aria-pressed')).toBe('true');
+    expect(manager.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull();
+    expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(false);
+    fireEvent.click(manager);
+    expect(manager.getAttribute('aria-pressed')).toBe('true');
+    expect(await screen.findByTestId('center-view-manager-transcript')).toBeTruthy();
+  });
+
+  it("closing the form brings the column back to the asking agent's transcript", async () => {
+    renderPage(reframedFixture());
+    await screen.findByTestId('feedback-requests');
+    pressNext();
+    await screen.findByTestId('center-view-manager-transcript');
+    fireEvent.click(screen.getByTestId(`feedback-request-${REFRAMED}`));
+    await waitFor(() => expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull());
+    expect(screen.getByTestId('manager-asker-pair-asker').getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+  });
+
+  it('the embedded view switches GUI / TUI / LLM without a second terminal; the xterm moves into the form and back', async () => {
+    const fixture = reframedFixture();
+    renderPage({ ...fixture, centerView: 'terminal' }, { openFeedbackId: REFRAMED });
+    const panel = await screen.findByTestId('terminal-panel');
+    const column = screen.getByTestId('center-view-terminal');
+    expect(column.contains(panel)).toBe(true);
+    const created = terminals.created;
+    const tabs = await screen.findByTestId('embedded-session-view-tabs');
+    // Opens on the GUI feed at first.
+    expect(
+      within(tabs).getByTestId('embedded-session-view-tab-activity').getAttribute('aria-selected'),
+    ).toBe('true');
+    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-terminal'));
+    const slot = await screen.findByTestId('embedded-terminal-slot');
+    await waitFor(() => expect(slot.contains(panel)).toBe(true));
+    expect(within(column).getByTestId('terminal-shown-in-question')).toBeTruthy();
+    // Round trips: GUI, LLM, TUI again — the same panel, no new terminal.
+    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-activity'));
+    await waitFor(() => expect(column.contains(panel)).toBe(true));
+    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-raw-llm'));
+    fireEvent.click(within(tabs).getByTestId('embedded-session-view-tab-terminal'));
+    await waitFor(() => expect(slot.contains(panel)).toBe(true));
+    expect(document.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(1);
+    expect(terminals.created).toBe(created);
+    // The form closes: the terminal goes back to the column.
+    fireEvent.click(screen.getByTestId(`feedback-request-${REFRAMED}`));
+    await waitFor(() => expect(column.contains(panel)).toBe(true));
+    expect(screen.queryByTestId('terminal-shown-in-question')).toBeNull();
+    expect(screen.getByTestId('terminal-panel')).toBe(panel);
+    expect(terminals.created).toBe(created);
+  });
+
+  it('the embedded view is one Tab stop: Enter goes in, Esc leaves to the form and keeps it open', async () => {
+    renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
+    const region = await screen.findByTestId('embedded-session-view-region');
+    region.focus();
+    fireEvent.keyDown(region, { key: 'Enter' });
+    expect(region.hasAttribute('data-entered')).toBe(true);
+    const inside = document.activeElement as HTMLElement;
+    expect(region.contains(inside) && inside !== region).toBe(true);
+    fireEvent.keyDown(inside, { key: 'Escape' });
+    expect(document.activeElement).toBe(region);
+    expect(region.hasAttribute('data-entered')).toBe(false);
+    // The row stayed open: Esc left the view, not the form.
+    expect(screen.getByTestId(`feedback-request-${REFRAMED}`).getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+  });
+
+  it('full screen and back with Esc, the view never remounted', async () => {
+    renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
+    const view = await screen.findByTestId('embedded-session-view');
+    const feed = within(view).getByTestId('embedded-session-view-activity');
+    fireEvent.click(within(view).getByTestId('embedded-session-view-fullscreen'));
+    expect(view.getAttribute('data-size')).toBe('fullscreen');
+    fireEvent.keyDown(within(view).getByTestId('embedded-session-view-region'), {
+      key: 'Escape',
+    });
+    expect(view.getAttribute('data-size')).toBe('fixed');
+    expect(within(view).getByTestId('embedded-session-view-activity')).toBe(feed);
+  });
+
+  it('below 600 px the view starts collapsed to a "Show <session>" row', async () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
+    renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
+    const show = await screen.findByTestId('embedded-session-view-show');
+    expect(show.textContent).toMatch(/^Show /);
+    // Collapsed: the column shows the asking agent's transcript.
+    expect(screen.queryByTestId('center-view-manager-transcript')).toBeNull();
+    fireEvent.click(show);
+    expect(await screen.findByTestId('center-view-manager-transcript')).toBeTruthy();
+  });
+
+  it("an async request's view shows the history from the request's creation", async () => {
+    const fixture = reframedFixture();
+    renderPage(fixture, { openFeedbackId: REFRAMED }, inboxFor(fixture, 'async_feedback'));
+    const from = await screen.findByTestId('embedded-history-from');
+    expect(from.textContent).toContain('history from');
+    fireEvent.click(screen.getByTestId('embedded-session-view-tab-terminal'));
+    // No live terminal moves into the form: its history is drawn there instead.
+    expect(screen.queryByTestId('embedded-terminal-slot')).toBeNull();
+  });
+});
+
+describe('what the Manager did, on the item', () => {
+  it('"Manager composing" with a Stop on the original row', async () => {
+    const base = agentsTaskDetailsFixture(2);
+    const [original] = reframedQuestionExamples(base.session.id);
+    renderPage(
+      { ...base, feedback: [original!] },
+      { managerComposing: { [ORIGINAL]: STAND_IN_MANAGER_SESSION } },
+      [],
+    );
+    const row = await screen.findByTestId(`feedback-request-row-${ORIGINAL}`);
+    const composing = within(row).getByTestId('manager-composing');
+    expect(composing.textContent).toContain('Manager composing');
+    fireEvent.click(within(row).getByTestId('manager-composing-stop'));
+    await waitFor(() => expect(within(row).queryByTestId('manager-composing')).toBeNull());
+  });
+
+  it('a passed-on item: its note as one plain line and Send draft', async () => {
+    const base = agentsTaskDetailsFixture(2);
+    const question = passedOnQuestionExample(base.session.id);
+    const item: InboxItem = {
+      id: question.id,
+      kind: 'blocked_question',
+      session: { id: base.session.id, agent: 'codex', status: 'running' },
+      priority: 'normal',
+      effectivePriority: 'normal',
+      position: 1,
+      explanation: 'Normal priority',
+      enteredAt: question.createdAt,
+      requestId: question.id,
+      managerDisposition: {
+        kind: 'passed_on',
+        at: '2026-01-26T10:30:00Z',
+        forkSessionId: STAND_IN_MANAGER_SESSION,
+        reason: 'About this session’s own machine; the specs name no port.',
+        specRefs: [],
+        sources: [],
+      },
+    };
+    renderPage(
+      { ...base, feedback: [question] },
+      { openFeedbackId: question.id, managerProposals: { [question.id]: '3001' } },
+      [item],
+    );
+    const row = await screen.findByTestId(`feedback-request-row-${question.id}`);
+    expect(within(row).getByTestId('manager-disposition-chip').textContent).toBe(
+      'MGPassed on by the Manager',
+    );
+    const note = await within(row).findByTestId('manager-note');
+    expect(note.textContent).toContain('the specs name no port');
+    expect(note.className).not.toMatch(/border/);
+    expect(within(row).getByTestId('manager-send-draft').textContent).toBe('Send draft');
+  });
+});
