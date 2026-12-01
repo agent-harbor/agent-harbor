@@ -1,0 +1,59 @@
+#+TITLE: SGLang's host cache refuses to start when free memory is low, though memory is available
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 6913d1a19b (ah-inference-node 0.6.18; SGLang 0.5.23 with the #52304 backport)
+  :area: crates/ah-inference-node/src/engines.rs (SGLang's host-cache-ratio), specs/Inference-Node.md (IN-AREQ12 tiered offload)
+  :kind: defect
+  :severity: medium
+  :source: IN11 window Q22 on the LLM executor, 2026-11-30 19:32–20:01 +02:00
+  :END:
+
+* Observed
+
+  The node started SGLang on the catalog's =qwen3.6-35b-a3b-awq4= with
+  tensor parallelism 2 and =host-cache-ratio = 2= (HiCache). Six minutes in,
+  after the weight load and the prefill CUDA-graph capture, both ranks
+  exited:
+
+  #+begin_example
+  File ".../sglang/srt/mem_cache/pool_host/mamba.py", line 188, in __init__
+  ValueError: Not enough host memory available. Requesting 8.72 GB but only
+  have 5.15 GB free. Please reduce the size of the hierarchical cache.
+  #+end_example
+
+  At that time the host had about 49 GiB available, most of it page cache
+  and the ZFS ARC (30.5 GiB at 19:59). The node restarted the engine after
+  its back-off, and the second start fitted. That start was ready 373 s
+  later; the failed one cost about 340 s of the window.
+
+* Cause
+
+  SGLang sizes the hybrid model's host pool (the recurrent-state part of
+  HiCache) against the host's *free* memory, not its available memory. It
+  checks this only after the weights are loaded and the CUDA graphs are
+  captured. On a host whose memory is mostly reclaimable cache, which is
+  normal for ZFS, the check can fail even though the kernel would reclaim
+  enough. Whether a start succeeds then depends on the moment.
+
+* Expected
+
+  IN-AREQ12 has tiered offload within configured budgets, and a configured
+  budget should either start or fail clearly before minutes of work. An
+  engine should not fail late on a check the node could make first.
+
+* Next steps
+
+  1. Ask upstream's view first: free versus available memory in
+     =MambaPoolHost= looks deliberate (pinned memory is not reclaimable on
+     demand). Prepare an upstream bug report under =upstream-bugs/= with
+     this reproduction, if it holds.
+  2. In the node: before starting an engine with a host cache, compare the
+     requested host bytes with =MemAvailable= and report a waiting state
+     naming the shortfall, as it does for a foreign GPU holder (IN-AREQ7).
+     This needs a short spec addition under IN-AREQ12, for approval.
+  3. Measure whether the ARC ceiling on GPU hosts should leave room for
+     HiCache. That is a deployment setting, recorded in the operator's
+     dotfiles and infra, not in the spec.

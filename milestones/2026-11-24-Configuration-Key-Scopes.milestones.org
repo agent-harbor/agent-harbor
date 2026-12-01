@@ -26,7 +26,8 @@
   the =[repository-fetcher]= keys are daemon-wide and that
   =ah config --explain-security= reports from the same declarations. Every
   milestone below, and every design choice in the spec section beyond those
-  statements, is a proposal: approval pending.
+  statements, was a proposal; the CKS-M0 text was approved 2026-12-01 by
+  operator (relayed by fm-mgr), and its open questions stay open.
 
   Trigger: =ah config --explain-security= reports an enrolled workspace
   file's =[repository-fetcher]= value as honoured, while the daemon reads the
@@ -116,7 +117,7 @@
     - [X] =specs/Configuration.md= § "Key scopes: daemon-wide and task-scoped keys" (☐ Planned): CKS-AREQ1 to CKS-AREQ5 restating the direction; the proposed scopes (=host=, =task=, =invocation=), the declaration, enforcement at load, per-task resolution, reporting, the default and migration rule, and the open questions.
     - [X] Cross-references: Configuration.md "[repository-fetcher] Section" and Repository-State-Fetcher.md § "Configuration" ("Where the daemon reads it") point at the new section as the replacement of amendment 27's filter (proposed).
     - [X] This plan file and the triggering issue.
-    - [ ] Operator review: open questions 1 to 3 answered; scope names, layer sets and the reporting format approved or amended; approval recorded here with the approver's name.
+    - [ ] Operator review: open questions 1 to 3 answered (still open); scope names, layer sets and the reporting format _Approved 2026-12-01 by ZK (per-key configuration scopes)._ with the section text (625781a0cd).
 
 *** Verification
     - test_name: milestone-lint and markdown hooks on the changed files
@@ -127,13 +128,13 @@
     - spec: specs/Configuration.md
       sections: new section "Key scopes: daemon-wide and task-scoped keys" (before "Non-overridable pins (generalized)"); "[repository-fetcher] Section" (one proposed sentence after the daemon's scope filter)
       summary: Every key declares one scope. host keys are read by the daemon and other host-wide processes from built-in defaults and the system, managed and user files only; the environment and command line only where a key declares it. task keys are resolved per task at its workspace and repository. invocation keys are read by the foreground ah process. One table in ah_config_types holds the declarations; config-core removes a host key from a non-admitted layer at load (reported once per layer and key, not an error), refuses pins on it, then applies pins, the ordinary merge and the policy floor; config set refuses to write it there. One per-task resolver serves the daemon and the launched process. --explain-security and --explain print each key's scope and every refused layer, and the host value for a host key. Unclassified keys default to task until CKS-M1's completeness tests; first host set listed; seven open questions. CKS-AREQ1 to CKS-AREQ5 restate the direction approved 2026-11-24 by operator (relayed by fm-mgr); the rest of the section, and so this entry, awaits approval.
-      commits: uncommitted (working tree)
-      approval: pending
+      commits: 625781a0cd
+      approval: _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._
     - spec: specs/Repository-State-Fetcher.md
       sections: "Configuration" ("Where the daemon reads it" bullet)
       summary: One sentence: amendment 27's scope filter is to be replaced by the daemon-wide (host) key scope, Configuration.md § Key scopes, proposed.
-      commits: uncommitted (working tree)
-      approval: pending
+      commits: 625781a0cd
+      approval: _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._
 
 *** Outstanding Tasks
     - [ ] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them.

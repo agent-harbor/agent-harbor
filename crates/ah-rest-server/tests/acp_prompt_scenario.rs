@@ -225,6 +225,9 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
+            &ah_rest_server::config::VoiceCallServerConfig::default(),
+        ),
         manager_thinking_assistants: Arc::new(
             ah_rest_server::state::ManagerThinkingAssistantStore::new(),
         ),
@@ -337,6 +340,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         notification_resolver: None,
         notification_webpush: None,
         notification_screens: Default::default(),
+        notification_screen_hub: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),

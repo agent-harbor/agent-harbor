@@ -1,0 +1,120 @@
+#+TITLE: The cached DB workspace layer is shared between accounts and survives a 403 that refuses the caller
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ c20527c5ac
+  :area: crates/ah-cli/src/workspace_db_layer.rs, crates/ah-cli/src/workspace_db_layer_cache.rs, specs/Workspaces.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch d047), checked 2026-11-30
+  :END:
+
+* Observed
+
+  When the server is unreachable, the client merges its cached copy of the
+  last DB workspace layer the server gave, for up to 24 hours after the
+  server last confirmed it (=specs/Workspaces.md= § "Where enrollment
+  state lives", paragraph "An unreachable server").
+
+  - The cache file is chosen by server and workspace identity only.
+    =LayerCache::path= (=crates/ah-cli/src/workspace_db_layer_cache.rs=)
+    hashes =server= and =workspace_id= and nothing else. Two accounts that
+    sign in to the same server under one OS user read and write the same
+    cached answer. During an outage, one account is served the team values
+    that the server gave the other.
+  - A 403 leaves the cached copy in place. =classify_error= classifies every
+    non-5xx refusal (400, 401, 403, 409) as =Fetched::Failed=, and
+    =record= does nothing for =Fetched::Failed= (=Fetched::Failed(_) =>
+    Ok(())=). Only =Fetched::Answer(None)= (no such workspace for the
+    caller's team) calls =cache.forget=. The server answers 403 "not an
+    active member of the selected team" to a caller removed from the team
+    (=crates/ah-rest-server/src/handlers/workspaces.rs=, =CatalogCaller=).
+    So a removed member's machine still holds the team's last answer. If
+    the server becomes unreachable within 24 hours of its last
+    confirmation, that answer is merged again as =STALE=.
+
+  Reach: every =ah= command in an enrolled workspace whose user named a
+  server reads this layer. The values are the team's DB workspace layer
+  (configuration, not secrets).
+
+* Expected
+
+  =specs/Workspaces.md= § "Where enrollment state lives", "An unreachable
+  server" (as amended in the same change as this record): the cache is "keyed by
+  server, account and identity" and "serves an answer only to the account
+  the server gave it to". "An answer that refuses the caller access to the
+  workspace (403), or says the server has no such workspace for the
+  caller's team, also drops that account's cached copy." A 401 (an expired
+  sign-in) still keeps it.
+
+* Evidence
+
+  Demonstrated by a search over the documents and the code at agent-harbor
+  =c20527c5ac= (branch =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -e "keyed by server and identity" -e "is not an outage and falls back to nothing" -e "drops the cached" c20527c5ac -- specs/Workspaces.md
+  c20527c5ac:specs/Workspaces.md:212:database (a directory private to the user) and keyed by server and identity,
+  c20527c5ac:specs/Workspaces.md:215:caller (401, 403, other 4xx) is not an outage and falls back to nothing; an answer
+  c20527c5ac:specs/Workspaces.md:216:that the server has no such workspace for the caller's team drops the cached
+  $ git grep -n -A6 "fn path(&self, server" c20527c5ac -- crates/ah-cli/src/workspace_db_layer_cache.rs
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs:191:    fn path(&self, server: &str, workspace_id: &str) -> PathBuf {
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-192-        let mut digest = Sha256::new();
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-193-        digest.update(server.as_bytes());
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-194-        digest.update([0u8]);
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-195-        digest.update(workspace_id.as_bytes());
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-196-        self.dir.join(format!("{}.json", hex::encode(digest.finalize())))
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer_cache.rs-197-    }
+  $ git grep -n -e "Fetched::Answer(None) => cache.forget" -e "Fetched::Failed(_) => Ok(())" c20527c5ac -- crates/ah-cli/src/workspace_db_layer.rs
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer.rs:578:        Fetched::Answer(None) => cache.forget(server, uid),
+  c20527c5ac:crates/ah-cli/src/workspace_db_layer.rs:580:        Fetched::Failed(_) => Ok(()),
+  $ git grep -n "not an active member of the selected team" c20527c5ac -- crates/ah-rest-server/src/handlers/workspaces.rs
+  c20527c5ac:crates/ah-rest-server/src/handlers/workspaces.rs:122:                        ServerError::Forbidden("not an active member of the selected team".into())
+  #+end_example
+
+  =classify_error='s own unit test in =workspace_db_layer.rs= asserts that
+  400, 401, 403 and 409 all classify as =Fetched::Failed=.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the mechanics and corrected two points. The window is
+  bounded: a refused account can get the stale answer back only within 24
+  hours of the server's last confirmation. The point about the enrolled
+  file's trust comes from the refusal leaving the enrollment record in
+  force, not from the 24-hour limit. That second point waits on a decision
+  and is not part of this record.
+
+  Searched =issues/= at =c20527c5ac= (live records, and the names of the
+  544 records deleted from it) for =offline fallback=, =unreachable
+  server=, =cached answer= and =stale=. No record covers this.
+
+* Suggested direction
+
+  Add the signed-in account to the cache key. Carry the HTTP status in
+  =Fetched::Failed= (or add a refusal variant), and make =record= forget
+  the account's copy on a 403 as it does on =Answer(None)=.
+
+* Related
+
+  - [[file:../specs/Workspaces.md][Workspaces.md]] § "Where enrollment state lives", "An unreachable server".
+
+* Confirmation
+
+  The divergence is demonstrated by the search under =* Evidence=. The
+  regression tests belong in =crates/ah-cli/src/workspace_db_layer.rs='s
+  test module, beside =classify_error='s test. They are plain unit tests
+  and need no server.
+  - Assertion 1: after =record= keeps an answer for account A, a
+    =LayerCache= lookup for account B on the same server and workspace
+    finds nothing.
+  - Assertion 2: after a kept answer, recording the outcome of
+    =classify_error(server_error(403))= leaves no usable kept answer for
+    that account.
+  - Control: recording the outcome of =server_error(401)= after a kept
+    answer leaves the answer in place. Recording =server_error(503)= marks
+    the server unreachable and the answer still serves as =STALE=.
+  All platforms.
+  No test was written in this change: this host has no Rust toolchain,
+  and the repository's dev shell cannot start here without the
+  =reprobuild-llm-agent-packages= sibling checkout.

@@ -122,3 +122,55 @@
   Open issues and the deleted-issue history were searched (`fixtures`, `capture`,
   `CLAUDE.md`, `leak`, `personal`) after fetching `origin/agents`; no prior record
   exists.
+
+* Addendum 2026-11-30: what the three enforcements still leave open
+
+  Added from the d014 spec-review batch (an independent check of a
+  reviewer finding against =docs/contributors/recording-agent-archives.md=
+  at agent-harbor =49d1f1222=). The proposal above landed (workspace under
+  =/var/tmp/ah-capture/=, the recorder's refusal, the corpus test), and the
+  agreement harness also gives the agent a synthetic =HOME=, =AH_HOME=,
+  =XDG_*_HOME= and, during a capture, =TMPDIR=
+  (=session_file_ahr_agreement.rs=). Two gaps remain against the guide's
+  promise "A capture must not be able to see your personal files":
+
+  - The agent's environment is the capturing shell's minus the server's
+    named secrets (=crates/ah-proc-contain/src/server_secrets.rs=), not an
+    allowlist. A value from an inherited variable, or a file read by an
+    absolute path outside a home directory, is neither stopped nor
+    recognised by the recorder's two patterns (an absolute home path and
+    Claude Code's ="Contents of <x>.md ("= marker).
+  - A refused capture's raw output stays on disk: when =from-log= refuses,
+    =scripts/capture-agent-archives.sh= prints "extract failed" and moves
+    on, keeping =target/agent-archive-capture/<agent>-<version>.log= and the
+    run's =*.requests.jsonl=, which hold the refused bodies (it deletes the
+    request logs only before the next version's run). =target/= is
+    gitignored and no workflow runs the capture, so nothing is published;
+    the content persists locally.
+
+  The guide now states the intended design (commit =a4349b7a5= on
+  =campaign/spec-review-d014=): an environment built from an allowlist,
+  and =just capture-agent-archive= deleting a refused capture's raw output
+  before it reports the refusal. Neither is implemented at =49d1f1222=.
+  Measured by search on 2026-11-30:
+
+  #+begin_example
+  $ git grep -n -e 'rm -f' -e 'extract failed' -e 'RUNLOG=' -- scripts/capture-agent-archives.sh
+  scripts/capture-agent-archives.sh:170:  rm -f $LOGGLOB
+  scripts/capture-agent-archives.sh:174:  RUNLOG="$ROOT/target/agent-archive-capture/${AGENT}-${V}.log"
+  scripts/capture-agent-archives.sh:195:    echo "!!! [$V] extract failed"
+  #+end_example
+
+  #+begin_example
+  $ git grep -n -e 'SERVER_SECRET' -e 'fn ' -- crates/ah-proc-contain/src/server_secrets.rs | head -4
+  crates/ah-proc-contain/src/server_secrets.rs:21://! - **The list.** [`SERVER_SECRET_ENV_VARS`]: the other names a server binary
+  crates/ah-proc-contain/src/server_secrets.rs:50:pub const SERVER_SECRET_ENV_VARS: &[&str] = &[
+  crates/ah-proc-contain/src/server_secrets.rs:333:pub fn is_server_secret(name: &str) -> bool {
+  crates/ah-proc-contain/src/server_secrets.rs:337:    if SERVER_SECRET_ENV_VARS.contains(&name) {
+  #+end_example
+
+  Regression test owed by the fix: a capture-script test that makes
+  =from-log= refuse (a fake corpus extractor exiting non-zero) and asserts
+  that the run log and the request log are gone afterwards; and a harness
+  test that sets a sentinel variable in the capturing environment and
+  asserts the agent's environment does not contain it.

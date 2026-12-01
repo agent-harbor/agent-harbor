@@ -1160,7 +1160,7 @@ pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<Sh
 ///
 /// [`SHIELD_DEPARTMENT_PATTERNS_ENV`] carries the union of the session's
 /// connectors' `shield_patterns`, set by the launch that resolved them
-/// ([`crate::agent::extras_launch::export_department_shield_patterns`]). Each
+/// ([`crate::agent::extensions_launch::export_department_shield_patterns`]). Each
 /// becomes one `--shield-department-pattern <name>`, whatever the
 /// `[secret-shielding]` mode: the proxy runs those patterns (and is `strict`)
 /// even when the mode is `off`, so connector data is never forwarded

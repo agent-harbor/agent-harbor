@@ -3,7 +3,7 @@
 
 //! `ah agent start --print-launch-secret-needs` through the real binary: what a
 //! server asks before it hands a launch anything (`ah_proc_contain::launch_secrets`).
-//! Uses no mock: a real `AH_HOME` and Extensions installed by `ah extras install`.
+//! Uses no mock: a real `AH_HOME` and Extensions installed by `ah extensions install`.
 
 #[path = "common/user_profile.rs"]
 mod user_profile;
@@ -38,7 +38,7 @@ fn install(home: &Path, name: &str, manifest_tail: &str) {
     )
     .unwrap();
     let output = ah(home)
-        .args(["extras", "install", name, "--from"])
+        .args(["extensions", "install", name, "--from"])
         .arg(&source)
         .arg("--yes")
         .reliable_output()

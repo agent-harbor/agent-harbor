@@ -760,7 +760,7 @@ fn proposal_error(error: ProposalError) -> ServerError {
 /// - **Trusted options:** the one capability [`select_capability`] selects,
 ///   as decision O specifies ("The server selects").
 /// - **No trusted options** (always, today: this server resolves no `json`
-///   option of a connector from a trusted scope; `ExtraManifest::resolve_options`
+///   option of a connector from a trusted scope; `ExtensionManifest::resolve_options`
 ///   leaves every `json` option to the consumer that declared it, and none
 ///   reads one): the server cannot tell whether an `escalate` condition
 ///   really matches, so the call is judged under **every** capability it

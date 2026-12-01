@@ -30,6 +30,7 @@ pub mod email;
 pub mod email_dispatch;
 pub mod email_test_dispatch;
 pub mod push;
+pub mod screen;
 pub mod sms;
 pub mod webhook;
 pub mod webui_inbox;

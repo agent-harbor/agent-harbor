@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress -- repeated terminal status fixed; ordering against the transition's other events and the completeness signal still open
   :recorded: 2026-11-29
   :observed_in: a private =ah server= 0.6.17 (fresh state directory, loopback) on home-pc; measured by ctf-live, relayed by the ctf-proto manager (Notes 615 and 616)
   :area: crates/ah-rest-server (the session's status writers: REST updates, the recorder's published status, the teardown that writes the row), crates/ah-rest-server/src/session_lifecycle.rs
@@ -80,3 +80,21 @@
   event log: the launch failure path, the recorder's published status, and
   the teardown that writes the row (=terminalStatusPersisted=). The journal
   de-duplicates by status for the lifecycle feed, but the event log does not.
+
+* Fix (FES-M2 driver, 2026-11-29; manager Note 616)
+
+  - =DatabaseSessionStore= drops a =Status= event that is terminal and
+    equals the last status event the session's history already holds
+    (=repeats_the_terminal_status=). It checks under the session's append
+    lock, the one point every status writer passes: a REST transition, the
+    status the recorder publishes, the teardown. So a final status is
+    written once. A status in between (a resume after a stop) makes a later
+    terminal status a new transition, written again.
+  - =a_terminal_status_reported_three_times_is_written_once=
+    (=crates/ah-rest-server/src/models.rs=) reports =failed= three ways and
+    finds one in the recording. Its negative control, =running= then
+    =failed=, is written.
+  - Not changed yet: the order of the transition's other events (here
+    =workspace error= after the first =failed=), and a signal that the
+    history is complete.
+

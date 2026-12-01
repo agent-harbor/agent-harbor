@@ -82,7 +82,7 @@ exec env \
   "AH_CLI_BINARY=${target_debug}${sep}ah${exe_suffix}" \
   "CARGO_BIN_EXE_ah=${target_debug}${sep}ah${exe_suffix}" \
   "CARGO_BIN_EXE_mock-agent=${target_debug}${sep}mock-agent${exe_suffix}" \
-  "CARGO_BIN_EXE_extras_fixture_mcp=${target_debug}${sep}extras_fixture_mcp${exe_suffix}" \
+  "CARGO_BIN_EXE_extensions_fixture_mcp=${target_debug}${sep}extensions_fixture_mcp${exe_suffix}" \
   "LLM_API_PROXY_BIN=${target_debug}${sep}llm-api-proxy${exe_suffix}" \
   "CARGO_BIN_EXE_llm-api-proxy=${target_debug}${sep}llm-api-proxy${exe_suffix}" \
   "CARGO_BIN_EXE_ah-access-pointd=${target_debug}${sep}ah-access-pointd${exe_suffix}" \

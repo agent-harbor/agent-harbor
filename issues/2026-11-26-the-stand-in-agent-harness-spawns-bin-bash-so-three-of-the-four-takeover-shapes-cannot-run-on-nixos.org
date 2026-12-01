@@ -220,6 +220,48 @@
   that same build is a setup script capped at 1200 s and exits 105 on a cold
   target.
 
+** The CI-host run, from the landed commit
+
+  Repeated on a second NixOS host, from a clean clone, after the fix landed in
+  the operator's consolidated drain. =nixos-ci-bare-004= is the landing-queue
+  gate host and gate-only (operator, 2026-11-29), so this ran on
+  =nixos-ci-bare-003=.
+
+  #+begin_example
+  host=nixos-ci-bare-003 sha=be610611c722
+  head=be610611c7223a94842ecd851739fb7ea50a7e89
+  platform=f1a507e2ad09d25c88c51aed05eac630b2f2c508
+  prebuild rc=0
+  #+end_example
+
+  | test                                                                      | result |
+  |---------------------------------------------------------------------------+--------|
+  | =anti-halting-recorded-harness= (both harness-crate guards)                 | PASS   |
+  | =the_probe_harness_names_programs_that_exist=                               | PASS   |
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover=             | PASS   |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=                | PASS   |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover=          | PASS   |
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=                   | PASS   |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=                   | FAIL   |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=  | PASS   |
+
+  Eight of nine. Every result matches the =gpu-server-001= run, so none of it
+  was specific to the development host.
+
+  The single failure is the open =auto_background= question, at
+  =live_anti_halting_record.rs:2796=, filed as
+  =issues/2026-11-28-auto-background-takes-the-stand-in-harnesss-timeout-kill-so-two-takeover-tests-fail.org=.
+  It is the expected red, predicted in the run script's own header before the
+  run, not a regression from this fix.
+
+  =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=
+  passing from a clean clone independently confirms the stale exit code was the
+  defect rather than the product: the assertions after it, including the two
+  this issue blocked, hold.
+
+  The script is =nixos-ci-bare-003:~/ci-verify-003.sh <landed-agents-sha>=; its
+  logs are under =~/ah-cli-verify-<sha>/=.
+
 * Not fixed here
 
   =live_anti_halting_record.rs= also runs =/bin/bash=, =/bin/zsh= and

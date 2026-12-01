@@ -365,6 +365,15 @@ must never repoint an existing artifact identity at different backing content or
 a different provider-native reference. Instead, it must create a new artifact
 record and update starting-point selection to reference the new identity.
 
+The provider-native artifact reference in either identity names content that
+cannot change: an `oci-image` reference is a manifest digest
+(`<repository>@sha256:<digest>`), and a tag given at creation is resolved to its
+digest then and kept only as mutable metadata. Other kinds record the provider's
+immutable version (a snapshot id, an AMI id, an image version, a file digest).
+A restore resolves the artifact by that reference alone and refuses a provider
+answer whose content does not match it, so a moved tag never changes what an
+identity restores.
+
 ### Portable Recipe Semantics
 
 The project recipe is the source of truth for Layer 3 and Layer 4 setup. The

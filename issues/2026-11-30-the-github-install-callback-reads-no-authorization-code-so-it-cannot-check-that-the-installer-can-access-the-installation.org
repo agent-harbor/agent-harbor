@@ -1,0 +1,72 @@
+#+TITLE: The GitHub install callback reads no authorization code, so it cannot check that the installer can access the installation it links
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/handlers/github_oauth.rs, docs/operations/github-cutover.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =install_callback= consumes the tenant-bound =state= and then calls
+  =get_installation=, =mint_installation_token= and
+  =list_installation_repositories= for the =installation_id= in the browser's
+  query string, and writes the install row. Its query type has only
+  =installation_id=, =state= and =setup_action=: the =code= GitHub sends when
+  the App requests user authorization during installation is not read, and no
+  code calls =GET /user/installations=. A tenant holding its own valid state can
+  therefore link another account's installation of the shared App and cache its
+  account login and repository list in its own tenant. Agent dispatch on those
+  repositories still needs a project binding made from inside the repository.
+
+* Expected
+
+  =docs/operations/github-cutover.md= § 4 step 2, as amended in this batch
+  (commit =d57061439=): "the server exchanges =code= for the installing user's
+  token and requires =installation_id= among the installations
+  =GET /user/installations= returns for that user. A callback without =code=,
+  or for an installation the user cannot access, is answered =403= and writes
+  nothing." The App registration in § 2 step 4 already enables "Request user
+  authorization (OAuth) during installation".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it in part (gap, medium): the "duplicate-owner denial of service" half
+  does not hold, since several organizations linking one installation is the
+  specified "apply in each" behaviour; the runbook's Appendix A said =404= and
+  is corrected in the same commit.
+
+  #+begin_example
+  $ git show 0ea27574f:crates/ah-rest-server/src/handlers/github_oauth.rs | sed -n 136,152p | grep -n "pub "
+  1:pub struct InstallCallbackQuery {
+  3:    pub installation_id: u64,
+  7:    pub state: String,
+  11:    pub setup_action: Option<String>,
+  15:pub async fn install_callback(
+  $ git grep -n 'user/installations' 0ea27574f -- crates; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  GitHub's documentation of the setup URL warns that =installation_id= can be
+  spoofed and recommends this check; not re-read here. Searched =issues/= and its
+  history for =InstallCallbackQuery=, =user/installations=, =installation_id=:
+  only unrelated records.
+
+* Related
+
+  - =issues/2026-11-18-the-per-install-github-routing-secret-cannot-reach-the-app-level-webhook-url.org=
+    (same flow, different defect).
+
+* Confirmation
+
+  The search demonstrates that the check cannot be made today. The security
+  test, kept as a plan: in =crates/ah-rest-server/tests/= beside the GitHub
+  install tests, with GitHub's API mocked, a callback whose =code= exchanges for
+  a user whose =/user/installations= does not list =installation_id= answers
+  =403= and writes no row; one without =code= answers =403=. Control: the listed
+  installation is installed. Today both refusals fail with a row written.

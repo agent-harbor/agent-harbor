@@ -621,6 +621,136 @@ async fn wait_until(done: impl Fn() -> bool) {
     panic!("timed out");
 }
 
+/// The real server over [`ScriptedForks`], with its conversation store in
+/// a temporary directory, seeded from `workspace`; and the conversation
+/// requests the WebUI makes.
+struct ConversationServer {
+    harness: common::rest_harness::RestHarness,
+    client: reqwest::Client,
+    base: String,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl ConversationServer {
+    async fn start(host: &Arc<ScriptedForks>, workspace: &tempfile::TempDir) -> Self {
+        use ah_rest_server::ServerConfig;
+        use ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup;
+        use ah_rest_server::manager_conversations::{ConversationSettings, ConversationStore};
+        use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
+        use common::rest_harness::RestHarness;
+        use common::test_controller::TestTaskController;
+
+        let conversations = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ManagerContextSource {
+            root: workspace.path().to_path_buf(),
+            context: ManagerContextConfig::default(),
+            role_prompt: ROLE.to_string(),
+            window: JournalWindow::default(),
+        });
+        let manager = SessionSpawnManagerLlm::with_settings(
+            Arc::new(Host(host.clone())),
+            InboxClaims::default(),
+            context.clone(),
+            EventForkSettings::default(),
+        );
+        let config = ServerConfig {
+            manager_conversations: Arc::new(ConversationStore::open(ConversationSettings {
+                dir: Some(conversations.path().to_path_buf()),
+                ..Default::default()
+            })),
+            manager_spawn: Some(ManagerSpawnConfig {
+                seed: context,
+                workdir: workdir.path().to_path_buf(),
+                feed_state: workdir.path().join("feed"),
+            }),
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            api_key: None,
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            ..ServerConfig::default()
+        };
+        config
+            .manager_evaluation
+            .install(ManagerEvaluationSetup::new(Arc::new(manager)));
+        let harness =
+            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        let base = format!("{}/api/v1/manager/conversations", harness.rest_url);
+        Self {
+            harness,
+            client: reqwest::Client::new(),
+            base,
+            _dirs: [conversations, workdir],
+        }
+    }
+
+    /// Start a conversation with `message`; its id.
+    async fn create(&self, message: &str) -> String {
+        let created: serde_json::Value = self
+            .client
+            .post(&self.base)
+            .json(&serde_json::json!({ "message": message }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        created["id"].as_str().unwrap().to_string()
+    }
+
+    /// Post the developer's `text` to conversation `id`.
+    async fn post(&self, id: &str, text: &str) {
+        let posted = self
+            .client
+            .post(format!("{}/{id}/turns", self.base))
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(posted.status(), reqwest::StatusCode::CREATED);
+    }
+
+    /// The turn `seq` of conversation `id` (the Manager's answer to the
+    /// turn before it), waited for up to five seconds.
+    async fn answer(&self, id: &str, seq: u64) -> serde_json::Value {
+        for _ in 0..250 {
+            let turns: serde_json::Value = self
+                .client
+                .get(format!("{}/{id}/turns?afterSeq={}", self.base, seq - 1))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(turn) = turns["items"].as_array().and_then(|t| t.first()) {
+                return turn.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no answer at turn {seq}");
+    }
+
+    async fn summary(&self, id: &str) -> serde_json::Value {
+        self.client
+            .get(format!("{}/{id}", self.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    fn shutdown(self) {
+        self.harness.shutdown();
+    }
+}
+
 /// Two messages posted to a Manager conversation within
 /// `conversation-stickiness-secs` are answered by the same session, the
 /// second given only the new message; the conversation names that session
@@ -628,107 +758,16 @@ async fn wait_until(done: impl Fn() -> bool) {
 /// session from the kick-off (FM-AREQ27, FM-AREQ47).
 #[tokio::test]
 async fn manager_conversation_stays_in_its_session_over_rest() {
-    use ah_rest_server::ServerConfig;
-    use ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup;
-    use ah_rest_server::manager_conversations::{ConversationSettings, ConversationStore};
-    use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
-    use common::rest_harness::RestHarness;
-    use common::test_controller::TestTaskController;
-    use serde_json::{Value, json};
-
     let workspace = workspace();
-    let conversations = tempfile::tempdir().unwrap();
-    let workdir = tempfile::tempdir().unwrap();
     let host = ScriptedForks::new();
-    let context = Arc::new(ManagerContextSource {
-        root: workspace.path().to_path_buf(),
-        context: ManagerContextConfig::default(),
-        role_prompt: ROLE.to_string(),
-        window: JournalWindow::default(),
-    });
-    let manager = SessionSpawnManagerLlm::with_settings(
-        Arc::new(Host(host.clone())),
-        InboxClaims::default(),
-        context.clone(),
-        EventForkSettings::default(),
-    );
-    let config = ServerConfig {
-        manager_conversations: Arc::new(ConversationStore::open(ConversationSettings {
-            dir: Some(conversations.path().to_path_buf()),
-            ..Default::default()
-        })),
-        manager_spawn: Some(ManagerSpawnConfig {
-            seed: context,
-            workdir: workdir.path().to_path_buf(),
-            feed_state: workdir.path().join("feed"),
-        }),
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        api_key: None,
-        acp: ah_rest_server::config::AcpConfig {
-            enabled: false,
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        },
-        ..ServerConfig::default()
-    };
-    config
-        .manager_evaluation
-        .install(ManagerEvaluationSetup::new(Arc::new(manager)));
-    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
-    let client = reqwest::Client::new();
-    let base = format!("{}/api/v1/manager/conversations", harness.rest_url);
+    let server = ConversationServer::start(&host, &workspace).await;
 
-    // The Manager's answer to the turn `seq` - 1, waited for.
-    let answer = |id: String, seq: u64| {
-        let client = client.clone();
-        let base = base.clone();
-        async move {
-            for _ in 0..250 {
-                let turns: Value = client
-                    .get(format!("{base}/{id}/turns?afterSeq={}", seq - 1))
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                if let Some(turn) = turns["items"].as_array().and_then(|t| t.first()) {
-                    return turn.clone();
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("no answer at turn {seq}");
-        }
-    };
-    let post = |id: String, text: &'static str| {
-        let client = client.clone();
-        let base = base.clone();
-        async move {
-            let posted = client
-                .post(format!("{base}/{id}/turns"))
-                .json(&json!({ "text": text }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(posted.status(), reqwest::StatusCode::CREATED);
-        }
-    };
-
-    let created: Value = client
-        .post(&base)
-        .json(&json!({ "message": "Where is the ledger?" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let id = created["id"].as_str().unwrap().to_string();
-    let first = answer(id.clone(), 2).await;
+    let id = server.create("Where is the ledger?").await;
+    let first = server.answer(&id, 2).await;
     assert_eq!(first["author"], "manager", "{first}");
 
-    post(id.clone(), "And the sidebar?").await;
-    let second = answer(id.clone(), 4).await;
+    server.post(&id, "And the sidebar?").await;
+    let second = server.answer(&id, 4).await;
     assert_eq!(second["author"], "manager", "{second}");
     let session = first["forkSessionId"].as_str().expect("the answering session").to_string();
     assert_eq!(
@@ -744,19 +783,100 @@ async fn manager_conversation_stays_in_its_session_over_rest() {
             format!("The developer wrote:\n\nAnd the sidebar?\n{JOURNAL_DUTY}")
         )]
     );
-    let summary: Value =
-        client.get(format!("{base}/{id}")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(summary["currentSessionId"], session.as_str());
+    assert_eq!(
+        server.summary(&id).await["currentSessionId"],
+        session.as_str()
+    );
 
     // After the window a fresh session answers, given the kick-off.
     host.advance(Duration::from_secs(31 * 60));
-    post(id.clone(), "Still there?").await;
-    let third = answer(id.clone(), 6).await;
+    server.post(&id, "Still there?").await;
+    let third = server.answer(&id, 6).await;
     assert_ne!(third["forkSessionId"], session.as_str());
     assert_eq!(host.spawned().len(), 2);
     assert!(
         host.spawned()[1].1.contains("Still there?"),
         "the kick-off carries the turns"
     );
-    harness.shutdown();
+    server.shutdown();
+}
+
+/// A message in a conversation whose session has been let go (its
+/// stickiness window passed) starts a fresh fork from the latest journal,
+/// and that fork's kick-off names the conversation, carries its last
+/// `manager.conversation-kickoff-turns` turns (not the older ones) and says
+/// how to read the rest (`FM-AREQ47`; FM17 of
+/// `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`).
+#[tokio::test]
+async fn manager_conversation_kickoff_names_conversation_and_history() {
+    use ah_rest_server::manager_conversation_reply::DEFAULT_KICKOFF_TURNS;
+
+    let workspace = workspace();
+    let host = ScriptedForks::new();
+    let server = ConversationServer::start(&host, &workspace).await;
+
+    // Four exchanges in one live back-and-forth: eight turns, one session.
+    let id = server.create("Message one").await;
+    server.answer(&id, 2).await;
+    for (seq, text) in [
+        (3, "Message two"),
+        (5, "Message three"),
+        (7, "Message four"),
+    ] {
+        server.post(&id, text).await;
+        server.answer(&id, seq + 1).await;
+    }
+    assert_eq!(host.spawned().len(), 1, "{:?}", host.given());
+    let retired = host.spawned()[0].0.clone();
+
+    // The journal moves on while the conversation rests, and the session's
+    // window passes.
+    let latest = write_entry(workspace.path(), "while-the-conversation-rested");
+    host.advance(Duration::from_secs(31 * 60));
+    server.post(&id, "Message five").await;
+    let answer = server.answer(&id, 10).await;
+
+    assert_eq!(host.spawned().len(), 2, "{:?}", host.given());
+    let (fresh, kickoff, entries) = host.spawned()[1].clone();
+    assert_ne!(fresh, retired, "a fresh fork, not the retired session");
+    assert_eq!(answer["forkSessionId"], fresh.as_str(), "{answer}");
+    assert!(
+        entries.contains(&latest),
+        "seeded from the latest journal: {entries:?}"
+    );
+    // It names the conversation and says how to read its history.
+    assert!(
+        kickoff.contains(&format!("Conversation: {id}")),
+        "{kickoff}"
+    );
+    assert!(
+        kickoff.contains(&format!("ah agent conversation history {id}")),
+        "{kickoff}"
+    );
+    // Its last turns, the new message among them; the older ones are left
+    // to the history command.
+    assert_eq!(
+        DEFAULT_KICKOFF_TURNS, 6,
+        "the turns below assume the default"
+    );
+    assert!(kickoff.contains("(6 of 9)"), "{kickoff}");
+    // By the turn headers: the first message may also be the title.
+    for shown in 4..=9 {
+        assert!(
+            kickoff.contains(&format!("### Turn {shown} —")),
+            "turn {shown}: {kickoff}"
+        );
+    }
+    for left in 1..=3 {
+        assert!(
+            !kickoff.contains(&format!("### Turn {left} —")),
+            "turn {left}: {kickoff}"
+        );
+    }
+    assert!(
+        kickoff.contains("Message five"),
+        "the new message: {kickoff}"
+    );
+    assert!(!kickoff.contains("Message two"), "{kickoff}");
+    server.shutdown();
 }

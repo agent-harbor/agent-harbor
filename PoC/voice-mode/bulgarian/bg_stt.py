@@ -48,12 +48,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
-for _p in (HERE, HERE.parent / "latency", HERE.parent / "conductor"):
+for _p in (HERE, HERE.parent / "latency", HERE.parent / "conductor", HERE.parent / "keys"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import fixture  # noqa: E402
 import guard  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 
 SCHEMA_RUN = "voice-poc.bulgarian.stt-run.v1"
 STT_URL = "http://gpu-server-002.home.arpa:8771"
@@ -104,8 +105,9 @@ def transcribe(url: str, wav: bytes, model: str, language: str | None, prompt: s
     if prompt:
         fields["prompt"] = prompt
     body, ctype = multipart(fields, wav)
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
     req = urllib.request.Request(url.rstrip("/") + "/v1/audio/transcriptions", data=body,
-                                 headers={"Content-Type": ctype}, method="POST")
+                                 headers={"Content-Type": ctype, **auth_headers(url)}, method="POST")
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         d = json.loads(r.read().decode())
     return {"text": (d.get("text") or "").strip(), "language": d.get("language")}
@@ -127,7 +129,9 @@ def request_once_retry(url, wav, cond: dict, prompt) -> dict:
 
 
 def models_listed(url: str) -> list[str]:
-    with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=10) as r:
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    req = urllib.request.Request(url.rstrip("/") + "/v1/models", headers=auth_headers(url))
+    with urllib.request.urlopen(req, timeout=10) as r:
         return [m["id"] for m in json.loads(r.read().decode())["data"]]
 
 

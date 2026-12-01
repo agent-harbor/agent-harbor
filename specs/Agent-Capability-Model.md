@@ -243,8 +243,9 @@ with the scenario format's `_meta` extensibility) in one of two forms:
 - **explicit list** — `agents: [codex]` (or `exceptAgents: [...]`): only the listed
   agents execute the event; others skip it.
 - **capability predicate** — `requiresMode: plan` (the default for `enterPlanMode`):
-  an agent executes the event **iff** the capability model says it has that mode with a
-  non-`none` entry mechanism for the `(agent, version)` under test. This is the
+  an agent executes the event **iff** the capability model says it has that mode for the
+  `(agent, version)` under test, whatever its entry mechanism (an unknown or `none`
+  entry then fails at playback step 4, it is not skipped). This is the
   preferred form because it stays correct as the model is updated — no hand-maintained
   agent list.
 

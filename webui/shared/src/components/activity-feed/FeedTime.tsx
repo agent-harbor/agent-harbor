@@ -24,7 +24,6 @@ export interface FeedTimeProps {
    * `HH:MM:SS`; the seconds stay in the tooltip. Opt-in (feed).
    */
   short?: boolean;
-  class?: string;
 }
 
 export function FeedTime(props: FeedTimeProps) {
@@ -32,7 +31,7 @@ export function FeedTime(props: FeedTimeProps) {
     <Show when={props.item.timeLabel}>
       <time
         data-testid="af-d-time"
-        class={`af-d-time${props.class ? ` ${props.class}` : ''}`}
+        class="af-d-time"
         data-newest={props.newest ? '' : undefined}
         dateTime={new Date(props.item.startMs).toISOString()}
         title={props.item.timeTitle}

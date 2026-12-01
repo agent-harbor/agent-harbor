@@ -6,7 +6,7 @@
 //! `specs/Extensions.md` § "Capability-bearing parts and grants").
 //!
 //! An Extension is fetched from a signed registry and verified, then installed
-//! through the EX18 transaction ([`ah_extensions::install_verified_extra`]),
+//! through the EX18 transaction ([`ah_extensions::install_verified_extension`]),
 //! which records `extensions.<name>.installed`, `.parts` and `.grants` in the
 //! installing organization's **owner grants record**
 //! ([`ah_local_db::ExtensionOwnerGrantsStore`]). The org's `extensions`
@@ -251,8 +251,8 @@ pub async fn link_of(
     ))
 }
 
-fn parse_spec(spec: &str) -> Result<ah_extensions::ExtraRef, ExtensionInstallError> {
-    spec.parse::<ah_extensions::ExtraRef>().map_err(|error| {
+fn parse_spec(spec: &str) -> Result<ah_extensions::ExtensionRef, ExtensionInstallError> {
+    spec.parse::<ah_extensions::ExtensionRef>().map_err(|error| {
         ExtensionInstallError::Invalid(format!("invalid Extension reference '{spec}': {error}"))
     })
 }
@@ -556,7 +556,7 @@ pub async fn install(
     let store_root = request.store_root.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let repository = RepositoryNarrowing::unrestricted();
-        ah_extensions::install_verified_extra(InstallRequest {
+        ah_extensions::install_verified_extension(InstallRequest {
             artifact: &artifact,
             store_root: &store_root,
             fragment: &store,

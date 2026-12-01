@@ -363,7 +363,14 @@ refreshes such logins
 
 ## Open Questions
 
-None. The questions the operator's answers raised for switching were decided
+- **One refresh in flight for a rotating login the device holds**
+  ([UCP-Q6](#ucp-q6-who-refreshes-a-rotating-login-that-the-device-holds-decided)).
+  How the devices that share one rotating login agree which of them refreshes
+  it, and how the others learn the new token, is not designed. Until it is, a
+  device holds a setup token or a rotating login no other device holds. It
+  must be settled before UCP-M4.
+
+The questions the operator's answers raised for switching were decided
 on 2026-11-03 and are recorded in
 [Credential-Switching.md § Decisions](3rd-Party-Agents/Credential-Switching.md#decisions):
 Q3 (cloaking is an opt-in with a disclaimer), Q4 (today's substitution is

@@ -50,20 +50,31 @@ rewritten to disable the default `core`, `extra`, and `multilib` Arch
 mirrors and enable only the local `[agent-harbor-local-prereqs]` repo with
 `SigLevel = Optional TrustAll` and `Server =
 file:///opt/agent-harbor-pacman-prereq-repo`, so the proof does not depend
-on guest-side remote pacman mirrors through the Incus bridge.
+on guest-side remote pacman mirrors through the Incus bridge. Before
+`repo-add`, the host verifies each downloaded package's detached `.sig`
+against the Arch Linux packager keys pinned in the recipe, as
+[Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires;
+`TrustAll` then trusts only packages the host verified.
 
-The required prerequisite packages, with their tightest closure on top of
-the Arch image's preinstalled base, are: `jq` (extra), `oniguruma` (extra,
-jq dep), `procps-ng` (core), `ca-certificates` (core), `tar` (core), `bash`
-(core), `fuse3` (extra), `fuse-common` (extra, fuse3 dep), `tmux` (extra),
-and `libutempter` (extra, tmux dep). `bash`, `tar`, `procps-ng`, and
-`ca-certificates` are already present in the Arch image; staging them in
-the local repo lets `pacman -Sy --needed` succeed in offline mode.
+The requested prerequisite packages are `jq`, `procps-ng`, `ca-certificates`,
+`tar`, `bash`, `fuse3` and `tmux`. The staged set is their dependency closure
+as pacman resolves it for the selected base image, not a hand-kept list: the
+Arch repositories are rolling, and a cached image or fingerprint can be older
+or newer than the packages the mirror offers today. The recipe pushes the
+fetched `core.db` and `extra.db` into the base's sync directory
+(`/var/lib/pacman/sync`), runs `pacman -Sp --print-format '%r %f'` for the
+requested packages against the base's own installed-package database, and
+downloads exactly the files it prints: every requested package (installed or
+not, so that `pacman -Sy --needed` succeeds in offline mode) and every
+dependency the base does not already satisfy at the version required. A base
+whose closure pacman cannot resolve is rejected with pacman's message before
+anything is installed.
 
 The base starts from Arch Linux, validates that `/etc/os-release` reports
-`ID=arch`, runs `pacman -Sy` against the local repo only, installs and
-validates real prerequisites with guest `pacman -S --needed --noconfirm`
-(`jq`, `procps-ng`, `ca-certificates`, `tar`, `bash`, `fuse3`, `tmux`),
+`ID=arch`, runs `pacman -Sy` against the local repo only, installs the requested
+prerequisites with guest `pacman -S --needed --noconfirm`, validates each by
+running it (`jq --version`, `tmux -V`, `fusermount3 --version`, `ps --version`,
+`tar --version`, `bash --version`), not only by its presence,
 writes a prepared marker, stops the base, creates the snapshot, then copies
 the snapshot to a disposable validation clone and validates that the clone
 can start and run the package-manager commands. The unchanged guest driver

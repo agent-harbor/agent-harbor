@@ -786,13 +786,12 @@ in the recovery decision, which starts nothing.
 and `waits_for_operator`; `decide_recovery` keeps it dormant awaiting input.
 The request and the reason are `ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST` and
 `ZERO_EXIT_WITHOUT_PROOF_REASON` in
-`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. The
-REST server's ACP bridge (`classify_acp_execution_end`, `waits_for_manager`)
-publishes the wait and `interrupted` for a supervised session. The recorder
-path (the recorder's terminal status, the REST executor's settlement of a
-recorder's status and of the launcher's exit, and a launch's own settlement)
-still publishes `completed` for such an exit; it is recorded in the
-Outstanding Tasks of milestone M3.
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. Every
+path that settles an execution's end publishes the wait and `interrupted` for a
+supervised session: the REST server's ACP bridge (`classify_acp_execution_end`,
+`waits_for_manager`), the recorder's terminal status, the REST executor's
+settlement of a recorder's status and of the launcher's exit, and a launch's
+own settlement.
 
 ### SS-12: A recovery instruction is persisted before delivery and consumed at most once per generation
 
@@ -843,8 +842,10 @@ recovery attempt ledger and in the sends the store grants.
   reason `ambiguous_instruction_delivery`, shown to the user. It records no
   attempt, launches nothing and sends nothing, the block is not retried
   automatically, and the obligation stays open until someone resolves the
-  ambiguity. The ledger keeps the ambiguity visible. The action that resolves
-  it (§14 invariant 9) is milestone M8's (candidate), not this requirement's.
+  ambiguity. The ledger keeps the ambiguity visible. An authorized session
+  control resolves it (§14 invariant 9): it records the resolution, delivered
+  or accepted as not delivered, and clears the block under the claim's
+  revision fence, after which the next generation proceeds as above.
 - **Cancelled before sending.** A winning terminal commit, or a fence of the
   attempt's replacement, cancels an instruction that was not consumed
   (SS-14).
@@ -1363,10 +1364,11 @@ an enrolled executor that the server asks over the enrollment control channel
 (`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
 launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
-events and the imported history is not recorded again. They are not yet steps
-of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, they do not run the preflight above, and a resumed session
-is a new session linked by `continues_from`. A native session imported into
+events and the imported history is not recorded again. A resumed session is a
+new session linked by `continues_from`, so the resume is a fork (§7.6) of the
+archived session: it is admitted and run by the `SessionContinuationOperation`
+coordinator, with the preflight above and the child's own obligation. An
+archived source has no live execution, so nothing is fenced. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
 

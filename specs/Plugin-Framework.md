@@ -1048,6 +1048,15 @@ the plugin is told what each viewer shows and may send each its own content.
   viewer id, session id (at most 256 bytes) or contribution id is not of the
   shape above, or whose `view` is not one of the three.
 
+**Granted intents.** A granted popup or account switch of the viewer's own
+session is sent back to that viewer on its own stream
+(`specs/Intents.md` § Where the layer runs, the `viewed` path), as a
+`plugin.viewer.intent` SSE event whose data is
+`{"viewer": <id>, "intent": <ViewerIntent>}`. Like a viewer-addressed
+`slot/upsert`, it reaches that viewer's stream alone. It is sent only to a
+viewer with an open widget in the tenant; otherwise the requester's
+`intent/result` is `unavailable`.
+
 ### Panel placement hint (`span`)
 
 ✓ Implemented 2026-11-12 (specified 2026-11-11, operator decision; serves
@@ -1269,16 +1278,16 @@ offered when a GitHub token is configured for the server.
 The resource-access layer. Capabilities are requested in the manifest and
 granted at install; "trusted-ish" still means _scoped_.
 
-| Capability                                                              | Grants                                                                                                                                                                                                                                                                        | Backed by                                                                                                                                              |
-| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `data.read`                                                             | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                                                                                                                                                          | [`ah-analytics`](../crates/ah-analytics) views                                                                                                         |
-| `timeseries`                                                            | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                                                                                                                                                              | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
-| `secrets`                                                               | Named secrets from the host secret store (e.g. `github_token`)                                                                                                                                                                                                                | Host secret store                                                                                                                                      |
-| `network`                                                               | Egress to an allow-listed host set                                                                                                                                                                                                                                            | Host egress proxy                                                                                                                                      |
-| `webhook`                                                               | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                      | `ah-rest-server`                                                                                                                                       |
-| `poll`                                                                  | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                              | Host scheduler                                                                                                                                         |
-| `sessions.read`                                                         | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                | `ah-rest-server` session store                                                                                                                         |
-| `repositories.read` (☐ planned, protocol 1.6, RSF-M3; approval pending) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name, at most 200 per plugin | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
+| Capability                                                                                                                      | Grants                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Backed by                                                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `data.read`                                                                                                                     | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                                                                                                                                                                                                                                                                                                                                                                                               | [`ah-analytics`](../crates/ah-analytics) views                                                                                                         |
+| `timeseries`                                                                                                                    | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                                                                                                                                                                                                                                                                                                                                                                                                   | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
+| `secrets`                                                                                                                       | Named secrets from the host secret store (e.g. `github_token`)                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Host secret store                                                                                                                                      |
+| `network`                                                                                                                       | Egress to an allow-listed host set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Host egress proxy                                                                                                                                      |
+| `webhook`                                                                                                                       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                                                                                                                                                                                                                                                           | `ah-rest-server`                                                                                                                                       |
+| `poll`                                                                                                                          | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Host scheduler                                                                                                                                         |
+| `sessions.read`                                                                                                                 | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                                                                                                                                                                                                                                                     | `ah-rest-server` session store                                                                                                                         |
+| `repositories.read` (◐ implemented, protocol 1.7, RSF-M3; _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name in fields marked `format: repository-url`, at most 200 per plugin per tenant (_Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ _Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._) | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
 
 The `timeseries` capability is the one that makes "time series for X" cheap for
 _every_ plugin: a plugin computes and stores a view, it does not reinvent
@@ -1340,6 +1349,81 @@ read-only view of the sessions of the tenant it runs for.
   method) or `failed` (the core's read failed; the reason stays in the server
   log). A later minor may add codes, which a plugin treats as `failed`.
 
+### Repositories read
+
+◐ Implemented 2026-11-30 (milestone RSF-M3 of
+[Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3);
+the direction decided 2026-11-26 by the operator, relayed via
+promotions/main-manager/fm-mgr; this section's wording approval: pending,
+except the option marking and the cap's scope below, each approved as
+marked there). The `repositories.read` capability gives a plugin a
+read-only view of the Git-visible state of its tenant's repositories, as the
+repository state fetcher models them, and lets it ask the fetcher to keep
+the repositories its own options name.
+
+- **Grant.** A plugin declares `"capabilities": { "repositories": ["read"] }`
+  in its manifest; install prompts for `repositories.read` on its own line,
+  and the host grants it per `(tenant, plugin)` like every other capability
+  (`CapabilityGrants.repositories_read` / `repositoriesRead`). It is **never
+  implied**: not by `data.read`, `sessions.read`, `network` or anything else.
+- **Tenant scope, shared tier, defense in depth.** As for `sessions.read`:
+  the host tags the query with the asking worker's tenant and the core
+  answers from the fetcher's model of that tenant's organization (the
+  single-tenant default tenant `t1` is tenant zero); there is no parameter
+  that names another tenant or organization. The host refuses a shared-tier
+  worker and the core a `scope: "shared"` query (`shared-tier`); the host's
+  broker checks the grant, and the core checks it again against the
+  manifests of the tenant's `hello`, so a plugin that tenant has not enabled,
+  or that did not declare the capability, is refused (`not-granted`).
+- **The query.** `ctx.repositories.query(url, { relations? })` names one
+  repository by forge URL (at most 2048 bytes, any spelling Git accepts);
+  the core canonicalizes it (a local path or `file://` URL has no canonical
+  form and is `invalid`). `relations`, at most 64, asks for `ahead-behind`
+  (`a`, `b`: the commits reachable from `a` and not `b`, and from `b` and not
+  `a`) or `contains` (`tip`, `commit`: whether `commit` is reachable from
+  `tip`, a commit containing itself) between two revisions, each a branch of
+  the remote as the model names it or a full commit id (40 or 64 hexadecimal
+  digits). A revision that is neither (an unknown branch, an expression such
+  as `main~1`) never reaches Git and answers unknown.
+- **The answer.** `canonical`, `fetched` and `remotes`: the tenant's remotes
+  of that canonical form, each with `state`, `error` (the user info of every
+  URL in it removed), `confirmedAt`, `defaultBranch`, `defaultTip`,
+  `branches` (name to tip, at most 1000 by name, `branchesTruncated` when it
+  has more) and `relations` (each echoing what was asked, with `known`, and
+  `ahead` and `behind` or `contains` when known). `known: false` is unknown:
+  a revision the model or the mirror does not hold, never an error and never
+  "no". `fetched: false` is "not fetched yet" (no remote of that form, or
+  none fetched successfully yet), never an empty repository. Nothing else of
+  the model (URLs, mirror location) and nothing of a mirror's content is
+  returned; no diff and no Git command is reachable, and the relations never
+  fetch.
+- **Interest.** `ctx.repositories.registerInterest(url)` (one
+  `repositories/register`, answered by one `repositories/register-result`)
+  asks the fetcher to keep the repository in its set, under the consumer
+  `plugin-<id>` keyed by the canonical form, so it is fetched in the next
+  pass. The core accepts it only when the plugin's current, validated
+  options for that tenant name the repository in a field whose schema
+  carries `"format": "repository-url"` ([Plugin Options](#plugin-options);
+  _Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._), and refuses it `not-named` otherwise; and at most 200 per plugin per
+  tenant, counted in that tenant's model, so one tenant's 200 do not limit
+  another (_Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._): the 201st is refused
+  `limit`, naming the limit, and the first 200 stay. The interest is renewed
+  while the options name the repository and released when they stop
+  ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)
+  has the details).
+- **No write, one-shot.** One read method and the interest registration, no
+  subscription; a plugin that needs fresh state asks again.
+- **Refusals.** `not-named` and `limit` (interest only), `not-granted`,
+  `shared-tier`, `invalid` (a malformed query,
+  a URL with no canonical form or over 2048 bytes, more than 64 relations, a
+  relation of an unknown kind or without its two revisions), `unavailable`
+  (no repository state fetcher runs there, which is not the same as empty;
+  or the core did not answer within the host's timeout, the sessions read's
+  15 s: a core of protocol 1.6 or older drops the query as an unknown
+  method) or `failed` (a read of the model or a mirror failed; the reason
+  stays in the server log). A later minor may add codes, which a plugin
+  treats as `failed`.
+
 ## Plugin Options
 
 ✓ Implemented 2026-11-17 (PMON-M2; specified 2026-11-11, operator decision;
@@ -1355,6 +1439,16 @@ to the plugin by the host. There is no second settings model.
   `required`, and `schema` (for `json`). The types are Extensions': `string`,
   `bool`, `int`, `enum`, `duration` and `json`, except `secret-ref`, which a
   plugin manifest may not declare (see Secrets below).
+- **Fields that name repositories.** A `json` option's schema marks a string
+  field that names a repository by forge URL with
+  `"format": "repository-url"` (protocol 1.7; _Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._): those are the repositories a plugin granted
+  [`repositories.read`](#repositories-read) may register interest in. The
+  format is an annotation: option validation does not assert it (neither
+  validator asserts formats, and the host declares `repository-url` known so
+  it is not warned about), and the core refuses a URL with no canonical form
+  when a plugin registers it. A `string` option has no schema and cannot be
+  marked; a single URL is a `json` option with the schema
+  `{ "type": "string", "format": "repository-url" }`.
 - **Where values come from.** The `extensions.<name>.options.<key>` keys of the
   `extensions` config fragment, merged across scopes by the general engine
   ([Extensions → Layering](Extensions.md#layering-defaults--per-task-overrides)),
@@ -1657,6 +1751,8 @@ Host → Core
   sessions/query        { requestId, plugin, status? }   // sessions.read: the tenant's sessions (1.3)
   intent/run            { requestId, plugin, url, viewer? }   // ctx.intents.run: an agent-harbor:// intent (1.5)
   service/invoke        { requestId, interface, method, args, plugin, provider }   // to a core provider (1.6)
+  repositories/query    { requestId, plugin, url, relations? }   // repositories.read: one repository of the tenant (1.7)
+  repositories/register { requestId, plugin, url }   // repositories.read: interest in a repository the options name (1.7)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1671,6 +1767,8 @@ Core → Host
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
   service/result        { requestId, value | error, plugin?, code? }   // plugin, code: from a core provider (1.6)
+  repositories/result   { requestId, plugin, canonical?, fetched?, remotes?: [{ state, error?, defaultBranch?, defaultTip?, confirmedAt?, branches, branchesTruncated?, relations? }], error?: { code, message } }   // (1.7)
+  repositories/register-result { requestId, plugin, canonical?, error?: { code, message } }   // code: not-granted | shared-tier | invalid | not-named | limit | unavailable | failed (1.7)
 ```
 
 ✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
@@ -1749,6 +1847,23 @@ baseline was re-frozen at `1.6` with the `1.5` record kept beside the others.
 A core of an older minor drops the line, and the host answers the consumer
 `unavailable` when its timeout passes; a host of an older minor never sends
 one, so its consumers find no core provider.
+
+Protocol `1.7` is the [`repositories.read`](#repositories-read) capability
+(implemented 2026-11-30, RSF-M3; the direction decided 2026-11-26 by the
+operator; this wording approval: pending; planned as `1.6` and numbered `1.7`
+because the core providers took `1.6` first). It is one **additive minor**:
+the optional `repositories` key in the manifest's free-form `capabilities`,
+and the new `repositories/query` request with its `repositories/result`
+reply, which echoes the query's `requestId` and `plugin`; exactly one of
+`remotes` and `error` is set; and the `repositories/register` request with
+its `repositories/register-result` reply (exactly one of `canonical` and
+`error`). Both lines carry the routing tag (`scope`,
+`tenant`). Nothing existing changed, and the baseline is re-frozen at `1.7`
+with the `1.6` record kept beside the others. A core of an older minor drops
+`repositories/query` as an unknown method, and the host answers the plugin
+`unavailable` when its timeout passes, and `repositories/register` the
+same way; a host of an older minor never sends them, so its plugins find no
+`ctx.repositories`.
 
 ## CI Custom Metrics Scheme
 

@@ -3747,7 +3747,7 @@ async fn hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor() {
     // fresh assembly from now on records it in its task Extension set.
     let enabled = cell
         .put(
-            "/api/v1/extras/defaults",
+            "/api/v1/extensions/defaults",
             Auth::Member(a),
             json!({"scope": "org", "add": [{"name": PRACTICE}]}),
         )
@@ -3885,7 +3885,7 @@ async fn hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor() {
     // The organization's configuration changes after the parent started.
     let disabled = cell
         .put(
-            "/api/v1/extras/defaults",
+            "/api/v1/extensions/defaults",
             Auth::Member(a),
             json!({"scope": "org", "remove": [PRACTICE]}),
         )
@@ -4060,7 +4060,7 @@ async fn hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart() {
         }],
         "taskExecutor": {"engine": "native"},
         "labels": {"agentHarbor.executorId": cell.a.executor_id, "role": "implementation"},
-        "extras": {"roles": {"implementation": {"with": [{"name": "selected-guidance"}]}}}
+        "extensions": {"roles": {"implementation": {"with": [{"name": "selected-guidance"}]}}}
     });
     let started = std::time::Instant::now();
     let created = cell.post("/api/v1/tasks", Auth::Member(&cell.a), body).await;
