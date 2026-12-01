@@ -5492,7 +5492,7 @@ pub async fn list_sessions(
         )
         .await;
     }
-    apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
+    filter_listed_off_worker(&mut filtered_sessions, &filters).await;
     let reconciled_store_candidate_count = filtered_sessions.len();
     let appended_legacy = append_legacy_recording_sessions(
         &state,
@@ -5534,7 +5534,7 @@ pub async fn list_sessions(
         &local_fleet_ids,
         &mut filtered_sessions,
     );
-    sort_sessions_newest_first(&mut filtered_sessions);
+    sort_listed_off_worker(&mut filtered_sessions).await;
 
     let removed_store_candidates =
         store_candidate_count.saturating_sub(reconciled_store_candidate_count);
@@ -5821,9 +5821,46 @@ fn session_list_next_page(
 /// that recorder reported its agent's end
 /// ([`reconcile_session_with_live_recorder_flag`]). So only those sessions'
 /// stored recording summaries are read (none, usually), never the page's.
+/// Run the session list's synchronous work over a whole store page on the
+/// blocking pool, not on an async worker (production 0.6.18, 2026-12-01: with
+/// tens of thousands of sessions, the list's per-row loops and its sort held
+/// a worker for hundreds of ms per poll, and with 2-3 workers two lists in
+/// flight stalled the whole hub; lists took 13 s at p50). A panic in `work`
+/// is raised again here, as if it ran inline.
+async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("the session list's blocking section did not run: {error}"),
+    }
+}
+
+/// [`apply_recording_reconciled_filters`] over the whole list, off the async
+/// worker ([`off_worker`]).
+async fn filter_listed_off_worker(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    let mut owned = std::mem::take(sessions);
+    let filters = filters.clone();
+    *sessions = off_worker(move || {
+        apply_recording_reconciled_filters(&mut owned, &filters);
+        owned
+    })
+    .await;
+}
+
+/// [`sort_sessions_newest_first`] over the whole list, off the async worker
+/// ([`off_worker`]).
+async fn sort_listed_off_worker(sessions: &mut Vec<Session>) {
+    let mut owned = std::mem::take(sessions);
+    *sessions = off_worker(move || {
+        sort_sessions_newest_first(&mut owned);
+        owned
+    })
+    .await;
+}
+
 async fn reconcile_listed_sessions_with_live_recorder_processes(
     state: &AppState,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
     live_recorder_session_ids: &HashSet<String>,
 ) {
     let interrupted: Vec<String> = sessions
@@ -5842,16 +5879,22 @@ async fn reconcile_listed_sessions_with_live_recorder_processes(
     } else {
         crate::recording_summaries::listed_summaries(state, &interrupted).await
     };
-    for session in sessions {
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
-    }
+    let mut owned = std::mem::take(sessions);
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            let execution_ended = summaries
+                .get(&session.id)
+                .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
+            reconcile_session_with_live_recorder_flag(
+                session,
+                live.contains(&session.id),
+                execution_ended,
+            );
+        }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile a page of listed sessions with their recordings and with the
@@ -5863,7 +5906,7 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     live_recorder_session_ids: &HashSet<String>,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
 ) {
     if !allow_unscoped_sessions(state) || state.config.recordings_dir.is_none() {
         return;
@@ -5871,19 +5914,25 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
-    for session in sessions {
-        match summaries.get(&session.id) {
-            Some(summary) => reconcile_listed_session_with_summary(
-                session,
-                summary,
-                listed_agent_config_authority(
-                    persisted_agent_config_states.get(&session.id).copied(),
+    // Per row, over the whole page: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let persisted = persisted_agent_config_states.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            match summaries.get(&session.id) {
+                Some(summary) => reconcile_listed_session_with_summary(
+                    session,
+                    summary,
+                    listed_agent_config_authority(persisted.get(&session.id).copied()),
+                    &live,
                 ),
-                live_recorder_session_ids,
-            ),
-            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
+                None => reconcile_with_live_recorder(session, &live, None),
+            }
         }
-    }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile one listed session with its recording's summary and the
@@ -6002,21 +6051,33 @@ async fn append_legacy_recording_sessions(
         .collect::<Vec<_>>();
     let mut summaries = crate::recording_summaries::listed_summaries(state, &unlisted).await;
 
-    for session_id in candidates {
-        if existing_ids.contains(session_id) {
-            continue;
+    // Per candidate: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let candidates = candidates.to_vec();
+    let tenant_ctx = tenant_ctx.clone();
+    let filters = filters.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session_id in &candidates {
+            if existing_ids.contains(session_id) {
+                continue;
+            }
+            let Some(summary) = summaries.remove(session_id) else {
+                continue;
+            };
+            let Some(legacy) =
+                recording_only_session(&tenant_ctx, session_id, summary, &filters, |id| {
+                    live.contains(id)
+                })
+            else {
+                continue;
+            };
+            existing_ids.insert(session_id.clone());
+            owned.push(legacy);
         }
-        let Some(summary) = summaries.remove(session_id) else {
-            continue;
-        };
-        let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
-            live_recorder_session_ids.contains(id)
-        }) else {
-            continue;
-        };
-        existing_ids.insert(session_id.clone());
-        sessions.push(legacy);
-    }
+        owned
+    })
+    .await;
     sessions.len().saturating_sub(initial_len)
 }
 
@@ -18510,7 +18571,7 @@ mod tests {
         }
     }
 
-    fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
+    pub(super) fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
             cost: None,
             id: id.to_string(),
@@ -20069,6 +20130,40 @@ mod tests {
         .expect("remove a recording");
         crate::recording_summaries::catch_up(&state).await.expect("catch up");
         assert_eq!(row("backfilled-1").await, None, "a gone recording's");
+    }
+
+    /// 0.6.18 on production (2026-11-30): a list's recording summaries were
+    /// parsed (each row's fold state) on the async worker that ran the list,
+    /// holding it 100-700 ms. They are parsed on the blocking pool: on a
+    /// runtime whose threads are named as the server's
+    /// (`ah_hub_metrics::runtime`), every parse runs on an `ah-blocking-`
+    /// thread, none on an `ah-worker-`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lists_recording_summaries_are_parsed_off_the_async_workers() {
+        let runtime =
+            ah_hub_metrics::runtime::multi_thread_builder(Some(1)).build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().expect("recordings tempdir");
+            let recordings_dir = temp.path().join("recordings");
+            let state = recordings_state(&recordings_dir).await;
+            let ids = ["parsed-0", "parsed-1"].map(str::to_string);
+            for id in &ids {
+                record_status(&state_registry(&state), id, SessionStatus::Running, 0);
+            }
+            summary_maintainer(&state).settle().await;
+            crate::recording_summaries::PARSE_THREADS.lock().unwrap().clear();
+            let summaries = crate::recording_summaries::listed_summaries(&state, &ids).await;
+            assert_eq!(summaries.len(), 2, "both recordings are listed");
+            let threads = crate::recording_summaries::PARSE_THREADS.lock().unwrap().clone();
+            assert!(!threads.is_empty(), "the list parsed its rows");
+            assert!(
+                threads
+                    .iter()
+                    .all(|thread| thread.starts_with(ah_hub_metrics::runtime::BLOCKING_PREFIX)),
+                "parsed on the blocking pool only: {threads:?}"
+            );
+        });
     }
 
     /// Deleting a session removes its recording summary at once, so neither
@@ -24519,6 +24614,100 @@ mod recorder_table_tests {
         assert!(
             u128::from(walks) <= windows,
             "{walks} walks in {elapsed:?} for 41 readers: they must share one per window"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod list_off_worker_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Production 0.6.18 (2026-12-01): the session list's synchronous work
+    /// over a whole store page (the per-row reconciles, the legacy append,
+    /// the recording-reconciled filters and the sort) ran on the async
+    /// worker, so two lists in flight stalled a 2-3 worker hub. It now runs on
+    /// the blocking pool ([`off_worker`]).
+    ///
+    /// The premise is measured first: the list's filter and sort over the
+    /// page, inline, take at least 30 ms, else the page is too small to tell.
+    /// Then, on a 1-worker runtime, the same work runs spawned beside a probe
+    /// that sleeps 5 ms at a time, and the probe is never late by a third of
+    /// the work.
+    ///
+    /// Revert check: run [`off_worker`]'s work inline (on the worker), and the
+    /// probe is late by about the whole work.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_lists_whole_page_work_runs_off_the_async_worker() {
+        const SESSIONS: usize = 120_000;
+        let now = Utc::now();
+        let sessions = (0..SESSIONS)
+            .map(|index| {
+                let status = if index % 3 == 0 {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Running
+                };
+                let started = now - chrono::Duration::seconds(i64::try_from(index).expect("index"));
+                super::tests::test_session(&format!("off-worker-{index:06}"), status, started)
+            })
+            .collect::<Vec<_>>();
+        let filters = FilterQuery {
+            status: Some("running".to_string()),
+            ..FilterQuery::default()
+        };
+
+        let mut inline = sessions.clone();
+        let started = Instant::now();
+        apply_recording_reconciled_filters(&mut inline, &filters);
+        sort_sessions_newest_first(&mut inline);
+        let work = started.elapsed();
+        assert!(
+            work >= Duration::from_millis(30),
+            "premise: the filter and sort of {SESSIONS} sessions took {work:?}; too small to tell"
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (worst, listed) = runtime.block_on(async move {
+            let stop = Arc::new(AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let asleep = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        worst = worst.max(asleep.elapsed().saturating_sub(Duration::from_millis(5)));
+                    }
+                    worst
+                }
+            });
+            // Let the probe take its first tick before the work starts.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listed = tokio::spawn(async move {
+                let mut sessions = sessions;
+                filter_listed_off_worker(&mut sessions, &filters).await;
+                sort_listed_off_worker(&mut sessions).await;
+                sessions
+            })
+            .await
+            .expect("the list's work");
+            stop.store(true, Ordering::Relaxed);
+            (probe.await.expect("the probe"), listed)
+        });
+        assert_eq!(listed, inline, "the same list, filtered and sorted");
+        assert!(
+            worst < work / 3,
+            "the async worker was held {worst:?} while the list's work ({work:?} inline) ran"
         );
     }
 }
