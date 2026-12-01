@@ -1,3 +1,5 @@
+<!-- cspell:words Qubes decentralised dockable -->
+
 <!-- cspell:ignore GEID GEIDs -->
 
 <!-- cspell:words capchas -->
@@ -283,3 +285,15 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1088: in a multi-language native binary, the entry point's language is `primary`.
 - 2026-12-01 — Q-1089: `paths.dat` records state their kind and lengths explicitly; 0x1f never splits a record.
 - 2026-12-01 — Q-1090: a snapshot's page stays `/s/<id>`; its immutable bytes live at a separate bundle path.
+
+## 2026-12-01: new ReproOS specs, and questions about new specs come first (operator)
+
+The operator asked for six new ReproOS requirements to be captured in the specs (an Android-based mobile edition
+with an agent-driven build loop and a multi-screen dockable shell; the catalog extended to Android and iOS with
+desktop-described phone configuration and a user-defined store; personal cloud services from privacy-preserving
+ReproOS instances; an install-time hardened mode in the style of QubesOS; Input Magic on by default; groups
+connected through the Metacraft VPN or a decentralised VPN). Decision: the catalog covers Android and iOS with
+what is practical as cross-OS portability. Rule: questions raised while writing new specs or reviewing them go to
+the question broker with higher priority than the review backlog, because the operator wants new specs finalized for
+planning sooner. A spec-writing session works from `experiment/filing-briefs/new-specs-reproos.md`; the manager
+turns the new files into review bundles afterwards.
