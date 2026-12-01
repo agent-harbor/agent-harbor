@@ -72,7 +72,7 @@ pub use capture::{
     AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,
     FakeAudioCaptureBackend, PlatformAudioDiagnostic, run_platform_audio_diagnostic,
 };
-pub use config::VoiceConfig;
+pub use config::{VoiceConfig, VoiceNotesConfig};
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
