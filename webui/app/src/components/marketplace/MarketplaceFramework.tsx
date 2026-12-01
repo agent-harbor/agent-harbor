@@ -56,7 +56,7 @@ function pieceSummary(extra: MarketplaceExtensionSummary): {
 export type MarketplaceApi = Pick<
   typeof apiClient,
   | 'browseMarketplace'
-  | 'listExtras'
+  | 'listExtensions'
   | 'setExtensionDefaults'
   | 'reloadConfig'
   | 'planExtensionInstall'
@@ -72,7 +72,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
     api.browseMarketplace(),
   );
   const [effective, { refetch: refetchEffective }] = createResource<ExtensionsListResponse>(() =>
-    api.listExtras(),
+    api.listExtensions(),
   );
   const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);

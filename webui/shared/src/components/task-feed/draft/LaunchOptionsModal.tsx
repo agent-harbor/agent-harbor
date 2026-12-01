@@ -99,13 +99,13 @@ export function parseRequiredFeatures(text: string): string[] {
  * Only `affects_sessions = true` Extensions are offered here — a `[[ui_plugins]]`-only
  * Extension (`affectsSessions === false`) is a workspace surface, not a per-task
  * session selection, so the dialog silently filters it out. The offered set is
- * sourced from the EX17 enablement list (`listExtras` / `getExtensionDefaults`); each
+ * sourced from the EX17 enablement list (`listExtensions` / `getExtensionDefaults`); each
  * entry carries its effective enablement (`enabledByDefault`) plus the EX13
  * `[[options]]` schema + resolved scope options, so the toggle can layer per-task
  * option overrides on top.
  */
 export interface LaunchExtensionOption {
-  /** The Extension name (`extras.<name>`). */
+  /** The Extension name (`extensions.<name>`). */
   name: string;
   /** Human-readable title (falls back to the name). */
   title?: string;
@@ -143,7 +143,7 @@ export interface LaunchOptionsModalProps {
    * dialog filters out any `affectsSessions === false` (`[[ui_plugins]]`-only)
    * entry, since those are workspace surfaces rather than per-task selections.
    */
-  extras?: LaunchExtensionOption[];
+  extensions?: LaunchExtensionOption[];
   /**
    * The fleet targets the dialog offers (Self-Hosted-Fleet M14). Absent or
    * empty: the task runs on this machine and no Fleet section is shown.
@@ -378,14 +378,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   };
 
   // Per-task Extensions (EX13/EX17): only session-affecting Extensions are offered.
-  const offeredExtras = () => (props.extras ?? []).filter(e => e.affectsSessions !== false);
-  const [extrasState, setExtensionsState] = createSignal<Record<string, ExtensionToggleState>>({});
+  const offeredExtensions = () => (props.extensions ?? []).filter(e => e.affectsSessions !== false);
+  const [extensionsState, setExtensionsState] = createSignal<Record<string, ExtensionToggleState>>(
+    {},
+  );
 
   const extraEnabled = (extra: LaunchExtensionOption): boolean =>
-    extrasState()[extra.name]?.enabled ?? extra.enabledByDefault;
+    extensionsState()[extra.name]?.enabled ?? extra.enabledByDefault;
 
   const extraOptionValue = (extra: LaunchExtensionOption, key: string): string =>
-    extrasState()[extra.name]?.options?.[key] ?? '';
+    extensionsState()[extra.name]?.options?.[key] ?? '';
 
   const setExtensionEnabled = (extra: LaunchExtensionOption, enabled: boolean) => {
     setExtensionsState(prev => {
@@ -513,7 +515,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     // carried on the task-create request (EX13).
     const current: LaunchOptions = {
       ...options(),
-      extensions: buildExtensionsRequest(offeredExtras(), extrasState()),
+      extensions: buildExtensionsRequest(offeredExtensions(), extensionsState()),
       fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
       accountChoices: accountChoices(),
       ...(props.sendTo ? { sendTo: sendTo(), sendToModel: sendToModel() } : {}),
@@ -883,11 +885,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </Show>
           </Show>
 
-          <Show when={offeredExtras().length > 0}>
+          <Show when={offeredExtensions().length > 0}>
             {/* EX13/EX17: per-task session-affecting Extensions toggles. */}
             <OptionSection title="Extensions (this task)">
-              <div class="space-y-3" data-testid="launch-extras-section">
-                <For each={offeredExtras()}>
+              <div class="space-y-3" data-testid="launch-extensions-section">
+                <For each={offeredExtensions()}>
                   {extra => (
                     <div class="space-y-2">
                       <FieldRow label={extra.title ?? extra.name}>
