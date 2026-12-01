@@ -90,7 +90,7 @@ pub const FOLD_VERSION: i64 = 3;
 pub const FOLD_COMPATIBLE_FROM: i64 = 2;
 
 /// Whether a row of `fold_version` is current ([`FOLD_COMPATIBLE_FROM`]).
-fn fold_current(fold_version: i64) -> bool {
+pub(crate) fn fold_current(fold_version: i64) -> bool {
     (FOLD_COMPATIBLE_FROM..=FOLD_VERSION).contains(&fold_version)
 }
 

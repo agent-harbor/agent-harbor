@@ -1035,11 +1035,16 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
 /// ([`catch_up_statuses`]). A failure to read the rows is logged and leaves
 /// the sessions as they are: a read answers without the rows rather than
 /// failing.
+///
+/// A session with no current row is queued for its derivation
+/// ([`derive_if_stale`], 0.6.18 HF-waitstate); the read answers without it.
 pub async fn copy_rows_into<'a>(
     state: &crate::state::AppState,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
-    copy_rows_from_pool_into(state.db.pool(), sessions).await;
+    for session_id in copy_rows_reporting_stale(state.db.pool(), sessions).await {
+        derive_if_stale(state, &session_id, None);
+    }
 }
 
 /// Whether `session_id` waits for input, from its wait row alone, read on
@@ -1081,6 +1086,7 @@ pub async fn awaits_input_of(
                 .await
         }
     };
+    derive_if_stale(state, session_id, record.as_ref());
     awaits_from(state, session_id, record.as_ref(), status)
 }
 
@@ -1724,9 +1730,19 @@ pub async fn copy_rows_from_pool_into<'a>(
     pool: &sqlx::AnyPool,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
+    copy_rows_reporting_stale(pool, sessions).await;
+}
+
+/// [`copy_rows_from_pool_into`], returning the ids of the sessions whose row
+/// is missing or not current ([`is_current`]); none when the rows could not
+/// be read.
+async fn copy_rows_reporting_stale<'a>(
+    pool: &sqlx::AnyPool,
+    sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
+) -> Vec<String> {
     let mut sessions = sessions.into_iter().collect::<Vec<_>>();
     if sessions.is_empty() {
-        return;
+        return Vec::new();
     }
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     if let Err(error) = catch_up_statuses(pool, Some(&ids)).await {
@@ -1736,19 +1752,22 @@ pub async fn copy_rows_from_pool_into<'a>(
         Ok(records) => records,
         Err(error) => {
             tracing::warn!("reading the sessions' wait states failed: {error:#}");
-            return;
+            return Vec::new();
         }
     };
     let by_id = records
         .iter()
         .map(|record| (record.session_id.as_str(), record))
         .collect::<std::collections::HashMap<_, _>>();
+    let mut stale = Vec::new();
     for session in &mut sessions {
-        copy_into(
-            &mut session.activity,
-            by_id.get(session.id.as_str()).copied(),
-        );
+        let record = by_id.get(session.id.as_str()).copied();
+        if !record.is_some_and(is_current) {
+            stale.push(session.id.clone());
+        }
+        copy_into(&mut session.activity, record);
     }
+    stale
 }
 
 /// The wait `record` says once re-projected with `status`, its session's
@@ -1955,21 +1974,19 @@ async fn history_of(
     }
 }
 
-/// Rebuild `session_id`'s row from its whole history in `source`
-/// (`origin = backfill`), projected with the session's status (the
-/// `sessions` row's, else its recording's). The row's version is read
-/// before the history, so a write since then makes [`commit_rebuilt`]
-/// refuse it. `None` when the history cannot be read now.
-pub async fn rebuild_row(
+/// What a rebuild of `session_id`'s row starts from: its row now (read
+/// first, so a write after it makes [`commit_rebuilt`] refuse the rebuild), an
+/// empty `backfill` row projected with the session's status (the `sessions`
+/// row's, else its recording's), and that status.
+async fn empty_row_of(
     pool: &sqlx::AnyPool,
-    source: &HistorySource,
     session_id: &str,
-    caller: &'static str,
-) -> anyhow::Result<Option<RebuiltRow>> {
+) -> anyhow::Result<(
+    Option<SessionWaitStateRecord>,
+    WaitStateRow,
+    Option<SessionStatus>,
+)> {
     let current = SessionWaitStateStore::get(pool, session_id).await?;
-    let Some(history) = history_of(pool, source, session_id, caller).await? else {
-        return Ok(None);
-    };
     let meta = {
         let mut conn = pool.acquire().await?;
         session_meta(&mut conn, session_id).await?
@@ -1983,13 +2000,72 @@ pub async fn rebuild_row(
             .and_then(SessionStatus::from_wire_str),
     };
     let (org_id, team_id) = meta.map_or((None, None), |meta| (meta.org_id, meta.team_id));
-    let mut row = WaitStateRow::empty(
+    let row = WaitStateRow::empty(
         session_id,
         org_id,
         team_id,
         status.clone(),
         WaitStateOrigin::Backfill,
     );
+    Ok((current, row, status))
+}
+
+/// `row` (empty, projected with the status) as the session's row, from its
+/// status alone: it keeps the stream marks the current row had (none: 0), so
+/// an event that still comes is folded over it as over any row.
+fn status_only(
+    mut row: WaitStateRow,
+    current: Option<&SessionWaitStateRecord>,
+) -> anyhow::Result<RebuiltRow> {
+    if let Some(current) = current {
+        row.store_seq = current.store_seq;
+        row.recording_seq = current.recording_seq;
+    }
+    Ok(RebuiltRow {
+        record: row.to_record()?,
+        expected_version: current.map(|current| current.version),
+    })
+}
+
+/// `session_id`'s row from its status alone ([`status_only`]) when that
+/// status is still one `accept` takes; `None` otherwise (it changed since the
+/// caller decided).
+async fn rebuild_from_status(
+    pool: &sqlx::AnyPool,
+    session_id: &str,
+    accept: impl Fn(&SessionStatus) -> bool,
+) -> anyhow::Result<Option<RebuiltRow>> {
+    let (current, row, status) = empty_row_of(pool, session_id).await?;
+    if !status.as_ref().is_some_and(accept) {
+        return Ok(None);
+    }
+    Ok(Some(status_only(row, current.as_ref())?))
+}
+
+/// Rebuild `session_id`'s row from its whole history in `source`
+/// (`origin = backfill`), projected with the session's status (the
+/// `sessions` row's, else its recording's). The row's version is read
+/// before the history, so a write since then makes [`commit_rebuilt`]
+/// refuse it. `None` when the history cannot be read now.
+///
+/// A `cancelled` or `reclaimed` session's row comes from its status alone,
+/// with no replay (0.6.18 HF-waitstate): those statuses end every wait
+/// ([`crate::inbox::dismisses`]), so its history cannot put it in the inbox.
+/// The row keeps the stream marks it had (none: 0), so an event that still
+/// comes is folded over it as over any row.
+pub async fn rebuild_row(
+    pool: &sqlx::AnyPool,
+    source: &HistorySource,
+    session_id: &str,
+    caller: &'static str,
+) -> anyhow::Result<Option<RebuiltRow>> {
+    let (current, mut row, status) = empty_row_of(pool, session_id).await?;
+    if status.as_ref().is_some_and(crate::inbox::dismisses) {
+        return Ok(Some(status_only(row, current.as_ref())?));
+    }
+    let Some(history) = history_of(pool, source, session_id, caller).await? else {
+        return Ok(None);
+    };
     // Folded in the history's order; the positions only order the replay,
     // the marks are the history's own.
     for (index, event) in history.events.iter().enumerate() {
@@ -2047,25 +2123,363 @@ pub struct BackfillPass {
     /// period (`skipped`).
     pub unreadable: usize,
     /// The rests it took ([`crate::background_pace::Pace`]): one after each
-    /// session it read, so the pass is paced like the recordings' backfill.
+    /// session it read or checked, so the pass is paced like the recordings'
+    /// backfill.
     pub rested: usize,
+    /// Old ended sessions it checked for a stored operator-wait event
+    /// ([`SessionWaitStateStore::operator_wait_check`]), replayed or not.
+    pub checked: usize,
+    /// Of those, the sessions with none, whose row it wrote from their
+    /// status alone (no replay), so no later start checks them again.
+    pub from_status: usize,
+    /// Sessions taken from the lazy queue whose row was already current:
+    /// not replayed.
+    pub current: usize,
 }
 
 impl BackfillPass {
-    /// Whether the pass found any session to rebuild.
+    /// Whether the pass found any session to rebuild or check.
     pub fn found_work(&self) -> bool {
-        self.built + self.overtaken + self.unreadable > 0
+        self.built + self.overtaken + self.unreadable + self.checked + self.current > 0
+    }
+}
+
+/// The most ids [`LazyQueue`] holds; a read past it drops the oldest, which a
+/// later read queues again.
+pub const LAZY_QUEUE_BOUND: usize = 256;
+
+/// The ended sessions a read found without a current row (none, `partial`, or
+/// of another [`WAIT_FOLD_VERSION`]), oldest first, for the backfill to derive
+/// one at a time on its own task (0.6.18 HF-waitstate): an ended session's
+/// wait state is derived on its first read, not at start. Bounded
+/// ([`LAZY_QUEUE_BOUND`]), drops the oldest when full, and never holds an id
+/// twice.
+#[derive(Default)]
+pub struct LazyQueue {
+    ids: std::sync::Mutex<LazyIds>,
+    wake: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct LazyIds {
+    order: std::collections::VecDeque<String>,
+    queued: std::collections::HashSet<String>,
+}
+
+impl LazyQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LazyIds> {
+        self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue `session_id` (nothing when it is queued already), dropping the
+    /// oldest id when the queue is full. Wakes the backfill.
+    pub fn push(&self, session_id: &str) {
+        let metrics = ah_hub_metrics::hub();
+        let len = {
+            let mut ids = self.lock();
+            if ids.queued.contains(session_id) {
+                return;
+            }
+            if ids.order.len() >= LAZY_QUEUE_BOUND {
+                if let Some(oldest) = ids.order.pop_front() {
+                    ids.queued.remove(&oldest);
+                    metrics.wait_state_lazy_total.with(&["dropped"]).inc();
+                }
+            }
+            ids.queued.insert(session_id.to_string());
+            ids.order.push_back(session_id.to_string());
+            ids.order.len()
+        };
+        metrics.wait_state_lazy_queued.with(&[]).set(len as f64);
+        self.wake.notify_one();
+    }
+
+    /// The oldest queued id, if any.
+    fn pop(&self) -> Option<String> {
+        let (id, len) = {
+            let mut ids = self.lock();
+            let id = ids.order.pop_front()?;
+            ids.queued.remove(&id);
+            (id, ids.order.len())
+        };
+        ah_hub_metrics::hub().wait_state_lazy_queued.with(&[]).set(len as f64);
+        Some(id)
+    }
+
+    /// How many ids are queued.
+    pub fn len(&self) -> usize {
+        self.lock().order.len()
+    }
+
+    /// Whether nothing is queued.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The lazy queue of each database (tests run several servers in one
+/// process).
+static LAZY_QUEUES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, Arc<LazyQueue>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// `state`'s database's [`LazyQueue`].
+pub fn lazy_queue(state: &crate::state::AppState) -> Arc<LazyQueue> {
+    let mut queues = LAZY_QUEUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(queues.entry(database_scope(state)).or_default())
+}
+
+/// Whether `record` is a row the backfill would leave as it is: complete
+/// (not `partial`) and of this build's [`WAIT_FOLD_VERSION`].
+fn is_current(record: &SessionWaitStateRecord) -> bool {
+    record.origin != WaitStateOrigin::Partial && record.fold_version == WAIT_FOLD_VERSION
+}
+
+/// After a read of `session_id`'s row (`record`, `None`: it has none), queue
+/// the session for its derivation when the row is missing or stale (0.6.18
+/// HF-waitstate). The read itself answers at once from what is there: no
+/// row reads as [`UNKNOWN_STATE`], with no inbox item, and counts in the
+/// inbox's `unknown`, until the backfill has derived it and wakes the
+/// inbox's readers.
+pub(crate) fn derive_if_stale(
+    state: &crate::state::AppState,
+    session_id: &str,
+    record: Option<&SessionWaitStateRecord>,
+) {
+    if record.is_some_and(is_current) || !rows_kept(state) {
+        return;
+    }
+    lazy_queue(state).push(session_id);
+}
+
+/// How the backfill treats a session of `status` with no current row at start
+/// (0.6.18 HF-waitstate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtStart {
+    /// Not ended: derived first.
+    Live,
+    /// `cancelled` or `reclaimed`: every wait is over, so its row comes from
+    /// the status alone ([`rebuild_row`]), with no replay.
+    StatusOnly,
+    /// `stopped` or `interrupted`: the execution ended, not the session, so
+    /// any wait it held is still open (NI-OD5); derived at start, whatever
+    /// its age.
+    Dormant,
+    /// Another final status (`completed`, `failed`, `finished`): only a
+    /// question, permission gate, login or approval outlives it, so it is
+    /// replayed at start only when its stored events hold one; else its row
+    /// comes from its status alone (not waiting), once.
+    IfOperatorWait,
+}
+
+fn at_start(status: &SessionStatus) -> AtStart {
+    if !status.is_terminal() {
+        AtStart::Live
+    } else if crate::inbox::dismisses(status) {
+        AtStart::StatusOnly
+    } else if crate::inbox::ends_only_the_execution(status) {
+        AtStart::Dormant
+    } else {
+        AtStart::IfOperatorWait
+    }
+}
+
+/// The stored spelling of every status `at_start` puts in `class`.
+fn statuses_at_start(class: AtStart) -> Vec<String> {
+    crate::roster::ALL_STATUSES
+        .into_iter()
+        .filter(|status| at_start(status) == class)
+        .map(crate::models::DatabaseSessionStore::session_status_to_string)
+        .collect()
+}
+
+/// How many old ended sessions one page of the operator-wait sweep reads.
+const SWEEP_PAGE: i64 = 64;
+
+/// The read rate the operator-wait checks keep to, in bytes per second of
+/// `session_events` rows read (estimated, [`Backfill::row_bytes`]): a
+/// background trickle beside the hub's own reads (0.6.18 HF-waitstate). The
+/// one place the rate is set. SQLite reads through the page cache (no
+/// `O_DIRECT`), so the one-time pass over the old sessions' events (~40 GB
+/// on production) also passes through it; a lower rate gives the hub's hot
+/// pages more time between evictions.
+pub const OPERATOR_WAIT_CHECK_BYTES_PER_SEC: u64 = 2 << 20;
+
+/// The bytes per event row the sweep budgets when the database gives no
+/// estimate ([`SessionWaitStateStore::event_row_bytes_estimate`]).
+const DEFAULT_ROW_BYTES: u64 = 1024;
+
+/// What the backfill keeps between its passes.
+pub struct Backfill {
+    /// Sessions whose history could not be read: passed over until the next
+    /// idle period.
+    pub skipped: std::collections::HashSet<String>,
+    /// The sessions reads found without a current row.
+    lazy: Arc<LazyQueue>,
+    /// Where the sweep of the old `completed`/`failed`/`finished` sessions
+    /// for an operator wait is: the last checked `(started_at, id)`.
+    sweep_after: Option<(String, String)>,
+    /// Whether that sweep reached the end. It runs once per process: a
+    /// session that ends later is derived while it is recent.
+    swept: bool,
+    /// The bytes one event row read costs, estimated once.
+    row_bytes: Option<u64>,
+}
+
+impl Backfill {
+    /// The backfill of `state`'s server, with its database's lazy queue.
+    pub fn for_server(state: &crate::state::AppState) -> Self {
+        Self::with_queue(lazy_queue(state))
+    }
+
+    /// A backfill that drains `lazy`.
+    pub fn with_queue(lazy: Arc<LazyQueue>) -> Self {
+        Self {
+            skipped: std::collections::HashSet::new(),
+            lazy,
+            sweep_after: None,
+            swept: false,
+            row_bytes: None,
+        }
+    }
+}
+
+/// What the operator-wait check says of an old `completed`, `failed` or
+/// `finished` session (0.6.18 HF-waitstate).
+enum CheckVerdict {
+    /// A stored event opens a wait for the operator: replay.
+    Wait,
+    /// Its history is provably all in `session_events` (no recording file and
+    /// no recording summary) and none opens a wait: its row may come from its
+    /// status alone.
+    Clear,
+    /// Its recording is summarized completely by a version 2 summary, which
+    /// kept the inbox's fold ([`crate::inbox::WaitFold`]): the fold decides,
+    /// projected with the session's status (a wait: replay; none: from the
+    /// status alone).
+    Summary(Box<crate::inbox::WaitFold>),
+    /// It has a recording no summary answers for (none, a version 3 one that
+    /// keeps no fold, a stalled or partial one): replay. Production's
+    /// history is in the recordings (`session_events` holds almost nothing),
+    /// so an empty store says nothing of what the recording holds.
+    Unknown,
+}
+
+impl CheckVerdict {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Wait => "matched",
+            Self::Clear => "clear",
+            Self::Summary(_) => "summary",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The operator-wait check of `session_id` and the store rows it read
+/// ([`CheckVerdict`]). Reads the session's stored event kinds, its
+/// recording summary and the recording file's length; never the recording.
+async fn operator_wait_verdict(
+    pool: &sqlx::AnyPool,
+    source: &HistorySource,
+    session_id: &str,
+) -> anyhow::Result<(CheckVerdict, u64)> {
+    let check = SessionWaitStateStore::operator_wait_check(pool, session_id).await?;
+    if check.matched {
+        return Ok((CheckVerdict::Wait, check.rows));
+    }
+    let summary = ah_local_db::RecordingSummaries::get(pool, session_id).await?;
+    let file_len = match source {
+        HistorySource::Recordings(dir) => {
+            tokio::fs::metadata(crate::ahr_events::events_ahr_path(dir, session_id))
+                .await
+                .ok()
+                .map(|metadata| metadata.len())
+        }
+        HistorySource::Store => None,
+    };
+    let verdict = match (summary, file_len) {
+        (None, None) => CheckVerdict::Clear,
+        (Some(summary), Some(len)) => match summarized_wait(&summary, len) {
+            Some(fold) => CheckVerdict::Summary(Box::new(fold)),
+            None => CheckVerdict::Unknown,
+        },
+        _ => CheckVerdict::Unknown,
+    };
+    Ok((verdict, check.rows))
+}
+
+/// The inbox's fold a version 2 recording summary kept (its `fold_state`'s
+/// `wait`), when the summary covers the whole recording now `file_len` bytes
+/// long: current, not stalled, folded to its end, and the file unchanged
+/// since. `None` otherwise, or when the fold cannot be read.
+fn summarized_wait(
+    summary: &ah_local_db::RecordingSummaryRecord,
+    file_len: u64,
+) -> Option<crate::inbox::WaitFold> {
+    let whole = !summary.stalled
+        && crate::recording_summaries::fold_current(summary.fold_version)
+        && summary.folded_offset == summary.recording_len
+        && u64::try_from(summary.recording_len).ok() == Some(file_len);
+    if !whole {
+        return None;
+    }
+    let state: serde_json::Value = serde_json::from_str(&summary.fold_state).ok()?;
+    serde_json::from_value(state.get("wait")?.clone()).ok()
+}
+
+/// Whether a backfill batch is full.
+fn full(batch: &[(String, &'static str)]) -> bool {
+    batch.len() >= BACKFILL_BATCH
+}
+
+/// Add `ids` to `batch` (as `caller`), up to [`BACKFILL_BATCH`], passing
+/// over those skipped or already in it.
+fn take_into(
+    batch: &mut Vec<(String, &'static str)>,
+    ids: Vec<String>,
+    skipped: &std::collections::HashSet<String>,
+    caller: &'static str,
+) {
+    for id in ids {
+        if full(batch) {
+            return;
+        }
+        if !skipped.contains(&id) && !batch.iter().any(|(queued, _)| *queued == id) {
+            batch.push((id, caller));
+        }
     }
 }
 
 /// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`]: the active
-/// sessions first (their rows are the ones the inbox and the cards need),
-/// then the rest of the `sessions` table newest first, then the
-/// recording-only sessions. Each is rebuilt from its history and written over
-/// the version it read ([`rebuild_row`], [`commit_rebuilt`]). Sessions in
-/// `skipped` (their history could not be read in an earlier pass) are passed
-/// over, and those this pass cannot read are added to it.
+/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], in this order
+/// (0.6.18 HF-waitstate):
+///
+/// 1. the active sessions (their rows are the ones the inbox and the cards
+///    need);
+/// 2. the sessions that ended within the prompt cache's lifetime
+///    ([`crate::cache_warmth::cold_after`], 1 h), every `partial` row, and the
+///    recording-only sessions whose recording changed within it;
+/// 3. the sessions a read found without a current row (the [`LazyQueue`]),
+///    oldest read first, each replayed only if its row is still not current
+///    (`wait_state_lazy`);
+/// 4. the older ended sessions: the `cancelled` and `reclaimed` ones from
+///    their status alone (no replay); the `stopped` and `interrupted` ones,
+///    replayed; and the `completed`, `failed` and `finished` ones, each
+///    checked once for a stored question, permission gate, login or approval
+///    ([`SessionWaitStateStore::operator_wait_check`]): replayed when it holds
+///    one, else its row comes from its status alone (not waiting), so the
+///    check is never made again. The checks read event rows at
+///    [`OPERATOR_WAIT_CHECK_BYTES_PER_SEC`] at most (estimated, [`OPERATOR_WAIT_CHECK_BYTES_PER_SEC`]), one session at a time.
+///
+/// A session not reached yet (and an old recording-only one, whose events
+/// are not in the store) is derived on its first read (3). Before it is, it
+/// reads as [`UNKNOWN_STATE`] and counts in the inbox's `unknown`
+/// ([`SessionWaitStateStore::progress`]). Each session is rebuilt from its
+/// history and written over the version it read ([`rebuild_row`],
+/// [`commit_rebuilt`]). Sessions in `skipped` (their history could not be
+/// read in an earlier pass) are passed over, and those this pass cannot read
+/// are added to it.
 ///
 /// Paced ([`crate::background_pace::Pace`]): one session at a time, with a
 /// rest after each of three times its work (longer while the pool is busy),
@@ -2077,53 +2491,199 @@ impl BackfillPass {
 pub async fn backfill_pass(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
-    skipped: &mut std::collections::HashSet<String>,
+    backfill: &mut Backfill,
 ) -> anyhow::Result<BackfillPass> {
-    let limit = i64::try_from(BACKFILL_BATCH + skipped.len()).unwrap_or(i64::MAX);
-    let active = crate::roster::active_statuses()
-        .map(crate::models::DatabaseSessionStore::session_status_to_string)
-        .collect::<Vec<_>>();
-    let mut batch = SessionWaitStateStore::missing_or_stale_in_statuses(
-        pool,
-        &active,
-        limit,
-        WAIT_FOLD_VERSION,
-    )
-    .await?;
-    batch.retain(|session_id| !skipped.contains(session_id));
-    if batch.len() < BACKFILL_BATCH {
-        let mut rest =
-            SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
-        rest.retain(|session_id| !skipped.contains(session_id) && !batch.contains(session_id));
-        batch.extend(rest);
-    }
-    if batch.len() < BACKFILL_BATCH {
-        let mut recorded =
-            SessionWaitStateStore::recording_only_missing_or_stale(pool, limit, WAIT_FOLD_VERSION)
-                .await?;
-        recorded.retain(|session_id| !skipped.contains(session_id));
-        batch.extend(recorded);
-    }
-    batch.truncate(BACKFILL_BATCH);
+    let limit = i64::try_from(BACKFILL_BATCH + backfill.skipped.len()).unwrap_or(i64::MAX);
     let pace = crate::background_pace::Pace::new(Some(pool.clone()));
     let mut pass = BackfillPass::default();
-    for session_id in batch {
+    let mut batch: Vec<(String, &'static str)> = Vec::with_capacity(BACKFILL_BATCH);
+    const EAGER: &str = "wait_state_backfill";
+    // A replay the operator-wait check decided: paced by its recording's
+    // bytes too.
+    const CHECKED: &str = "wait_state_check";
+    // 1. The active sessions.
+    let live = statuses_at_start(AtStart::Live);
+    let ids =
+        SessionWaitStateStore::missing_or_stale_in_statuses(pool, &live, limit, WAIT_FOLD_VERSION)
+            .await?;
+    take_into(&mut batch, ids, &backfill.skipped, EAGER);
+    // 2. Those within the prompt cache's lifetime, and the partial rows.
+    if !full(&batch) {
+        let since = chrono::Utc::now() - crate::cache_warmth::cold_after();
+        let ids = SessionWaitStateStore::missing_or_stale_ended_since(
+            pool,
+            &since.to_rfc3339_opts(SecondsFormat::Secs, true),
+            limit,
+            WAIT_FOLD_VERSION,
+        )
+        .await?;
+        take_into(&mut batch, ids, &backfill.skipped, EAGER);
+        if !full(&batch) {
+            let ids = SessionWaitStateStore::recording_only_missing_or_stale_since(
+                pool,
+                since.timestamp_millis(),
+                limit,
+                WAIT_FOLD_VERSION,
+            )
+            .await?;
+            take_into(&mut batch, ids, &backfill.skipped, EAGER);
+        }
+    }
+    // 3. The sessions reads found without a current row.
+    while !full(&batch) {
+        let Some(id) = backfill.lazy.pop() else {
+            break;
+        };
+        match SessionWaitStateStore::get(pool, &id).await? {
+            Some(record) if is_current(&record) => {
+                pass.current += 1;
+                ah_hub_metrics::hub().wait_state_lazy_total.with(&["current"]).inc();
+            }
+            _ => take_into(&mut batch, vec![id], &backfill.skipped, "wait_state_lazy"),
+        }
+    }
+    // 4. The older ended sessions that may still hold an operator wait.
+    for class in [AtStart::StatusOnly, AtStart::Dormant] {
+        if full(&batch) {
+            break;
+        }
+        let ids = SessionWaitStateStore::missing_or_stale_in_statuses(
+            pool,
+            &statuses_at_start(class),
+            limit,
+            WAIT_FOLD_VERSION,
+        )
+        .await?;
+        take_into(&mut batch, ids, &backfill.skipped, EAGER);
+    }
+    if !full(&batch) && !backfill.swept {
+        let ended = statuses_at_start(AtStart::IfOperatorWait);
+        let page = SessionWaitStateStore::missing_or_stale_in_statuses_after(
+            pool,
+            &ended,
+            backfill.sweep_after.as_ref().map(|(at, id)| (at.as_str(), id.as_str())),
+            SWEEP_PAGE,
+            WAIT_FOLD_VERSION,
+        )
+        .await?;
+        if page.is_empty() {
+            backfill.swept = true;
+        }
+        let row_bytes = match backfill.row_bytes {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = SessionWaitStateStore::event_row_bytes_estimate(pool)
+                    .await?
+                    .unwrap_or(DEFAULT_ROW_BYTES);
+                backfill.row_bytes = Some(bytes);
+                bytes
+            }
+        };
+        for (id, started_at) in page {
+            if full(&batch) {
+                break;
+            }
+            // Already taken by this pass (a read queued it, or it is recent)
+            // or unreadable: not checked, so not given a row from its status
+            // just before its replay.
+            if backfill.skipped.contains(&id) || batch.iter().any(|(queued, _)| *queued == id) {
+                backfill.sweep_after = Some((started_at, id));
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let (verdict, rows) = operator_wait_verdict(pool, source, &id).await?;
+            let metrics = ah_hub_metrics::hub();
+            metrics.wait_state_operator_wait_checks_total.with(&[verdict.label()]).inc();
+            // The row from the status alone, when the verdict allows it and
+            // the status is still a final one no wait but an operator's
+            // outlives; else the history is replayed (paced by its bytes).
+            let from_status = match &verdict {
+                CheckVerdict::Clear => {
+                    rebuild_from_status(pool, &id, |status| {
+                        at_start(status) == AtStart::IfOperatorWait
+                    })
+                    .await?
+                }
+                CheckVerdict::Summary(fold) => {
+                    rebuild_from_status(pool, &id, |status| {
+                        at_start(status) == AtStart::IfOperatorWait
+                            && fold.waiting_in(Some(status)).is_none()
+                    })
+                    .await?
+                }
+                CheckVerdict::Wait | CheckVerdict::Unknown => None,
+            };
+            match from_status {
+                Some(rebuilt) => {
+                    if commit_rebuilt(pool, &rebuilt).await? {
+                        pass.from_status += 1;
+                    }
+                }
+                None => take_into(&mut batch, vec![id.clone()], &backfill.skipped, CHECKED),
+            }
+            let read_bytes = rows.saturating_mul(row_bytes);
+            metrics.wait_state_operator_wait_check_bytes_total.with(&[]).add(read_bytes);
+            pace.rest_after(started.elapsed()).await;
+            // The read budget: the rows read at the checks' rate.
+            let budget = std::time::Duration::from_secs_f64(
+                read_bytes as f64 / OPERATOR_WAIT_CHECK_BYTES_PER_SEC as f64,
+            );
+            if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                tokio::time::sleep(rest).await;
+            }
+            pass.rested += 1;
+            pass.checked += 1;
+            backfill.sweep_after = Some((started_at, id));
+        }
+    }
+    for (session_id, caller) in batch {
         let started = std::time::Instant::now();
         // The work: the history's replay and the row's write. `None`: the
         // history could not be read; `Some(written)`.
-        let outcome = match rebuild_row(pool, source, &session_id, "wait_state_backfill").await? {
+        let outcome = match rebuild_row(pool, source, &session_id, caller).await? {
             Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
             None => None,
         };
         pace.rest_after(started.elapsed()).await;
+        if caller == CHECKED {
+            // The recording it read, at the checks' read rate.
+            let bytes = match source {
+                HistorySource::Recordings(dir) => {
+                    tokio::fs::metadata(crate::ahr_events::events_ahr_path(dir, &session_id))
+                        .await
+                        .map_or(0, |metadata| metadata.len())
+                }
+                HistorySource::Store => 0,
+            };
+            ah_hub_metrics::hub()
+                .wait_state_operator_wait_check_bytes_total
+                .with(&[])
+                .add(bytes);
+            let budget = std::time::Duration::from_secs_f64(
+                bytes as f64 / OPERATOR_WAIT_CHECK_BYTES_PER_SEC as f64,
+            );
+            if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                tokio::time::sleep(rest).await;
+            }
+        }
         pass.rested += 1;
-        match outcome {
-            Some(true) => pass.built += 1,
-            Some(false) => pass.overtaken += 1,
+        let result = match outcome {
+            Some(true) => {
+                pass.built += 1;
+                "derived"
+            }
+            Some(false) => {
+                pass.overtaken += 1;
+                "overtaken"
+            }
             None => {
                 pass.unreadable += 1;
-                skipped.insert(session_id);
+                backfill.skipped.insert(session_id);
+                "unreadable"
             }
+        };
+        if caller == "wait_state_lazy" {
+            ah_hub_metrics::hub().wait_state_lazy_total.with(&[result]).inc();
         }
     }
     Ok(pass)
@@ -2131,21 +2691,23 @@ pub async fn backfill_pass(
 
 /// Start the backfill of `state`'s server, when it keeps rows
 /// ([`history_source`]): passes of [`backfill_pass`] until one finds nothing
-/// to do, then one every [`BACKFILL_IDLE`]. A pass that wrote rows wakes the
-/// inbox's readers. Its progress is `GET /api/v1/inbox`'s `backfill` and
-/// `unknown` ([`SessionWaitStateStore::progress`]).
+/// to do, then one every [`BACKFILL_IDLE`], or as soon as a read queues a
+/// session ([`LazyQueue`]). A pass that wrote rows wakes the inbox's readers.
+/// Its progress is `GET /api/v1/inbox`'s `backfill` and `unknown`
+/// ([`SessionWaitStateStore::progress`]): `unknown` counts the sessions not
+/// derived yet, the old ended ones left to their first read among them.
 pub fn start_backfill(state: &crate::state::AppState) -> Option<tokio::task::JoinHandle<()>> {
     let source = history_source(state)?;
     let pool = state.db.pool().clone();
     let changed = state.inbox.change_signal();
+    let mut backfill = Backfill::for_server(state);
     Some(tokio::spawn(async move {
-        let mut skipped = std::collections::HashSet::new();
         loop {
-            match backfill_pass(&pool, &source, &mut skipped).await {
+            match backfill_pass(&pool, &source, &mut backfill).await {
                 Ok(pass) if pass.found_work() => {
                     if pass.built > 0 {
                         changed.notify_waiters();
-                    } else {
+                    } else if pass.checked == 0 && pass.current == 0 {
                         // Every session of the batch was overtaken by a live
                         // write or unreadable: let the writers go on first.
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2157,12 +2719,14 @@ pub fn start_backfill(state: &crate::state::AppState) -> Option<tokio::task::Joi
                     // session waits on (an event the store reports, a fold
                     // of the maintainer) ends the wait early: a delivery or
                     // a failed mirror marks its row for rebuilding just
-                    // before it.
-                    skipped.clear();
+                    // before it. So does a read that queues a session.
+                    backfill.skipped.clear();
                     let woken = changed.notified();
+                    let queued = backfill.lazy.wake.notified();
                     tokio::select! {
                         () = tokio::time::sleep(BACKFILL_IDLE) => {}
                         () = woken => {}
+                        () = queued => {}
                     }
                 }
                 Err(error) => {

@@ -1911,8 +1911,8 @@ async fn test_list_detail_and_inbox_agree_on_every_wait_fixture() {
     // The backfill refolds the old row and builds the missing one; the three
     // still agree, now on the rebuilt rows.
     let source = crate::wait_state::history_source(&state).expect("a history source");
-    let mut skipped = std::collections::HashSet::new();
-    while crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    while crate::wait_state::backfill_pass(pool, &source, &mut backfill)
         .await
         .expect("a backfill pass")
         .found_work()
@@ -2175,8 +2175,8 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     assert!(!raced.needs_input, "the live resume is kept");
 
     // Passes of eight, newest first, until done.
-    let mut skipped = std::collections::HashSet::new();
-    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut backfill)
         .await
         .expect("a pass");
     assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH);
@@ -2189,7 +2189,7 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
         );
     }
     let mut done = vec![read().await.backfill.map_or(total, |backfill| backfill.done)];
-    while crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+    while crate::wait_state::backfill_pass(pool, &source, &mut backfill)
         .await
         .expect("a pass")
         .found_work()
@@ -2258,15 +2258,25 @@ async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
     let pool = state.db.pool();
     let source = crate::wait_state::history_source(&state).expect("a history source");
     let unhooked = ah_local_db::SessionEventStore::new(pool);
-    let session = |id: &'static str, status: &'static str, minute: usize| async move {
-        sqlx::query("INSERT INTO sessions (id, org_id, status, started_at) VALUES (?, ?, ?, ?)")
+    // The ended sessions ended just now, within the prompt cache's lifetime,
+    // so the backfill derives them at start (HF-waitstate).
+    let ended_at = chrono::Utc::now().to_rfc3339();
+    let session = |id: &'static str, status: &'static str, minute: usize| {
+        let ended_at = (status != "running").then(|| ended_at.clone());
+        async move {
+            sqlx::query(
+                "INSERT INTO sessions (id, org_id, status, started_at, ended_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
             .bind(id)
             .bind(ah_local_db::DEFAULT_TENANT_ID)
             .bind(status)
             .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+            .bind(ended_at)
             .execute(pool)
             .await
             .expect("insert a session");
+        }
     };
     // The oldest session is the running one; ten newer ones ended.
     session("paced-running", "running", 0).await;
@@ -2288,8 +2298,8 @@ async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
         store_event(&unhooked, id, parked(1)).await;
     }
 
-    let mut skipped = std::collections::HashSet::new();
-    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut backfill)
         .await
         .expect("a pass");
     assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH, "{first:?}");
@@ -2302,6 +2312,467 @@ async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
         first.built + first.overtaken + first.unreadable,
         "a rest after every session read: {first:?}"
     );
+}
+
+/// Insert a `sessions` row for the HF-waitstate tests: `status`, started at
+/// minute `minute` of 2026-11-18, ended `ended_hours_ago` hours ago (`None`:
+/// not ended).
+async fn insert_session_ended(
+    pool: &sqlx::AnyPool,
+    id: &str,
+    status: &str,
+    minute: usize,
+    ended_hours_ago: Option<i64>,
+) {
+    let ended_at = ended_hours_ago
+        .map(|hours| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339());
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(ah_local_db::DEFAULT_TENANT_ID)
+    .bind(status)
+    .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+    .bind(ended_at)
+    .execute(pool)
+    .await
+    .expect("insert a session");
+}
+
+/// Backfill passes until one finds nothing to do.
+async fn backfill_until_idle(
+    state: &AppState,
+    backfill: &mut crate::wait_state::Backfill,
+) -> crate::wait_state::BackfillPass {
+    let source = crate::wait_state::history_source(state).expect("a history source");
+    let mut total = crate::wait_state::BackfillPass::default();
+    loop {
+        let pass = crate::wait_state::backfill_pass(state.db.pool(), &source, backfill)
+            .await
+            .expect("a backfill pass");
+        if !pass.found_work() {
+            return total;
+        }
+        total.built += pass.built;
+        total.overtaken += pass.overtaken;
+        total.unreadable += pass.unreadable;
+        total.checked += pass.checked;
+        total.from_status += pass.from_status;
+        total.current += pass.current;
+    }
+}
+
+/// 0.6.18 HF-waitstate (operator decisions of 2026-11-30, eager only for live
+/// sessions, and 2026-12-01, a reliable inbox): at start the backfill
+/// replays the live sessions and those that ended within the prompt cache's
+/// lifetime (1 h), and NOT the older ended ones. An old `completed` or
+/// `failed` session is checked once for a stored operator wait; with none,
+/// its row comes from its status alone (not waiting), so a later start
+/// checks nothing. A `cancelled` or `reclaimed` session's row comes from its
+/// status alone. A session read before the backfill reached it is derived on
+/// that read, once, and stored. The inbox's `unknown` counts exactly the
+/// sessions not derived yet, after every pass.
+///
+/// Revert checks: the eager sweep returns (`backfill_pass` takes every
+/// missing row, `missing_or_stale`), and the old ended sessions are
+/// replayed at start (`history_loads_of` > 0); a clear check writes no row,
+/// and the old sessions stay underived and are checked again at the next
+/// start.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/REST-Service/API.md#wait-state-backfill-ended-sessions-are-derived-lazily
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wait_state_backfill_derives_old_ended_sessions_on_first_read() {
+    use crate::handlers::sessions::history_loads_of;
+    const OLD: [&str; 6] = [
+        "lazy-old-0",
+        "lazy-old-1",
+        "lazy-old-2",
+        "lazy-old-3",
+        "lazy-old-4",
+        "lazy-old-5",
+    ];
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    // N old ended sessions (two days ago), each ended at a turn end: no wait
+    // outlives a `completed` or `failed` status.
+    for (index, id) in OLD.into_iter().enumerate() {
+        let status = if index % 2 == 0 {
+            "completed"
+        } else {
+            "failed"
+        };
+        insert_session_ended(pool, id, status, 10 + index, Some(48)).await;
+        store_event(&unhooked, id, parked(1)).await;
+    }
+    // A live session, one that ended just now, and two old dismissed ones.
+    insert_session_ended(pool, "lazy-live", "running", 1, None).await;
+    store_event(&unhooked, "lazy-live", parked(1)).await;
+    insert_session_ended(pool, "lazy-recent", "completed", 2, Some(0)).await;
+    store_event(&unhooked, "lazy-recent", parked(1)).await;
+    insert_session_ended(pool, "lazy-cancelled", "cancelled", 3, Some(48)).await;
+    store_event(&unhooked, "lazy-cancelled", question(1, "Still there?")).await;
+    insert_session_ended(pool, "lazy-reclaimed", "reclaimed", 4, Some(48)).await;
+    store_event(&unhooked, "lazy-reclaimed", parked(1)).await;
+
+    let unknown = || async {
+        inbox_for(
+            &state,
+            &FilterQuery::default(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            None,
+            true,
+        )
+        .await
+        .expect("the inbox")
+        .unknown
+    };
+    let underived = || async {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sessions s \
+             LEFT JOIN session_wait_state w ON w.session_id = s.id \
+             WHERE w.session_id IS NULL OR w.origin = 'partial'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count the underived sessions");
+        u64::try_from(count).expect("a count")
+    };
+    assert_eq!(unknown().await, underived().await, "(ii) before the start");
+    assert_eq!(underived().await, OLD.len() as u64 + 4);
+
+    // A read of an old session before the backfill reached it answers at
+    // once (no row: not waiting) and queues it.
+    assert!(
+        !crate::wait_state::awaits_input_of(&state, OLD[0], SessionStatus::Completed).await,
+        "no row yet: the read does not stall and reads no wait"
+    );
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let mut start = crate::wait_state::BackfillPass::default();
+    loop {
+        let pass = crate::wait_state::backfill_pass(pool, &source, &mut backfill)
+            .await
+            .expect("a backfill pass");
+        // (ii) The count is the underived set, pass after pass.
+        assert_eq!(unknown().await, underived().await, "(ii) after {pass:?}");
+        if !pass.found_work() {
+            break;
+        }
+        start.built += pass.built;
+        start.checked += pass.checked;
+        start.from_status += pass.from_status;
+    }
+    assert_eq!(history_loads_of(OLD[0]), 1, "the read one, derived once");
+    for id in &OLD[1..] {
+        assert_eq!(
+            history_loads_of(id),
+            0,
+            "{id}: no replay at start ({start:?})"
+        );
+        let row = wait_row(&state, id).await.expect("its row, from its status");
+        assert!(!row.needs_input, "{id}: no wait outlives its status");
+        assert_eq!(row.fold_version, crate::wait_state::WAIT_FOLD_VERSION);
+    }
+    assert_eq!(start.from_status, OLD.len() - 1, "{start:?}");
+    // The live and the recent sessions are derived at start (a whole-history
+    // load counts the inbox's cache-warmth reads too, so the row says it).
+    for id in ["lazy-live", "lazy-recent"] {
+        let row = wait_row(&state, id).await.expect("derived at start");
+        assert_eq!(
+            row.origin,
+            ah_local_db::WaitStateOrigin::Backfill,
+            "{id}: replayed"
+        );
+        assert!(history_loads_of(id) >= 1, "{id}: its history was read");
+    }
+    for id in ["lazy-cancelled", "lazy-reclaimed"] {
+        let row = wait_row(&state, id).await.expect("a status-only row");
+        assert_eq!(history_loads_of(id), 0, "{id}: from its status alone");
+        assert!(!row.needs_input, "{id}: a dismissal ends every wait");
+    }
+    assert_eq!(unknown().await, 0, "every session is derived");
+
+    // A restart (a new backfill, its sweep from the start) checks nothing
+    // and replays nothing; a read of the derived session replays nothing.
+    let mut restarted =
+        crate::wait_state::Backfill::with_queue(std::sync::Arc::new(Default::default()));
+    let again = backfill_until_idle(&state, &mut restarted).await;
+    assert_eq!((again.checked, again.built), (0, 0), "{again:?}");
+    crate::wait_state::awaits_input_of(&state, OLD[0], SessionStatus::Completed).await;
+    let read_again = backfill_until_idle(&state, &mut backfill).await;
+    assert_eq!(read_again.built, 0, "{read_again:?}");
+    assert_eq!(history_loads_of(OLD[0]), 1, "never replayed again");
+}
+
+/// 0.6.18 HF-waitstate, the reliable inbox (operator decision 2026-12-01):
+/// an OLD ended session that may still hold an operator wait is derived at
+/// start, without being opened. A `completed` session's unanswered question
+/// (an `agent_question`, or an awaiting-input refinement of kind
+/// `question_pending`) outlives its agent, and a `stopped` session's turn end
+/// outlives the execution (NI-OD5): all three are in the inbox after a
+/// restart. A `completed` session that only ended a turn is not replayed.
+///
+/// Revert check: lazy only (no narrow eager pass for the old ended
+/// sessions), and the three are missing from the inbox.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/REST-Service/API.md#wait-state-backfill-ended-sessions-are-derived-lazily
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_old_unanswered_question_is_in_the_inbox_after_a_restart_unopened() {
+    use crate::handlers::sessions::history_loads_of;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    insert_session_ended(pool, "inbox-old-question", "completed", 1, Some(48)).await;
+    store_event(
+        &unhooked,
+        "inbox-old-question",
+        question(1, "Which branch?"),
+    )
+    .await;
+    insert_session_ended(pool, "inbox-old-pending", "failed", 2, Some(48)).await;
+    for event in SessionEvent::awaiting_input_pair(
+        "prompt-1",
+        ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+        at(1),
+    ) {
+        store_event(&unhooked, "inbox-old-pending", event).await;
+    }
+    insert_session_ended(pool, "inbox-old-stopped", "stopped", 3, Some(48)).await;
+    store_event(&unhooked, "inbox-old-stopped", parked(1)).await;
+    insert_session_ended(pool, "inbox-old-turn", "completed", 4, Some(48)).await;
+    for event in SessionEvent::awaiting_input_pair(
+        "turn-1",
+        ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+        at(1),
+    ) {
+        store_event(&unhooked, "inbox-old-turn", event).await;
+    }
+
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let pass = backfill_until_idle(&state, &mut backfill).await;
+    let inbox = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "inbox-old-pending",
+            "inbox-old-question",
+            "inbox-old-stopped"
+        ],
+        "every old wait for the operator is in the inbox, none opened ({pass:?})"
+    );
+    assert_eq!(
+        history_loads_of("inbox-old-turn"),
+        0,
+        "a plain turn end is not replayed"
+    );
+    let turn = wait_row(&state, "inbox-old-turn").await.expect("from its status");
+    assert!(!turn.needs_input);
+    assert_eq!(inbox.unknown, 0, "every session is derived");
+}
+
+/// Write `events` as `session_id`'s recording, with a registry of its own:
+/// the recording is written as an old one was, with nothing of the server's
+/// told about it.
+fn record_old_session(recordings: &std::path::Path, session_id: &str, events: &[SessionEvent]) {
+    let writers = crate::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::default(),
+    );
+    for event in events {
+        writers.write_event(session_id, event, 0).expect("write the recording");
+    }
+    writers.flush_session(session_id);
+}
+
+/// Make `session_id`'s recording summary the one an earlier build left:
+/// `None` none, `Some(2)` a version 2 row that kept the inbox's fold over
+/// `events`, `Some(3)` the version 3 row as folded. The row is the
+/// maintainer's own fold of the file (its identity, length, time and bytes
+/// exact), changed in place, so no later pass of a maintainer refolds it.
+async fn plant_summary(
+    pool: &sqlx::AnyPool,
+    session_id: &str,
+    events: &[SessionEvent],
+    summary_version: Option<i64>,
+) {
+    let Some(version) = summary_version else {
+        sqlx::query("DELETE FROM recording_summaries WHERE session_id = ?")
+            .bind(session_id)
+            .execute(pool)
+            .await
+            .expect("drop the summary");
+        return;
+    };
+    if version != 2 {
+        return;
+    }
+    let row = ah_local_db::RecordingSummaries::get(pool, session_id)
+        .await
+        .expect("read the summary")
+        .expect("the maintainer folded the recording");
+    let mut fold_state: serde_json::Value =
+        serde_json::from_str(&row.fold_state).expect("a fold state");
+    let mut fold = crate::inbox::WaitFold::default();
+    for event in events {
+        fold.apply(event);
+    }
+    fold_state["wait"] = serde_json::to_value(&fold).expect("the fold");
+    sqlx::query(
+        "UPDATE recording_summaries SET fold_version = 2, fold_state = ? WHERE session_id = ?",
+    )
+    .bind(fold_state.to_string())
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .expect("make it a version 2 row");
+}
+
+/// 0.6.18 HF-waitstate on a hub whose history is in its recordings
+/// (production: `session_events` holds almost nothing, 2026-12-01): an empty
+/// store proves nothing, so an old `completed` session whose question is
+/// ONLY in its recording gets no row from its status; its history is
+/// replayed and the question is in the inbox after a restart, unopened. A
+/// version 2 recording summary that kept the inbox's fold decides without a
+/// replay when it shows no wait (its row comes from the status), and with
+/// one when it does; a version 3 summary keeps no fold, so its session is
+/// replayed.
+///
+/// Revert check: a clear store check writes the row from the status whatever
+/// the recording (`CheckVerdict::Clear` for every session), and the
+/// recorded questions are missing from the inbox.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/REST-Service/API.md#wait-state-backfill-ended-sessions-are-derived-lazily
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_old_question_only_in_its_recording_is_never_cleared() {
+    use crate::handlers::sessions::history_loads_of;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), true).await;
+    // The test drives the backfill itself; no maintainer writes summaries.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let recordings = dir.path().join("recordings");
+    let asked = [
+        status(0, SessionStatus::Running),
+        question(1, "Which branch?"),
+    ];
+    let turned = [status(0, SessionStatus::Running), parked(1)];
+    let plan = [
+        ("rec-old-question", &asked[..], None),
+        ("rec-v2-question", &asked[..], Some(2)),
+        ("rec-v2-turn", &turned[..], Some(2)),
+        ("rec-v3-turn", &turned[..], Some(3)),
+    ];
+    for (index, (id, events, _)) in plan.iter().enumerate() {
+        insert_session_ended(pool, id, "completed", 1 + index, Some(48)).await;
+        record_old_session(&recordings, id, events);
+    }
+    // Every recording folded into its summary, as a maintainer of the
+    // earlier build did; then each summary made the one the case needs.
+    let maintainer =
+        std::sync::Arc::new(crate::recording_summaries::RecordingSummaryMaintainer::new(
+            pool.clone(),
+            recordings.clone(),
+            tokio::runtime::Handle::current(),
+            None,
+        ));
+    // A backfill pass stops at once when its maintainer is held by nothing
+    // else (its registry is gone): this test holds a second reference.
+    let held = std::sync::Arc::clone(&maintainer);
+    maintainer.backfill().await.expect("fold the recordings");
+    drop(held);
+    // Its folds run on the runtime: wait (bounded) until each is written.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    for (id, ..) in plan {
+        while ah_local_db::RecordingSummaries::get(pool, id)
+            .await
+            .expect("read the summary")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id}: the maintainer folds the recording"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    for (id, events, summary) in plan {
+        plant_summary(pool, id, events, summary).await;
+    }
+    // As old sessions from before the rows existed: no row, and the
+    // summaries as planted.
+    sqlx::query("DELETE FROM session_wait_state WHERE session_id LIKE 'rec-%'")
+        .execute(pool)
+        .await
+        .expect("drop the rows the folds wrote");
+    for (id, _, version) in plan {
+        assert!(
+            wait_row(&state, id).await.is_none(),
+            "{id}: no row before the start"
+        );
+        let summary = ah_local_db::RecordingSummaries::get(pool, id).await.expect("summary");
+        assert_eq!(
+            summary.map(|summary| summary.fold_version),
+            version,
+            "{id}: the summary as planted"
+        );
+    }
+
+    let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let pass = backfill_until_idle(&state, &mut backfill).await;
+    // The backfill's replays, before the inbox's own reads (its cache-warmth
+    // hydration of a waiting session also loads the history).
+    let loads = plan.map(|(id, ..)| (id, history_loads_of(id)));
+    let inbox = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["rec-old-question", "rec-v2-question"],
+        "a question only in a recording is never cleared ({pass:?})"
+    );
+    let loads_of =
+        |wanted: &str| loads.iter().find(|(id, _)| *id == wanted).map_or(0, |(_, loads)| *loads);
+    for id in ["rec-old-question", "rec-v2-question", "rec-v3-turn"] {
+        assert_eq!(loads_of(id), 1, "{id}: replayed once by the backfill");
+    }
+    assert_eq!(
+        loads_of("rec-v2-turn"),
+        0,
+        "the version 2 summary's fold decided: no wait, no replay"
+    );
+    let turn = wait_row(&state, "rec-v2-turn").await.expect("from its status");
+    assert!(!turn.needs_input);
+    assert_eq!(inbox.unknown, 0, "every session is derived");
 }
 
 // ---------------------------------------------------------------------------

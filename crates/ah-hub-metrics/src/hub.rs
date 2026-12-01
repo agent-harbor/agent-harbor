@@ -131,6 +131,12 @@ pub struct HubMetrics {
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
+    // The wait-state backfill's narrow eager pass and its lazy queue
+    // (0.6.18 HF-waitstate).
+    pub wait_state_lazy_queued: Family<Gauge>,
+    pub wait_state_lazy_total: Family<Counter>,
+    pub wait_state_operator_wait_checks_total: Family<Counter>,
+    pub wait_state_operator_wait_check_bytes_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -470,6 +476,35 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            wait_state_lazy_queued: Family::new(
+                "ah_hub_wait_state_lazy_queued",
+                "Ended sessions a read found without a current wait-state row, queued for the \
+                 backfill to derive.",
+                &[],
+                Gauge::default,
+            ),
+            wait_state_lazy_total: Family::new(
+                "ah_hub_wait_state_lazy_total",
+                "Sessions taken from the wait-state lazy queue, by result (derived; current: a \
+                 row was written meanwhile, no replay; overtaken; unreadable), and ids the full \
+                 queue dropped (dropped: the oldest, derived on a later read).",
+                &["result"],
+                Counter::default,
+            ),
+            wait_state_operator_wait_checks_total: Family::new(
+                "ah_hub_wait_state_operator_wait_checks_total",
+                "Old completed or failed sessions the wait-state backfill checked for a stored \
+                 operator-wait event, by result (matched: replayed; clear: left to the first read).",
+                &["result"],
+                Counter::default,
+            ),
+            wait_state_operator_wait_check_bytes_total: Family::new(
+                "ah_hub_wait_state_operator_wait_check_bytes_total",
+                "Bytes of stored events the wait-state backfill's operator-wait checks read \
+                 (estimated: rows read times the database's bytes per event row).",
+                &[],
+                Counter::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -591,6 +626,10 @@ impl HubMetrics {
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
             &self.session_event_cache_events,
+            &self.wait_state_lazy_queued,
+            &self.wait_state_lazy_total,
+            &self.wait_state_operator_wait_checks_total,
+            &self.wait_state_operator_wait_check_bytes_total,
             &BuildInfo,
         ]
     }
@@ -675,6 +714,8 @@ impl HubMetrics {
         self.ended_cards_entries.with(&[]);
         self.session_event_cache_sessions.with(&[]);
         self.session_event_cache_events.with(&[]);
+        self.wait_state_lazy_queued.with(&[]);
+        self.wait_state_operator_wait_check_bytes_total.with(&[]);
     }
 }
 

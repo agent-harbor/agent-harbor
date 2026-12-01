@@ -687,7 +687,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
 /// and answering such a session restores it
 /// (`specs/Agent-Question-Automation.md` § "Human Fallback: Inline Card +
 /// Inbox-on-Stop").
-fn dismisses(status: &ah_rest_api_contract::SessionStatus) -> bool {
+pub(crate) fn dismisses(status: &ah_rest_api_contract::SessionStatus) -> bool {
     matches!(
         status,
         ah_rest_api_contract::SessionStatus::Cancelled
@@ -700,7 +700,7 @@ fn dismisses(status: &ah_rest_api_contract::SessionStatus) -> bool {
 /// resumable, so neither ends a wait for the operator
 /// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session, operator decision NI-OD5).
-fn ends_only_the_execution(status: &ah_rest_api_contract::SessionStatus) -> bool {
+pub(crate) fn ends_only_the_execution(status: &ah_rest_api_contract::SessionStatus) -> bool {
     matches!(
         status,
         ah_rest_api_contract::SessionStatus::Stopped
@@ -1226,8 +1226,9 @@ pub async fn item_waits(
     if crate::manager_session::is_feed_session(&session.task.labels) {
         return Ok(false);
     }
-    let Some(record) = ah_local_db::SessionWaitStateStore::get(state.db.pool(), session_id).await?
-    else {
+    let record = ah_local_db::SessionWaitStateStore::get(state.db.pool(), session_id).await?;
+    crate::wait_state::derive_if_stale(state, session_id, record.as_ref());
+    let Some(record) = record else {
         return Ok(false);
     };
     let Some(waiting) =
@@ -1326,6 +1327,11 @@ async fn waiting_sessions_from_rows(
         }
         None => ah_local_db::SessionWaitStateStore::waiting(pool, None).await?,
     };
+    // A waiting row of an older fold (or a partial one) is shown as it is and
+    // refolded by the backfill (0.6.18 HF-waitstate).
+    for record in &records {
+        crate::wait_state::derive_if_stale(state, &record.session_id, Some(record));
+    }
     let ids = records.iter().map(|record| record.session_id.clone()).collect::<Vec<_>>();
     let from_roster = match roster.as_ref() {
         Some(topics) => {

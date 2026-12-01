@@ -5985,7 +5985,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(
+                        crate::cache_warmth::DatabaseSessionActivity::new(Arc::clone(&db)),
+                    ));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which

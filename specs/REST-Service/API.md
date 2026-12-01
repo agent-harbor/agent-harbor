@@ -2922,6 +2922,43 @@ and `project_id` query filters.
     may be waiting without being listed. Absent when zero. The WebUI's inbox
     line shows it ("232 sessions not yet indexed"), as `ah health` shows the
     backfill.
+
+  <a id="wait-state-backfill-ended-sessions-are-derived-lazily"></a>
+  **Ended sessions are derived lazily, except those that may still hold an
+  operator wait** (0.6.18 HF-waitstate). This follows from two operator
+  decisions: eager work only for live sessions (2026-11-30, after PIN 25.3's
+  start replayed every session's history and was rolled back), and an inbox
+  that never loses a wait for the operator (2026-12-01). At start the
+  server derives eagerly, one session at a time and paced:
+  - the live sessions, the sessions that ended within the prompt cache's
+    lifetime (1 h, the cache-warmth rule), and every `partial` state;
+  - `cancelled` and `reclaimed` sessions, from their status alone with no
+    history read, since those statuses end every wait;
+  - `stopped` and `interrupted` sessions, whose waits outlive the execution
+    ([Session-Activity-States.md](../Session-Activity-States.md), NI-OD5);
+  - `completed`, `failed` and `finished` sessions, each checked once for a
+    wait for the operator that outlives such a status (a question,
+    permission gate, login or approval request), without reading a
+    recording: its stored event kinds (`session_events`, read at 2 MB/s at
+    most), and, when it has a recording, the inbox's fold its recording
+    summary kept (summaries written before the persisted wait state). Its
+    state comes from its status alone (not waiting), and is stored so the
+    check is never repeated, only when that check proves no such wait: no
+    stored one, and either no recording at all or a complete summary whose
+    fold shows none. Otherwise its history is replayed, paced by the
+    recording's size at the same rate. An empty `session_events` proves
+    nothing on a hub whose history is in its recordings.
+
+  A session the background derivation has not reached yet is derived on its
+  first read (a session list, detail, watch card or inbox item read), once,
+  and stored; the read answers
+  at once from what is stored (no state: `unknown`, not waiting) and never
+  waits for the derivation. Reads queue such sessions for the server's one
+  background derivation (bounded: 256 sessions, the oldest dropped first and
+  queued again by a later read). `unknown` counts the sessions not derived
+  yet, these among them. A recording-only session whose recording changed
+  more than 1 h ago is derived on its first read too: its events are not
+  in the store, so the check above cannot see them.
 - `cacheWarmth` is absent from an item whose session's estimate has not been
   computed yet; the server computes it in the background and a later read
   carries it.

@@ -88,7 +88,7 @@ const MAX_INSTALL_RETRIES: u32 = 1;
 /// sessions). Such a session is installed cold without reading its history,
 /// and marked rebuilt, so no list, inbox or detail read queues it again; a
 /// live event later starts it fresh.
-fn cold_after() -> ChronoDuration {
+pub(crate) fn cold_after() -> ChronoDuration {
     ChronoDuration::hours(1)
 }
 
@@ -130,10 +130,51 @@ fn last_activity(session: &Session) -> Option<DateTime<Utc>> {
 }
 
 /// Whether `session` is cold by age at `now`: it ended more than
-/// [`cold_after`] ago, so its history is not read. An open session is
-/// rebuilt from its history as before (its age is unknown).
+/// [`cold_after`] ago, so its history is not read. An open session's age is
+/// not in its record: [`open_cold_by_age`] reads it.
 fn cold_by_age(session: &Session, now: DateTime<Utc>) -> bool {
     last_activity(session).is_some_and(|at| now.signed_duration_since(at) > cold_after())
+}
+
+/// Whether an open `session` (no `ended_at`) is cold by age at `now`
+/// (production 0.6.18 HF-cold-open): its last activity is the latest of its
+/// record's `updated_at`, its wait row's `updated_at` and its recording's
+/// modification time ([`SessionActivitySource`]), and it is cold when that is
+/// more than [`cold_after`] ago, whatever its status. Production held about
+/// 1,200 `interrupted` and `stopped` sessions with no `ended_at`, and a
+/// restart read each one's whole history once, for a list, at about 12 a
+/// minute. With no activity source (a test tracker, the real-hosted plane)
+/// an open session is never cold by age, as before.
+async fn open_cold_by_age(
+    activity: Option<&Arc<dyn SessionActivitySource>>,
+    session: &Session,
+    now: DateTime<Utc>,
+) -> bool {
+    if session.ended_at.is_some() {
+        return false;
+    }
+    let Some(activity) = activity else {
+        return false;
+    };
+    // A row active recently is warm on its record alone: no read.
+    if now.signed_duration_since(session.updated_at) <= cold_after() {
+        return false;
+    }
+    let last = activity
+        .last_activity(&session.id)
+        .await
+        .map_or(session.updated_at, |at| at.max(session.updated_at));
+    now.signed_duration_since(last) > cold_after()
+}
+
+/// Whether `session` is cold by age at `now`, ended ([`cold_by_age`]) or open
+/// ([`open_cold_by_age`]).
+async fn cold_by_age_now(
+    activity: Option<&Arc<dyn SessionActivitySource>>,
+    session: &Session,
+    now: DateTime<Utc>,
+) -> bool {
+    cold_by_age(session, now) || open_cold_by_age(activity, session, now).await
 }
 
 /// How many histories the tracker reads at once for sessions a list asked
@@ -554,6 +595,55 @@ impl SessionHistorySource for StoreHistory {
     }
 }
 
+/// When an open session was last active besides its record's `updatedAt`
+/// (production 0.6.18 HF-cold-open): read before its history, so a session
+/// idle for longer than [`cold_after`] is installed cold without the read.
+#[async_trait]
+pub trait SessionActivitySource: Send + Sync {
+    /// The latest activity of `session_id` known outside its record, if any.
+    async fn last_activity(&self, session_id: &str) -> Option<DateTime<Utc>>;
+}
+
+/// [`SessionActivitySource`] from this server's database: the session's wait
+/// row's `updated_at` (every wait-state transition writes it) and its
+/// recording's modification time (`recording_summaries`), one single-column
+/// read each on the read pool.
+#[derive(Debug, Clone)]
+pub struct DatabaseSessionActivity {
+    db: Arc<ah_local_db::Database>,
+}
+
+impl DatabaseSessionActivity {
+    pub fn new(db: Arc<ah_local_db::Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl SessionActivitySource for DatabaseSessionActivity {
+    async fn last_activity(&self, session_id: &str) -> Option<DateTime<Utc>> {
+        let pool = self.db.read_pool();
+        let waited = match ah_local_db::SessionWaitStateStore::updated_at_of(pool, session_id).await
+        {
+            Ok(at) => at.and_then(|at| DateTime::parse_from_rfc3339(&at).ok()),
+            Err(error) => {
+                debug!(%session_id, %error, "cache warmth: could not read the wait row's time");
+                None
+            }
+        }
+        .map(|at| at.with_timezone(&Utc));
+        let recorded = match ah_local_db::RecordingSummaries::modified_ms_of(pool, session_id).await
+        {
+            Ok(ms) => ms.and_then(DateTime::<Utc>::from_timestamp_millis),
+            Err(error) => {
+                debug!(%session_id, %error, "cache warmth: could not read the recording's time");
+                None
+            }
+        };
+        waited.max(recorded)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The client shape
 
@@ -914,6 +1004,7 @@ pub struct CacheWarmthTrackerBuilder {
     agent_env_keys: HashSet<String>,
     recordings_dir: Option<PathBuf>,
     reach_margin: ReachMargin,
+    activity: Option<Arc<dyn SessionActivitySource>>,
 }
 
 impl CacheWarmthTrackerBuilder {
@@ -972,6 +1063,13 @@ impl CacheWarmthTrackerBuilder {
         self
     }
 
+    /// Read an open session's last activity there before its history
+    /// ([`open_cold_by_age`], HF-cold-open).
+    pub fn session_activity(mut self, activity: Arc<dyn SessionActivitySource>) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
     pub fn build(self) -> CacheWarmthTracker {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (updates, _) = broadcast::channel(UPDATE_CAPACITY);
@@ -986,6 +1084,7 @@ impl CacheWarmthTrackerBuilder {
             history: RwLock::new(None),
             recordings_dir: self.recordings_dir,
             reach_margin: self.reach_margin,
+            activity: self.activity,
             updates,
             commands,
             queued_hydrations: std::sync::atomic::AtomicU64::new(0),
@@ -1022,6 +1121,8 @@ struct Inner {
     history: RwLock<Option<Arc<dyn SessionHistorySource>>>,
     recordings_dir: Option<PathBuf>,
     reach_margin: ReachMargin,
+    /// An open session's last activity besides its record (HF-cold-open).
+    activity: Option<Arc<dyn SessionActivitySource>>,
     updates: broadcast::Sender<SessionCacheWarmthEvent>,
     commands: mpsc::UnboundedSender<Command>,
     /// How many hydrations [`CacheWarmthTracker::warmth_or_queue_hydration`]
@@ -1245,8 +1346,11 @@ impl CacheWarmthTracker {
             session_id: &session.id,
             armed: true,
         };
-        // Cold by age: installed without a history read (HF-warmth).
-        let history = if cold_by_age(session, self.inner.now()) {
+        // Cold by age: installed without a history read (HF-warmth; an open
+        // session by its last activity, HF-cold-open).
+        let history = if cold_by_age_now(self.inner.activity.as_ref(), session, self.inner.now())
+            .await
+        {
             self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Vec::new()
         } else {
@@ -2008,14 +2112,20 @@ impl Worker {
                     }
                 }
             };
-            // Cold by age by now (it waited for a permit): no read (HF-warmth).
-            let cold = weak.upgrade().is_some_and(|inner| {
-                let cold = cold_by_age(&session, inner.now());
-                if cold {
-                    inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Cold by age by now (it waited for a permit): no read (HF-warmth;
+            // an open session by its last activity, HF-cold-open).
+            let cold = match weak.upgrade() {
+                Some(inner) => {
+                    let (activity, now) = (inner.activity.clone(), inner.now());
+                    drop(inner);
+                    let cold = cold_by_age_now(activity.as_ref(), &session, now).await;
+                    if let Some(inner) = weak.upgrade().filter(|_| cold) {
+                        inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    cold
                 }
-                cold
-            });
+                None => false,
+            };
             let history = match source {
                 Some(source) if !cold => source.history(&session.id).await,
                 _ => Vec::new(),
@@ -2048,17 +2158,17 @@ impl Worker {
             let (session, history) = match source {
                 Some(source) => {
                     let session = source.session(&session_id).await.map(Box::new);
-                    let cold = session.as_ref().is_some_and(|session| {
-                        weak.upgrade().is_some_and(|inner| {
-                            let cold = cold_by_age(session, inner.now());
-                            if cold {
-                                inner
-                                    .cold_installs
-                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            cold
-                        })
-                    });
+                    // An open session by its last activity too (HF-cold-open).
+                    let known = weak.upgrade().map(|inner| (inner.activity.clone(), inner.now()));
+                    let cold = match (session.as_deref(), known) {
+                        (Some(session), Some((activity, now))) => {
+                            cold_by_age_now(activity.as_ref(), session, now).await
+                        }
+                        _ => false,
+                    };
+                    if let Some(inner) = weak.upgrade().filter(|_| cold) {
+                        inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     let history = if cold {
                         Vec::new()
                     } else {

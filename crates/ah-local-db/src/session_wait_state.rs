@@ -238,6 +238,27 @@ static ROW_WRITTEN: std::sync::OnceLock<fn(&SessionWaitStateRecord) -> u64> =
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
 const IN_CHUNK: usize = 400;
 
+/// The durable kinds (`session_events.kind`) of the events that open a wait
+/// for the operator that outlives the agent (a question or permission gate,
+/// a login request, an approval request): an ended session that holds one
+/// may still be in the inbox, so the backfill replays it at start
+/// ([`SessionWaitStateStore::operator_wait_check`], 0.6.18 HF-waitstate).
+pub const OPERATOR_WAIT_EVENT_KINDS: [&str; 3] =
+    ["agent_question", "login_required", "approval_required"];
+
+/// The durable kind of the awaiting-input refinement, which opens a blocked
+/// question when its `kind` is `question_pending`.
+pub const AWAITING_INPUT_KIND_EVENT: &str = "session_awaiting_input_kind";
+
+/// What [`SessionWaitStateStore::operator_wait_check`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatorWaitCheck {
+    /// A stored event opens a wait for the operator.
+    pub matched: bool,
+    /// The session's event rows the check read.
+    pub rows: u64,
+}
+
 /// Access to `session_wait_state` (module docs).
 pub struct SessionWaitStateStore;
 
@@ -592,6 +613,19 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// When `session_id`'s row was last written (`updated_at`, RFC 3339 in
+    /// UTC), without the rest of the row: the cache-warmth tracker's last
+    /// activity of an open session (production 0.6.18 HF-cold-open).
+    pub async fn updated_at_of(pool: &AnyPool, session_id: &str) -> crate::Result<Option<String>> {
+        let sql = portable(
+            pool,
+            "SELECT updated_at FROM session_wait_state WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?)
+    }
+
     /// The rows of `session_ids` that exist, in no particular order.
     pub async fn get_many(
         pool: &AnyPool,
@@ -857,6 +891,183 @@ impl SessionWaitStateStore {
         )
         .await?;
         let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// [`Self::missing_or_stale`] among the sessions that ended at or after
+    /// `since` (`sessions.ended_at`, RFC 3339 as the store writes it), and
+    /// every session whose row is `partial` (a delivery marked it, so it moved
+    /// just now), most recently ended first: the backfill's second pick, the
+    /// sessions within the prompt cache's lifetime (0.6.18 HF-waitstate).
+    pub async fn missing_or_stale_ended_since(
+        pool: &AnyPool,
+        since: &str,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT s.id AS session_id FROM sessions s \
+             LEFT JOIN session_wait_state w ON w.session_id = s.id \
+             WHERE (s.ended_at >= ? \
+                    AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?)) \
+                OR w.origin = 'partial' \
+             ORDER BY s.ended_at DESC, s.id DESC LIMIT ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(since)
+            .bind(current_fold_version)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// One page of [`Self::missing_or_stale_in_statuses`] in a sweep: the
+    /// sessions after `after` (the last page's last `(started_at, id)`) in
+    /// the same newest-first order, each with its `started_at`, so a sweep
+    /// over many sessions reads each once (0.6.18 HF-waitstate: the check of
+    /// the old completed and failed sessions for an operator wait).
+    pub async fn missing_or_stale_in_statuses_after(
+        pool: &AnyPool,
+        statuses: &[String],
+        after: Option<(&str, &str)>,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<(String, String)>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let after_clause = if after.is_some() {
+            "AND (s.started_at < ? OR (s.started_at = ? AND s.id < ?)) "
+        } else {
+            ""
+        };
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT s.id AS session_id, s.started_at AS started_at FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 {after_clause}\
+                 ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        query = query.bind(current_fold_version);
+        if let Some((started_at, id)) = after {
+            query = query.bind(started_at).bind(started_at).bind(id);
+        }
+        let rows = query.bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("session_id")?,
+                    row.try_get::<String, _>("started_at")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether `session_id`'s stored events (`session_events`) include one
+    /// that opens a wait for the operator ([`OPERATOR_WAIT_EVENT_KINDS`], or
+    /// an awaiting-input refinement of kind `question_pending`), and how many
+    /// event rows the check read: the check that decides, once per session,
+    /// whether an old ended session's history is replayed or its row comes
+    /// from its status (0.6.18 HF-waitstate). Read through the session's
+    /// primary-key range, one session at a time; it reads each row's `kind`
+    /// (the leaf record, never an overflow page) and a `payload` only for the
+    /// awaiting-input refinement. A session whose events are only in its
+    /// recording has none here.
+    pub async fn operator_wait_check(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<OperatorWaitCheck> {
+        let kinds = OPERATOR_WAIT_EVENT_KINDS
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT COUNT(*) AS event_rows, \
+                        COALESCE(MAX(CASE WHEN kind IN ({kinds}) THEN 1 \
+                                          WHEN kind = '{AWAITING_INPUT_KIND_EVENT}' \
+                                               AND payload LIKE '%\"question_pending\"%' THEN 1 \
+                                          ELSE 0 END), 0) AS matched \
+                 FROM session_events WHERE session_id = ?"
+            ),
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_one(pool).await?;
+        let rows: i64 = row.try_get("event_rows")?;
+        let matched: i64 = row.try_get("matched")?;
+        Ok(OperatorWaitCheck {
+            matched: matched != 0,
+            rows: u64::try_from(rows).unwrap_or(0),
+        })
+    }
+
+    /// The bytes a read of one `session_events` row costs, estimated from the
+    /// database's size over the table's highest rowid (both read in O(1) /
+    /// O(log n)), clamped to one leaf record (128 B to 4 KiB): what the
+    /// operator-wait check's pace budgets per row read. `None` on PostgreSQL
+    /// or an empty table.
+    pub async fn event_row_bytes_estimate(pool: &AnyPool) -> crate::Result<Option<u64>> {
+        if crate::db_time::backend_is_postgres(pool).await? {
+            return Ok(None);
+        }
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(pool).await?;
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(pool).await?;
+        let max_rowid: Option<i64> = sqlx::query_scalar("SELECT MAX(rowid) FROM session_events")
+            .fetch_one(pool)
+            .await?;
+        let Some(rows) = max_rowid.filter(|rows| *rows > 0) else {
+            return Ok(None);
+        };
+        let bytes = page_count.saturating_mul(page_size) / rows;
+        Ok(Some(u64::try_from(bytes.clamp(128, 4096)).unwrap_or(4096)))
+    }
+
+    /// [`Self::recording_only_missing_or_stale`] among the recordings
+    /// modified at or after `since_ms` (milliseconds since the epoch): the
+    /// recording-only sessions within the prompt cache's lifetime, which the
+    /// backfill derives eagerly; older ones are derived on their first read
+    /// (0.6.18 HF-waitstate).
+    pub async fn recording_only_missing_or_stale_since(
+        pool: &AnyPool,
+        since_ms: i64,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT r.session_id AS session_id FROM recording_summaries r \
+             LEFT JOIN sessions s ON s.id = r.session_id \
+             LEFT JOIN session_wait_state w ON w.session_id = r.session_id \
+             WHERE s.id IS NULL AND r.recording_modified_ms >= ? \
+               AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+             ORDER BY r.recording_modified_ms DESC, r.session_id DESC LIMIT ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(since_ms)
+            .bind(current_fold_version)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
         rows.iter()
             .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
             .collect()
