@@ -93,19 +93,19 @@ class PhoneDevLoopTest(unittest.TestCase):
 
     def test_dry_run_prints_the_exact_tunnel_and_reverse(self) -> None:
         out = self.run_script(
-            "up", "--phone-host", "m4", "--port", "18443", "--adb-port", "15037",
+            "up", "--phone-host", "phone-host", "--port", "18443", "--adb-port", "15037",
             "--serial", "ABC123", "--remote-adb", "/opt/pt/adb",
             "--webui-dir", str(self.webui), "--dry-run",
         ).stdout
         self.assertIn(
             "ssh -o ControlPath=none -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -N "
-            "-R 127.0.0.1:18443:127.0.0.1:18443 -L 127.0.0.1:15037:127.0.0.1:5037 m4",
+            "-R 127.0.0.1:18443:127.0.0.1:18443 -L 127.0.0.1:15037:127.0.0.1:5037 phone-host",
             out,
         )
         # adb reverse runs on the phone host, with the serial, for the same port.
         # It is one ssh argument, so the dry run prints it shell-quoted.
         self.assertIn(
-            "ssh -o ControlPath=none m4 /opt/pt/adb\\ -s\\ ABC123\\ reverse\\ tcp:18443\\ tcp:18443",
+            "ssh -o ControlPath=none phone-host /opt/pt/adb\\ -s\\ ABC123\\ reverse\\ tcp:18443\\ tcp:18443",
             out,
         )
         self.assertIn("--rest-host 127.0.0.1 --rest-port 18443", out)

@@ -8,7 +8,7 @@ last_updated: 2026-12-01
 
 <!-- cspell:words idempotency idempotent impersonation impersonated downscoped downscoping oauth readonly webmasters analytics svcb ruleset rulesets unverified deauthorize ecommerce -->
 
-> **Status:** ☐ Proposed 2026-12-01. **approval: pending.** Research input to
+> **Status:** ✓ Approved 2026-12-01. _Approved 2026-12-01 by ZK (drop-in package)._ Research input to
 > the credential strategy of
 > [Drop-In Gated Executors](Department-SaaS-Connectors.md#credential-strategy-and-dynamic-gating).
 > **Provenance.** Researched on 2026-11-30 from each vendor's own

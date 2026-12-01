@@ -20046,6 +20046,13 @@ mod tests {
 
         let path = crate::ahr_events::events_ahr_path(&recordings_dir, "backfilled-0");
         let decoded = crate::ahr_events::session_info_decodes::count(&path);
+        // Aged behind the maintainer's back. That is safe here only because
+        // every write of a row goes through the maintainer, single-flight per
+        // session (a fold's row commits before its next fold reads it): were
+        // a writer outside the maintainer ever added, a fold in flight across
+        // its write could write over it, and the maintainer's row writer
+        // would need a compare-and-set on the row it read (version and
+        // position).
         sqlx::query("UPDATE recording_summaries SET fold_version = 0 WHERE session_id = ?")
             .bind("backfilled-0")
             .execute(pool)

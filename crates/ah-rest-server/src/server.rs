@@ -1409,6 +1409,21 @@ impl Server {
                 "/voice/always-on/:stream_id",
                 delete(handlers::voice::finalize_always_on),
             )
+            // Rough-note drafts (specs/Communication-Channels.md § Rough Notes).
+            .route(
+                "/voice/notes",
+                post(handlers::voice_notes::upload_note)
+                    .get(handlers::voice_notes::list_notes)
+                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/notes/:note_id/audio",
+                get(handlers::voice_notes::get_note_audio),
+            )
+            .route(
+                "/voice/notes/:note_id",
+                delete(handlers::voice_notes::delete_note),
+            )
             .route("/voice/calls", post(handlers::voice::start_voice_call))
             .route(
                 "/voice/calls/:call_id/context",

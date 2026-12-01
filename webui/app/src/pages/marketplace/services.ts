@@ -11,6 +11,6 @@ import type { DepartmentConnectorsTabServices } from '../../components/marketpla
 import type { MarketplaceApi } from '../../components/marketplace/MarketplaceFramework';
 
 export interface MarketplaceServices {
-  extras: MarketplaceApi;
+  extensions: MarketplaceApi;
   connectors: DepartmentConnectorsTabServices;
 }

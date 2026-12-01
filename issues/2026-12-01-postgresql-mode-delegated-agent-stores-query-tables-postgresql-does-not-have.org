@@ -1,0 +1,46 @@
+#+TITLE: In PostgreSQL mode the delegated-agent stores query tables PostgreSQL does not have
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 004a92ac856
+  :area: crates/ah-local-db/src/delegated_agents.rs, pending_drafts.rs, crates/ah-rest-server/src/handlers/delegated_agent_*.rs, crates/ah-delegated-agent-session
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M4, a prerequisite of the cutover)
+  :found_by: hub-ha-nixos (FHA-M5 schema survey)
+  :END:
+
+* Observed
+
+  Seven tables exist only in the SQLite migrations: =delegated_agents=,
+  =delegated_agent_sessions=, =delegated_agent_audit_log=,
+  =delegated_agent_cost_ledger=, =delegated_agent_outbound_counters=,
+  =delegated_agent_pending_drafts= and =delegated_agent_workspace_templates=.
+  The server opens them on its main pool with no backend guard. Examples:
+  - =crates/ah-rest-server/src/handlers/delegated_agent_sessions.rs:67=
+    (=DelegatedAgentsStore::new(state.db.pool())=);
+  - =handlers/delegated_agent_{drafts,inbound,quotas}.rs=;
+  - =ah-delegated-agent-session=: =manager.rs:242=, =outbound.rs:1041=,
+    =draft_enqueuer.rs:126=, =audit_log_reaper.rs:132=.
+  On a single-owner hub on PostgreSQL every delegated-agent request fails,
+  and so do the audit-log reaper and the draft enqueuer.
+
+  A deployment that cuts over from SQLite would also lose these rows: the
+  copy tool (FHA-M5) has nowhere to put them, and refuses while they are
+  non-empty.
+
+* Expected
+
+  The seven tables exist in the PostgreSQL migrations. The stores work on
+  either backend, and a test runs them on PostgreSQL. The audit log and the
+  cost ledger keep their append-only rules.
+
+* Plan
+
+  FHA-M4 of [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], under FHA-AREQ3 (every table a PostgreSQL hub
+  uses lives in PostgreSQL). Delegated-Agent-Layer has no live owner, so agent-upgrades and
+  main-manager gave the work to the hub-HA campaign on 2026-12-01. The
+  executor is =hub-ha-legacy=, after FHA-M2. The work is the PostgreSQL
+  migration and the store paths, test-first, with the feature's tests run on
+  both backends. The copy tool gets the tables' delta rules once they exist.
+  This issue is closed with the landing sha.

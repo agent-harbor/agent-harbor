@@ -14,15 +14,15 @@ import type { MarketplaceApi } from '../../components/marketplace/MarketplaceFra
 import { createOrgPlatformPageVM, type OrgPlatformPageVM } from './org-platform-page-vm';
 
 export interface PortalMarketplacePageVM extends OrgPlatformPageVM<CommercialMarketplaceApi> {
-  extras: MarketplaceApi;
+  extensions: MarketplaceApi;
 }
 
 export function createPortalMarketplacePageVM(
-  services: { extras: MarketplaceApi; marketplace: CommercialMarketplaceApi },
+  services: { extensions: MarketplaceApi; marketplace: CommercialMarketplaceApi },
   options: { orgId: Accessor<string> },
 ): PortalMarketplacePageVM {
   return {
     ...createOrgPlatformPageVM(services.marketplace, { orgId: options.orgId }),
-    extras: services.extras,
+    extensions: services.extensions,
   };
 }

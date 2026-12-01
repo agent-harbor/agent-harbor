@@ -132,7 +132,7 @@ import type {
   SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
-  ExtraSku,
+  ExtensionSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
@@ -392,6 +392,16 @@ import type {
 } from './types.js';
 import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
+import {
+  readVoiceRingLost,
+  readVoiceRingWon,
+  readVoiceRings,
+  voiceRingResponseRequest,
+  type VoiceRing,
+  type VoiceRingRespondResult,
+  type VoiceRingResponse,
+  type VoiceSurface,
+} from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
@@ -4915,6 +4925,57 @@ export class ApiClient {
   }
 
   // ===========================================================================
+  // Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+  // ===========================================================================
+
+  /** What rings now (`GET /api/v1/voice/rings`); malformed rings are dropped. */
+  async listVoiceRings(): Promise<VoiceRing[]> {
+    return readVoiceRings(await this.request<unknown>('/voice/rings'));
+  }
+
+  /**
+   * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
+   * `EventSource`: first a `ring_started` for every ring still ringing, then
+   * every change. Read its frames with `parseVoiceRingEvent`.
+   */
+  voiceRingEventsUrl(): string {
+    return `${this.baseUrl}/voice/rings/events`;
+  }
+
+  /**
+   * Responds to a ring from `surface`: a call request through its `accept`
+   * or `decline` route, an urgent call through `respond`. The first response
+   * wins; a later one gets the hub's `409`, which is returned as
+   * `{won: false, outcome, by}` because losing the race is an answer, not a
+   * failure. Every other refusal throws `ApiClientError`.
+   *
+   * @param laterUntil - For `later`: the ISO time the ring is deferred until
+   * @throws Error before sending for Later without a time, or Text me on a
+   *   call request (neither of which the hub accepts)
+   */
+  async respondToVoiceRing(
+    ring: Pick<VoiceRing, 'ringId' | 'kind'>,
+    response: VoiceRingResponse,
+    surface: VoiceSurface,
+    laterUntil?: string,
+  ): Promise<VoiceRingRespondResult> {
+    const { path, body } = voiceRingResponseRequest(ring, response, surface, laterUntil);
+    try {
+      const won = readVoiceRingWon(
+        await this.request<unknown>(path, { method: 'POST', body: JSON.stringify(body) }),
+      );
+      if (!won) throw new Error(`the hub's answer to ${path} names no outcome`);
+      return won;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 409) {
+        const lost = readVoiceRingLost(error.apiError);
+        if (lost) return lost;
+      }
+      throw error;
+    }
+  }
+
+  // ===========================================================================
   // Session Sharing (Session-Sharing M6/M7)
   // ===========================================================================
 
@@ -6261,7 +6322,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6425,7 +6486,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
@@ -6461,7 +6522,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtraSku[]> {
+  async listExtraCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 

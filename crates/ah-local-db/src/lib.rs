@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
@@ -30,6 +31,7 @@ pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -209,14 +211,21 @@ pub enum Error {
         reason: String,
     },
 
-    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
-    /// encrypted one because another connection has it open. Nothing changed.
-    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
-    DatabaseInUse {
+    /// SDS-AREQ14: an open with a key found the existing SQLite file still
+    /// plaintext. No open converts an existing file to encryption at rest;
+    /// that is the gated, operator-run step
+    /// ([`daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`). Nothing was opened or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Converting an existing
+    /// database is a gated step").
+    #[error(
+        "{} is plaintext; an open never converts it (it is converted only by `ah server \
+         encrypt-database`, run by an operator with a verified backup and a key escrow)",
+        path.display()
+    )]
+    PlaintextNotConverted {
         /// The file left plaintext.
         path: std::path::PathBuf,
-        /// What SQLite reported.
-        reason: String,
     },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
@@ -243,6 +252,13 @@ pub enum Error {
     /// Nothing was written.
     #[error("{0}")]
     CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
+
+    /// CLD-M3: a preflight record or usage reading that may not be stored
+    /// (an invalid account label, a field that is not one short line,
+    /// secret-looking text). Nothing was written
+    /// (`cloud_launcher::CloudAccountRecordStore`).
+    #[error("{0}")]
+    CloudAccountInvalid(ah_domain_types::cloud_account::InvalidAccountRecord),
 }
 
 impl Error {
@@ -337,6 +353,12 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session launcher's account records and launch log
+/// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
+pub use cloud_launcher::{
+    CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchRow, CloudLaunchStore,
+    NewCloudLaunch,
+};
 /// The cloud-session watcher's rows, event log and sink checkpoints
 /// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
 pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};

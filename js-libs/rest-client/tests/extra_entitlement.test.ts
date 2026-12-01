@@ -9,7 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
-import type { ExtraSku, EntitlementCheck, CheckoutSessionResponse } from '../src/types.js';
+import type { ExtensionSku, EntitlementCheck, CheckoutSessionResponse } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -20,7 +20,7 @@ function jsonResponse(body: unknown): Response {
 
 describe('test_rest_client_extra_entitlement', () => {
   it('lists the paid Extension SKU catalog via GET /catalog/extras', async () => {
-    const catalog: ExtraSku[] = [
+    const catalog: ExtensionSku[] = [
       {
         id: 'extra-figma-pro',
         name: 'Figma Pro',
