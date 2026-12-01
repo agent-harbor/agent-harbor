@@ -16,58 +16,51 @@
 
 import type { JSX } from 'solid-js';
 
-import type { SessionRole } from '../../viewmodel/session-breadcrumbs-vm.js';
-import { AVATAR_DISC_CLASS, avatarDiscStyle } from './AgentAvatar.js';
-import { ROLE_COLOR, ROLE_GLYPH, ROLE_LABEL } from './agent-roles.js';
+import { AgentAvatar } from './AgentAvatar.js';
+import type { ActiveAgent } from './agent-roles.js';
 
 /** Which of the pair's transcripts the centre column shows. */
 export type PairSide = 'manager' | 'asker';
 
 export interface ManagerAskerPairProps {
+  /** The Manager's event fork that asks (drawn as the Manager). */
+  manager: ActiveAgent;
+  /** The asking session. */
+  asker: ActiveAgent;
   /** The asking session's name, as the tooltip and the button's name say it. */
   askerLabel: string;
-  /** The asking session's role, for its glyph's hue and letter. */
-  askerRole: SessionRole;
   /** The transcript shown. */
   selected: PairSide;
   onSelect: (side: PairSide) => void;
 }
 
 /**
- * One glyph of the pair: a toggle button around the avatar disc, the
- * selected one on a stronger fill of the Manager's tint.
+ * One glyph of the pair: the live-agents pill's own avatar as a toggle, the
+ * selected one on a stronger fill of the Manager's tint (no border).
  */
 function PairGlyph(props: {
-  role: SessionRole;
-  letter: string;
+  agent: ActiveAgent;
   pressed: boolean;
   name: string;
   testId: string;
   onClick: () => void;
 }): JSX.Element {
   return (
-    <button
-      type="button"
-      class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-      classList={{
-        'bg-[var(--lane-7)]/35': props.pressed,
-        'hover:bg-[var(--lane-7)]/20': !props.pressed,
-      }}
-      aria-pressed={props.pressed}
-      aria-label={props.name}
-      title={props.name}
-      data-testid={props.testId}
+    <span
+      class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-full transition-colors duration-fast"
+      classList={{ 'bg-[var(--lane-7)]/35': props.pressed }}
       data-selected={props.pressed ? 'true' : 'false'}
-      onClick={() => props.onClick()}
     >
-      <span
-        class={AVATAR_DISC_CLASS}
-        style={avatarDiscStyle(ROLE_COLOR[props.role] ?? 'var(--status-neutral)', 'xs')}
-        aria-hidden="true"
-      >
-        {props.letter}
-      </span>
-    </button>
+      <AgentAvatar
+        agent={props.agent}
+        size="xs"
+        hideStatus
+        pressed={props.pressed}
+        name={props.name}
+        testId={props.testId}
+        onClick={props.onClick}
+      />
+    </span>
   );
 }
 
@@ -81,16 +74,14 @@ export function ManagerAskerPair(props: ManagerAskerPairProps): JSX.Element {
       data-testid="manager-asker-pair"
     >
       <PairGlyph
-        role="manager"
-        letter={ROLE_GLYPH.manager}
+        agent={props.manager}
         pressed={props.selected === 'manager'}
         name="Show the Manager's transcript"
         testId="manager-asker-pair-manager"
         onClick={() => props.onSelect('manager')}
       />
       <PairGlyph
-        role={props.askerRole}
-        letter={(ROLE_LABEL[props.askerRole] ?? '?').charAt(0).toUpperCase()}
+        agent={props.asker}
         pressed={props.selected === 'asker'}
         name={`Show ${props.askerLabel}'s transcript`}
         testId="manager-asker-pair-asker"

@@ -197,43 +197,49 @@ describe('a reframed question on the task page', () => {
     renderPage(reframedFixture());
     const row = await screen.findByTestId(`feedback-request-row-${ORIGINAL}`);
     const chip = within(row).getByTestId('manager-disposition-chip');
-    expect(chip.textContent).toBe('MGReframed by the Manager');
+    expect(chip.textContent).toBe('MReframed by the Manager');
     expect(chip.classList).toContain('chip');
+    expect(chip.classList).toContain('chip-manager');
+    expect(within(chip).getByTestId('role-disc').getAttribute('data-role')).toBe('manager');
   });
 
   it('the paired glyphs switch the transcript and show which is selected', async () => {
     renderPage(reframedFixture(), { openFeedbackId: REFRAMED });
-    const pair = await screen.findByTestId('manager-asker-pair');
-    const manager = within(pair).getByRole('button', { name: "Show the Manager's transcript" });
-    const asker = within(pair).getByTestId('manager-asker-pair-asker');
-    expect(asker.getAttribute('aria-label')).toMatch(/^Show .+'s transcript$/);
+    // Queried afresh each time: the pair moves into the asker's place once the
+    // live agents are read.
+    const manager = () => screen.getByRole('button', { name: "Show the Manager's transcript" });
+    const asker = () => screen.getByTestId('manager-asker-pair-asker');
     // The form shows the asking session, so the column shows the Manager's.
     await screen.findByTestId('embedded-session-view-box');
-    await waitFor(() => expect(manager.getAttribute('aria-pressed')).toBe('true'));
-    expect(asker.getAttribute('aria-pressed')).toBe('false');
+    await waitFor(() => expect(manager().getAttribute('aria-pressed')).toBe('true'));
+    expect(asker().getAttribute('aria-pressed')).toBe('false');
+    expect(asker().getAttribute('aria-label')).toMatch(/^Show .+'s transcript$/);
+    // The pill's own avatars, as toggles: the pair stands in the asker's
+    // place, and the Manager's avatar at the end is left out while it shows.
+    const row = screen.getByTestId('active-agents-row');
+    expect(row.querySelector('[data-testid^="agent-avatar-"]')).toBeNull();
+    expect(row.querySelector('[data-testid="manager-chevron-button"]')).not.toBeNull();
     const transcript = await screen.findByTestId('center-view-manager-transcript');
     expect(transcript.getAttribute('data-session-id')).toBe(STAND_IN_MANAGER_SESSION);
     expect(managerShown()).toBe(true);
+    expect(transcript.querySelector('[data-session-view="activity"]')).not.toBeNull();
+    expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(true);
     // The Instructions Card follows the Manager's transcript.
     expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).toBe(
       'Message the Manager',
     );
-    // Through the pill's own focus: the Manager's avatar is the focused agent.
-    expect(transcript.querySelector('[data-session-view="activity"]')).not.toBeNull();
-    expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(true);
     // The asker's glyph: the asking session's transcript, and it is selected.
-    fireEvent.click(asker);
-    expect(asker.getAttribute('aria-pressed')).toBe('true');
-    expect(manager.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(asker());
+    expect(asker().getAttribute('aria-pressed')).toBe('true');
+    expect(manager().getAttribute('aria-pressed')).toBe('false');
     expect(managerShown()).toBe(false);
     expect(screen.getByTestId('center-session-viewer').hasAttribute('inert')).toBe(false);
-    // The Instructions Card follows: it messages the asking agent again.
     expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).not.toBe(
       'Message the Manager',
     );
     // Switching back shows the same Manager viewer, not a new one.
-    fireEvent.click(manager);
-    expect(manager.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(manager());
+    expect(manager().getAttribute('aria-pressed')).toBe('true');
     expect(managerShown()).toBe(true);
     expect(screen.getByTestId('center-view-manager-transcript')).toBe(transcript);
   });
@@ -451,7 +457,7 @@ describe('what the Manager did, on the item', () => {
     );
     const row = await screen.findByTestId(`feedback-request-row-${question.id}`);
     expect(within(row).getByTestId('manager-disposition-chip').textContent).toBe(
-      'MGPassed on by the Manager',
+      'MPassed on by the Manager',
     );
     const note = await within(row).findByTestId('manager-note');
     expect(note.textContent).toContain('the specs name no port');

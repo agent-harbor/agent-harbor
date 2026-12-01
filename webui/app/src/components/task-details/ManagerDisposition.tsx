@@ -3,25 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * What the Manager did with a question, on its row (TDP-AREQ26; FM-AREQ55):
- * one chip with the Manager's `MG` glyph ("Reframed by the Manager", …), the
+ * one chip with the Manager's disc ("Reframed by the Manager", …), the
  * "Manager composing" state with its Stop, and a passed-on item's note.
  */
 
 import { Show, type JSX } from 'solid-js';
+import { RoleDisc } from '@agent-harbor/webui-shared/components/task-details/AgentAvatar';
 
 import { MANAGER_CHIP_LABEL, type ManagerChipKind } from '../../viewmodel/reframed-question-vm';
-
-/**
- * The Manager's glyph inside a chip: its two letters in the Manager's hue
- * (`--lane-7`, the live-agents pill's purple), at the chip's type size.
- */
-function ManagerGlyph(): JSX.Element {
-  return (
-    <span class="text-[var(--lane-7)]" aria-hidden="true" data-testid="manager-glyph">
-      MG
-    </span>
-  );
-}
 
 /**
  * One chip in the Design System's chip style (`.chip`, app.css "Chips"): the
@@ -29,12 +18,8 @@ function ManagerGlyph(): JSX.Element {
  */
 export function ManagerDispositionChip(props: { kind: ManagerChipKind }): JSX.Element {
   return (
-    <span
-      class="chip [--chip-tone:var(--lane-7)]"
-      data-testid="manager-disposition-chip"
-      data-kind={props.kind}
-    >
-      <ManagerGlyph />
+    <span class="chip chip-manager" data-testid="manager-disposition-chip" data-kind={props.kind}>
+      <RoleDisc role="manager" />
       {MANAGER_CHIP_LABEL[props.kind]}
     </span>
   );
@@ -53,12 +38,12 @@ export function ManagerComposing(props: { onStop?: () => void; stopping?: boolea
       role="status"
       data-testid="manager-composing"
     >
-      <span class="chip [--chip-tone:var(--lane-7)]">
+      <span class="chip chip-manager">
         <span
           class="motion-running h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--lane-7)] [animation-duration:calc(var(--motion-duration-cycle)*2)]"
           aria-hidden="true"
         />
-        <ManagerGlyph />
+        <RoleDisc role="manager" />
         Manager composing
       </span>
       <Show when={props.onStop}>

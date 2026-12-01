@@ -19,16 +19,57 @@ export interface AgentAvatarProps {
    * bit smaller"); "sm" = 24px, "md" = 28px (default), "lg" = 36px, with the
    * role's 2-letter glyph. Every size is the same flat disc.
    */
-  size?: 'xs' | 'sm' | 'md' | 'lg';
+  size?: '2xs' | 'xs' | 'sm' | 'md' | 'lg';
   /** Hide the status dot. */
   hideStatus?: boolean;
   onClick?: () => void;
+  /**
+   * A toggle (`aria-pressed`): whether it is on. The Manager-and-asker pair
+   * of the live-agents pill (TDP-AREQ26) uses it; absent: a plain button.
+   */
+  pressed?: boolean;
+  /** The button's accessible name and tooltip, when not "Switch to <role>: <label>". */
+  name?: string;
+  /** The test id, when not `agent-avatar-<id>`. */
+  testId?: string;
+}
+
+/** The letter(s) on a role's disc: its initial at the compact size, else its glyph. */
+function roleGlyph(role: string, size: AvatarSize): string {
+  const label = ROLE_LABEL[role as SessionRole] ?? role;
+  return size === 'xs' || size === '2xs'
+    ? label.charAt(0).toUpperCase()
+    : (ROLE_GLYPH[role as SessionRole] ?? '?');
+}
+
+/**
+ * A role's disc alone, not a control: the avatar's look where an agent is
+ * named but not chosen (the Manager's disposition chip, TDP-AREQ26).
+ */
+export function RoleDisc(props: { role: string; size?: AvatarSize }): JSX.Element {
+  const size = () => props.size ?? '2xs';
+  return (
+    <span
+      class={AVATAR_DISC_CLASS}
+      style={avatarDiscStyle(
+        ROLE_COLOR[props.role as SessionRole] ?? 'var(--status-neutral)',
+        size(),
+      )}
+      aria-hidden="true"
+      data-testid="role-disc"
+      data-role={props.role}
+    >
+      {roleGlyph(props.role, size())}
+    </span>
+  );
 }
 
 export type AvatarSize = NonNullable<AgentAvatarProps['size']>;
 
 /** The disc's diameter and its letters' size: never under 11 px (WUI-HF-2). */
 const SIZE_PX: Record<AvatarSize, { box: number; text: number }> = {
+  // Inside an 18 px chip.
+  '2xs': { box: 16, text: 11 },
   xs: { box: 20, text: 11 },
   sm: { box: 24, text: 11 },
   md: { box: 28, text: 12 },
@@ -75,14 +116,11 @@ export function avatarDiscStyle(color: string, size: AvatarSize): JSX.CSSPropert
 export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
   const size = () => props.size ?? 'md';
   const metrics = () => SIZE_PX[size()];
-  const compact = () => size() === 'xs';
+  const compact = () => size() === 'xs' || size() === '2xs';
   const color = () => ROLE_COLOR[props.agent.role as SessionRole] ?? 'var(--status-neutral)';
   const label = () => ROLE_LABEL[props.agent.role as SessionRole] ?? props.agent.role;
   // The compact avatar shows the role's initial; the larger ones its glyph.
-  const glyph = () =>
-    compact()
-      ? label().charAt(0).toUpperCase()
-      : (ROLE_GLYPH[props.agent.role as SessionRole] ?? '?');
+  const glyph = () => roleGlyph(props.agent.role, size());
   const isRunning = () => props.agent.status === 'running';
   // The compact avatar shows liveness only when it says something: running
   // (a slow pulse), failed or paused; a finished or queued one has no dot.
@@ -101,9 +139,10 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
         ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
       style={avatarDiscStyle(color(), size())}
-      title={`${label()} - ${props.agent.label}`}
-      aria-label={`Switch to ${label()}: ${props.agent.label}`}
-      data-testid={`agent-avatar-${props.agent.id}`}
+      title={props.name ?? `${label()} - ${props.agent.label}`}
+      aria-label={props.name ?? `Switch to ${label()}: ${props.agent.label}`}
+      aria-pressed={props.pressed}
+      data-testid={props.testId ?? `agent-avatar-${props.agent.id}`}
       data-role={props.agent.role}
       data-selected={props.isSelected ? 'true' : 'false'}
       data-status={props.agent.status}

@@ -36,11 +36,7 @@ export function ReframedOriginal(props: ReframedOriginalProps): JSX.Element {
         <Show when={props.options && props.options.length > 0}>
           <ul class="m-0 mt-1 flex flex-wrap gap-1 p-0" aria-label="Its options">
             <For each={props.options}>
-              {option => (
-                <li class="list-none rounded bg-surface-hover px-1.5 py-px text-secondary">
-                  {option.label}
-                </li>
-              )}
+              {option => <li class="chip chip-neutral list-none">{option.label}</li>}
             </For>
           </ul>
         </Show>

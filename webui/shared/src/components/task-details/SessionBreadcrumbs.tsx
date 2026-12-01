@@ -371,9 +371,11 @@ export interface ActiveAgentsPillProps {
   /**
    * The shown item is a Manager's reframed question (TDP-AREQ26): the
    * Manager's fork is drawn directly before the asking session's glyph, the
-   * pair in its place among the agents (`askerId`, when it is live).
+   * pair in the asker's place among the agents (first, when the asker is not
+   * live), and the Manager's own avatar at the end is left out while the
+   * pair shows it.
    */
-  pair?: (ManagerAskerPairProps & { askerId?: string }) | undefined;
+  pair?: ManagerAskerPairProps | undefined;
 }
 
 /**
@@ -417,9 +419,10 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
   });
 
   const managerAgent = () => props.agents.find(a => a.role === 'manager');
-  // The asker of a paired question is drawn in the pair, not again among the leaves.
-  const leafAgents = () =>
-    props.agents.filter(a => a.role !== 'manager' && a.id !== props.pair?.askerId);
+  const leafAgents = () => props.agents.filter(a => a.role !== 'manager');
+  // A paired asker that is not live still has its place: first.
+  const pairedAskerLive = () =>
+    !!props.pair && leafAgents().some(a => a.id === props.pair!.asker.id);
   // Past LIVE_AGENTS_SHOWN avatars, a "+N" shows the rest on a click.
   const [showAll, setShowAll] = createSignal(false);
   const shownLeaves = () => {
@@ -446,18 +449,27 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
-      <Present when={props.pair}>{pair => <ManagerAskerPair {...pair()} />}</Present>
+      <Show when={props.pair && !pairedAskerLive()}>
+        <ManagerAskerPair {...props.pair!} />
+      </Show>
       {/* Below 1024 px only the first avatar and a "+N" count stay, so the
           title keeps its room (TOP-37). */}
       <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
-            <AgentAvatar
-              agent={agent}
-              size="xs"
-              isSelected={agent.id === props.focusedAgentId}
-              onClick={() => props.onFocusAgent?.(agent.id)}
-            />
+            <Show
+              when={props.pair?.asker.id === agent.id}
+              fallback={
+                <AgentAvatar
+                  agent={agent}
+                  size="xs"
+                  isSelected={agent.id === props.focusedAgentId}
+                  onClick={() => props.onFocusAgent?.(agent.id)}
+                />
+              }
+            >
+              <ManagerAskerPair {...props.pair!} />
+            </Show>
           )}
         </For>
       </div>
@@ -503,12 +515,14 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                 props.isManagerPopupOpen ? 'bg-[var(--lane-7)]/15' : 'hover:bg-[var(--lane-7)]/10'
               }`}
             >
-              <AgentAvatar
-                agent={mgr()}
-                size="xs"
-                isSelected={mgr().id === props.focusedAgentId}
-                onClick={() => props.onFocusAgent?.(mgr().id)}
-              />
+              <Show when={!props.pair}>
+                <AgentAvatar
+                  agent={mgr()}
+                  size="xs"
+                  isSelected={mgr().id === props.focusedAgentId}
+                  onClick={() => props.onFocusAgent?.(mgr().id)}
+                />
+              </Show>
               <button
                 type="button"
                 onClick={e => {

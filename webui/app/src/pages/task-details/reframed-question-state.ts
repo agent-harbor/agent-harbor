@@ -14,7 +14,7 @@
 
 import { createEffect, createMemo, createSignal, on, type Accessor } from 'solid-js';
 import type { FeedbackResponseItem, InboxItem, SessionStatus } from '@agent-harbor/rest-client';
-import type { SessionRole } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
+import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 
 import type { InboxContextValue } from '../../contexts/InboxContext';
@@ -39,7 +39,7 @@ export interface ReframedQuestionDeps {
   feedbackRequestAsker: (item: FeedbackResponseItem) => string;
   managerComposing: Accessor<Readonly<Record<string, string>>>;
   managerProposal: (questionId: string) => unknown;
-  activeAgents: Accessor<readonly { id: string; role: SessionRole }[]>;
+  activeAgents: Accessor<readonly ActiveAgent[]>;
   /**
    * The page's existing session focus: the live-agents pill's focused agent
    * (`onFocusAgent` / `focusedAgentId`), which the Instructions Card follows.
@@ -215,11 +215,26 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     const reframed = reframedShown();
     const asker = reframed && askerId(reframed);
     if (!reframed || !asker) return undefined;
-    const agent = deps.activeAgents().find(candidate => candidate.id === asker);
+    const label = askerLabel(reframed);
+    const listedAgent = (id: string) => deps.activeAgents().find(agent => agent.id === id);
+    const askerAgent: ActiveAgent = listedAgent(asker) ?? {
+      id: asker,
+      role: 'implementation',
+      label,
+      status: 'completed',
+    };
+    const managerAgent: ActiveAgent = {
+      ...(listedAgent(reframed.sessionId ?? '') ?? {
+        id: reframed.sessionId ?? 'manager',
+        label: 'Manager',
+        status: 'running' as const,
+      }),
+      role: 'manager',
+    };
     return {
-      askerId: asker,
-      askerLabel: askerLabel(reframed),
-      askerRole: agent?.role ?? ('implementation' as const),
+      manager: managerAgent,
+      asker: askerAgent,
+      askerLabel: label,
       selected: pairedTranscript(),
       onSelect: focusSide,
     };
