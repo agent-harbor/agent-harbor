@@ -467,6 +467,9 @@
     - test_name: legacy_history_tables_are_dropped_only_after_parity
       description: On a fixture with legacy tables and a partial history copy, the step refuses; with full parity it drops them, and the server starts and serves the history. A server start alone drops nothing.
       status: pending
+    - test_name: open_migrates_without_dropping_legacy_tables_and_records_a_marker
+      description: A server open copies the legacy history and writes the marker, and leaves every legacy table and row: a start alone drops nothing (SDS-AREQ14).
+      status: pending
 
 ** FHA-M3: Chat history runs on PostgreSQL
    :PROPERTIES:
@@ -528,6 +531,8 @@
     - [ ] The table list with each table's delta rule. A table with no safe rule fails the tool.
     - [ ] The rehearsal procedure, documented in =docs/PostgreSQL-Deployment.md=: a full copy of a backup, an hour of synthetic writes, the delta, verification, the measured stop-to-healthy time, then the reverse delta and a start on SQLite. Each deployment runs it on a copy of its own database before its cutover.
     - [ ] The daemon upload buffer sized for a stated cutover length (configurable), with a test that a daemon loses no upload across a hub stop of that length.
+    - [ ] Every hub-bound stream of a device classified in =docs/PostgreSQL-Deployment.md= (hub-ha-nixos, 2026-12-02): re-sent from durable local state, bounded in memory, or a refreshing snapshot. Only the LLM proxy's usage backlog is bounded; its bound is derived from the cutover length at a stated rate, never below today's 32,768 items / 32 MiB, by =hub-ha-proxy= after ABG-M1. The recording uploader retries a cutover's =401=, =403= and =404= for =[hub] cutover-buffer= and past it stops visibly, with a durable marker, instead of silently for good.
+    - [ ] Before any production cutover (FHA-AREQ5): a device daemon restarted during a hub stop replays the unacknowledged tail of each session's =events.ahr=, and the uploader's queue is bounded in memory and refills from the file. Today nothing replays the tail after a restart, so it stays on the device's disk and never reaches the hub; until this lands, the deployment guide says not to restart device daemons during a cutover. Issue: =issues/2026-12-02-the-recording-uploader-holds-a-hub-outage-in-memory-and-a-daemon-restart-drops-the-unacked-tail.org=. Owner: =hub-ha-nixos=, after FHA-M5's first four commits.
 
 *** Verification
     - test_name: migrate_round_trip_preserves_every_row
