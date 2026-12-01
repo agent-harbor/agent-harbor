@@ -1,3 +1,5 @@
+<!-- cspell:ignore thier -->
+
 <!-- cspell:words Qubes decentralised dockable -->
 
 <!-- cspell:ignore GEID GEIDs -->
@@ -310,3 +312,14 @@ turns the new files into review bundles afterwards.
 - 2026-12-01 — Q-1305: modified apps on a user's iPhone are signed with the user's own Apple identity (sent to spec-writing-d3).
 - 2026-12-01 — Q-1306: Play binaries may be fetched with the user's own Google account only as a disclosed opt-in; the default stays non-Play sources (sent to spec-writing-d3).
 - 2026-12-01 — Q-1307: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices (sent to spec-writing-d3).
+- 2026-12-01 — Q-1308: a public personal-cloud site may use a Metacraft-provided domain or the user's own; the user's own domain is preferred (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309: the decentralised group VPN technology is chosen by a research milestone started now (sent to spec-writing-d3).
+- 2026-12-01 — Q-1095: separately built stackable-hooks shims chain their hooks on one function; removing a hook unlinks only its own step, in any order (operator's design).
+- 2026-12-01 — Q-1096: concurrent first consumers of a leased state serialize materialization and refuse conflicts.
+- 2026-12-01 — Q-1097: a run-edge's command is bound to `repro` and dies with it.
+- 2026-12-01 — ReproOS goal (operator, extends Q-1307): "Please note that one of the goals of ReproOS would be to build open-source versions of app that are too difficult to patch due to thier licenses or other restrictions"; where a closed app cannot reasonably be patched, ReproOS builds an open-source alternative for its catalog (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309 input (operator): "I also have some existing research on VPNs and metadata-resistant messaging in the chat history of my chatgpt account which can probably be accessed"; the manager retrieves it for the VPN research milestone; private, never quoted in reproos.
+- 2026-12-01 — Q-1099: a leased record is cleaned up by its own build's provider, and rooted.
+- 2026-12-01 — Q-1100: the remote dev-session control API serves only TLS off loopback; plain HTTP on loopback only (certificate details proposed by the drafter).
+- 2026-12-01 — Q-1101: the LqStress A/B is accepted as the fail-first evidence for the class-initialisation rule.
+- 2026-12-01 — Q-1102: a Linux portable tarball is authenticated by a signed `SHA256SUMS`.

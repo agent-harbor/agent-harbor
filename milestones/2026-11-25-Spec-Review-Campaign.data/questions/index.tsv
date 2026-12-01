@@ -492,14 +492,14 @@ Q-1091	agent-harbor	inbox re051/new:1	Hard round limit for the agentic design ca
 Q-1092	agent-harbor	inbox re051/new:2	Autonomy class when no operator-latency samples exist (d071 Q2, finding F23)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1093	agent-harbor	inbox re051/new:3	Does `:external_prereqs:` gate milestone admission? (d071 Q3, finding F27)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1094	agent-harbor	inbox re051/new:4	What reopening a milestone does to its dependents and its verification (d071 Q4, finding F28)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1095	nim-stackable-hooks	inbox re051/new:5	Must separately built stackable-hooks shims cooperate in one process? (d072 Q1, finding F11)	open	needs-operator		
-Q-1096	agent-harbor	inbox re051/new:6	Concurrent first consumers of a leased state (d073 Q1, finding F03)	open	needs-operator		
-Q-1097	platform	inbox re051/new:7	Does a run-edge's command die with `repro`? (d073 Q2, finding F07)	open	needs-operator		
-Q-1098	agent-harbor	inbox re051/new:8	Order of the certifying lock-update node (d073 Q3, finding F09)	open	needs-operator		
-Q-1099	reprobuild-pm	inbox re051/new:9	Provider used to clean up a leased record (d073 Q4, finding F11)	open	needs-operator		
-Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain HTTP (d073 Q5, finding F17)	open	needs-operator		
-Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	open	needs-operator		
-Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	open	needs-operator		
+Q-1095	nim-stackable-hooks	inbox re051/new:5	Must separately built stackable-hooks shims cooperate in one process? (d072 Q1, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1096	agent-harbor	inbox re051/new:6	Concurrent first consumers of a leased state (d073 Q1, finding F03)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1097	platform	inbox re051/new:7	Does a run-edge's command die with `repro`? (d073 Q2, finding F07)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1098	agent-harbor	inbox re051/new:8	Order of the certifying lock-update node (d073 Q3, finding F09)	open	needs-operator	2026-12-01	
+Q-1099	reprobuild-pm	inbox re051/new:9	Provider used to clean up a leased record (d073 Q4, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain HTTP (d073 Q5, finding F17)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1103	agent-harbor	inbox re052/new:2	Should `time-to-answer` accept `auto`? (agent-harbor, d076 F1)	open	needs-operator		
 Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	open	needs-operator		
 Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	open	needs-operator		
@@ -610,5 +610,5 @@ Q-1304	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Hosting model	Who
 Q-1305	reproos	reprobuild-pm spec/ReproOS-Mobile-Device-Management.md § Stock iOS	Whose Apple signing identity signs modified apps on a user's iPhone?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1306	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Tier 5	May the catalog use Google Play (binaries or listing metadata)?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1307	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Modified apps	May the user-defined store patch and re-sign a proprietary APK for the user's own phone?	answered	needs-operator	2026-12-01	2026-12-01
-Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	open	needs-operator		
-Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	open	needs-operator		
+Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01
