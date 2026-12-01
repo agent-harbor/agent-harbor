@@ -727,6 +727,20 @@ overlay mounts live in its mount namespace and end with it.
 
      The request waits in admission as a leased step does.
 
+     **A container started without `--memory`** asks for the learned peak of
+     its stats key (`ci/container/<image reference>`, RunQuota's measured
+     command shape). With no history yet, it asks for the client's default
+     request. Its leaf's memory cap then **measures without enforcing**
+     (`memory.max = max`, the client's advisory cap), so the container is not
+     OOM-killed by a guess. A leased container's leaf sits under
+     `runquota/`, not under `job/`, so `job/`'s `memory.max` (the bound on
+     unleased work) does not apply to it either. What bounds it is the job's
+     `sbx-<uuid>/` ceiling (the host-relative `memory-max`) and RunQuota's
+     memory-pressure gate on later grants. Its measured peak is recorded
+     under the stats key, so the next start of the same image asks for that.
+     With `--memory M`, the lease asks for `M` and the cap is enforced at `M`,
+     as Docker's flag promises.
+
   3. **Grant.** On the grant, the holder creates the placement leaf the
      RunQuota client creates for a capped tree
      (`RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/runquota`:
