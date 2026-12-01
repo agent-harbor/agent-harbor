@@ -1012,10 +1012,13 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   the input region with the captured text. A resume summary sent at once (a
   recovery, or an upgrade with `--now`; § The resume summary) is sent
   first, and the draft is typed after that turn ends.
-- **Failure.** A draft that could not be read whole, or whose comparison
-  fails, is not lost: every viewer shows `Unsent input could not be
-restored: ah session restart-capture <id> --draft`, the command that prints
-  it.
+- **Failure.** A draft whose comparison fails is not lost: every viewer
+  shows `Unsent input could not be restored: ah session restart-capture <id>
+  --draft`, the command that prints the captured text. A draft that could not
+  be read whole was never captured, so no command can print it: an upgrade
+  leaves it in the running agent (it aborts with `draft-unreadable` before any
+  key is typed, § Stop and resume), and a recovery, whose agent is already
+  gone, restores none and logs that the draft was not readable.
 - **Privacy.** The draft is the person's own text, so it is not redacted
   (that would corrupt it) and not part of the uploaded capture or the
   summary: it is kept in a separate 0600 file in the session's state
