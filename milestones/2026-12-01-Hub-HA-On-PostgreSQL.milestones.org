@@ -701,6 +701,12 @@
     - test_name: a_primary_starting_alone_counts_no_moved_session
       description: P restarted with the hub unreachable reopens no capture session for AH sessions whose clients are on F, and counts zero for them.
       status: pending
+    - test_name: a_fence_lapses_when_the_fallback_stops_renewing
+      description: F adopts a session and is then killed without reporting its end; once its last renewal is older than the live window, the hub drops the fence and P answers that AH session by its own steps.
+      status: pending
+    - test_name: a_session_adopted_by_a_fallback_that_dies_is_adopted_back_by_the_primary
+      description: F, holding an adopted session, is killed; the relay fails back to P with bound_account and P adopts the session back (hub says F is down, or the relay's failover plus P's failed probes of F) instead of answering 409.
+      status: pending
     - test_name: an_adopted_session_stays_on_the_fallback_until_it_ends
       description: F reports an adoption made while the hub was down once the hub answers; P, back and healthy, refuses that AH session (409 remote_proxy_session_adopted_elsewhere) and counts no load for it while new launches return to P; when F reports the session ended, the fence lifts. The session counts in exactly one proxy throughout.
       status: pending

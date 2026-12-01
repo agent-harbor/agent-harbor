@@ -583,17 +583,39 @@ count at exactly one proxy:
     directory and delivers them in order when the hub answers again, as it
     delivers its usage records.
   - _P is fenced for those sessions only._ P reads the adoptions held against
-    it from the hub when it starts and then every 30 s. Until the hub
-    reports an adopted session ended, P refuses to bind or reopen a capture
-    session for that AH session (`409 remote_proxy_session_adopted_elsewhere`,
+    it from the hub when it starts and then every 30 s. While the hub holds a
+    fence for an AH session and F is live, P refuses to bind or reopen a
+    capture session for it (`409 remote_proxy_session_adopted_elsewhere`,
     naming F), and it counts no load for it. Every other session and every new
     binding at P is unaffected.
   - _Release._ When F reports the session's end, the hub drops the fence; a
     later opening of that AH session at P is answered by P's own steps.
+  - _The fence lapses._ F renews its active adoptions with the hub every 30 s,
+    as one report listing the AH sessions it holds, on the same path as its
+    adoption reports. The hub drops a fence whose last renewal is older than
+    the live window of step 4, so a fallback that died, or lost its state
+    directory, before reporting an end cannot fence P for good. The live
+    window rather than `stream-grace`: a relay leaves F only when F fails, so
+    a lapse never pulls a working session away, and the longer bound costs
+    nothing while F renews.
+  - _Reverse adoption._ When F dies while an adopted session still runs, the
+    relay fails over back to P with `bound_account`, and P adopts the session
+    under the rules above with the roles exchanged: the hub says F is down
+    and fenced, or, with the hub unreachable, the relay failed over and P's
+    own probe of F has failed `adoption-probe-failures` consecutive times.
+    Reverse adoption takes precedence over the `409`, which therefore applies
+    only while F is live; P reports it to the hub, which drops F's adoption,
+    and an F that comes back holds that session no more (it reopens nothing
+    its clients left, as P does on starting alone).
+  - _No shared clock._ The fence needs no agreement on time between P and F.
+    A renewal's age is measured by the hub alone, on its own clock, from when
+    it received the renewal; P only reads whether a fence is held; each
+    proxy counts its own failed probes on its own monotonic timer. No
+    timestamp written by one proxy is compared with another's clock.
   - So the session counts at exactly one proxy throughout: at P until the
     relay leaves (bounded by `stream-grace` when P is alive), then at F until
-    it ends, never at both after the grace, and P never takes it back while F
-    holds it.
+    it ends or F fails, never at both after the grace; P takes it back only
+    by a reverse adoption, when F is down.
 
 **Visible, never silent.** Every adoption writes an audit event
 (`account_adopted`, naming the AH session, the account, the proxy it came
@@ -601,8 +623,10 @@ from, and `fenced` or `unfenced`) to the capture session's `events.jsonl`
 and the proxy's log. Adoptions are counted apart from admitted bindings:
 `account_adoptions_total{agent, kind="fenced"|"unfenced",
 outcome="adopted"|"refused", cause}`, where `cause` is the refusal's cause
-from the fixed set above for `outcome="refused"` and `none` for an adoption,
-so the counter says why without the event log. An account whose live load passes its bound because of adoptions is
+from the fixed set above for `outcome="refused"` and the literal value
+`none` for an adoption, so the counter says why without the event log. The
+label is always present, never empty: an adoption is `cause="none"`, and a
+filter on `cause=""` matches nothing. The metric's `HELP` text says so. An account whose live load passes its bound because of adoptions is
 counted by `account_over_cap_bindings_total` with `reason="adopted"`, and
 the over-cap alarm names unfenced adoptions. New label values: the binding
 reason `adopted` (exported at `0`, like every reason, on
@@ -638,6 +662,8 @@ does not adopt); `an_adoption_for_another_ah_session_is_not_exempt`;
 `connected_sessions_count_as_today_with_presence_capable_relays`;
 `a_stale_fallback_record_does_not_override_the_bound_account`;
 `a_primary_starting_alone_counts_no_moved_session`;
+`a_fence_lapses_when_the_fallback_stops_renewing`;
+`a_session_adopted_by_a_fallback_that_dies_is_adopted_back_by_the_primary`;
 `an_adopted_session_stays_on_the_fallback_until_it_ends`.
 
 ## The portable policy
