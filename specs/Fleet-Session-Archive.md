@@ -946,6 +946,32 @@ for each session file:
     aborts the process once `n` appends were acknowledged, as a `SIGKILL`
     would end it, so a test kills a run at a deterministic point. Inert
     unless set.
+- **The server's census of imports** (`ah server import-census`, FSA8).
+  The server side of a backfill's reconciliation: how many sessions each
+  origin imported, to compare with each host's own report (a host's
+  `unchanged` count is its own per-file state, which a dry run reads
+  without asking the server).
+  - **Command.** `ah server import-census --db-path <daemon.sqlite>
+[--json]` reads the `imported_sessions` table of the named database
+    and prints one row per tenant, origin node, origin host and agent:
+    `org_id`, `origin_node`, `origin_host` (empty when the import named
+    none), `agent`, `sessions` (the row count) and `native_bytes` (the sum
+    of `native_len`, the native size the server last stored for each
+    session). The rows are ordered by those four keys, and a total line
+    (`sessions`, `native_bytes`) follows. `--json` prints the same as one
+    object, schema `ah.server-import-census.v1`: `{"schema", "rows":
+[{"org_id", "origin_node", "origin_host", "agent", "sessions",
+"native_bytes"}], "total": {"sessions", "native_bytes"}}`.
+  - **Read-only, keyed as the file is.** It opens the database as `ah
+server backup-database` does: the path is declared a daemon database,
+    an encrypted file's daemon key is loaded read-only from the host's key
+    storage (Encrypted-Chat-History-Database.md, "Who loads the daemon
+    key"), and the connection is read-only, so it runs beside the live
+    server (WAL readers do not block its writers) and changes nothing.
+    There is no REST route for it (operator decision, 2026-12-01): it runs
+    on the server's host, by whoever may read that host's key storage. A
+    database without the table (no import yet) prints no rows and a zero
+    total.
 
 ## 4. Index
 

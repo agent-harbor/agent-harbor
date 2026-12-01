@@ -15,6 +15,10 @@
 //!   publishes its REST port (an opener refused at start would stop it).
 //! - The encrypted file holds no plaintext, and reads back under the daemon
 //!   key the test helper's keyed `ATTACH` uses.
+//! - The commands that read a daemon's database they do not own open it
+//!   keyed and read-only: `ah server backup-database`, and FSA8's `ah server
+//!   import-census` (`specs/Fleet-Session-Archive.md` §3 "The server's
+//!   census of imports"), whose fixture rows are invented.
 //!
 //! # Keys and mocks
 //!
@@ -445,4 +449,183 @@ fn the_hub_start_keys_a_plaintext_database_named_by_db_path() {
     assert!(log.contains(ENCRYPTED), "{log}");
     assert!(!log.contains(LEFT_PLAINTEXT), "{log}");
     assert!(!log.contains(REFUSAL), "every opener is keyed\n{log}");
+}
+
+/// One fixture `imported_sessions` row: `(org_id, origin_node, origin_host,
+/// agent, native_session_id, native_len)`.
+type CensusFixtureRow = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+    i64,
+);
+
+/// Invented `imported_sessions` rows for the census. No real session, host
+/// or transcript is named.
+const CENSUS_FIXTURE: &[CensusFixtureRow] = &[
+    ("org-a", "node-1", Some("host-one"), "claude", "s1", 100),
+    ("org-a", "node-1", Some("host-one"), "claude", "s2", 50),
+    ("org-a", "node-1", Some("host-one"), "codex", "s3", 7),
+    ("org-a", "node-2", None, "claude", "s4", 0),
+    ("org-b", "node-1", Some("host-one"), "claude", "s5", 3),
+];
+
+/// Writes [`CENSUS_FIXTURE`] into the migrated database at `path`. The rows
+/// name no `sessions` row: the census reads `imported_sessions` alone, so
+/// the fixture connection switches foreign keys off (this SQLite build
+/// enables them by default).
+fn insert_census_fixture(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the fixture database");
+    connection
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("switch foreign keys off for the fixture");
+    for (index, (org, node, host, agent, native, len)) in CENSUS_FIXTURE.iter().enumerate() {
+        connection
+            .execute(
+                "INSERT INTO imported_sessions (session_id, org_id, origin_node, agent, \
+                 native_session_id, origin_host, converter_version, native_len, \
+                 native_sha256, imported_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?9)",
+                rusqlite::params![
+                    format!("census-session-{index}"),
+                    org,
+                    node,
+                    agent,
+                    native,
+                    host,
+                    len,
+                    "0".repeat(64),
+                    "2026-12-01T00:00:00Z",
+                ],
+            )
+            .expect("insert a fixture row");
+    }
+}
+
+/// `ah server import-census --db-path <path> [--json]` in `daemon`'s
+/// namespace: whether it succeeded, its stdout, and stdout with stderr.
+fn census(daemon: &PrivateDaemon, path: &Path, json: bool) -> (bool, String, String) {
+    let mut command = ah_in(daemon);
+    command.args(["server", "import-census", "--db-path"]).arg(path);
+    if json {
+        command.arg("--json");
+    }
+    let result = command
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run ah server import-census");
+    let stdout = String::from_utf8_lossy(&result.stdout).to_string();
+    let report = format!("{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+    (result.status.success(), stdout, report)
+}
+
+/// The bytes of the database file and its WAL, to show the census changed
+/// neither.
+fn database_bytes(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    (
+        std::fs::read(path).expect("read the database"),
+        std::fs::read(&wal).unwrap_or_default(),
+    )
+}
+
+/// The census [`CENSUS_FIXTURE`] gives, as `ah.server-import-census.v1`.
+fn expected_census() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "ah.server-import-census.v1",
+        "rows": [
+            {"org_id": "org-a", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "claude", "sessions": 2, "native_bytes": 150},
+            {"org_id": "org-a", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "codex", "sessions": 1, "native_bytes": 7},
+            {"org_id": "org-a", "origin_node": "node-2", "origin_host": "",
+             "agent": "claude", "sessions": 1, "native_bytes": 0},
+            {"org_id": "org-b", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "claude", "sessions": 1, "native_bytes": 3},
+        ],
+        "total": {"sessions": 5, "native_bytes": 160},
+    })
+}
+
+/// FSA8's server census (`specs/Fleet-Session-Archive.md` §3 "The server's
+/// census of imports"): `ah server import-census` counts the imported
+/// sessions per origin, from a plaintext database and, after a daemon start
+/// encrypted it, from the keyed one, opening it as `backup-database` does
+/// (key loaded from the host's storage, read-only) and changing neither.
+#[test]
+fn the_import_census_counts_imported_sessions_per_origin_without_changing_the_database() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = database(&daemon);
+    plaintext_database(&path);
+    insert_census_fixture(&path);
+
+    let check = |when: &str| {
+        let before = database_bytes(&path);
+        let (ok, stdout, report) = census(&daemon, &path, true);
+        assert!(ok, "{when}: the census succeeds\n{report}");
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| panic!("{when}: the census is JSON ({error})\n{report}"));
+        assert_eq!(parsed, expected_census(), "{when}");
+        assert!(
+            before == database_bytes(&path),
+            "{when}: the census changed the database"
+        );
+
+        let (ok, _, report) = census(&daemon, &path, false);
+        assert!(ok, "{when}: the table succeeds\n{report}");
+        for needle in ["org-a", "node-2", "host-one", "codex", "150", "160"] {
+            assert!(
+                report.contains(needle),
+                "{when}: the table names {needle}\n{report}"
+            );
+        }
+        assert!(
+            before == database_bytes(&path),
+            "{when}: the table changed the database"
+        );
+    };
+
+    check("plaintext");
+    let started = run_until_ready_then_stop(&daemon, &root.path().join("start.stderr"));
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+        "{started}"
+    );
+    check("encrypted");
+}
+
+/// A database without `imported_sessions` (one no import ever reached, or
+/// an older schema) gives no rows and a zero total; a missing file fails.
+#[test]
+fn the_import_census_of_a_database_without_imports_is_empty() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = root.path().join("bare.sqlite");
+    rusqlite::Connection::open(&path)
+        .and_then(|connection| connection.execute_batch("CREATE TABLE unrelated (id INTEGER)"))
+        .expect("create a database without imports");
+
+    let (ok, stdout, report) = census(&daemon, &path, true);
+    assert!(ok, "{report}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "schema": "ah.server-import-census.v1",
+            "rows": [],
+            "total": {"sessions": 0, "native_bytes": 0},
+        }),
+        "{report}"
+    );
+
+    let (ok, _, report) = census(&daemon, &root.path().join("missing.sqlite"), true);
+    assert!(!ok, "a missing database fails\n{report}");
+    assert!(
+        !root.path().join("missing.sqlite").exists(),
+        "and is not created"
+    );
 }
