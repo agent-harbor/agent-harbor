@@ -561,7 +561,7 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
 pub(crate) async fn bootstrapped_monitor_cannot_resolve(
     binding: &ah_agents::notification_capability::HookBinding,
 ) -> Option<String> {
-    use ah_notification_routing::{AgentSessionRecords as _, SqliteAgentSessionRecords};
+    use ah_notification_routing::{AgentSessionRecords as _, DatabaseAgentSessionRecords};
     let database = binding.database();
     match std::fs::metadata(database) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -589,7 +589,7 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
         Ok(pool) => pool,
         Err(error) => return unknown(&format!("{error:#}")),
     };
-    let resolved = SqliteAgentSessionRecords::new(pool.clone())
+    let resolved = DatabaseAgentSessionRecords::new(pool.clone())
         .resolve_within_org(&org, binding.session_id())
         .await;
     pool.close().await;

@@ -796,9 +796,12 @@ pub struct NotificationStore {
     /// [`RouteBackend`]).
     routes: RouteBackend,
     /// Where the inbox tables (`notifications`, `notification_deliveries`) live
-    /// (see [`InboxBackend`]). The agent-notification queue always lives in
-    /// `pool`: it is per-machine state.
+    /// (see [`InboxBackend`]).
     inbox: InboxBackend,
+    /// Where the agent-notification queue (`agent_session_events`,
+    /// `agent_session_reader_cursors`) lives: `pool` on a daemon, the hub's
+    /// PostgreSQL in the single-owner PostgreSQL mode ([`crate::queue_pool`]).
+    queue: crate::queue_pool::QueuePool,
     /// The quiet connection the background polls read through, opened on
     /// first use (see [`PollPool`]). Shared by clones, so one store's polls
     /// hold one connection.
@@ -855,6 +858,7 @@ impl NotificationStore {
     /// running migrations (call [`Self::run_migrations`] after `new`).
     pub fn new(pool: SqlitePool) -> Self {
         Self {
+            queue: crate::queue_pool::QueuePool::Sqlite(pool.clone()),
             pool,
             routes: RouteBackend::Sqlite,
             inbox: InboxBackend::Sqlite,
@@ -862,15 +866,18 @@ impl NotificationStore {
         }
     }
 
-    /// Keep this store's hub state, the routes and the inbox tables, in the
-    /// PostgreSQL database `postgres_url` names instead of the SQLite file: the
-    /// single-owner PostgreSQL mode's notification store. Connects, creates or
-    /// validates the schema ([`crate::postgres_routes::migrate`]) and fails,
-    /// rather than falling back to SQLite, when it cannot.
+    /// Keep this store's hub state, the routes, the inbox tables and the
+    /// agent-notification queue, in the PostgreSQL database `postgres_url`
+    /// names instead of the SQLite file: the single-owner PostgreSQL mode's
+    /// notification store. Connects, creates or validates the schema
+    /// ([`crate::postgres_routes::migrate`]) and fails, rather than falling
+    /// back to SQLite, when it cannot.
     ///
-    /// Only the agent-notification queue stays in the SQLite pool this store
-    /// was built over, as per-machine state. Nothing flows from the queue into
-    /// the inbox: the router writes the inbox itself when it publishes.
+    /// The hub holds no state outside its database
+    /// (`specs/Durable-Execution-State-and-HA.md` § 10, FHA-AREQ3), so the
+    /// queue moves with the rest ([`crate::queue_pool`]); the SQLite pool this
+    /// store was built over is then read and written by nothing. A hub opens
+    /// the store with [`Self::open_postgres_hub`], which opens no file at all.
     pub async fn with_postgres_hub_at_url(
         mut self,
         postgres_url: &str,
@@ -886,11 +893,57 @@ impl NotificationStore {
             .await?;
         crate::postgres_routes::migrate(&pool).await?;
         self.routes = RouteBackend::Postgres(pool.clone());
-        self.inbox = InboxBackend::Postgres(pool);
+        self.inbox = InboxBackend::Postgres(pool.clone());
+        self.queue = crate::queue_pool::QueuePool::Postgres(pool);
         // The polls follow the inbox; a poll pool made before the move would
         // read the SQLite tables that are no longer used.
         self.polls = Arc::new(OnceLock::new());
         Ok(self)
+    }
+
+    /// The single-owner PostgreSQL mode's store, opening **no file**: the
+    /// routes, the inbox and the agent-notification queue are in the
+    /// PostgreSQL database `postgres_url` names
+    /// ([`Self::with_postgres_hub_at_url`]).
+    ///
+    /// The store keeps a SQLite pool because its SQLite code paths are typed
+    /// over one; here it is a private in-memory database holding the genesis
+    /// schema, which nothing reads or writes once the hub state has moved. It
+    /// is not a fallback: every table the hub uses is in PostgreSQL, and a hub
+    /// on PostgreSQL leaves its state directory untouched (FHA-M4,
+    /// `postgres_mode_runs_with_a_read_only_state_dir`). One connection, never
+    /// recycled, because an in-memory SQLite database lives only as long as
+    /// its connection (<https://www.sqlite.org/inmemorydb.html>).
+    pub async fn open_postgres_hub(postgres_url: &str) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?;
+        let pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options)
+            .await?;
+        let store = Self::new(pool);
+        store.run_migrations().await?;
+        store.with_postgres_hub_at_url(postgres_url).await
+    }
+
+    /// The pool of the database the agent-notification queue is in: the
+    /// one every [`crate::AgentEventQueue`] and
+    /// [`crate::agent_session_presence::MonitorPresence`] of the hub's own
+    /// writers must be built over. [`Self::pool`] is the SQLite file, which in
+    /// the single-owner PostgreSQL mode no longer holds the queue.
+    #[must_use]
+    pub fn queue_pool(&self) -> crate::queue_pool::QueuePool {
+        self.queue.clone()
+    }
+
+    /// Whether the agent-notification queue is in PostgreSQL
+    /// ([`Self::with_postgres_hub_at_url`]).
+    pub fn queue_in_postgres(&self) -> bool {
+        self.queue.is_postgres()
     }
 
     /// Whether the routes are in PostgreSQL ([`Self::with_postgres_hub_at_url`]).

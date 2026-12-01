@@ -23603,7 +23603,7 @@ mod tests {
         let store = hub.state.notification_routes.clone().expect("the server's notification store");
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
-        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let queue = AgentEventQueue::new(store.queue_pool(), allowlist);
         // What the parent was told when the child's execution stopped: its
         // settlement's `cancelled`.
         AgentSessionProgress::new(queue.clone(), "executor:test")
@@ -23713,7 +23713,7 @@ mod tests {
         let store = hub.state.notification_routes.clone().expect("the server's notification store");
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
-        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let queue = AgentEventQueue::new(store.queue_pool(), allowlist);
         let executor = AgentSessionProgress::new(queue.clone(), "executor:test");
         (queue, executor)
     }

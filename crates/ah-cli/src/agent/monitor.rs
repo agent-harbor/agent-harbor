@@ -98,9 +98,9 @@ use std::time::Duration;
 
 use ah_notification_routing::session_reader::{DaemonQueueReader, DrainRoute, exchange_route};
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, MONITOR_PRESENCE_HEARTBEAT,
-    MonitorPresence, NO_EVENT_SEEN, ResolvedAgentSession, SessionLifecycle,
-    SqliteAgentSessionRecords,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, DatabaseAgentSessionRecords, EventId,
+    MONITOR_PRESENCE_HEARTBEAT, MonitorPresence, NO_EVENT_SEEN, ResolvedAgentSession,
+    SessionLifecycle,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -303,7 +303,7 @@ impl AgentMonitorArgs {
 
         let pool = open_session_pool(&database).await?;
         let session_id = expand_session_id_prefix(&pool, &authenticated_org, &session_id).await?;
-        let records = SqliteAgentSessionRecords::new(pool.clone());
+        let records = DatabaseAgentSessionRecords::new(pool.clone());
         let target = resolve_target(&records, &authenticated_org, &session_id).await?;
         // The reader gets an allowlist that admits nothing.  It never
         // appends, and an empty allowlist makes that structural rather than
@@ -2745,7 +2745,7 @@ mod tests {
         // counting those counts the reads.
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let records = CountingRecords {
-            inner: SqliteAgentSessionRecords::new(read_only.clone()),
+            inner: DatabaseAgentSessionRecords::new(read_only.clone()),
             reads: std::sync::Arc::clone(&reads),
         };
         let queue = AgentEventQueue::new(read_only.clone(), AdmissionAllowlist::new());
@@ -2861,7 +2861,7 @@ mod tests {
         let read_only = read_only_pool(&path).await;
         let presence = OwnReaderPresence::new(MonitorPresence::new(read_only.clone()), &target)
             .through_endpoint(endpoint.socket_path().to_path_buf());
-        let records = SqliteAgentSessionRecords::new(read_only.clone());
+        let records = DatabaseAgentSessionRecords::new(read_only.clone());
         let queue = AgentEventQueue::new(read_only.clone(), AdmissionAllowlist::new());
         let output = WatchedOutput::default();
         let streaming = tokio::spawn({
@@ -3072,7 +3072,7 @@ mod tests {
     /// Session records that count their reads: a monitor resolves its
     /// session's record once per read of the queue.
     struct CountingRecords {
-        inner: SqliteAgentSessionRecords,
+        inner: DatabaseAgentSessionRecords,
         reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
 

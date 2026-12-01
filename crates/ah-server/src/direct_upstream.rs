@@ -3786,7 +3786,7 @@ mod tests {
         let store = local.notification_routes.clone().expect("the daemon's notification store");
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
-        let told = AgentEventQueue::new(store.pool().clone(), allowlist)
+        let told = AgentEventQueue::new(store.queue_pool(), allowlist)
             .read_from(&org, "parent", 0)
             .await
             .expect("the parent's queue");

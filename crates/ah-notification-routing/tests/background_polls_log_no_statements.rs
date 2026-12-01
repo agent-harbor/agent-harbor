@@ -24,67 +24,19 @@
 //! None: a real SQLite file opened by the production `open_at_url`, the
 //! production watch loop and the production sweep query.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_notification_routing::NotificationStore;
 use ah_notification_routing::queue_signal::{ForeignQueueWrites, QueueSignals};
-use tracing_subscriber::Layer as _;
-use tracing_subscriber::layer::SubscriberExt as _;
 
-/// Every statement sqlx logged, lowercased with whitespace collapsed.
-#[derive(Clone, Default)]
-struct Statements(Arc<Mutex<Vec<String>>>);
-
-impl Statements {
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock().expect("statements"))
-    }
-}
-
-struct StatementText(String);
-
-impl tracing::field::Visit for StatementText {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if matches!(field.name(), "summary" | "db.statement") {
-            self.0.push(' ');
-            self.0.push_str(value);
-        }
-    }
-
-    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        if event.metadata().target() != "sqlx::query" {
-            return;
-        }
-        let mut text = StatementText(String::new());
-        event.record(&mut text);
-        let normalized = text.0.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        self.0.lock().expect("statements").push(normalized);
-    }
-}
+#[path = "support/statement_log.rs"]
+mod statement_log;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_foreign_write_watch_and_the_escalation_sweep_log_no_statements() {
-    let statements = Statements::default();
     // Global: SQLite statements are logged on sqlx's worker threads. This
     // binary holds this one test.
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::registry().with(
-            statements.clone().with_filter(
-                tracing_subscriber::filter::Targets::new()
-                    .with_target("sqlx::query", tracing::Level::TRACE),
-            ),
-        ),
-    )
-    .expect("the only subscriber");
+    let statements = statement_log::capture();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("notifications.sqlite");

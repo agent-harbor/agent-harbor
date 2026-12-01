@@ -54,6 +54,7 @@ pub mod presence;
 pub mod publish_await;
 pub mod push_handlers;
 pub mod queue_forward;
+pub mod queue_pool;
 pub mod queue_signal;
 pub mod reach;
 pub mod reaper;
@@ -124,8 +125,8 @@ pub use agent_session_producers::{
     spawn_announcement, verify_confirmation, verify_withdrawal,
 };
 pub use agent_session_records::{
-    AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,
-    SessionRecordError, SqliteAgentSessionRecords, lifecycle_of_status,
+    AgentSessionRecords, DatabaseAgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED,
+    STATUS_RECLAIMED, SessionLifecycle, SessionRecordError, lifecycle_of_status,
 };
 pub use agent_session_safety_prompt::{
     GateRefusal, ParkedSafetyPrompt, ProductionSafetyPromptNotifier, RecordingSafetyPromptNotifier,
@@ -175,6 +176,7 @@ pub use queue_forward::{
     DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
 };
+pub use queue_pool::QueuePool;
 pub use reach::{
     CHANNEL_SINK_PREFIX, ReachEntry, ReachOrderError, ReachTarget, SCREEN_SINK_ID,
     parse_reach_order,

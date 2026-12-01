@@ -31,7 +31,7 @@ use sqlx::{Executor, Row};
 /// The PostgreSQL migration files this crate embeds, as `(path relative to the
 /// crate, SQL)`, in the order [`migrate`] applies them.
 /// `tests/embedded_set.rs` fails until this list equals `pg-migrations/`.
-pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 4] = [
+pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 5] = [
     (
         "pg-migrations/0001_notification_routes.sql",
         include_str!("../pg-migrations/0001_notification_routes.sql"),
@@ -48,10 +48,14 @@ pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 4] = [
         "pg-migrations/0004_notification_source_tokens.sql",
         include_str!("../pg-migrations/0004_notification_source_tokens.sql"),
     ),
+    (
+        "pg-migrations/0005_agent_session_queue.sql",
+        include_str!("../pg-migrations/0005_agent_session_queue.sql"),
+    ),
 ];
 
 /// The head version of [`POSTGRES_MIGRATION_FILES`].
-const HEAD_VERSION: i64 = 4;
+const HEAD_VERSION: i64 = 5;
 
 // `store::NOTIFICATION_POSTGRES_EMBEDDED_SET` is the digest of `pg-migrations/`,
 // computed by `build.rs` next to the SQLite set.
@@ -60,7 +64,7 @@ const HEAD_VERSION: i64 = 4;
 const MIGRATION_LOCK_KEY: i64 = 0x6168_6e72;
 
 /// The columns each table must have, in any order, after migration.
-const REQUIRED_COLUMNS: [(&str, &[&str]); 7] = [
+const REQUIRED_COLUMNS: [(&str, &[&str]); 9] = [
     (
         "notification_routes",
         &[
@@ -163,6 +167,29 @@ const REQUIRED_COLUMNS: [(&str, &[&str]); 7] = [
             "recipients",
             "created_at",
         ],
+    ),
+    (
+        "agent_session_events",
+        &[
+            "org_id",
+            "session_id",
+            "id",
+            "ts",
+            "kind",
+            "severity",
+            "source",
+            "summary",
+            "follow_up",
+            "trust",
+            "correlation_id",
+            "retracted",
+            "supersedes",
+            "seq",
+        ],
+    ),
+    (
+        "agent_session_reader_cursors",
+        &["org_id", "session_id", "reader", "last_id", "updated_at"],
     ),
 ];
 

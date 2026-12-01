@@ -48,6 +48,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use crate::agent_event::EventId;
 use crate::agent_event_queue::{QueueError, forwarded, unexpected_reply};
 use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply};
+use crate::queue_pool::{LockMode, QueuePool, SessionLock, queue_dispatch};
 
 /// A read-only pool on the daemon database at `database` for a process that
 /// owns no part of it (the LLM API proxy; RA-M7b): one connection, opened when
@@ -94,18 +95,19 @@ pub const MONITOR_PRESENCE_TTL: Duration = Duration::from_secs(30);
 /// Read and write a session's monitor presence.
 #[derive(Debug, Clone)]
 pub struct MonitorPresence {
-    pool: SqlitePool,
+    pool: QueuePool,
     /// When set, the three writes go to the daemon that owns the file
     /// ([`crate::queue_forward`]).
     forwarder: Option<std::sync::Arc<dyn QueueWriteForwarder>>,
 }
 
 impl MonitorPresence {
-    /// Presence in the daemon database behind `pool`. The pool needs the
-    /// notification schema through migration 0004.
-    pub fn new(pool: SqlitePool) -> Self {
+    /// Presence in the queue's database behind `pool`: the daemon's SQLite
+    /// file (which needs the notification schema through migration 0004) or
+    /// the hub's PostgreSQL ([`QueuePool`]).
+    pub fn new(pool: impl Into<QueuePool>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             forwarder: None,
         }
     }
@@ -132,7 +134,7 @@ impl MonitorPresence {
     /// not an empty one that would answer "nothing attached" forever.
     pub async fn open_read_only(database: &Path) -> Result<Self, QueueError> {
         Ok(Self {
-            pool: open_read_only_pool(database).await?,
+            pool: QueuePool::Sqlite(open_read_only_pool(database).await?),
             forwarder: None,
         })
     }
@@ -168,33 +170,39 @@ impl MonitorPresence {
         position: EventId,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
-        sqlx::query(
-            "INSERT INTO agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            sqlx::query(&d.sql(
+                "INSERT INTO agent_session_reader_cursors \
              (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT (org_id, session_id, reader) DO UPDATE SET \
-             last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(MONITOR_READER)
-        .bind(i64::try_from(position).unwrap_or(i64::MAX))
-        .bind(now.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO agent_session_reader_cursors \
+             last_id = CASE WHEN excluded.last_id > agent_session_reader_cursors.last_id \
+                 THEN excluded.last_id ELSE agent_session_reader_cursors.last_id END, \
+             updated_at = excluded.updated_at",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(MONITOR_READER)
+            .bind(i64::try_from(position).unwrap_or(i64::MAX))
+            .bind(now.to_rfc3339())
+            .execute(p)
+            .await?;
+            sqlx::query(&d.sql(
+                "INSERT INTO agent_session_reader_cursors \
              (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT (org_id, session_id, reader) DO UPDATE SET \
-             last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(MONITOR_DELIVERED_READER)
-        .bind(i64::try_from(position).unwrap_or(i64::MAX))
-        .bind(now.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+             last_id = CASE WHEN excluded.last_id > agent_session_reader_cursors.last_id \
+                 THEN excluded.last_id ELSE agent_session_reader_cursors.last_id END, \
+             updated_at = excluded.updated_at",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(MONITOR_DELIVERED_READER)
+            .bind(i64::try_from(position).unwrap_or(i64::MAX))
+            .bind(now.to_rfc3339())
+            .execute(p)
+            .await?;
+            Ok(())
+        })
     }
 
     /// Record, before the session's own monitor writes events out through
@@ -265,41 +273,46 @@ impl MonitorPresence {
         through: EventId,
         now: DateTime<Utc>,
     ) -> Result<EventId, QueueError> {
-        let through = i64::try_from(through).unwrap_or(i64::MAX);
-        let stamp = now.to_rfc3339();
-        let mut tx = self.pool.begin().await?;
-        for row in [MONITOR_READER, MONITOR_DELIVERED_READER] {
-            sqlx::query(
-                "INSERT INTO agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let through = i64::try_from(through).unwrap_or(i64::MAX);
+            let stamp = now.to_rfc3339();
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
+            for row in [MONITOR_READER, MONITOR_DELIVERED_READER] {
+                sqlx::query(&d.sql(
+                    "INSERT INTO agent_session_reader_cursors \
                  (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, session_id, reader) DO UPDATE SET \
-                 last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at",
-            )
-            .bind(org_id)
-            .bind(session_id)
-            .bind(row)
-            .bind(through)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let mut furthest = crate::agent_event::NO_EVENT_SEEN;
-        for reader in readers {
-            let delivered: Option<i64> = sqlx::query_scalar(
-                "SELECT last_id FROM agent_session_reader_cursors \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(org_id)
-            .bind(session_id)
-            .bind(*reader)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(last) = delivered.and_then(|last| EventId::try_from(last).ok()) {
-                furthest = furthest.max(last);
+                 last_id = CASE WHEN excluded.last_id > agent_session_reader_cursors.last_id \
+                 THEN excluded.last_id ELSE agent_session_reader_cursors.last_id END, \
+             updated_at = excluded.updated_at",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(row)
+                .bind(through)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
             }
-        }
-        tx.commit().await?;
-        Ok(furthest)
+            let mut furthest = crate::agent_event::NO_EVENT_SEEN;
+            for reader in readers {
+                let delivered: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(*reader)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(last) = delivered.and_then(|last| EventId::try_from(last).ok()) {
+                    furthest = furthest.max(last);
+                }
+            }
+            tx.commit().await?;
+            Ok(furthest)
+        })
     }
 
     /// Withdraw the session's monitor presence, when that monitor exits. If a
@@ -339,16 +352,18 @@ impl MonitorPresence {
         org_id: &str,
         session_id: &str,
     ) -> Result<(), QueueError> {
-        sqlx::query(
-            "DELETE FROM agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            sqlx::query(&d.sql(
+                "DELETE FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(MONITOR_READER)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(MONITOR_READER)
+            .execute(p)
+            .await?;
+            Ok(())
+        })
     }
 
     /// Whether the session's own monitor has a heartbeat younger than
@@ -360,16 +375,18 @@ impl MonitorPresence {
         session_id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, QueueError> {
-        let updated_at: Option<String> = sqlx::query_scalar(
-            "SELECT updated_at FROM agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let updated_at: Option<String> = sqlx::query_scalar(&d.sql(
+                "SELECT updated_at FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(MONITOR_READER)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(updated_at.is_some_and(|updated_at| heartbeat_is_fresh(&updated_at, now)))
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(MONITOR_READER)
+            .fetch_optional(p)
+            .await?;
+            Ok(updated_at.is_some_and(|updated_at| heartbeat_is_fresh(&updated_at, now)))
+        })
     }
 }
 
@@ -416,32 +433,34 @@ impl MonitorPresence {
         session_id: &str,
         now: DateTime<Utc>,
     ) -> Result<MonitorObservation, QueueError> {
-        let rows: Vec<(String, i64, String)> = sqlx::query_as(
-            "SELECT reader, last_id, updated_at FROM agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let rows: Vec<(String, i64, String)> = sqlx::query_as(&d.sql(
+                "SELECT reader, last_id, updated_at FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader IN (?, ?)",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(MONITOR_READER)
-        .bind(MONITOR_DELIVERED_READER)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut observation = MonitorObservation {
-            presence: PresenceRecord::Absent,
-            delivered: crate::agent_event::NO_EVENT_SEEN,
-        };
-        for (reader, last_id, updated_at) in rows {
-            if reader == MONITOR_READER {
-                observation.presence = if heartbeat_is_fresh(&updated_at, now) {
-                    PresenceRecord::Fresh
-                } else {
-                    PresenceRecord::Stale { updated_at }
-                };
-            } else if let Ok(delivered) = EventId::try_from(last_id) {
-                observation.delivered = delivered;
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(MONITOR_READER)
+            .bind(MONITOR_DELIVERED_READER)
+            .fetch_all(p)
+            .await?;
+            let mut observation = MonitorObservation {
+                presence: PresenceRecord::Absent,
+                delivered: crate::agent_event::NO_EVENT_SEEN,
+            };
+            for (reader, last_id, updated_at) in rows {
+                if reader == MONITOR_READER {
+                    observation.presence = if heartbeat_is_fresh(&updated_at, now) {
+                        PresenceRecord::Fresh
+                    } else {
+                        PresenceRecord::Stale { updated_at }
+                    };
+                } else if let Ok(delivered) = EventId::try_from(last_id) {
+                    observation.delivered = delivered;
+                }
             }
-        }
-        Ok(observation)
+            Ok(observation)
+        })
     }
 }
 

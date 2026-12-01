@@ -2039,8 +2039,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shutdown_).
     let activity = crate::daemon::idle::DaemonActivity::new();
     startup.step("binding the REST listener and building the REST stack");
-    let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
-        (None, None, None, None)
+    // `hub_queue` is `Some` on a hub in the single-owner PostgreSQL mode, holding
+    // its queue and feed when they are open: on such a hub the control socket's
+    // queue writer never writes the per-host file
+    // (`super::queue_writer::DaemonQueueWriter::for_hub`).
+    let (rest_endpoint, rest_join, rest_started_at, credential_minters, hub_queue) = if no_rest {
+        // No server, so no store: on a PostgreSQL hub the queue is not open.
+        let postgres_hub =
+            super::hub_database::HubDatabase::from_process_env(opened_daemon_database())
+                .is_ok_and(|hub| hub.is_single_owner_postgres());
+        (None, None, None, None, postgres_hub.then_some(None))
     } else {
         if !rest_host.is_loopback() && !rest_auth_configured {
             bail!(
@@ -2480,17 +2488,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
-        let mut per_host_database_path: Option<String> = None;
+        let single_owner_postgres = matches!(
+            hub_database,
+            super::hub_database::HubDatabase::SingleOwnerPostgres { .. }
+        );
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
-            // The machine's own SQLite file keeps the per-host state: the
-            // notification inbox and the agent-notification queue
-            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
-            // mode"). The routing store is in PostgreSQL.
-            per_host_database_path = Some(lease_db_path.clone());
+            // The notification store is in that database too, the
+            // agent-notification queue included: the hub holds no state outside
+            // its database (FHA-M4, `specs/Durable-Execution-State-and-HA.md`
+            // § 10, FHA-AREQ3).
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -2506,22 +2516,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = match per_host_database_path {
-            Some(per_host_database_path) => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                    per_host_database_path,
-                )
-                .await
-            }
-            None => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                )
-                .await
-            }
+        let deps = if single_owner_postgres {
+            ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                server_config.clone(),
+                cloud_vm_image_backend.clone(),
+            )
+            .await
+        } else {
+            ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                server_config.clone(),
+                cloud_vm_image_backend.clone(),
+            )
+            .await
         }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
@@ -2539,6 +2545,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
+        // FHA-M4: on a hub whose queue is in PostgreSQL, viewers' forwarded
+        // queue writes are performed on that queue and the hub's own feed, not
+        // on the SQLite file beside the state directory, which no longer holds
+        // either (`super::queue_writer::DaemonQueueWriter::for_hub`).
+        let hub_queue = single_owner_postgres.then(|| {
+            state
+                .notification_routes
+                .as_ref()
+                .filter(|store| store.queue_in_postgres())
+                .map(|store| (store.queue_pool(), ah_local_db::Database::clone(&state.db)))
+        });
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
         // The sessions whose launch narrowed the browser's network below
@@ -3587,6 +3604,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 session_capability_minter,
                 browser_session_minter,
             )),
+            hub_queue,
         )
     };
 
@@ -3878,8 +3896,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // arrive as `QueueWrite` requests and are performed here, on this daemon's
     // database (`specs/Agent-Notification-Channel.md` § "The daemon is the single
     // writer"). Opened lazily, on the first request.
-    let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
-        .into_control_writer();
+    let queue_writer = match hub_queue {
+        Some(Some((queue, feed))) => {
+            super::queue_writer::DaemonQueueWriter::for_hub(&opened_daemon_database(), queue, feed)
+        }
+        Some(None) => {
+            super::queue_writer::DaemonQueueWriter::for_hub_without_queue(&opened_daemon_database())
+        }
+        None => super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database()),
+    }
+    .into_control_writer();
     // RA-M1b S2: wrappers' writes of the session registry arrive as
     // `SessionWrite` requests and are performed here, so the daemon is the
     // file's only writer. Opened lazily, on the first request that needs it.

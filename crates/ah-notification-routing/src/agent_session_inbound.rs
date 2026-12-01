@@ -64,7 +64,7 @@ pub fn inbound_message_publisher(store: &NotificationStore) -> AgentSessionProgr
     let mut allowlist = AdmissionAllowlist::new();
     register_inbound_message_producers(&mut allowlist);
     AgentSessionProgress::new(
-        AgentEventQueue::new(store.pool().clone(), allowlist),
+        AgentEventQueue::new(store.queue_pool(), allowlist),
         INBOUND_MESSAGE_SOURCE,
     )
 }

@@ -58,8 +58,8 @@
 //!
 //! [`ProductionAgentSessionDispatch::attached_monitor`]: crate::sinks::agent_session_dispatch::ProductionAgentSessionDispatch::attached_monitor
 
+use crate::queue_pool::{QueuePool, queue_dispatch};
 use async_trait::async_trait;
-use sqlx::{Row, SqlitePool};
 
 /// Whether a session can still produce events.
 ///
@@ -192,21 +192,24 @@ pub fn lifecycle_of_status(status: &str) -> SessionLifecycle {
     }
 }
 
-/// [`AgentSessionRecords`] over the SQLite file the queue lives in.
+/// [`AgentSessionRecords`] over the database the queue lives in: the daemon's
+/// SQLite file, or the hub's PostgreSQL in the single-owner PostgreSQL mode,
+/// whose `sessions` table is the hub's own ([`QueuePool`]).
 #[derive(Clone)]
-pub struct SqliteAgentSessionRecords {
-    pool: SqlitePool,
+pub struct DatabaseAgentSessionRecords {
+    pool: QueuePool,
 }
 
-impl SqliteAgentSessionRecords {
-    /// Read session records from `pool`.
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+impl DatabaseAgentSessionRecords {
+    /// Read session records from `pool` (a [`sqlx::SqlitePool`] or a
+    /// [`QueuePool`]).
+    pub fn new(pool: impl Into<QueuePool>) -> Self {
+        Self { pool: pool.into() }
     }
 }
 
 #[async_trait]
-impl AgentSessionRecords for SqliteAgentSessionRecords {
+impl AgentSessionRecords for DatabaseAgentSessionRecords {
     async fn resolve_within_org(
         &self,
         authenticated_org: &str,
@@ -227,24 +230,23 @@ impl AgentSessionRecords for SqliteAgentSessionRecords {
         // `CAST(org_id AS TEXT)` mirrors `ah-local-db`'s own session queries,
         // where the column is a native UUID on PostgreSQL and text on
         // SQLite.
-        let row = sqlx::query(
-            "SELECT CAST(org_id AS TEXT) AS org_id, status \
-             FROM sessions \
-             WHERE id = ? AND CAST(org_id AS TEXT) = ?",
-        )
-        .bind(session_id)
-        .bind(authenticated_org)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row: Option<(String, String)> = queue_dispatch!(&self.pool, |p, d| {
+            sqlx::query_as(&d.sql(
+                "SELECT CAST(org_id AS TEXT) AS org_id, status \
+                 FROM sessions \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+            ))
+            .bind(session_id)
+            .bind(authenticated_org)
+            .fetch_optional(p)
+            .await?
+        });
 
-        Ok(row.map(|row| {
-            let status: String = row.get("status");
-            ResolvedAgentSession {
-                session_id: session_id.to_string(),
-                org_id: row.get("org_id"),
-                lifecycle: lifecycle_of_status(&status),
-                status,
-            }
+        Ok(row.map(|(org_id, status)| ResolvedAgentSession {
+            session_id: session_id.to_string(),
+            org_id,
+            lifecycle: lifecycle_of_status(&status),
+            status,
         }))
     }
 }
@@ -252,6 +254,7 @@ impl AgentSessionRecords for SqliteAgentSessionRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::SqlitePool;
 
     /// The columns of `ah-local-db`'s `sessions` table this resolver reads,
     /// plus the two it is keyed and ordered by.  The real schema is
@@ -304,7 +307,7 @@ mod tests {
         record(&pool, "org-b", "ses_shared", "running").await;
         // And one that exists only in B.
         record(&pool, "org-b", "ses_b_only", "running").await;
-        let records = SqliteAgentSessionRecords::new(pool);
+        let records = DatabaseAgentSessionRecords::new(pool);
 
         let from_a = records
             .resolve_within_org("org-a", "ses_shared")
@@ -441,7 +444,7 @@ mod tests {
 
         let pool = sessions_fixture().await;
         record(&pool, "org-a", "ses_done", "completed").await;
-        let records = SqliteAgentSessionRecords::new(pool);
+        let records = DatabaseAgentSessionRecords::new(pool);
         let resolved = records
             .resolve_within_org("org-a", "ses_done")
             .await
@@ -461,7 +464,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        let records = SqliteAgentSessionRecords::new(pool);
+        let records = DatabaseAgentSessionRecords::new(pool);
         assert!(records.resolve_within_org("org-a", "ses_1").await.is_err());
     }
 }

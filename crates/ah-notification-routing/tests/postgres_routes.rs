@@ -41,6 +41,12 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row};
 use std::str::FromStr;
 
+/// How many migrations `pg-migrations/` holds, each recorded once when applied.
+fn migration_count() -> i64 {
+    i64::try_from(ah_notification_routing::postgres_routes::POSTGRES_MIGRATION_FILES.len())
+        .expect("few migrations")
+}
+
 fn admin_url() -> String {
     std::env::var("DATABASE_URL").expect(
         "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); refusing \
@@ -272,7 +278,7 @@ async fn the_routing_schema_migrates_once_and_refuses_drift() {
     let _again = hybrid_store(&dir, &url).await;
     assert_eq!(
         pg_count(&url, "SELECT count(*) FROM notification_routing_migrations").await,
-        3,
+        migration_count(),
         "each migration is applied exactly once, however many stores start together"
     );
 
@@ -670,8 +676,8 @@ async fn the_inbox_schema_refuses_drift() {
             "SELECT max(version)::bigint FROM notification_routing_migrations"
         )
         .await,
-        3,
-        "the routing, inbox and reach-order/push migrations are all recorded"
+        migration_count(),
+        "every migration in pg-migrations/ is recorded"
     );
     let mut connection =
         PgConnectOptions::from_str(&url).expect("url").connect().await.expect("connect");

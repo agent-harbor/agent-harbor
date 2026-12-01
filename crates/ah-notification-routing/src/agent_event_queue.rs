@@ -184,8 +184,9 @@ use crate::agent_event::{
 };
 use crate::model::Trust;
 use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply, RefusalKind};
+use crate::queue_pool::{LockMode, QueuePool, SessionLock, queue_dispatch};
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use std::sync::Arc;
 
 /// Errors returned by [`AgentEventQueue`].
@@ -375,12 +376,13 @@ pub struct Supersession {
     pub replacement: NotificationEvent,
 }
 
-/// Append-and-read surface over one SQLite file's `agent_session_events`.
+/// Append-and-read surface over `agent_session_events`: the daemon's SQLite
+/// file, or the hub's PostgreSQL ([`QueuePool`]).
 ///
-/// Cheap to clone (holds a [`SqlitePool`] and the allowlist).
+/// Cheap to clone (holds a [`QueuePool`] and the allowlist).
 #[derive(Clone, Debug)]
 pub struct AgentEventQueue {
-    pool: SqlitePool,
+    pool: QueuePool,
     allowlist: AdmissionAllowlist,
     /// When set, the three mutating calls go to the daemon that owns the file
     /// instead of opening a write transaction here
@@ -397,9 +399,13 @@ impl AgentEventQueue {
     /// queue built with [`AdmissionAllowlist::new`] admits nothing, which
     /// is the correct behaviour for a process that has registered no
     /// producers.
-    pub fn new(pool: SqlitePool, allowlist: AdmissionAllowlist) -> Self {
+    ///
+    /// `pool` is the daemon's [`sqlx::SqlitePool`] or a [`QueuePool`]
+    /// ([`crate::NotificationStore::queue_pool`] names the one a store's queue
+    /// is in).
+    pub fn new(pool: impl Into<QueuePool>, allowlist: AdmissionAllowlist) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             allowlist,
             forwarder: None,
         }
@@ -420,7 +426,7 @@ impl AgentEventQueue {
 
     /// The pool this queue reads and writes, for the daemon's executor of the
     /// presence writes that share the file ([`crate::queue_forward`]).
-    pub(crate) fn pool(&self) -> &SqlitePool {
+    pub(crate) fn pool(&self) -> &QueuePool {
         &self.pool
     }
 
@@ -480,171 +486,174 @@ impl AgentEventQueue {
         session_id: &str,
         event: NewEvent,
     ) -> Result<NotificationEvent, QueueError> {
-        // Default-deny first: an unadmitted kind must not reach storage at
-        // all, so that "what is in the queue" is never a weaker statement
-        // than "what the policy allows".
-        self.allowlist.admit(&event.kind)?;
-        refuse_reserved_source(&event)?;
+        queue_dispatch!(&self.pool, |p, d| {
+            // Default-deny first: an unadmitted kind must not reach storage at
+            // all, so that "what is in the queue" is never a weaker statement
+            // than "what the policy allows".
+            self.allowlist.admit(&event.kind)?;
+            refuse_reserved_source(&event)?;
 
-        let ts = Utc::now();
-        let mut tx = self.pool.begin().await?;
+            let ts = Utc::now();
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
 
-        // No cross-tenant guard is needed, and one would be harmful: ids
-        // live in the `(org_id, session_id)` namespace, so another
-        // organization's use of the same session id is invisible here.  The
-        // guard 0002 had — refuse a session id another organization touched
-        // first — is what made a session id squattable; see the module docs.
-        // The id, and what the entry supersedes: a refresh keeps both.
-        let mut assigned: Option<(i64, Option<i64>)> = None;
-        if let Some(correlation_id) = event.correlation_id.as_deref() {
-            // One statement does the existence check and the update, so a
-            // concurrent producer cannot slip a second entry for the same
-            // correlation in between.  The entry keeps its id (module docs,
-            // "Monotonic ids").  `supersedes` is kept too: on an entry that
-            // replaced another (`supersede`) it is what tells a reader of the
-            // replaced line that it no longer stands.
-            //
-            // Only a **standing** entry is refreshed.  A withdrawn one is
-            // over: re-arming it where it sits would put the returning
-            // condition behind every cursor that already passed it, so a live
-            // reader would never be told it holds again, and the next
-            // withdrawal would be a second retraction of the same id (module
-            // docs, "A condition that returns is a new entry").
-            assigned = sqlx::query_as(
-                "UPDATE agent_session_events \
+            // No cross-tenant guard is needed, and one would be harmful: ids
+            // live in the `(org_id, session_id)` namespace, so another
+            // organization's use of the same session id is invisible here.  The
+            // guard 0002 had — refuse a session id another organization touched
+            // first — is what made a session id squattable; see the module docs.
+            // The id, and what the entry supersedes: a refresh keeps both.
+            let mut assigned: Option<(i64, Option<i64>)> = None;
+            if let Some(correlation_id) = event.correlation_id.as_deref() {
+                // One statement does the existence check and the update, so a
+                // concurrent producer cannot slip a second entry for the same
+                // correlation in between.  The entry keeps its id (module docs,
+                // "Monotonic ids").  `supersedes` is kept too: on an entry that
+                // replaced another (`supersede`) it is what tells a reader of the
+                // replaced line that it no longer stands.
+                //
+                // Only a **standing** entry is refreshed.  A withdrawn one is
+                // over: re-arming it where it sits would put the returning
+                // condition behind every cursor that already passed it, so a live
+                // reader would never be told it holds again, and the next
+                // withdrawal would be a second retraction of the same id (module
+                // docs, "A condition that returns is a new entry").
+                assigned = sqlx::query_as(&d.sql(
+                    "UPDATE agent_session_events \
                  SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
                      trust = ? \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
                    AND retracted = ? \
                    AND (source <> ? OR ? = ?) \
                  RETURNING id, supersedes",
-            )
-            .bind(ts.to_rfc3339())
-            .bind(event.severity.as_str())
-            .bind(&event.source)
-            .bind(&event.summary)
-            .bind(event.follow_up.as_deref())
-            .bind(event.trust.as_str())
-            .bind(org_id)
-            .bind(session_id)
-            .bind(event.kind.as_str())
-            .bind(correlation_id)
-            .bind(RETRACTED_NO)
-            // A deletion notice is final (module docs): only another one
-            // refreshes it.
-            .bind(SESSION_DELETION_SOURCE)
-            .bind(&event.source)
-            .bind(SESSION_DELETION_SOURCE)
-            // `fetch_all`, not `fetch_optional`: a `RETURNING` statement
-            // only applies its writes as it is stepped, so abandoning it
-            // after the first row can leave the update half-done.  There is
-            // at most one row by construction (the unique index on
-            // `(org_id, session_id, kind, correlation_id)`).
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .next();
-            // Nothing refreshed: either no entry holds the correlation, or a
-            // deletion notice does, which this append leaves as it is and
-            // hands back. The update above already took the write lock, so no
-            // deletion notice can land between it and this read.
-            if assigned.is_none() && event.source != SESSION_DELETION_SOURCE {
-                let kept = sqlx::query(
-                    "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
-                            correlation_id, retracted, supersedes \
-                     FROM agent_session_events \
-                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
-                       AND source = ?",
-                )
-                .bind(org_id)
-                .bind(session_id)
-                .bind(event.kind.as_str())
-                .bind(correlation_id)
-                .bind(SESSION_DELETION_SOURCE)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some(kept) = kept {
-                    tx.commit().await?;
-                    return row_to_event(&kept);
-                }
-            }
-            // Nothing standing was refreshed, but a withdrawn entry may still
-            // hold the correlation (a replaced one has already released it,
-            // `supersede`).  It releases it now, as a replaced entry does, so
-            // the unique `(org_id, session_id, kind, correlation_id)` index
-            // admits the returning condition as a fresh row at the tail.  The
-            // withdrawn entry keeps its id, its `retracted` flag and its one
-            // retraction event, so retracting it again still adds nothing.
-            if assigned.is_none() {
-                sqlx::query(
-                    "UPDATE agent_session_events SET correlation_id = NULL \
-                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
-                       AND retracted <> ?",
-                )
-                .bind(org_id)
-                .bind(session_id)
-                .bind(event.kind.as_str())
-                .bind(correlation_id)
-                .bind(RETRACTED_NO)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        let (id, supersedes) = match assigned {
-            Some((id, supersedes)) => (id, supersedes.map(|id| id as EventId)),
-            None => {
-                // `COALESCE(MAX(id), 0) + 1` inside the INSERT keeps id
-                // assignment a single statement, so two appends racing on
-                // the same session cannot compute the same next id.
-                sqlx::query_scalar(
-                    "INSERT INTO agent_session_events \
-                     (org_id, session_id, id, ts, kind, severity, source, summary, \
-                      follow_up, trust, correlation_id, retracted, supersedes) \
-                     SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL \
-                     FROM agent_session_events WHERE org_id = ? AND session_id = ? \
-                     RETURNING id",
-                )
-                .bind(org_id)
-                .bind(session_id)
+                ))
                 .bind(ts.to_rfc3339())
-                .bind(event.kind.as_str())
                 .bind(event.severity.as_str())
                 .bind(&event.source)
                 .bind(&event.summary)
                 .bind(event.follow_up.as_deref())
                 .bind(event.trust.as_str())
-                .bind(event.correlation_id.as_deref())
                 .bind(org_id)
                 .bind(session_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map(|id: i64| (id, None))?
+                .bind(event.kind.as_str())
+                .bind(correlation_id)
+                .bind(RETRACTED_NO)
+                // A deletion notice is final (module docs): only another one
+                // refreshes it.
+                .bind(SESSION_DELETION_SOURCE)
+                .bind(&event.source)
+                .bind(SESSION_DELETION_SOURCE)
+                // `fetch_all`, not `fetch_optional`: a `RETURNING` statement
+                // only applies its writes as it is stepped, so abandoning it
+                // after the first row can leave the update half-done.  There is
+                // at most one row by construction (the unique index on
+                // `(org_id, session_id, kind, correlation_id)`).
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .next();
+                // Nothing refreshed: either no entry holds the correlation, or a
+                // deletion notice does, which this append leaves as it is and
+                // hands back. The update above already took the write lock, so no
+                // deletion notice can land between it and this read.
+                if assigned.is_none() && event.source != SESSION_DELETION_SOURCE {
+                    let kept = sqlx::query(&d.sql(
+                        "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                            correlation_id, retracted, supersedes \
+                     FROM agent_session_events \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                       AND source = ?",
+                    ))
+                    .bind(org_id)
+                    .bind(session_id)
+                    .bind(event.kind.as_str())
+                    .bind(correlation_id)
+                    .bind(SESSION_DELETION_SOURCE)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(kept) = kept {
+                        tx.commit().await?;
+                        return row_to_event(&kept);
+                    }
+                }
+                // Nothing standing was refreshed, but a withdrawn entry may still
+                // hold the correlation (a replaced one has already released it,
+                // `supersede`).  It releases it now, as a replaced entry does, so
+                // the unique `(org_id, session_id, kind, correlation_id)` index
+                // admits the returning condition as a fresh row at the tail.  The
+                // withdrawn entry keeps its id, its `retracted` flag and its one
+                // retraction event, so retracting it again still adds nothing.
+                if assigned.is_none() {
+                    sqlx::query(&d.sql(
+                        "UPDATE agent_session_events SET correlation_id = NULL \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                       AND retracted <> ?",
+                    ))
+                    .bind(org_id)
+                    .bind(session_id)
+                    .bind(event.kind.as_str())
+                    .bind(correlation_id)
+                    .bind(RETRACTED_NO)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
-        };
 
-        tx.commit().await?;
-        // Readers waiting on this session's queue learn of the write only
-        // once it is committed (`crate::queue_signal`, RA-M7a).
-        crate::queue_signal::signal(org_id, session_id);
+            let (id, supersedes) = match assigned {
+                Some((id, supersedes)) => (id, supersedes.map(|id| id as EventId)),
+                None => {
+                    // `COALESCE(MAX(id), 0) + 1` inside the INSERT keeps id
+                    // assignment a single statement, so two appends racing on
+                    // the same session cannot compute the same next id.
+                    sqlx::query_scalar(&d.sql(
+                        "INSERT INTO agent_session_events \
+                     (org_id, session_id, id, ts, kind, severity, source, summary, \
+                      follow_up, trust, correlation_id, retracted, supersedes) \
+                     SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL \
+                     FROM agent_session_events WHERE org_id = ? AND session_id = ? \
+                     RETURNING id",
+                    ))
+                    .bind(org_id)
+                    .bind(session_id)
+                    .bind(ts.to_rfc3339())
+                    .bind(event.kind.as_str())
+                    .bind(event.severity.as_str())
+                    .bind(&event.source)
+                    .bind(&event.summary)
+                    .bind(event.follow_up.as_deref())
+                    .bind(event.trust.as_str())
+                    .bind(event.correlation_id.as_deref())
+                    .bind(org_id)
+                    .bind(session_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map(|id: i64| (id, None))?
+                }
+            };
 
-        Ok(NotificationEvent {
-            id: id as EventId,
-            ts,
-            kind: event.kind,
-            severity: event.severity,
-            supersession: supersession_of(supersedes, &event.source),
-            status: None,
-            resumable: None,
-            source: event.source,
-            summary: event.summary,
-            follow_up: event.follow_up,
-            trust: event.trust,
-            correlation_id: event.correlation_id,
-            retracted: false,
-            supersedes,
-        }
-        .with_session_end())
+            tx.commit().await?;
+            // Readers waiting on this session's queue learn of the write only
+            // once it is committed (`crate::queue_signal`, RA-M7a).
+            crate::queue_signal::signal(org_id, session_id);
+
+            Ok(NotificationEvent {
+                id: id as EventId,
+                ts,
+                kind: event.kind,
+                severity: event.severity,
+                supersession: supersession_of(supersedes, &event.source),
+                status: None,
+                resumable: None,
+                source: event.source,
+                summary: event.summary,
+                follow_up: event.follow_up,
+                trust: event.trust,
+                correlation_id: event.correlation_id,
+                retracted: false,
+                supersedes,
+            }
+            .with_session_end())
+        })
     }
 
     /// Replace the standing entry `prior` with `event`: append `event` at the
@@ -713,127 +722,130 @@ impl AgentEventQueue {
         prior: EventId,
         event: NewEvent,
     ) -> Result<Supersession, QueueError> {
-        self.allowlist.admit(&event.kind)?;
-        refuse_reserved_source(&event)?;
-        let refuse = |reason: &'static str| QueueError::CannotSupersede {
-            session_id: session_id.to_string(),
-            id: prior,
-            reason,
-        };
-        if event.trust != Trust::Substrate {
-            return Err(refuse(
-                "only Agent Harbor's own (trust: substrate) events replace an entry",
-            ));
-        }
-        let db_prior = i64::try_from(prior).unwrap_or(i64::MAX);
-        let mut tx = self.pool.begin().await?;
-        // Writer lock first, before anything is read (see `retract`).
-        sqlx::query(
-            "UPDATE agent_session_events SET retracted = retracted \
-             WHERE org_id = ? AND session_id = ? AND id = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(db_prior)
-        .execute(&mut *tx)
-        .await?;
-        let standing: Option<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT retracted, correlation_id FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(db_prior)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((retracted, correlation_id)) = standing else {
-            return Err(QueueError::UnknownEvent {
+        queue_dispatch!(&self.pool, |p, d| {
+            self.allowlist.admit(&event.kind)?;
+            refuse_reserved_source(&event)?;
+            let refuse = |reason: &'static str| QueueError::CannotSupersede {
                 session_id: session_id.to_string(),
                 id: prior,
-            });
-        };
-        if retracted != RETRACTED_NO {
-            return Err(refuse(
-                "it no longer stands (it was withdrawn or already replaced)",
-            ));
-        }
-        if correlation_id.is_none() || correlation_id != event.correlation_id {
-            return Err(refuse(
-                "a replacement restates the same condition and must carry its correlation id",
-            ));
-        }
+                reason,
+            };
+            if event.trust != Trust::Substrate {
+                return Err(refuse(
+                    "only Agent Harbor's own (trust: substrate) events replace an entry",
+                ));
+            }
+            let db_prior = i64::try_from(prior).unwrap_or(i64::MAX);
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
+            // Writer lock first, before anything is read (see `retract`).
+            sqlx::query(&d.sql(
+                "UPDATE agent_session_events SET retracted = retracted \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_prior)
+            .execute(&mut *tx)
+            .await?;
+            let standing: Option<(i64, Option<String>)> = sqlx::query_as(&d.sql(
+                "SELECT retracted, correlation_id FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_prior)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((retracted, correlation_id)) = standing else {
+                return Err(QueueError::UnknownEvent {
+                    session_id: session_id.to_string(),
+                    id: prior,
+                });
+            };
+            if retracted != RETRACTED_NO {
+                return Err(refuse(
+                    "it no longer stands (it was withdrawn or already replaced)",
+                ));
+            }
+            if correlation_id.is_none() || correlation_id != event.correlation_id {
+                return Err(refuse(
+                    "a replacement restates the same condition and must carry its correlation id",
+                ));
+            }
 
-        // The replaced entry releases its correlation first: the unique
-        // `(org_id, session_id, kind, correlation_id)` index would otherwise
-        // refuse a same-kind replacement.
-        let replaced = sqlx::query(
-            "UPDATE agent_session_events SET retracted = ?, correlation_id = NULL \
+            // The replaced entry releases its correlation first: the unique
+            // `(org_id, session_id, kind, correlation_id)` index would otherwise
+            // refuse a same-kind replacement.
+            let replaced = sqlx::query(&d.sql(
+                "UPDATE agent_session_events SET retracted = ?, correlation_id = NULL \
              WHERE org_id = ? AND session_id = ? AND id = ? \
              RETURNING id, ts, kind, severity, source, summary, follow_up, trust, \
                        correlation_id, retracted, supersedes",
-        )
-        .bind(RETRACTED_REPLACED)
-        .bind(org_id)
-        .bind(session_id)
-        .bind(db_prior)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| QueueError::UnknownEvent {
-            session_id: session_id.to_string(),
-            id: prior,
-        })
-        .and_then(|row| row_to_event(&row))?;
+            ))
+            .bind(RETRACTED_REPLACED)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_prior)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| QueueError::UnknownEvent {
+                session_id: session_id.to_string(),
+                id: prior,
+            })
+            .and_then(|row| row_to_event(&row))?;
 
-        let ts = Utc::now();
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO agent_session_events \
+            let ts = Utc::now();
+            let id: i64 = sqlx::query_scalar(&d.sql(
+                "INSERT INTO agent_session_events \
              (org_id, session_id, id, ts, kind, severity, source, summary, \
               follow_up, trust, correlation_id, retracted, supersedes) \
              SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ? \
              FROM agent_session_events WHERE org_id = ? AND session_id = ? \
              RETURNING id",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(ts.to_rfc3339())
-        .bind(event.kind.as_str())
-        .bind(event.severity.as_str())
-        .bind(&event.source)
-        .bind(&event.summary)
-        .bind(event.follow_up.as_deref())
-        .bind(event.trust.as_str())
-        .bind(event.correlation_id.as_deref())
-        .bind(db_prior)
-        .bind(org_id)
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        // Readers waiting on this session's queue learn of the write only
-        // once it is committed (`crate::queue_signal`, RA-M7a).
-        crate::queue_signal::signal(org_id, session_id);
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(ts.to_rfc3339())
+            .bind(event.kind.as_str())
+            .bind(event.severity.as_str())
+            .bind(&event.source)
+            .bind(&event.summary)
+            .bind(event.follow_up.as_deref())
+            .bind(event.trust.as_str())
+            .bind(event.correlation_id.as_deref())
+            .bind(db_prior)
+            .bind(org_id)
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            // Readers waiting on this session's queue learn of the write only
+            // once it is committed (`crate::queue_signal`, RA-M7a).
+            crate::queue_signal::signal(org_id, session_id);
 
-        Ok(Supersession {
-            replaced,
-            replacement: NotificationEvent {
-                id: id as EventId,
-                ts,
-                kind: event.kind,
-                severity: event.severity,
-                source: event.source,
-                summary: event.summary,
-                follow_up: event.follow_up,
-                trust: event.trust,
-                correlation_id: event.correlation_id,
-                retracted: false,
-                supersedes: Some(prior),
-                supersession: Some(SupersessionKind::Replacement),
-                status: None,
-                resumable: None,
-            }
-            .with_session_end(),
+            Ok(Supersession {
+                replaced,
+                replacement: NotificationEvent {
+                    id: id as EventId,
+                    ts,
+                    kind: event.kind,
+                    severity: event.severity,
+                    source: event.source,
+                    summary: event.summary,
+                    follow_up: event.follow_up,
+                    trust: event.trust,
+                    correlation_id: event.correlation_id,
+                    retracted: false,
+                    supersedes: Some(prior),
+                    supersession: Some(SupersessionKind::Replacement),
+                    status: None,
+                    resumable: None,
+                }
+                .with_session_end(),
+            })
         })
     }
 
@@ -862,21 +874,23 @@ impl AgentEventQueue {
         session_id: &str,
         after: EventId,
     ) -> Result<Vec<NotificationEvent>, QueueError> {
-        let after = i64::try_from(after).unwrap_or(i64::MAX);
-        let rows = sqlx::query(
-            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+        queue_dispatch!(&self.pool, |p, d| {
+            let after = i64::try_from(after).unwrap_or(i64::MAX);
+            let rows = sqlx::query(&d.sql(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(after)
-        .bind(RETRACTED_REPLACED)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(row_to_event).collect()
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(after)
+            .bind(RETRACTED_REPLACED)
+            .fetch_all(p)
+            .await?;
+            rows.iter().map(row_to_event).collect()
+        })
     }
 
     /// The one **live** entry for `(kind, correlation_id)` in `session_id`'s
@@ -909,34 +923,38 @@ impl AgentEventQueue {
         kind: &EventKind,
         correlation_id: &str,
     ) -> Result<Option<NotificationEvent>, QueueError> {
-        let row = sqlx::query(
-            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+        queue_dispatch!(&self.pool, |p, d| {
+            let row = sqlx::query(&d.sql(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
                AND retracted = 0 \
              ORDER BY id DESC LIMIT 1",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(kind.as_str())
-        .bind(correlation_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref().map(row_to_event).transpose()
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(kind.as_str())
+            .bind(correlation_id)
+            .fetch_optional(p)
+            .await?;
+            row.as_ref().map(row_to_event).transpose()
+        })
     }
 
     /// The highest id currently in `session_id`'s queue, or
     /// [`NO_EVENT_SEEN`] when it is empty.
     pub async fn latest_id(&self, org_id: &str, session_id: &str) -> Result<EventId, QueueError> {
-        let max: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(id) FROM agent_session_events WHERE org_id = ? AND session_id = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(max.map(|id| id as EventId).unwrap_or(NO_EVENT_SEEN))
+        queue_dispatch!(&self.pool, |p, d| {
+            let max: Option<i64> = sqlx::query_scalar(&d.sql(
+                "SELECT MAX(id) FROM agent_session_events WHERE org_id = ? AND session_id = ?",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .fetch_one(p)
+            .await?;
+            Ok(max.map(|id| id as EventId).unwrap_or(NO_EVENT_SEEN))
+        })
     }
 
     /// Retract one entry: mark it, **and** append the retraction as its own
@@ -1004,54 +1022,58 @@ impl AgentEventQueue {
         session_id: &str,
         id: EventId,
     ) -> Result<Retraction, QueueError> {
-        let db_id = i64::try_from(id).unwrap_or(i64::MAX);
-        // An explicit transaction, and `fetch_all` rather than
-        // `fetch_optional`: in autocommit mode a `RETURNING` statement that
-        // is abandoned after its first row can leave the write uncommitted,
-        // which would make a retraction silently not happen — the one
-        // failure this method exists to prevent.
-        let mut tx = self.pool.begin().await?;
+        queue_dispatch!(&self.pool, |p, d| {
+            let db_id = i64::try_from(id).unwrap_or(i64::MAX);
+            // An explicit transaction, and `fetch_all` rather than
+            // `fetch_optional`: in autocommit mode a `RETURNING` statement that
+            // is abandoned after its first row can leave the write uncommitted,
+            // which would make a retraction silently not happen — the one
+            // failure this method exists to prevent.
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
 
-        // Writer lock first. The SELECT below would otherwise open this
-        // deferred transaction with a read snapshot that the UPDATE then has to
-        // promote — which SQLite refuses at once, without the busy handler,
-        // when another connection holds the writer lock or has committed since
-        // (<https://www.sqlite.org/isolation.html>). The queue lives in the
-        // daemon's own ledger, which the daemon writes to constantly, so that
-        // is the ordinary case rather than a race. A no-op write takes the
-        // lock through the busy timeout before anything is read; it matches no
-        // row's content, so it changes nothing.
-        sqlx::query(
-            "UPDATE agent_session_events SET retracted = retracted \
+            // Writer lock first. The SELECT below would otherwise open this
+            // deferred transaction with a read snapshot that the UPDATE then has to
+            // promote — which SQLite refuses at once, without the busy handler,
+            // when another connection holds the writer lock or has committed since
+            // (<https://www.sqlite.org/isolation.html>). The queue lives in the
+            // daemon's own ledger, which the daemon writes to constantly, so that
+            // is the ordinary case rather than a race. A no-op write takes the
+            // lock through the busy timeout before anything is read; it matches no
+            // row's content, so it changes nothing.
+            sqlx::query(&d.sql(
+                "UPDATE agent_session_events SET retracted = retracted \
              WHERE org_id = ? AND session_id = ? AND id = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(db_id)
-        .execute(&mut *tx)
-        .await?;
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_id)
+            .execute(&mut *tx)
+            .await?;
 
-        // The pre-state, because `RETURNING` reports the row *after* the
-        // update and so cannot say whether this retraction is the first one.
-        let already_retracted: Option<bool> = sqlx::query_scalar::<_, i64>(
-            "SELECT retracted FROM agent_session_events \
+            // The pre-state, because `RETURNING` reports the row *after* the
+            // update and so cannot say whether this retraction is the first one.
+            let already_retracted: Option<bool> = sqlx::query_scalar::<_, i64>(&d.sql(
+                "SELECT retracted FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(db_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|flag| flag != 0);
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|flag| flag != 0);
 
-        // `MAX`: a replaced entry stays replaced rather than becoming visible
-        // to new readers again as a withdrawn one.
-        let row = sqlx::query(
-            "UPDATE agent_session_events SET retracted = MAX(retracted, ?) \
+            // The greater of the two (a `CASE`, which both backends accept, for
+            // SQLite's two-argument `MAX`): a replaced entry stays replaced rather
+            // than becoming visible to new readers again as a withdrawn one.
+            let row = sqlx::query(
+            &d.sql("UPDATE agent_session_events SET retracted = CASE WHEN retracted > ? THEN retracted ELSE ? END \
              WHERE org_id = ? AND session_id = ? AND id = ? \
              RETURNING id, ts, kind, severity, source, summary, follow_up, trust, \
-                       correlation_id, retracted, supersedes",
+                       correlation_id, retracted, supersedes"),
         )
+        .bind(RETRACTED_WITHDRAWN)
         .bind(RETRACTED_WITHDRAWN)
         .bind(org_id)
         .bind(session_id)
@@ -1060,105 +1082,106 @@ impl AgentEventQueue {
         .await?
         .into_iter()
         .next();
-        let superseded = match row {
-            Some(row) => row_to_event(&row)?,
-            None => {
-                return Err(QueueError::UnknownEvent {
-                    session_id: session_id.to_string(),
-                    id,
-                });
-            }
-        };
+            let superseded = match row {
+                Some(row) => row_to_event(&row)?,
+                None => {
+                    return Err(QueueError::UnknownEvent {
+                        session_id: session_id.to_string(),
+                        id,
+                    });
+                }
+            };
 
-        // The retraction event.  Every byte of it is Agent Harbor's: the
-        // superseded id and its kind (validated `[a-z0-9_.]`, and admitted
-        // by the allowlist before the original was stored).  The superseded
-        // `summary`, `source` and `follow_up` are deliberately *not* carried
-        // over — they may be `Trust::External` prose, and inheriting them
-        // would put attacker-controlled text behind a `substrate` label.
-        //
-        // `correlation_id` stays NULL as well: reusing the superseded row's
-        // would collide with it on the unique
-        // `(org_id, session_id, kind, correlation_id)` index, and a
-        // retraction is not a second instance of the condition.
-        //
-        // `severity` is `Info`: "you can stop acting on that" never asks the
-        // agent to look harder than the original did.
-        //
-        // A repeat retraction reuses the event that is already there rather
-        // than appending another line.
-        if already_retracted == Some(true) {
-            let existing = sqlx::query(
-                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+            // The retraction event.  Every byte of it is Agent Harbor's: the
+            // superseded id and its kind (validated `[a-z0-9_.]`, and admitted
+            // by the allowlist before the original was stored).  The superseded
+            // `summary`, `source` and `follow_up` are deliberately *not* carried
+            // over — they may be `Trust::External` prose, and inheriting them
+            // would put attacker-controlled text behind a `substrate` label.
+            //
+            // `correlation_id` stays NULL as well: reusing the superseded row's
+            // would collide with it on the unique
+            // `(org_id, session_id, kind, correlation_id)` index, and a
+            // retraction is not a second instance of the condition.
+            //
+            // `severity` is `Info`: "you can stop acting on that" never asks the
+            // agent to look harder than the original did.
+            //
+            // A repeat retraction reuses the event that is already there rather
+            // than appending another line.
+            if already_retracted == Some(true) {
+                let existing = sqlx::query(&d.sql(
+                    "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                         correlation_id, retracted, supersedes \
                  FROM agent_session_events \
                  WHERE org_id = ? AND session_id = ? AND supersedes = ? \
                  ORDER BY id ASC LIMIT 1",
-            )
-            .bind(org_id)
-            .bind(session_id)
-            .bind(db_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(existing) = existing {
-                let retraction = row_to_event(&existing)?;
-                tx.commit().await?;
-                return Ok(Retraction {
-                    superseded,
-                    retraction,
-                });
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(db_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(existing) = existing {
+                    let retraction = row_to_event(&existing)?;
+                    tx.commit().await?;
+                    return Ok(Retraction {
+                        superseded,
+                        retraction,
+                    });
+                }
             }
-        }
 
-        let ts = Utc::now();
-        let summary = format!(
-            "retraction: event {id} ({}) no longer applies",
-            superseded.kind
-        );
-        let retraction_id: i64 = sqlx::query_scalar(
-            "INSERT INTO agent_session_events \
+            let ts = Utc::now();
+            let summary = format!(
+                "retraction: event {id} ({}) no longer applies",
+                superseded.kind
+            );
+            let retraction_id: i64 = sqlx::query_scalar(&d.sql(
+                "INSERT INTO agent_session_events \
              (org_id, session_id, id, ts, kind, severity, source, summary, \
               follow_up, trust, correlation_id, retracted, supersedes) \
              SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, ? \
              FROM agent_session_events WHERE org_id = ? AND session_id = ? \
              RETURNING id",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(ts.to_rfc3339())
-        .bind(superseded.kind.as_str())
-        .bind(EventSeverity::Info.as_str())
-        .bind(RETRACTION_SOURCE)
-        .bind(&summary)
-        .bind(Trust::Substrate.as_str())
-        .bind(db_id)
-        .bind(org_id)
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        // Readers waiting on this session's queue learn of the write only
-        // once it is committed (`crate::queue_signal`, RA-M7a).
-        crate::queue_signal::signal(org_id, session_id);
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(ts.to_rfc3339())
+            .bind(superseded.kind.as_str())
+            .bind(EventSeverity::Info.as_str())
+            .bind(RETRACTION_SOURCE)
+            .bind(&summary)
+            .bind(Trust::Substrate.as_str())
+            .bind(db_id)
+            .bind(org_id)
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            // Readers waiting on this session's queue learn of the write only
+            // once it is committed (`crate::queue_signal`, RA-M7a).
+            crate::queue_signal::signal(org_id, session_id);
 
-        Ok(Retraction {
-            retraction: NotificationEvent {
-                id: retraction_id as EventId,
-                ts,
-                kind: superseded.kind.clone(),
-                severity: EventSeverity::Info,
-                source: RETRACTION_SOURCE.to_string(),
-                summary,
-                follow_up: None,
-                trust: Trust::Substrate,
-                correlation_id: None,
-                retracted: false,
-                supersedes: Some(superseded.id),
-                supersession: Some(SupersessionKind::Retraction),
-                status: None,
-                resumable: None,
-            },
-            superseded,
+            Ok(Retraction {
+                retraction: NotificationEvent {
+                    id: retraction_id as EventId,
+                    ts,
+                    kind: superseded.kind.clone(),
+                    severity: EventSeverity::Info,
+                    source: RETRACTION_SOURCE.to_string(),
+                    summary,
+                    follow_up: None,
+                    trust: Trust::Substrate,
+                    correlation_id: None,
+                    retracted: false,
+                    supersedes: Some(superseded.id),
+                    supersession: Some(SupersessionKind::Retraction),
+                    status: None,
+                    resumable: None,
+                },
+                superseded,
+            })
         })
     }
 
@@ -1266,16 +1289,18 @@ impl AgentEventQueue {
         floors: &[&str],
         max_events: usize,
     ) -> Result<Drained, QueueError> {
-        let mut tx = self.pool.begin().await?;
-        let now = Utc::now().to_rfc3339();
+        queue_dispatch!(&self.pool, |p, d| {
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
+            let now = Utc::now().to_rfc3339();
 
-        // Writer lock first, and the cursor row created if this reader has
-        // never drained. A no-op on an existing row, so it changes nothing
-        // but the lock it takes through the busy handler.
-        sqlx::query(
-            "INSERT INTO agent_session_reader_cursors \
+            // Writer lock first, and the cursor row created if this reader has
+            // never drained. A no-op on an existing row, so it changes nothing
+            // but the lock it takes through the busy handler.
+            sqlx::query(
+            &d.sql("INSERT INTO agent_session_reader_cursors \
              (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, 0, ?) \
-             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = agent_session_reader_cursors.last_id"),
         )
         .bind(org_id)
         .bind(session_id)
@@ -1284,73 +1309,74 @@ impl AgentEventQueue {
         .execute(&mut *tx)
         .await?;
 
-        let mut cursor: i64 = sqlx::query_scalar(
-            "SELECT last_id FROM agent_session_reader_cursors \
-             WHERE org_id = ? AND session_id = ? AND reader = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(reader)
-        .fetch_one(&mut *tx)
-        .await?;
-        for floor in floors.iter().filter(|floor| **floor != reader) {
-            let delivered: Option<i64> = sqlx::query_scalar(
+            let mut cursor: i64 = sqlx::query_scalar(&d.sql(
                 "SELECT last_id FROM agent_session_reader_cursors \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+            ))
             .bind(org_id)
             .bind(session_id)
-            .bind(*floor)
-            .fetch_optional(&mut *tx)
+            .bind(reader)
+            .fetch_one(&mut *tx)
             .await?;
-            cursor = cursor.max(delivered.unwrap_or(0));
-        }
+            for floor in floors.iter().filter(|floor| **floor != reader) {
+                let delivered: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(*floor)
+                .fetch_optional(&mut *tx)
+                .await?;
+                cursor = cursor.max(delivered.unwrap_or(0));
+            }
 
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agent_session_events \
+            let pending: i64 = sqlx::query_scalar(&d.sql(
+                "SELECT COUNT(*) FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(cursor)
-        .bind(RETRACTED_REPLACED)
-        .fetch_one(&mut *tx)
-        .await?;
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(cursor)
+            .bind(RETRACTED_REPLACED)
+            .fetch_one(&mut *tx)
+            .await?;
 
-        let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
-        let rows = sqlx::query(
-            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+            let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+            let rows = sqlx::query(&d.sql(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC LIMIT ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(cursor)
-        .bind(RETRACTED_REPLACED)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-        let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
-
-        if let Some(last) = events.last() {
-            sqlx::query(
-                "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(last.id as i64)
-            .bind(&now)
+            ))
             .bind(org_id)
             .bind(session_id)
-            .bind(reader)
-            .execute(&mut *tx)
+            .bind(cursor)
+            .bind(RETRACTED_REPLACED)
+            .bind(limit)
+            .fetch_all(&mut *tx)
             .await?;
-        }
-        tx.commit().await?;
+            let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
 
-        let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
-        Ok(Drained { events, remaining })
+            if let Some(last) = events.last() {
+                sqlx::query(&d.sql(
+                    "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+                ))
+                .bind(last.id as i64)
+                .bind(&now)
+                .bind(org_id)
+                .bind(session_id)
+                .bind(reader)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+
+            let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
+            Ok(Drained { events, remaining })
+        })
     }
 
     /// The events `reader` would be handed next — at most `max_events`, oldest
@@ -1397,64 +1423,70 @@ impl AgentEventQueue {
         floors: &[&str],
         max_events: usize,
     ) -> Result<ReaderPeek, QueueError> {
-        // One snapshot for the cursors, the count and the rows, so they agree
-        // with each other.
-        let mut tx = self.pool.begin().await?;
-        let position = |name: &str| {
-            sqlx::query_scalar::<_, i64>(
+        queue_dispatch!(&self.pool, |p, d| {
+            // One snapshot for the cursors, the count and the rows, so they agree
+            // with each other.
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Shared).await?;
+            // Rewritten once, outside the closure: each query the closure builds
+            // borrows the statement text, which must outlive it.
+            let position_sql = d.sql(
                 "SELECT last_id FROM agent_session_reader_cursors \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(org_id.to_string())
-            .bind(session_id.to_string())
-            .bind(name.to_string())
-        };
-        let cursor: i64 =
-            position(reader).fetch_optional(&mut *tx).await?.unwrap_or(NO_EVENT_SEEN as i64);
-        let mut start = cursor;
-        for floor in floors {
-            if let Some(floor) = position(floor).fetch_optional(&mut *tx).await? {
-                start = start.max(floor);
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+            );
+            let position = |name: &str| {
+                sqlx::query_scalar::<_, i64>(&position_sql)
+                    .bind(org_id.to_string())
+                    .bind(session_id.to_string())
+                    .bind(name.to_string())
+            };
+            let cursor: i64 =
+                position(reader).fetch_optional(&mut *tx).await?.unwrap_or(NO_EVENT_SEEN as i64);
+            let mut start = cursor;
+            for floor in floors {
+                if let Some(floor) = position(floor).fetch_optional(&mut *tx).await? {
+                    start = start.max(floor);
+                }
             }
-        }
-        let cursor_value = cursor;
-        let start_value = start;
-        let cursor = start;
+            let cursor_value = cursor;
+            let start_value = start;
+            let cursor = start;
 
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agent_session_events \
+            let pending: i64 = sqlx::query_scalar(&d.sql(
+                "SELECT COUNT(*) FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(cursor)
-        .bind(RETRACTED_REPLACED)
-        .fetch_one(&mut *tx)
-        .await?;
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(cursor)
+            .bind(RETRACTED_REPLACED)
+            .fetch_one(&mut *tx)
+            .await?;
 
-        let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
-        let rows = sqlx::query(
-            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+            let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+            let rows = sqlx::query(&d.sql(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC LIMIT ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(cursor)
-        .bind(RETRACTED_REPLACED)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
-        let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
-        Ok(ReaderPeek {
-            cursor: u64::try_from(cursor_value).unwrap_or(NO_EVENT_SEEN),
-            start: u64::try_from(start_value).unwrap_or(NO_EVENT_SEEN),
-            events,
-            remaining,
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(cursor)
+            .bind(RETRACTED_REPLACED)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
+            let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
+            Ok(ReaderPeek {
+                cursor: u64::try_from(cursor_value).unwrap_or(NO_EVENT_SEEN),
+                start: u64::try_from(start_value).unwrap_or(NO_EVENT_SEEN),
+                events,
+                remaining,
+            })
         })
     }
 
@@ -1466,18 +1498,20 @@ impl AgentEventQueue {
         session_id: &str,
         reader: &str,
     ) -> Result<EventId, QueueError> {
-        let last: Option<i64> = sqlx::query_scalar(
-            "SELECT last_id FROM agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let last: Option<i64> = sqlx::query_scalar(&d.sql(
+                "SELECT last_id FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(reader)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(last.map_or(NO_EVENT_SEEN, |last| {
-            u64::try_from(last).unwrap_or(NO_EVENT_SEEN)
-        }))
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(reader)
+            .fetch_optional(p)
+            .await?;
+            Ok(last.map_or(NO_EVENT_SEEN, |last| {
+                u64::try_from(last).unwrap_or(NO_EVENT_SEEN)
+            }))
+        })
     }
 
     /// The furthest position of any reader in `readers` ([`NO_EVENT_SEEN`]
@@ -1490,24 +1524,27 @@ impl AgentEventQueue {
         session_id: &str,
         readers: &[&str],
     ) -> Result<EventId, QueueError> {
-        let mut tx = self.pool.begin().await?;
-        let mut furthest = NO_EVENT_SEEN;
-        for reader in readers {
-            let last: Option<i64> = sqlx::query_scalar(
-                "SELECT last_id FROM agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Shared).await?;
+            let mut furthest = NO_EVENT_SEEN;
+            for reader in readers {
+                let last: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT last_id FROM agent_session_reader_cursors \
                  WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(org_id)
-            .bind(session_id)
-            .bind(*reader)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(last) = last.and_then(|last| EventId::try_from(last).ok()) {
-                furthest = furthest.max(last);
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(*reader)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(last) = last.and_then(|last| EventId::try_from(last).ok()) {
+                    furthest = furthest.max(last);
+                }
             }
-        }
-        tx.commit().await?;
-        Ok(furthest)
+            tx.commit().await?;
+            Ok(furthest)
+        })
     }
 
     /// [`Self::advance_reader_cursor`] for a batch [`Self::peek_for_reader_above`]
@@ -1606,23 +1643,25 @@ impl AgentEventQueue {
         competing: &[&str],
         now: DateTime<Utc>,
     ) -> Result<ClaimOutcome, QueueError> {
-        let position = |value: EventId| i64::try_from(value).unwrap_or(i64::MAX);
-        let (expected, start, to) = (
-            position(claim.expected),
-            position(claim.start),
-            position(claim.to),
-        );
-        if to <= start || start < expected {
-            // Not a batch a peek can show: nothing to take.
-            return Ok(ClaimOutcome::Lost);
-        }
-        let stamp = now.to_rfc3339();
-        let mut tx = self.pool.begin().await?;
-        // Writer lock first (see `drain_for_reader`).
-        sqlx::query(
-            "INSERT INTO agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let position = |value: EventId| i64::try_from(value).unwrap_or(i64::MAX);
+            let (expected, start, to) = (
+                position(claim.expected),
+                position(claim.start),
+                position(claim.to),
+            );
+            if to <= start || start < expected {
+                // Not a batch a peek can show: nothing to take.
+                return Ok(ClaimOutcome::Lost);
+            }
+            let stamp = now.to_rfc3339();
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
+            // Writer lock first (see `drain_for_reader`).
+            sqlx::query(
+            &d.sql("INSERT INTO agent_session_reader_cursors \
              (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = agent_session_reader_cursors.last_id"),
         )
         .bind(org_id)
         .bind(session_id)
@@ -1631,66 +1670,69 @@ impl AgentEventQueue {
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
-        let row = |name: &'static str| {
-            sqlx::query_as::<_, (i64, String)>(
+            // Rewritten once, outside the closure (see `peek_for_reader_above`).
+            let row_sql = d.sql(
                 "SELECT last_id, updated_at FROM agent_session_reader_cursors \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(org_id.to_string())
-            .bind(session_id.to_string())
-            .bind(name)
-        };
-        let presence = row(crate::agent_session_presence::MONITOR_READER)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let delivered = row(crate::agent_session_presence::MONITOR_DELIVERED_READER)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let attached = presence.as_ref().is_some_and(|(_, heartbeat)| {
-            crate::agent_session_presence::heartbeat_is_fresh(heartbeat, now)
-        });
-        if attached {
-            tx.commit().await?;
-            return Ok(ClaimOutcome::MonitorAttached);
-        }
-        if delivered.is_some_and(|(last, _)| last > start) {
-            tx.commit().await?;
-            return Ok(ClaimOutcome::Lost);
-        }
-        for other in competing.iter().filter(|other| **other != reader) {
-            let position: Option<i64> = sqlx::query_scalar(
-                "SELECT last_id FROM agent_session_reader_cursors \
-                 WHERE org_id = ? AND session_id = ? AND reader = ?",
-            )
-            .bind(org_id)
-            .bind(session_id)
-            .bind(*other)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if position.is_some_and(|last| last > start) {
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+            );
+            let row = |name: &'static str| {
+                sqlx::query_as::<_, (i64, String)>(&row_sql)
+                    .bind(org_id.to_string())
+                    .bind(session_id.to_string())
+                    .bind(name)
+            };
+            let presence = row(crate::agent_session_presence::MONITOR_READER)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let delivered = row(crate::agent_session_presence::MONITOR_DELIVERED_READER)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let attached = presence.as_ref().is_some_and(|(_, heartbeat)| {
+                crate::agent_session_presence::heartbeat_is_fresh(heartbeat, now)
+            });
+            if attached {
+                tx.commit().await?;
+                return Ok(ClaimOutcome::MonitorAttached);
+            }
+            if delivered.is_some_and(|(last, _)| last > start) {
                 tx.commit().await?;
                 return Ok(ClaimOutcome::Lost);
             }
-        }
-        let moved = sqlx::query(
-            "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+            for other in competing.iter().filter(|other| **other != reader) {
+                let position: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(*other)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if position.is_some_and(|last| last > start) {
+                    tx.commit().await?;
+                    return Ok(ClaimOutcome::Lost);
+                }
+            }
+            let moved = sqlx::query(&d.sql(
+                "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
              WHERE org_id = ? AND session_id = ? AND reader = ? AND last_id = ?",
-        )
-        .bind(to)
-        .bind(&stamp)
-        .bind(org_id)
-        .bind(session_id)
-        .bind(reader)
-        .bind(expected)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        tx.commit().await?;
-        Ok(if moved {
-            ClaimOutcome::Claimed
-        } else {
-            ClaimOutcome::Lost
+            ))
+            .bind(to)
+            .bind(&stamp)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(reader)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            tx.commit().await?;
+            Ok(if moved {
+                ClaimOutcome::Claimed
+            } else {
+                ClaimOutcome::Lost
+            })
         })
     }
 
@@ -1744,17 +1786,19 @@ impl AgentEventQueue {
         expected: EventId,
         to: EventId,
     ) -> Result<bool, QueueError> {
-        let expected = i64::try_from(expected).unwrap_or(i64::MAX);
-        let to = i64::try_from(to).unwrap_or(i64::MAX);
-        let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
-        // Writer lock first (module docs on `drain_for_reader`): the row is
-        // created at the "never drained" position when it is missing, a no-op
-        // otherwise.
-        sqlx::query(
-            "INSERT INTO agent_session_reader_cursors \
+        queue_dispatch!(&self.pool, |p, d| {
+            let expected = i64::try_from(expected).unwrap_or(i64::MAX);
+            let to = i64::try_from(to).unwrap_or(i64::MAX);
+            let now = Utc::now().to_rfc3339();
+            let mut tx = p.begin().await?;
+            SessionLock::lock_session(&mut *tx, org_id, session_id, LockMode::Exclusive).await?;
+            // Writer lock first (module docs on `drain_for_reader`): the row is
+            // created at the "never drained" position when it is missing, a no-op
+            // otherwise.
+            sqlx::query(
+            &d.sql("INSERT INTO agent_session_reader_cursors \
              (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = agent_session_reader_cursors.last_id"),
         )
         .bind(org_id)
         .bind(session_id)
@@ -1763,22 +1807,23 @@ impl AgentEventQueue {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-        let moved = sqlx::query(
-            "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+            let moved = sqlx::query(&d.sql(
+                "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
              WHERE org_id = ? AND session_id = ? AND reader = ? AND last_id = ?",
-        )
-        .bind(to)
-        .bind(&now)
-        .bind(org_id)
-        .bind(session_id)
-        .bind(reader)
-        .bind(expected)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        tx.commit().await?;
-        Ok(moved)
+            ))
+            .bind(to)
+            .bind(&now)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(reader)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            tx.commit().await?;
+            Ok(moved)
+        })
     }
 }
 
@@ -1848,7 +1893,16 @@ pub struct Drained {
     pub remaining: usize,
 }
 
-fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, QueueError> {
+/// One `agent_session_events` row as the event it stores, from either backend
+/// ([`QueuePool`]): the columns have the same names and, as read here, the same
+/// types on both (`pg-migrations/0005_agent_session_queue.sql`).
+fn row_to_event<R>(row: &R) -> Result<NotificationEvent, QueueError>
+where
+    R: Row,
+    for<'c> &'c str: sqlx::ColumnIndex<R>,
+    i64: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+    String: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+{
     let id: i64 = row.get("id");
     let ts: String = row.get("ts");
     let kind: String = row.get("kind");

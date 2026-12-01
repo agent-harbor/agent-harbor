@@ -76,7 +76,7 @@ use ah_notification_routing::drain_endpoint::{
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, BatchClaim, ClaimOutcome,
-    SqliteAgentSessionRecords,
+    DatabaseAgentSessionRecords,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -529,7 +529,7 @@ impl NoteInjector {
                 database.display()
             )
         })?;
-        let records = SqliteAgentSessionRecords::new(read_pool.clone());
+        let records = DatabaseAgentSessionRecords::new(read_pool.clone());
         let Some(target) = records
             .resolve_within_org(&self.org_id, &self.spec.session_id)
             .await

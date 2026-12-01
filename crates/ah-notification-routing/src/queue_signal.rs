@@ -34,10 +34,12 @@
 //! `PRAGMA data_version` on a connection of its own, whose statements are
 //! not logged, and when another connection committed, it names the sessions
 //! that gained a queue row and they are signalled; when it cannot tell,
-//! every waiter is. It watches the queue's own SQLite file, so it works
-//! whatever the daemon's main database is (in single-owner PostgreSQL mode
-//! the queue stays in a per-host SQLite file). The readers keep a long
-//! backstop read for anything else.
+//! every waiter is. It watches the queue's own database, so it works whatever
+//! the daemon's main database is. In the single-owner PostgreSQL mode the queue
+//! is in the hub's PostgreSQL ([`crate::queue_pool`]), where the writers it
+//! finds are the other processes on that database, and it reads the table's
+//! `seq` identity each second instead. The readers keep a long backstop read for
+//! anything else.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -195,31 +197,69 @@ pub fn signal(org_id: &str, session_id: &str) {
     QueueSignals::global().signal(org_id, session_id);
 }
 
-/// The queue rows another connection added, found by rowid.
+/// The queue rows another connection added, found by a handle that only
+/// grows: SQLite's rowid, or the PostgreSQL table's `seq` identity.
 ///
 /// Every write a reader must be woken for adds a row to
 /// `agent_session_events`: an append of a new event, a replacement and a
 /// retraction event alike. A coalesced append or a withdrawal changes a row
 /// in place, which needs no wake: a reader reads the rows past its position,
 /// so an unread row is read with its new content and a read one is not read
-/// again. No code deletes queue rows, so the implicit rowid only grows, and
-/// "rows past the highest rowid seen" are exactly the rows added since
-/// (<https://www.sqlite.org/rowidtable.html>). Without `AUTOINCREMENT`,
-/// SQLite reuses the highest rowid once its row is deleted, which would hide
-/// the row written next: `queue_rows_are_never_deleted` fails when any
-/// non-test code deletes from the queue table.
+/// again. No code deletes queue rows, so the handle only grows.
+///
+/// **SQLite.** "Rows past the highest rowid seen" are exactly the rows added
+/// since (<https://www.sqlite.org/rowidtable.html>): one writer commits at a
+/// time, in rowid order. Without `AUTOINCREMENT`, SQLite reuses the highest
+/// rowid once its row is deleted, which would hide the row written next:
+/// `queue_rows_are_never_deleted` fails when any non-test code deletes from the
+/// queue table.
+///
+/// **PostgreSQL.** `seq` is assigned when a row is inserted, not when its
+/// transaction commits, so a row may become visible after a row with a higher
+/// `seq` (<https://www.postgresql.org/docs/current/functions-sequence.html>:
+/// sequence values are not rolled back and need not appear in commit order).
+/// A look therefore reads from the highest `seq` seen [`OVERLAP_LOOKS`] looks
+/// ago, and signals only the rows it has not signalled before. A queue
+/// transaction lasts at most the daemon's write budget
+/// (`queue_forward::DAEMON_WRITE_BUDGET`, 4 s) and a look runs every second, so
+/// a row committed late is still inside the overlap; one later still is found
+/// by its reader's backstop read.
 #[derive(Debug, Default)]
 pub struct ForeignQueueWrites {
-    /// The highest rowid seen; `None` before the first look.
+    /// The highest handle seen; `None` before the first look.
     seen: Option<i64>,
+    /// PostgreSQL: the highest `seq` seen at each of the last looks, oldest
+    /// first; the next look reads from the front.
+    marks: std::collections::VecDeque<i64>,
+    /// PostgreSQL: the `seq`s above the front mark already signalled.
+    signalled: std::collections::BTreeSet<i64>,
 }
+
+/// How many looks back a PostgreSQL look reads from ([`ForeignQueueWrites`]).
+pub const OVERLAP_LOOKS: usize = 8;
 
 impl ForeignQueueWrites {
     /// Signal each session that gained a row since the last look, and
     /// return how many. The first look only records where the table stands.
     /// On an error nothing is recorded, so the next look covers the rows
     /// again; the caller wakes every waiter ([`QueueSignals::signal_all`]).
+    ///
+    /// `pool` is the queue's [`crate::QueuePool`], or the daemon's
+    /// [`sqlx::SqlitePool`].
     pub async fn check(
+        &mut self,
+        pool: &(impl Into<crate::queue_pool::QueuePool> + Clone),
+        signals: &QueueSignals,
+    ) -> Result<usize, sqlx::Error> {
+        match &pool.clone().into() {
+            crate::queue_pool::QueuePool::Sqlite(pool) => self.check_sqlite(pool, signals).await,
+            crate::queue_pool::QueuePool::Postgres(pool) => {
+                self.check_postgres(pool, signals).await
+            }
+        }
+    }
+
+    async fn check_sqlite(
         &mut self,
         pool: &sqlx::SqlitePool,
         signals: &QueueSignals,
@@ -246,19 +286,73 @@ impl ForeignQueueWrites {
         Ok(added.len())
     }
 
-    /// Every `interval`, look for other connections' commits to `pool`'s
+    async fn check_postgres(
+        &mut self,
+        pool: &sqlx::PgPool,
+        signals: &QueueSignals,
+    ) -> Result<usize, sqlx::Error> {
+        let Some(seen) = self.seen else {
+            let newest: i64 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM agent_session_events")
+                    .fetch_one(pool)
+                    .await?;
+            self.seen = Some(newest);
+            self.marks.push_back(newest);
+            return Ok(0);
+        };
+        let from = self.marks.front().copied().unwrap_or(seen);
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT org_id, session_id, seq FROM agent_session_events \
+             WHERE seq > $1 ORDER BY seq",
+        )
+        .bind(from)
+        .fetch_all(pool)
+        .await?;
+        let mut woken = std::collections::HashSet::new();
+        let mut newest = seen;
+        for (org_id, session_id, seq) in rows {
+            newest = newest.max(seq);
+            if self.signalled.insert(seq) && woken.insert((org_id.clone(), session_id.clone())) {
+                signals.signal(&org_id, &session_id);
+            }
+        }
+        self.seen = Some(newest);
+        self.marks.push_back(newest);
+        while self.marks.len() > OVERLAP_LOOKS {
+            self.marks.pop_front();
+        }
+        // Forget what is now below the window: a look never reads it again.
+        if let Some(&front) = self.marks.front() {
+            self.signalled = self.signalled.split_off(&(front + 1));
+        }
+        Ok(woken.len())
+    }
+
+    /// Every `interval`, look for other connections' commits to the queue's
     /// database and signal the sessions that gained a queue row. Runs until
     /// dropped (the daemon runs it for its lifetime).
     ///
-    /// `PRAGMA data_version` on a connection of its own, outside the pool,
-    /// changes when any *other* connection commits
-    /// (<https://www.sqlite.org/pragma.html#pragma_data_version>), the
-    /// pool's own included, so an unchanged value skips the look. The
-    /// daemon's own writes are signalled already; looking after them finds
-    /// their rows and signals them again, which costs a woken reader one
-    /// read that finds nothing new. When the database cannot be read, every
+    /// On SQLite, `PRAGMA data_version` on a connection of its own, outside
+    /// the pool, changes when any *other* connection commits
+    /// (<https://www.sqlite.org/pragma.html#pragma_data_version>), the pool's
+    /// own included, so an unchanged value skips the look. On PostgreSQL every
+    /// tick looks, through a pool of one connection whose statements are not
+    /// logged ([`quiet_postgres_pool`]); the look is one range read of the
+    /// `seq` index. The daemon's own writes are signalled already; looking after
+    /// them finds their rows and signals them again, which costs a woken reader
+    /// one read that finds nothing new. When the database cannot be read, every
     /// waiter is woken, each tick, until it can.
-    pub async fn watch(pool: sqlx::SqlitePool, signals: &QueueSignals, interval: Duration) {
+    pub async fn watch(
+        pool: impl Into<crate::queue_pool::QueuePool>,
+        signals: &QueueSignals,
+        interval: Duration,
+    ) {
+        let pool = match pool.into() {
+            crate::queue_pool::QueuePool::Postgres(pg) => {
+                crate::queue_pool::QueuePool::Postgres(quiet_postgres_pool(&pg))
+            }
+            sqlite => sqlite,
+        };
         let mut foreign = Self::default();
         let mut connection: Option<sqlx::SqliteConnection> = None;
         let mut last: Option<i64> = None;
@@ -266,24 +360,26 @@ impl ForeignQueueWrites {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            let version = match data_version(&pool, &mut connection).await {
-                Ok(version) => version,
-                Err(error) => {
-                    tracing::debug!(
-                        component = "ah-notification-routing",
-                        operation = "queue_signal",
-                        "could not read the queue database's data_version; waking every \
-                         waiter: {error}"
-                    );
-                    connection = None;
-                    signals.signal_all();
+            if let Some(sqlite) = pool.as_sqlite() {
+                let version = match data_version(sqlite, &mut connection).await {
+                    Ok(version) => version,
+                    Err(error) => {
+                        tracing::debug!(
+                            component = "ah-notification-routing",
+                            operation = "queue_signal",
+                            "could not read the queue database's data_version; waking every \
+                             waiter: {error}"
+                        );
+                        connection = None;
+                        signals.signal_all();
+                        continue;
+                    }
+                };
+                if last == Some(version) {
                     continue;
                 }
-            };
-            if last == Some(version) {
-                continue;
+                last = Some(version);
             }
-            last = Some(version);
             if let Err(error) = foreign.check(&pool, signals).await {
                 tracing::debug!(
                     component = "ah-notification-routing",
@@ -299,6 +395,21 @@ impl ForeignQueueWrites {
 
 /// How often the daemon looks for queue writes it did not make.
 pub const FOREIGN_WRITE_LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A pool of one connection to `pool`'s database whose statements are not
+/// logged, for the PostgreSQL watch: a look once a second would otherwise log
+/// a statement once a second for the daemon's lifetime.
+/// <https://docs.rs/sqlx/0.8/sqlx/trait.ConnectOptions.html#method.disable_statement_logging>
+fn quiet_postgres_pool(pool: &sqlx::PgPool) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(1)
+        .idle_timeout(Some(Duration::from_secs(60)))
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy_with(sqlx::ConnectOptions::disable_statement_logging(
+            (*pool.connect_options()).clone(),
+        ))
+}
 
 /// `PRAGMA data_version` on the watch's own connection, outside the pool
 /// so the pool's commits count as another connection's.

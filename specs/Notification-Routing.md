@@ -1357,10 +1357,11 @@ the resolver, and the **inbox tables**, `notifications` and
 delivery bookkeeping, and the **reach-order tables** (A.10): `push_subscriptions`
 behind `/api/v1/push/subscriptions`, `notification_escalations` (the persisted
 walk of a call or failover), and `notification_preferences` behind
-`/api/v1/notification-preferences`. They keep the same columns and the same mandatory `org_id`
-predicate on every query (PostgreSQL types: `bytea` for the JSON blobs, `boolean`
-and `bigint` for flags and counters, RFC 3339 text for timestamps), and the SQLite
-copies of those tables are never read or written. The crate creates and
+`/api/v1/notification-preferences`. They keep the same columns and the same
+mandatory `org_id` predicate on every query (PostgreSQL types: `bytea` for the
+JSON blobs, `boolean` and `bigint` for flags and counters, RFC 3339 text for
+timestamps), and the SQLite copies of those tables are never read or written.
+The crate creates and
 validates the PostgreSQL tables itself from `pg-migrations/` under an advisory
 lock and refuses a table that lost a column.
 

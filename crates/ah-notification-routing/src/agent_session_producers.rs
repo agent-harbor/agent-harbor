@@ -141,7 +141,7 @@ pub fn operator_deletion_publisher(
         AdmissionClass::SpawnedSessionProgress,
     );
     AgentSessionProgress::new(
-        AgentEventQueue::new(store.pool().clone(), allowlist),
+        AgentEventQueue::new(store.queue_pool(), allowlist),
         OPERATOR_DELETION_SOURCE,
     )
 }

@@ -38,7 +38,7 @@ use crate::AdmissionAllowlist;
 use crate::agent_event::EventId;
 use crate::agent_event_queue::{AgentEventQueue, BatchClaim, ClaimOutcome};
 use crate::agent_session_records::{
-    AgentSessionRecords, ResolvedAgentSession, SqliteAgentSessionRecords,
+    AgentSessionRecords, DatabaseAgentSessionRecords, ResolvedAgentSession,
 };
 use crate::drain_endpoint::{
     ClaimAnswer, DrainClientError, DrainOp, DrainRequest, DrainResponse, exchange, notice_of,
@@ -58,8 +58,8 @@ pub enum SessionQueueLookup {
         queue: AgentEventQueue,
         /// The session, resolved within the organization.
         target: ResolvedAgentSession,
-        /// The store's pool.
-        pool: sqlx::SqlitePool,
+        /// The pool of the database the queue is in.
+        pool: crate::queue_pool::QueuePool,
     },
 }
 
@@ -119,11 +119,12 @@ async fn open_store(database: &Path) -> Result<sqlx::SqlitePool, SessionQueueErr
 ///
 /// [`SessionQueueError::Resolve`] when the session record cannot be read.
 pub async fn resolve_session_queue_in(
-    pool: sqlx::SqlitePool,
+    pool: impl Into<crate::queue_pool::QueuePool>,
     org_id: &str,
     session_id: &str,
 ) -> Result<SessionQueueLookup, SessionQueueError> {
-    let records = SqliteAgentSessionRecords::new(pool.clone());
+    let pool = pool.into();
+    let records = DatabaseAgentSessionRecords::new(pool.clone());
     let Some(target) = records.resolve_within_org(org_id, session_id).await? else {
         return Ok(SessionQueueLookup::NoSuchSession);
     };

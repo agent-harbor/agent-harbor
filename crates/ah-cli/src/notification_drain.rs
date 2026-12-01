@@ -428,7 +428,7 @@ pub struct NotificationDrainScope {
     /// as the daemon's route does, so it holds the database open anyway and
     /// writes directly. A launcher's endpoint opens the database per request
     /// and holds nothing between them.
-    kept_pool: Arc<tokio::sync::OnceCell<sqlx::SqlitePool>>,
+    kept_pool: Arc<tokio::sync::OnceCell<ah_notification_routing::QueuePool>>,
     /// How many monitor reads of the queue this endpoint answered.
     queue_reads: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -595,7 +595,7 @@ impl NotificationDrainScope {
     /// The monitor presence rows behind `pool`, whose writes go to the daemon
     /// that owns the database (`specs/Agent-Notification-Channel.md` § "The
     /// daemon is the single writer").
-    fn presence(&self, pool: sqlx::SqlitePool) -> MonitorPresence {
+    fn presence(&self, pool: ah_notification_routing::QueuePool) -> MonitorPresence {
         if self.signals.is_some() {
             // In the writing process, which owns the file (as the daemon's
             // route does): written directly.
@@ -626,7 +626,7 @@ impl NotificationDrainScope {
         (
             AgentEventQueue,
             ah_notification_routing::ResolvedAgentSession,
-            sqlx::SqlitePool,
+            ah_notification_routing::QueuePool,
         ),
         String,
     > {

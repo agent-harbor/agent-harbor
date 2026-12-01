@@ -358,84 +358,79 @@ const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDA
      unenrolled_at:UPDATE,unenrolled_by:UPDATE";
 const REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES: &str = "USAGE";
 
-/// The SQLite URL of the file the notification store opens, or `None` when the
-/// server wires no notification routing (in-memory database, or a PostgreSQL
-/// `database_path` outside the single-owner mode).
+/// Where the notification store keeps its tables, decided from the server's
+/// configuration alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotificationStoreSite {
+    /// No notification routing: an in-memory database, or a PostgreSQL
+    /// `database_path` outside the single-owner mode (the hosted plane).
+    None,
+    /// The SQLite file at this `sqlite:` URL, which holds every table of the
+    /// store.
+    Sqlite(String),
+    /// The single-owner PostgreSQL mode: the routes, the inbox and the
+    /// agent-notification queue are in the hub's PostgreSQL
+    /// (`config.database_path`), and no file is opened (FHA-M4,
+    /// `specs/Durable-Execution-State-and-HA.md` § 10, FHA-AREQ3).
+    PostgresHub,
+}
+
+/// Where the notification store of a server with `config` lives.
 ///
 /// Out of line, not inline in [`DefaultServerDependencies::build`]: that
 /// function's frame is near the 2 MiB test-thread stack in debug builds, where
 /// every temporary of an inline branch costs stack
 /// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
-fn notification_store_sqlite_url(
-    config: &ServerConfig,
-    per_host_database_path: Option<&str>,
-) -> Result<Option<String>> {
-    Ok(if config.database_path == ":memory:" {
+fn notification_store_site(config: &ServerConfig) -> NotificationStoreSite {
+    if config.database_path == ":memory:" {
         // In-memory + a separate pool would be a different database
         // (sqlite memory isolation).  Skip notification-routing
         // wiring for the in-memory dev path; tests that exercise it
         // pass a file path.
-        None
+        NotificationStoreSite::None
     } else if config.single_owner_postgres {
-        // Single-owner PostgreSQL mode: the routing store is in the hub's
-        // PostgreSQL (attached below), while the inbox tables and the
-        // agent-notification queue are per-host state in the machine's own
-        // SQLite file (`specs/One-Click-Cloud-Launchers.md`, "Single-owner
-        // PostgreSQL mode"). A server in this mode with no such file cannot
-        // build the store, and answering 503 for a store the operator asked
-        // for would hide that, so it is refused.
-        let path = per_host_database_path.ok_or_else(|| {
-            anyhow::anyhow!(
-                "single-owner PostgreSQL mode needs the machine's per-host database path \
-                 (DefaultServerDependencies::new_single_owner_postgres), the SQLite file for the notification inbox and queue"
-            )
-        })?;
-        Some(if path.starts_with("sqlite:") {
-            path.to_string()
-        } else {
-            format!("sqlite:{path}")
-        })
+        NotificationStoreSite::PostgresHub
     } else if config.database_path.starts_with("postgres:")
         || config.database_path.starts_with("postgresql:")
     {
-        None
+        NotificationStoreSite::None
     } else if config.database_path.starts_with("sqlite:") {
-        Some(config.database_path.clone())
+        NotificationStoreSite::Sqlite(config.database_path.clone())
     } else {
-        Some(format!("sqlite:{}", config.database_path))
-    })
+        NotificationStoreSite::Sqlite(format!("sqlite:{}", config.database_path))
+    }
 }
 
-/// Opens the notification-routing store at the per-host SQLite `url`.
+/// Opens the notification-routing store at `site`.
 ///
-/// In the single-owner PostgreSQL mode (`single_owner_postgres`) the routing
-/// store moves to the hub's PostgreSQL (`hub_database_url`); the per-host file
-/// stays the home of the inbox tables and the agent-notification queue. Both
-/// steps are part of that mode's contract, so a failure of either is returned
-/// as the outer error and stops the server build, never degrading to a store
-/// that answers 503. Otherwise a failed open is the inner `Err`, which the
+/// In the single-owner PostgreSQL mode ([`NotificationStoreSite::PostgresHub`])
+/// the whole store is in the hub's PostgreSQL (`hub_database_url`). A failure
+/// there is part of that mode's contract, so it is returned as the outer error
+/// and stops the server build, never degrading to a store that answers 503.
+/// Otherwise a failed open of the SQLite file is the inner `Err`, which the
 /// caller logs: the notification routes answer 503 until a store is wired.
 async fn open_notification_routing_store(
-    url: &str,
-    single_owner_postgres: bool,
+    site: &NotificationStoreSite,
     hub_database_url: &str,
-) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
-{
-    let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
-    if !single_owner_postgres {
-        return Ok(opened);
-    }
-    let store = opened.map_err(|err| {
-        anyhow::Error::new(err)
-            .context("opening the per-host notification store in single-owner PostgreSQL mode")
-    })?;
-    let store = store.with_postgres_hub_at_url(hub_database_url).await.with_context(|| {
-        format!(
-            "opening the routing store in the hub's PostgreSQL database {}",
-            crate::config::redact_url_credentials(hub_database_url)
-        )
-    })?;
-    Ok(Ok(store))
+) -> Result<
+    Option<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>,
+> {
+    Ok(match site {
+        NotificationStoreSite::None => None,
+        NotificationStoreSite::Sqlite(url) => {
+            Some(ah_notification_routing::NotificationStore::open_at_url(url).await)
+        }
+        NotificationStoreSite::PostgresHub => Some(Ok(
+            ah_notification_routing::NotificationStore::open_postgres_hub(hub_database_url)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the notification store in the hub's PostgreSQL database {}",
+                        crate::config::redact_url_credentials(hub_database_url)
+                    )
+                })?,
+        )),
+    })
 }
 
 /// Product request-store adapter for the platform's signed PostgreSQL org
@@ -4752,18 +4747,6 @@ struct BuildOptions {
     /// Where the host installs the backend the `cloud-vm-image` route launches
     /// through once it has one (the daemon, after its cloud launcher).
     cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
-    /// The SQLite file of the machine's per-host daemon state, which the
-    /// notification store (inbox tables and the agent-notification queue) keeps
-    /// there while [`ServerConfig::single_owner_postgres`] moves the hub's shared
-    /// state, the routing store included, to PostgreSQL
-    /// (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL mode").
-    /// Required in that mode (the build refuses without it); ignored otherwise,
-    /// where `database_path` is that file. It is a build option, not a
-    /// [`ServerConfig`] field: `ServerConfig` is copied into every frame of a
-    /// debug-build test's server start-up, and 24 more bytes of it tipped
-    /// tests already at the 2 MiB stack limit into overflowing
-    /// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
-    per_host_database_path: Option<String>,
 }
 
 impl BuildOptions {
@@ -4775,7 +4758,6 @@ impl BuildOptions {
             #[cfg(feature = "test-support")]
             insert_probe: None,
             cloud_vm_image_backend: Default::default(),
-            per_host_database_path: None,
         }
     }
 
@@ -4816,20 +4798,17 @@ impl DefaultServerDependencies {
     }
 
     /// [`Self::new_with_cloud_vm_image_backend`] for the single-owner PostgreSQL
-    /// mode ([`ServerConfig::single_owner_postgres`]): the notification store's
-    /// inbox tables and agent-notification queue live in the SQLite file
-    /// `per_host_database_path` (the machine's per-host state) while its routes
-    /// and inbox go to the hub's PostgreSQL. A server in that mode built through
-    /// any other constructor refuses to build.
+    /// mode ([`ServerConfig::single_owner_postgres`]): the notification store,
+    /// its agent-notification queue included, is in the hub's PostgreSQL, and
+    /// the server opens no per-host SQLite file for it (FHA-M4,
+    /// `specs/Durable-Execution-State-and-HA.md` § 10, FHA-AREQ3). The same as
+    /// [`Self::new_with_cloud_vm_image_backend`] with such a configuration; kept
+    /// as the mode's named entry point.
     pub fn new_single_owner_postgres(
         config: ServerConfig,
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
-        per_host_database_path: String,
     ) -> BuildFuture {
-        let mut options = BuildOptions::serving();
-        options.cloud_vm_image_backend = backend;
-        options.per_host_database_path = Some(per_host_database_path);
-        Self::build_boxed(config, options)
+        Self::new_with_cloud_vm_image_backend(config, backend)
     }
 
     /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
@@ -4886,11 +4865,10 @@ impl DefaultServerDependencies {
         // the step capabilities alone.
         let capability_registry =
             crate::handlers::connector_catalog::load_capability_registry().await?;
-        // Notification-Routing A.1 wires its own SqlitePool against the
-        // same database URL (sqlite only — postgres support lands later).
+        // Notification-Routing A.1 wires its own store: the server's SQLite
+        // file, or the hub's PostgreSQL in the single-owner PostgreSQL mode.
         // Captured here so we can build the store after the main DB.
-        let nr_sqlite_url: Option<String> =
-            notification_store_sqlite_url(&config, options.per_host_database_path.as_deref())?;
+        let nr_site = notification_store_site(&config);
 
         let real_hosted = matches!(
             config.deployment_mode,
@@ -5172,31 +5150,23 @@ impl DefaultServerDependencies {
         // here are logged but do NOT block server boot — the notification
         // routes endpoints will surface 503 until the store is wired.
         let notification_routes: Option<Arc<ah_notification_routing::NotificationStore>> =
-            match nr_sqlite_url {
+            // Boxed and out of line: this function's frame is already near
+            // the 2 MiB test-thread stack in debug builds, and the inline
+            // PostgreSQL attach made `tenant_isolation`,
+            // `feedback_channel_symmetry` and others overflow it
+            // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+            match Box::pin(open_notification_routing_store(&nr_site, &config.database_path))
+                .await?
+            {
                 None => None,
-                Some(url) => {
-                    // Boxed and out of line: this function's frame is already near
-                    // the 2 MiB test-thread stack in debug builds, and the inline
-                    // PostgreSQL attach made `tenant_isolation`,
-                    // `feedback_channel_symmetry` and others overflow it
-                    // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
-                    let opened = Box::pin(open_notification_routing_store(
-                        &url,
-                        config.single_owner_postgres,
-                        &config.database_path,
-                    ))
-                    .await?;
-                    match opened {
-                        Ok(store) => Some(Arc::new(store)),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "failed to open notification-routing store; \
-                                 /api/v1/notification-routes will return 503",
-                            );
-                            None
-                        }
-                    }
+                Some(Ok(store)) => Some(Arc::new(store)),
+                Some(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to open notification-routing store; \
+                         /api/v1/notification-routes will return 503",
+                    );
+                    None
                 }
             };
 
@@ -5338,8 +5308,7 @@ impl DefaultServerDependencies {
             let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
-            let _watch =
-                crate::session_queue::spawn_foreign_queue_write_watch(store.pool().clone());
+            let _watch = crate::session_queue::spawn_foreign_queue_write_watch(store.queue_pool());
         }
 
         // Create AHR event writer registry if recordings directory is configured
@@ -8258,11 +8227,10 @@ mod tests {
     }
 }
 
-/// `notification_store_sqlite_url`: which SQLite file the notification store
-/// opens, and the refusal of the single-owner PostgreSQL mode without its
-/// per-host file. Pure functions of a `ServerConfig`: no mock, no database.
+/// `notification_store_site`: where the notification store lives for a given
+/// configuration. Pure functions of a `ServerConfig`: no mock, no database.
 #[cfg(test)]
-mod notification_store_url_tests {
+mod notification_store_site_tests {
     use super::*;
 
     fn config(database_path: &str, single_owner_postgres: bool) -> ServerConfig {
@@ -8275,38 +8243,39 @@ mod notification_store_url_tests {
 
     #[test]
     fn test_sqlite_server_opens_its_own_database_file() {
-        let url = notification_store_sqlite_url(&config("/var/ah/state.db", false), None).unwrap();
-        assert_eq!(url.as_deref(), Some("sqlite:/var/ah/state.db"));
-        let url = notification_store_sqlite_url(&config("sqlite:/x.db", false), None).unwrap();
-        assert_eq!(url.as_deref(), Some("sqlite:/x.db"));
+        assert_eq!(
+            notification_store_site(&config("/var/ah/state.db", false)),
+            NotificationStoreSite::Sqlite("sqlite:/var/ah/state.db".to_string())
+        );
+        assert_eq!(
+            notification_store_site(&config("sqlite:/x.db", false)),
+            NotificationStoreSite::Sqlite("sqlite:/x.db".to_string())
+        );
     }
 
     #[test]
     fn test_in_memory_and_plain_postgres_servers_wire_no_notification_store() {
         for path in [":memory:", "postgres://u@h/db", "postgresql://u@h/db"] {
-            let url = notification_store_sqlite_url(&config(path, false), None).unwrap();
-            assert_eq!(url, None, "{path}");
+            assert_eq!(
+                notification_store_site(&config(path, false)),
+                NotificationStoreSite::None,
+                "{path}"
+            );
         }
     }
 
+    /// FHA-M4: in the single-owner PostgreSQL mode the whole store, the
+    /// agent-notification queue included, is in the hub's PostgreSQL. No SQLite
+    /// file is named, so none is opened.
     #[test]
-    fn test_single_owner_postgres_uses_the_per_host_file_not_the_hub_url() {
-        let config = config("postgres://u@h/db", true);
-        let url =
-            notification_store_sqlite_url(&config, Some("/home/u/.local/ah/lease.db")).unwrap();
-        assert_eq!(url.as_deref(), Some("sqlite:/home/u/.local/ah/lease.db"));
-        let url = notification_store_sqlite_url(&config, Some("sqlite:/y.db")).unwrap();
-        assert_eq!(url.as_deref(), Some("sqlite:/y.db"));
-    }
-
-    #[test]
-    fn test_single_owner_postgres_without_a_per_host_file_is_refused() {
-        let err = notification_store_sqlite_url(&config("postgres://u@h/db", true), None)
-            .expect_err("a 503 for a store the operator asked for would hide the omission");
-        assert!(
-            err.to_string().contains("per-host database path"),
-            "the refusal names what is missing: {err}"
-        );
+    fn test_single_owner_postgres_keeps_the_whole_store_in_postgres() {
+        for path in ["postgres://u@h/db", "postgresql://u@h/db"] {
+            assert_eq!(
+                notification_store_site(&config(path, true)),
+                NotificationStoreSite::PostgresHub,
+                "{path}"
+            );
+        }
     }
 }
 

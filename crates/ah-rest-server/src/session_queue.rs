@@ -135,7 +135,9 @@ pub async fn answer(
     let store = state.notification_routes.clone().ok_or_else(|| {
         ServerError::ServiceUnavailable("this daemon has no notification store".to_string())
     })?;
-    let pool = store.pool().clone();
+    // The queue's own database: the daemon's SQLite file, or the hub's
+    // PostgreSQL in the single-owner PostgreSQL mode (FHA-M4).
+    let pool = store.queue_pool();
     let org_id = tenant.org_id().as_str().to_string();
     let target =
         match ah_notification_routing::resolve_session_queue_in(pool.clone(), &org_id, &session)
@@ -199,9 +201,13 @@ pub async fn answer(
 /// this one.
 ///
 /// [`ForeignQueueWrites::watch`](ah_notification_routing::queue_signal::ForeignQueueWrites::watch)
-/// on the notification store's SQLite pool, which holds the queue whatever
-/// the daemon's main database is, once a second, for the process's
-/// lifetime.
+/// on the database the notification store keeps its queue in
+/// ([`ah_notification_routing::NotificationStore::queue_pool`]), once a
+/// second, for the process's lifetime: the daemon's SQLite file, or, on a hub
+/// in the single-owner PostgreSQL mode, the hub's PostgreSQL, where the writes
+/// it finds are another replica's (FHA-M4). It takes the queue's pool, not a
+/// raw SQLite pool, so a hub on PostgreSQL watches the database its queue is
+/// actually in.
 ///
 /// This is not the account-limits `data_version` watcher
 /// (`ah_local_db::account_limit_changes`, which runs only while something
@@ -210,12 +216,14 @@ pub async fn answer(
 /// longer fall back to a direct write while the daemon is up: until then a
 /// waiting monitor learns of such a write only from this watch, or else
 /// after its backstop (90 s).
-pub fn spawn_foreign_queue_write_watch(pool: sqlx::SqlitePool) -> tokio::task::JoinHandle<()> {
+pub fn spawn_foreign_queue_write_watch(
+    pool: impl Into<ah_notification_routing::QueuePool>,
+) -> tokio::task::JoinHandle<()> {
     use ah_notification_routing::queue_signal::{
         FOREIGN_WRITE_LOOK_INTERVAL, ForeignQueueWrites, QueueSignals,
     };
     tokio::spawn(ForeignQueueWrites::watch(
-        pool,
+        pool.into(),
         QueueSignals::global(),
         FOREIGN_WRITE_LOOK_INTERVAL,
     ))
