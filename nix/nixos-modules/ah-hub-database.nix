@@ -174,7 +174,9 @@ let
     }
   '';
 
-  scopeLabel = ''scope="${cfg.scope}"'';
+  # Pasted inside double-quoted shell strings below, so its quotes are
+  # escaped for the shell: the metric reads `{scope="<scope>"}`.
+  scopeLabel = ''scope=\"${cfg.scope}\"'';
 
   # Whether this node is the primary: PostgreSQL answers and is not in
   # recovery. Prints `primary`, `replica` or `down`.
@@ -655,7 +657,7 @@ let
     # `--archive-mode=off`: the scratch copy must never push WAL into the
     # cluster's repository.
     ${pgbackrestBin} --pg1-path=${drillDir}/data --archive-mode=off --type=default \
-      --recovery-option=restore_command='${pgbackrestBin} archive-get %f "%p"' \
+      --recovery-option=restore_command='${pgbackrestBin} --pg1-path=${drillDir}/data archive-get %f "%p"' \
       restore || fail "pgbackrest restore"
     # pgBackRest restores links as plain directories unless told otherwise;
     # a pg_wal link here would point into the live cluster's WAL directory.

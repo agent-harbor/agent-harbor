@@ -183,10 +183,14 @@ rec {
     };
 
   # psql through the router, as the hub connects: by the service name, with
-  # the hub's password, `sslmode=verify-full` against the test CA.
+  # the hub's password, `sslmode=verify-full` against the test CA. The result
+  # is pasted into a Python string literal in the test scripts, so the
+  # backslashes of the shell quoting of a quote are doubled to survive it.
   hubPsql =
     sql:
-    "PGPASSWORD=test-hub-password psql -XAt -v ON_ERROR_STOP=1 "
-    + "'host=${serviceName} port=5432 dbname=agent_harbor user=agent_harbor sslmode=verify-full sslrootcert=${secretsDir}/ca.crt connect_timeout=3' "
-    + "-c ${lib.escapeShellArg sql}";
+    lib.replaceStrings [ "\\" ] [ "\\\\" ] (
+      "PGPASSWORD=test-hub-password psql -XAt -v ON_ERROR_STOP=1 "
+      + "'host=${serviceName} port=5432 dbname=agent_harbor user=agent_harbor sslmode=verify-full sslrootcert=${secretsDir}/ca.crt connect_timeout=3' "
+      + "-c ${lib.escapeShellArg sql}"
+    );
 }
