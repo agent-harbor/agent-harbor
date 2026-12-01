@@ -179,6 +179,12 @@ pub struct CapabilityGrants {
     /// explicit declaration: `data.read` never implies it.
     #[serde(default)]
     pub sessions_read: bool,
+    /// `capabilities.repositories` contains `"read"` — read-only, Git-visible
+    /// facts of the tenant's repositories from the repository state fetcher's
+    /// model (protocol 1.7, `repositories.read`). Granted only by that
+    /// explicit declaration: nothing else implies it.
+    #[serde(default)]
+    pub repositories_read: bool,
 }
 
 impl CapabilityGrants {
@@ -222,6 +228,12 @@ impl CapabilityGrants {
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("read")));
 
+        // repositories: ["read"] — its own capability, never implied.
+        g.repositories_read = obj
+            .get("repositories")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("read")));
+
         g.timeseries = obj.get("timeseries").and_then(Value::as_bool).unwrap_or(false);
         g.webhook = obj.get("webhook").and_then(Value::as_bool).unwrap_or(false);
         g.poll = obj.get("poll").and_then(Value::as_bool).unwrap_or(false);
@@ -255,6 +267,9 @@ pub enum Capability {
     Poll,
     /// A read of the tenant's sessions (protocol 1.3, `sessions.read`).
     SessionsRead,
+    /// A read of the tenant's repository state (protocol 1.7,
+    /// `repositories.read`).
+    RepositoriesRead,
 }
 
 impl Capability {
@@ -280,6 +295,7 @@ impl Capability {
             Capability::Webhook => "webhook".to_string(),
             Capability::Poll => "poll".to_string(),
             Capability::SessionsRead => "sessions.read".to_string(),
+            Capability::RepositoriesRead => "repositories.read".to_string(),
         }
     }
 }
@@ -585,6 +601,14 @@ impl CapabilityBroker {
                     return Err(CapabilityError::NotGranted {
                         plugin: ctx.plugin.clone(),
                         capability: "sessions.read".to_string(),
+                    });
+                }
+            }
+            Capability::RepositoriesRead => {
+                if !grants.repositories_read {
+                    return Err(CapabilityError::NotGranted {
+                        plugin: ctx.plugin.clone(),
+                        capability: "repositories.read".to_string(),
                     });
                 }
             }

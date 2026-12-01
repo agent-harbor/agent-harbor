@@ -158,9 +158,9 @@
 *** Verification
     - test_name: phn_m4_note_capture_e2e
       description: Playwright, Pixel 7 emulation, Chromium fake audio from a say -o WAV: a note recorded offline is kept in IndexedDB, uploaded on reconnect, transcribed and listed as a draft; the phone copy is gone after the acknowledgement; the redaction fixture's secret never reaches the stored transcript
+      status: pending
     - test_name: phn_m4_note_queue_write_failure
       description: Playwright, Pixel 7 emulation: with IndexedDB writes made to fail (quota exceeded), a note recorded offline is not shown "Noted", the page says it was not saved, and the note is uploaded from memory when the network returns; control: the same note with a working IndexedDB is "Noted" and queued
-      status: pending
       status: pending
 
 ** PHN-M5: Notes review and distilling

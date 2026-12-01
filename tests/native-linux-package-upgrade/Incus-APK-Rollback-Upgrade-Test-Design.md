@@ -49,7 +49,9 @@ uses an activation-state-level fault instead:
   adoption check refuse to swing the activation-store `current` pointer.
 - In `after-successor-before-publication` mode the driver injects a real
   activation-store `current` pointer publication fault: it pre-creates a
-  blocking directory at the `current` symlink target so the successor N+1
+  blocking directory at the `current` pointer pathname itself (it removes the
+  symlink and creates a directory of the same name, never touching the
+  version root the symlink pointed at) so the successor N+1
   daemon takes over and then fails when it tries to publish the new
   pointer. The daemon then rolls back from N+1 to a fresh N process.
 
@@ -142,7 +144,7 @@ exit.
 
 In `after-successor-before-publication` mode the driver pre-creates a real
 activation-store `current` pointer publication fault (a blocking directory
-where the new `current` symlink target must land), attempts the N+1
+at the `current` pointer pathname, where the new symlink must be renamed), attempts the N+1
 `apk add --allow-untrusted` upgrade and requires it to fail after the
 successor N+1 daemon has taken over but before the new `current` pointer
 is published. The expected rollback state is generation N after the

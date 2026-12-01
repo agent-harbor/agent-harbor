@@ -9,6 +9,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  afterSizeSettles,
+  animateHeightChanges,
+  MOTION_EASE_OUT,
+  MOTION_MS,
   motionDuration,
   motionEnabled,
   motionScale,
@@ -231,5 +235,164 @@ describe('the motion helper (lib/motion.ts)', () => {
     stop();
     setMotionSetting('off');
     expect(heard).toHaveLength(2);
+  });
+});
+
+/** A box and its content for animateHeightChanges, without a layout engine. */
+function fakeBox(holdEdge?: () => void) {
+  let observerCallback: ((entries: { target: unknown }[]) => void) | undefined;
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(cb: (entries: { target: unknown }[]) => void) {
+        observerCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const frames: (() => void)[] = [];
+  vi.stubGlobal('requestAnimationFrame', (fn: () => void) => frames.push(fn));
+  const animations: {
+    keyframes: { height: string }[];
+    options: KeyframeAnimationOptions;
+    cancelled: boolean;
+    onfinish: (() => void) | null;
+    cancel(): void;
+  }[] = [];
+  const box = {
+    /** The height layout would give it (its content's). */
+    natural: 100,
+    /** The height on screen mid-animation. */
+    onScreen: 100,
+    get running() {
+      return animations.some(a => !a.cancelled && a.onfinish);
+    },
+    getBoundingClientRect() {
+      return { height: box.running ? box.onScreen : box.natural };
+    },
+    animate(keyframes: { height: string }[], options: KeyframeAnimationOptions) {
+      const animation = {
+        keyframes,
+        options,
+        cancelled: false,
+        onfinish: null as (() => void) | null,
+        cancel() {
+          animation.cancelled = true;
+        },
+      };
+      animations.push(animation);
+      return animation;
+    },
+  };
+  const content = {};
+  const clip = { style: { overflowY: 'auto' } };
+  const contentChanged = (height: number) => {
+    box.natural = height;
+    observerCallback!([{ target: content }, { target: box }]);
+  };
+  const finish = () => {
+    const a = animations[animations.length - 1]!;
+    box.onScreen = box.natural;
+    const done = a.onfinish;
+    a.onfinish = null;
+    done?.();
+  };
+  const runFrames = () => {
+    while (frames.length) frames.shift()!();
+  };
+  const stop = animateHeightChanges(
+    box as unknown as HTMLElement,
+    content as unknown as HTMLElement,
+    { clip: clip as unknown as HTMLElement, holdEdge },
+  );
+  // The observer's first report: where it starts.
+  observerCallback!([{ target: content }, { target: box }]);
+  return { box, clip, animations, contentChanged, finish, runFrames, stop };
+}
+
+describe('animateHeightChanges (Design-System.md "Motion" → Size changes)', () => {
+  afterEach(() => {
+    setMotionSetting('system');
+    setMotionSpeed('normal');
+    vi.unstubAllGlobals();
+  });
+
+  it('grows from the height shown to the new one, over the base token at ease-out', () => {
+    stubPage({});
+    setMotionSetting('on');
+    const { box, clip, animations, contentChanged, finish, runFrames } = fakeBox();
+    expect(animations).toHaveLength(0);
+    contentChanged(300);
+    expect(animations).toHaveLength(1);
+    expect(animations[0]!.keyframes).toEqual([{ height: '100px' }, { height: '300px' }]);
+    expect(animations[0]!.options).toEqual({
+      duration: MOTION_MS.base,
+      easing: MOTION_EASE_OUT,
+    });
+    // No scrollbar comes and goes while it grows.
+    expect(clip.style.overflowY).toBe('hidden');
+    const settled = vi.fn();
+    afterSizeSettles(box as unknown as Element, settled);
+    runFrames();
+    expect(settled).not.toHaveBeenCalled();
+    finish();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(clip.style.overflowY).toBe('auto');
+  });
+
+  it('follows the speed', () => {
+    stubPage({});
+    setMotionSetting('on');
+    setMotionSpeed('slow');
+    const { animations, contentChanged } = fakeBox();
+    contentChanged(300);
+    expect(animations[0]!.options.duration).toBeCloseTo(MOTION_MS.base * 1.5);
+  });
+
+  it('reverses mid-way from the height on screen, without a jump', () => {
+    stubPage({});
+    setMotionSetting('on');
+    // The pinned edge is re-pinned where it shows, mid-way and once settled.
+    const holdEdge = vi.fn();
+    const { box, clip, animations, contentChanged, finish } = fakeBox(holdEdge);
+    contentChanged(300);
+    expect(holdEdge).not.toHaveBeenCalled();
+    box.onScreen = 180;
+    contentChanged(100);
+    expect(holdEdge).toHaveBeenCalledOnce();
+    expect(animations[0]!.cancelled).toBe(true);
+    expect(animations[1]!.keyframes).toEqual([{ height: '180px' }, { height: '100px' }]);
+    expect(clip.style.overflowY).toBe('auto');
+    finish();
+    expect(holdEdge).toHaveBeenCalledTimes(2);
+  });
+
+  it('is instant while motion is off, and what waits for it runs after the change is laid out', () => {
+    stubPage({});
+    setMotionSetting('off');
+    const { box, animations, contentChanged, runFrames } = fakeBox();
+    contentChanged(300);
+    contentChanged(120);
+    expect(animations).toHaveLength(0);
+    const settled = vi.fn();
+    afterSizeSettles(box as unknown as Element, settled);
+    expect(settled).not.toHaveBeenCalled();
+    runFrames();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it('stopping it cancels the animation and releases what waits', () => {
+    stubPage({});
+    setMotionSetting('on');
+    const { box, clip, animations, contentChanged, runFrames, stop } = fakeBox();
+    contentChanged(300);
+    const settled = vi.fn();
+    afterSizeSettles(box as unknown as Element, settled);
+    runFrames();
+    stop();
+    expect(animations[0]!.cancelled).toBe(true);
+    expect(clip.style.overflowY).toBe('auto');
+    expect(settled).toHaveBeenCalledOnce();
   });
 });

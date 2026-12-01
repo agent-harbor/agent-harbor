@@ -39,12 +39,13 @@ def read_index_text(text: str) -> list[dict]:
     return [dict(zip(head, ln.split("\t"))) for ln in lines[1:] if ln.strip()]
 
 
-def answered(index: list[dict], answers_text: str) -> list[dict]:
+def answered(index: list[dict], answers_text: str, applied: set[str] | None = None) -> list[dict]:
     reopened = {m.group(1) for ln in answers_text.splitlines() if "Reopened" in ln
                 for m in [re.match(r"- (Q-\d+)", ln)] if m}
     out, seen = [], set()
     for r in index:
-        if r.get("status") in ("answered", "answered-by-spec") and r["id"] not in reopened and r["id"] not in seen:
+        if (r.get("status") in ("answered", "answered-by-spec") and r["id"] not in reopened and r["id"] not in seen
+                and r["id"] not in (applied or set())):
             seen.add(r["id"])
             out.append(r)
     return out
@@ -116,9 +117,14 @@ def write_edit(out: Path, project: str, qs: list[dict], questions: Path, rows: d
             shutil.copy2(questions / f"{i}.md", d / "decisions" / f"{i}.md")
     shutil.copy2(questions / "answers-for-sessions.md", d / "decisions" / "answers-for-sessions.md")
     newest = fs.latest_round(rows, order)
+    # A finding names its question by global id, or by the session-qualified id the question file lists
+    # under "Sources" (the broker keeps them when it merges inbox entries into one question).
+    text = "\n".join((d / "decisions" / f"{i}.md").read_text(encoding="utf-8") for i in ids
+                     if (d / "decisions" / f"{i}.md").is_file())
     blocked = [{"cluster": k[1], "title": k[2], "severity": r["severity"], "question": r["ref"]}
                for k, r in sorted(rows.items())
-               if r["state"] == "awaiting-decision" and newest.get(k[1]) == k[0] and r["ref"] in ids]
+               if r["state"] == "awaiting-decision" and newest.get(k[1]) == k[0]
+               and (r["ref"] in ids or ("/" in r["ref"] and r["ref"] in text))]
     _write_candidates(d, project, blocked)
     return d
 

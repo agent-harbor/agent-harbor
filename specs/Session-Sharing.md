@@ -378,7 +378,14 @@ same components the owner's own timeline uses, in a non-interactive shell:
   `/sessions/{id}/diff`, `/files`, `/snapshots` endpoints, filtered to what the
   scope permits.
 - **Completed**: serve the AHR recording — `/sessions/{id}/conversation`, the
-  timeline, and diffs — as a replay the viewer can scrub and seek.
+  timeline, and diffs — as a replay the viewer can scrub and seek. In the
+  WebUI the recording's moments are drawn on the owner's activity strip
+  (`ActivityStrip`, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)),
+  one tick per moment, under the feed (`SharedSessionTimeline`); a click on
+  the strip or a moment's "See the agent's screen then" seeks to the moment
+  at that time and shows the terminal grid there, with the filesystem
+  browse/diff and the read-only snapshot tree. The strip offers no "Fork
+  here": a follower starts no branch.
 
 The viewer shell **hides interactive affordances** (no InstructionsCard, no
 fork/branch controls, no Manager popup) and shows a **"viewing a shared session"**

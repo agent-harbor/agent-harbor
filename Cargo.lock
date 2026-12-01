@@ -4357,6 +4357,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-git-remote-identity",
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-inbox",

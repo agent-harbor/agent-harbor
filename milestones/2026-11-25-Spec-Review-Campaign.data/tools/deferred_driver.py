@@ -14,6 +14,7 @@ Library use: ``pending``, ``choose``. ``--once`` runs one pass, otherwise it loo
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import time
@@ -46,7 +47,7 @@ def write_state(path: Path, rows: list[list[str]], columns: list[str] = COLUMNS)
 def next_number(state: list[list[str]]) -> int:
     """The largest slug number used so far (slugs look like d082 or d082b). Counting rows instead would
     reuse a number after rows are removed, and a reused slug overwrites that session's host directory."""
-    nums = [int("".join(c for c in r[0] if c.isdigit()) or 0) for r in state]
+    nums = [int(m.group(1)) if (m := re.search(r"(\d+)[a-z]?$", r[0])) else 0 for r in state]
     return max(nums, default=0)
 
 
@@ -73,6 +74,16 @@ def report_ready(host: str, slug: str) -> bool:
                            f"test -f ~/spec-review-filing/{slug}/report.md"]).returncode == 0
 
 
+def launch_failed(host: str, slug: str) -> bool:
+    """True when the session's window shows a failed launch: `fleet-campaign launch` returns once the tmux window
+    exists, so an agent that could not start (the hub refused it, the session name was held) leaves a dead shell
+    that would otherwise count as running for ever."""
+    out = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
+                          f"tmux capture-pane -p -t 'ai:confirm-{slug}@spec-review' 2>/dev/null | tail -12"],
+                         capture_output=True, text=True).stdout
+    return "launch failed" in out or "is held by live session" in out
+
+
 def run(a) -> None:
     root = a.root
     st_path = root / ("driver-state.org" if (root / "driver-state.org").is_file() or not (root / "driver-state.tsv").is_file() else "driver-state.tsv")
@@ -84,6 +95,10 @@ def run(a) -> None:
             if r[4] == "running" and report_ready(r[1], r[0]):
                 subprocess.run([str(HERE / "collect_report.sh"), str(root), r[1], r[0]])
                 r[4] = "collected"
+        # a session whose launch failed never runs: close its window and put its batch back in the queue
+        for r in [r for r in state if r[4] == "running" and launch_failed(r[1], r[0])]:
+            subprocess.run(["fleet-campaign", "close", r[1], f"confirm-{r[0]}@spec-review", "--force"])
+            state.remove(r)
         write_state(st_path, state)
         room = [h for h in HOSTS if has_room(h)]
         launched = 0
@@ -92,13 +107,17 @@ def run(a) -> None:
             if host is None or launched >= a.burst or sum(r[4] == "running" for r in state) >= a.max_running:
                 continue
             n += 1
-            slug = f"d{n:03d}"
+            slug = f"{a.prefix}{n:03d}"
+            # reserve the slug before launching: a stop between the launch and the record must not issue it twice
+            state.append([slug, host, b[0], b[1], "running"])
+            write_state(st_path, state)
             res = subprocess.run([str(HERE / "launch_filing.sh"), str(root), b[0].replace("/", "__"),
                                   b[1], host, slug, "10"])
             if res.returncode == 0:
-                state.append([slug, host, b[0], b[1], "running"])
-                write_state(st_path, state)
                 launched += 1
+            else:
+                state.remove(state[-1])
+                write_state(st_path, state)
         if a.once or not (pending(batches, state) or any(r[4] == "running" for r in state)):
             return
         time.sleep(a.every)
@@ -107,6 +126,7 @@ def run(a) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, required=True)
+    ap.add_argument("--prefix", default="d", help="slug prefix: each round's driver uses its own, so slugs never collide")
     ap.add_argument("--per-project", type=int, default=2)
     ap.add_argument("--burst", type=int, default=3, help="launches per pass")
     ap.add_argument("--max-running", type=int, default=9, help="sessions running at once, all hosts")

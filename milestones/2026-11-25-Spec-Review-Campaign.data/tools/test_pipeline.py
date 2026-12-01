@@ -23,6 +23,31 @@ class Select(unittest.TestCase):
         self.assertEqual(p.select_next(READY, {"c"}, 1, True), [])
 
 
+class Applied(unittest.TestCase):
+    def test_a_rewrapped_entry_is_still_recorded(self):
+        entry = "Applied: 2026-11-30 none: campaign decision (D1) lands on agents; no spec owns it"
+        wrapped = "text\n\nApplied: 2026-11-30 none: campaign decision (D1) lands\non agents; no spec owns it\n"
+        self.assertTrue(p.applied_recorded(wrapped, entry))
+        self.assertFalse(p.applied_recorded("text only", entry))
+        escaped = "Applied: 2026-11-30 none: campaign decision \\*D1\\* lands on agents; no spec owns it"
+        self.assertTrue(p.applied_recorded(escaped, "Applied: 2026-11-30 none: campaign decision *D1* lands on agents; no spec owns it"))
+
+
+class Restart(unittest.TestCase):
+    def test_restart_is_bounded_and_waits(self):
+        self.assertFalse(p.should_restart(0, 100))
+        self.assertTrue(p.should_restart(0, 700))
+        self.assertTrue(p.should_restart(2, 700))
+        self.assertFalse(p.should_restart(3, 7000))
+
+
+class Refs(unittest.TestCase):
+    def test_local_ids_get_the_session_slug_and_global_ids_do_not(self):
+        out = p.qualify_refs([{"state": "awaiting-decision", "ref": "new:1"}, {"state": "awaiting-decision", "ref": "Q-12"},
+                              {"state": "awaiting-decision", "ref": "re5/Q1"}, {"state": "resolved", "ref": "new:2"}], "re9")
+        self.assertEqual([r["ref"] for r in out], ["re9/new:1", "Q-12", "re5/Q1", "new:2"])
+
+
 class Store(unittest.TestCase):
     def test_rounds_round_trip_and_liveness(self):
         with tempfile.TemporaryDirectory() as t:

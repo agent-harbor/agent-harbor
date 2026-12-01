@@ -1811,6 +1811,99 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.bounce("feat", sha)["reason"], lq.R3)
         self.assertEqual(self.agents(), self.base)
 
+    # -- migration order (issue 2026-11-30, back-dated migration) -----------
+
+    MIGRATIONS = ("db/migrations", "db/migrations/postgres")
+
+    def land_on_agents(self, files: dict[str, str | None], message: str) -> str:
+        """Commits ``files`` straight onto ``agents``, as an earlier landing would have."""
+
+        repo = self.clone(self.origin, f"direct-{len(list(self.tmp.glob('direct-*')))}")
+        self.write_commit(repo, files, message)
+        self.run_git(repo, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/agents")
+        return self.agents()
+
+    @classmethod
+    def migration(cls, version: str, name: str) -> dict[str, str]:
+        """One migration in both directories: up and down, SQLite and postgres."""
+
+        return {f"{d}/{version}_{name}.{kind}.sql": f"-- {name} {kind}\n" for d in cls.MIGRATIONS for kind in ("up", "down")}
+
+    def test_a_migration_dated_before_one_agents_already_has_bounces(self) -> None:
+        # The 2026-11-30 case: the branch wrote its migration on 11-28, when
+        # it was the newest; meanwhile agents landed one dated 11-29.
+        self.land_on_agents(self.migration("20261127000300", "older"), "an older migration")
+        s = self.session("m9g")
+        base = self.land_on_agents(self.migration("20261129000100", "session_responsibilities"), "the 11-29 migration")
+        sha = self.push(s, *self.migration("20261128000300", "task_request_extensions_key").items())
+        q = self.make_queue(migration_dirs=self.MIGRATIONS)
+        q.step()
+        record = self.bounce("m9g", sha)
+        self.assertIsNotNone(record, "a back-dated migration must not land")
+        self.assertEqual(record["reason"], lq.MIGRATION_ORDER)
+        self.assertEqual(self.agents(), base, "nothing landed, and nothing was gated")
+        self.assertIn("20261128000300", record["detail"])
+        self.assertIn("rename the migration to a version after 20261129000100", record["detail"])
+        for d in self.MIGRATIONS:
+            self.assertIn(d, record["detail"], "each directory the version is back-dated in is named")
+        # The owner reads what to do in the one line itself, not only in the file it names.
+        [call] = [c for c in self.fleet_calls() if c[1] == "m9g@mgr"]
+        self.assertIn("rename the migration to a version after 20261129000100", call[2])
+        self.assertNotIn("\n", call[2])
+
+    def test_a_migration_with_the_same_version_as_the_newest_bounces(self) -> None:
+        s = self.session("same")
+        self.land_on_agents(self.migration("20261129000100", "first"), "landed first")
+        sha = self.push(s, *self.migration("20261129000100", "second").items())
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        record = self.bounce("same", sha)
+        self.assertEqual(record["reason"], lq.MIGRATION_ORDER, "not greater is back-dated too")
+        self.assertIn("a version after 20261129000100", record["detail"])
+
+    def test_a_migration_after_the_newest_lands(self) -> None:
+        s = self.session("fwd")
+        self.land_on_agents({**self.migration("20261129000100", "first"), f"{self.MIGRATIONS[0]}/README.md": "notes\n"}, "landed first")
+        sha = self.push(s, *self.migration("20261130000100", "next").items(), (f"{self.MIGRATIONS[0]}/notes.txt", "x\n"))
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("fwd", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_migrations_already_on_agents_and_edited_ones_are_not_new(self) -> None:
+        # A branch that merged agents back carries its migrations, and may
+        # edit one's comments (allowed by Database-Migrations.md rule 1):
+        # neither adds a migration.
+        old = self.migration("20261120000100", "old")
+        self.land_on_agents({**old, **self.migration("20261129000100", "newest")}, "migrations on agents")
+        s = self.session("edit")
+        path = next(iter(old))
+        sha = self.push(s, (path, "-- reworded comment\n"))
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("edit", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_the_first_migration_of_a_directory_lands(self) -> None:
+        sha = self.push(self.session("first"), *self.migration("20260101000100", "genesis").items())
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("first", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_an_instance_without_migration_dirs_does_not_check(self) -> None:
+        s = self.session("other")
+        self.land_on_agents(self.migration("20261129000100", "first"), "landed first")
+        sha = self.push(s, *self.migration("20261128000300", "back").items())
+        self.make_queue().step()  # Config's default: no directories
+        self.assertIsNone(self.bounce("other", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_only_agent_harbor_checks_its_migration_directories_by_default(self) -> None:
+        self.assertEqual(lq.migration_dirs_for("agent-harbor", None), lq.AGENT_HARBOR_MIGRATION_DIRS)
+        self.assertEqual(lq.AGENT_HARBOR_MIGRATION_DIRS, ("crates/ah-local-db/migrations", "crates/ah-local-db/migrations/postgres"))
+        self.assertEqual(lq.migration_dirs_for("codetracer", None), ())
+        self.assertEqual(lq.migration_dirs_for("codetracer", ["db/m"]), ("db/m",))
+        self.assertEqual(lq.migration_dirs_for("agent-harbor", [""]), (), "--migration-dir '' turns the check off")
+        for d in lq.AGENT_HARBOR_MIGRATION_DIRS:
+            self.assertTrue((ROOT / d).is_dir(), f"{d} is where agent-harbor's migrations are")
+
     def test_an_unpublished_submodule_pin_bounces(self) -> None:
         sub = self.tmp / "sub.git"
         self.run_git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sub))
@@ -3062,6 +3155,7 @@ class UnitFileTests(unittest.TestCase):
             "remote_notify": "",
             "notify_check": "fleet-campaign status {host} {window}",
             "notify_check_delay": 10.0,
+            "migration_dir": None,
             "alert_session": None,
             "no_lock_records": False,
             "no_lease": False,
