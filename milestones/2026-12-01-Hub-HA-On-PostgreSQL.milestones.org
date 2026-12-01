@@ -441,14 +441,14 @@
     - [X] =specs/Durable-Execution-State-and-HA.md= § 8 corrected: the clustering coordinator is in this repository; what is not wired is stated (2026-12-01, with this file).
     - [X] =specs/Durable-Execution-State-and-HA.md= § 10: the product requirements FHA-AREQ1..9, 12 and 15, as proposed (2026-12-01).
     - [ ] § 10 extended with the change-channel design (FHA-M10), the drain protocol (FHA-M13) and the client failover rules (FHA-M12).
-    - [ ] MRP9's state inventory written into =specs/Credentials-Management.md= § Placement. Each defect row of the inventory above filed under =issues/=.
-    - [ ] One issue per gap G1-G9, each naming its FHA milestone.
+    - [X] MRP9's state inventory written into =specs/Credentials-Management.md= § Placement ("Hub state inventory against MAS-INV29"). Each defect row is filed: the limit book and live load in proxy memory, and =accounts.toml= under G6 (2026-12-01). The 2026-11-14 hub-redundancy issue is marked planned in FHA-M11.
+    - [X] One issue per gap G1-G9 (=issues/2026-12-01-hub-ha-g<n>-*.org=), each naming its FHA milestone (2026-12-01).
     - [X] =docs/PostgreSQL-Deployment.md= § "Encryption at rest" states the recommendation: in HA setups, unencrypted PostgreSQL on dedicated hosts; SQLCipher for single-host setups; storage-level encryption (Percona =pg_tde=) as an option for deployments that cannot dedicate their database hosts (2026-12-01, with this file).
 
 *** Verification
     - test_name: every_inventory_defect_has_an_issue
       description: Each row marked defect in the MRP9 inventory and each gap G1-G9 links an issue file that exists.
-      status: pending
+      status: passed (checked by hand 2026-12-01: every issue link in the inventory resolves, and nine G-issues exist)
 
 ** FHA-M2: The legacy tables are gone from the hub's daemon.sqlite
    :PROPERTIES:
