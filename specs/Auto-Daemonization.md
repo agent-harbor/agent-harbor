@@ -791,14 +791,14 @@ one beside it, and after asking an unreachable daemon to stop they confirm it is
 A client never replaces a running daemon because it is slow. After discovery, a
 command that reaches the local daemon over REST (`ah session list` and the other
 `ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
-per attempt. A running daemon that has not answered is probed again every 0.5 s until
+per request (`AH_DAEMON_PROBE_TIMEOUT_SECS` sets it, below). A running daemon that has not answered is probed again every 0.5 s until
 the discovery timeout runs out, and the wait is announced once on stderr, so a slow
 daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
 client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
 window in which a daemon holds the instance lock but no PID file exists yet (the
 predecessor removed its file, the successor has not written one) is waited out within
-the same budget. Each attempt is two requests of at most 5 s, so the probing phase
-ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the same budget. Each attempt is two requests of at most the probe timeout, so the
+probing phase ends within the budget plus two probe timeouts; a wedged daemon therefore holds a command for
 the whole budget before it reports. When the probe still fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
@@ -884,6 +884,20 @@ that there was no PID file), and the last readiness-probe error of the process, 
 one failed. It no longer guesses a cause; it used to print "the daemon is probably
 busy on its own database (daemon.sqlite is write-locked)" whatever the daemon was
 doing.
+
+Each readiness-probe request (`/api/v1/healthz`, then `/api/v1/readyz`) has its own
+budget, 5 s by default. The environment variable `AH_DAEMON_PROBE_TIMEOUT_SECS`
+sets it for every readiness probe a client makes of the local daemon, as a whole
+number of seconds from 1 to 31536000 (one year), with the rules of
+`AH_DB_ACQUIRE_TIMEOUT_SECS`: it is read once per process; unset or empty keeps
+5 s; a value that is set but unusable (zero, `2h`, `1.5`, `+5`, more than a year) is
+an error printed on stderr, naming the variable and the value, and logged, and 5 s
+applies. A daemon recorded under a tracer answers `/healthz` in tens of seconds, so
+with 5 s every attempt timed out, and `ah session list` gave up after the whole
+discovery timeout (about an hour) although the daemon was answering. A harness that
+records the daemon sets it beside the discovery timeout, for example
+`AH_DAEMON_PROBE_TIMEOUT_SECS=300`. The discovery timeout still bounds the whole
+wait, so it should be several probe timeouts long.
 
 The same slowdown also reaches the daemon's database pools. A pool waits a bounded time
 for a free connection (sqlx's acquire timeout): 30 s for every pool built from the

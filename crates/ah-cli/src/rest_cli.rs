@@ -18,11 +18,79 @@ use url::Url;
 
 use crate::config::Config;
 
-/// One readiness-probe request's budget. A daemon that misses it is probed
-/// again until the discovery budget runs out
+/// One readiness-probe request's default budget; [`DAEMON_PROBE_TIMEOUT_ENV`]
+/// overrides it ([`local_daemon_probe_timeout`]). A daemon that misses it is
+/// probed again until the discovery budget runs out
 /// ([`ah_server::client::daemon_discovery_timeout`]).
 const LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Sets the per-request budget of the local daemon's readiness probes
+/// (`/api/v1/healthz`, `/api/v1/readyz`) in whole seconds.
+pub(crate) const DAEMON_PROBE_TIMEOUT_ENV: &str = "AH_DAEMON_PROBE_TIMEOUT_SECS";
+
+/// The longest [`DAEMON_PROBE_TIMEOUT_ENV`] accepts: one year, as for the
+/// other timeout variables.
+const MAX_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The per-request budget of the readiness probes:
+/// [`DAEMON_PROBE_TIMEOUT_ENV`] when it is set, otherwise
+/// [`LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT`] (5 s).
+///
+/// A recorded daemon answers `/healthz` in tens of seconds, so with a fixed
+/// 5 s every attempt timed out and a client waited out the whole discovery
+/// budget against a daemon that answered. The variable is read once per
+/// process. A value that is set but unusable is an error: it is printed on
+/// stderr and logged, and the default applies.
+fn local_daemon_probe_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        match resolve_local_daemon_probe_timeout(|name| std::env::var(name).ok()) {
+            Ok(timeout) => timeout,
+            Err(invalid) => {
+                tracing::error!(name = DAEMON_PROBE_TIMEOUT_ENV, "{invalid}");
+                let _ = write_stderr_line(format!("ah: error: {invalid}"));
+                LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT
+            }
+        }
+    })
+}
+
+/// [`local_daemon_probe_timeout`] for an environment given as `lookup`
+/// (which receives the variable name). Unset or blank is the 5 s default; a
+/// set value must be a whole number of seconds from 1 to one year, the rules
+/// of `AH_DB_ACQUIRE_TIMEOUT_SECS`. The error names the variable and the value.
+fn resolve_local_daemon_probe_timeout(
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> std::result::Result<Duration, String> {
+    let Some(raw) = lookup(DAEMON_PROBE_TIMEOUT_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT);
+    };
+    let invalid = |problem: &str| {
+        format!(
+            "{DAEMON_PROBE_TIMEOUT_ENV}={raw:?} is not a usable readiness probe timeout \
+             ({problem}); using the default of {} s. Write a whole number of seconds from 1 \
+             to {}",
+            LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT.as_secs(),
+            MAX_DAEMON_PROBE_TIMEOUT.as_secs()
+        )
+    };
+    // Only ASCII digits: `u64::from_str` would also take a leading `+`.
+    let digits = raw.trim();
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid("it is not a whole number of seconds"));
+    }
+    let Ok(seconds) = digits.parse::<u64>() else {
+        return Err(invalid("it is longer than one year"));
+    };
+    let timeout = Duration::from_secs(seconds);
+    if timeout.is_zero() {
+        return Err(invalid("zero would make every probe fail at once"));
+    }
+    if timeout > MAX_DAEMON_PROBE_TIMEOUT {
+        return Err(invalid("it is longer than one year"));
+    }
+    Ok(timeout)
+}
 /// The pause between readiness-probe attempts.
 const LOCAL_DAEMON_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
@@ -1140,11 +1208,20 @@ fn local_daemon_is_running(pid_file_path: &Path, pid: u32) -> bool {
 }
 
 async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
+    probe_local_daemon_ready_within(base_url, auth, local_daemon_probe_timeout()).await
+}
+
+/// [`probe_local_daemon_ready`] with each request bounded by `timeout`.
+async fn probe_local_daemon_ready_within(
+    base_url: &str,
+    auth: &AuthConfig,
+    timeout: Duration,
+) -> Result<()> {
     let base =
         Url::parse(base_url).with_context(|| format!("invalid local daemon URL: {base_url}"))?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT)
+        .timeout(timeout)
         .build()
         .context("building local daemon readiness HTTP client")?;
 
@@ -2847,6 +2924,103 @@ mod tests {
             log.display()
         );
         assert!(pid_file.exists(), "the live daemon's PID file is kept");
+    }
+
+    /// `AH_DAEMON_PROBE_TIMEOUT_SECS` takes a whole number of seconds from 1
+    /// to one year (as `AH_DB_ACQUIRE_TIMEOUT_SECS` does); unset or blank keeps
+    /// the 5 s default, and an unusable value is an error naming the variable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_probe_timeout_override_takes_whole_seconds_up_to_a_year() {
+        let resolve = |value: Option<&str>| {
+            resolve_local_daemon_probe_timeout(|name| {
+                assert_eq!(name, DAEMON_PROBE_TIMEOUT_ENV);
+                value.map(str::to_string)
+            })
+        };
+        assert_eq!(resolve(None), Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT));
+        assert_eq!(resolve(Some("  ")), Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT));
+        assert_eq!(resolve(Some("120")), Ok(Duration::from_secs(120)));
+        assert_eq!(resolve(Some(" 1 ")), Ok(Duration::from_secs(1)));
+        assert_eq!(
+            resolve(Some("31536000")),
+            Ok(Duration::from_secs(365 * 24 * 60 * 60))
+        );
+        for unusable in [
+            "0",
+            "2h",
+            "1.5",
+            "+5",
+            "-1",
+            "31536001",
+            "99999999999999999999999",
+        ] {
+            match resolve(Some(unusable)) {
+                Err(message) => assert!(
+                    message.contains(DAEMON_PROBE_TIMEOUT_ENV) && message.contains(unusable.trim()),
+                    "{unusable:?}: the error names the variable and the value: {message}"
+                ),
+                Ok(timeout) => panic!("{unusable:?} must be refused, got {timeout:?}"),
+            }
+        }
+    }
+
+    /// A recorded daemon answers `/healthz` in tens of seconds. With the
+    /// per-request budget fixed at 5 s every probe timed out, and
+    /// `ah session list` gave up after the whole discovery budget although the
+    /// daemon answered. The budget given is the one each probe request uses.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn each_readiness_probe_request_waits_as_long_as_the_probe_timeout_says() {
+        use std::io::Read as _;
+        let log = unhealthy_daemon_test_log(
+            "each_readiness_probe_request_waits_as_long_as_the_probe_timeout_says",
+        );
+        // Answers every request after 6 s, longer than the 5 s default.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow probe server");
+        let port = listener.local_addr().expect("slow probe server address").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(6));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                });
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = probe_local_daemon_ready_within(
+            &format!("http://127.0.0.1:{port}"),
+            &AuthConfig::default(),
+            Duration::from_secs(20),
+        )
+        .await;
+        append_test_log(
+            &log,
+            &format!(
+                "result={:?} after {:?}",
+                result.as_ref().map_err(|error| format!("{error:#}")),
+                started.elapsed()
+            ),
+        );
+        assert!(
+            result.is_ok(),
+            "a daemon that answers within the probe timeout passes: {:?} (log: {})",
+            result.map_err(|error| format!("{error:#}")),
+            log.display()
+        );
     }
 
     /// S2 regression: the restart re-read the PID file and killed whatever
