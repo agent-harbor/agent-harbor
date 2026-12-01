@@ -391,8 +391,8 @@ across the three columns (VIEW-47) and the one background.
   (no hard-coded terminal background), VIEW-8 (read-only states in words),
   VIEW-21 (no native controls), VIEW-27 (a Turn tab with content on the
   reference set), VIEW-49 (nothing below 11 px).
-- **Exit** when the rating is ≥ 8 with only minor or subjective notes and
-  every state in §2 has a capture in both themes.
+- **Exit** when every hard gate holds, the rating is ≥ 8 with only minor
+  or subjective notes, and every state in §2 has a capture in both themes.
 - **Escalate** to the operator after 4 rounds or when a fix would change a
   spec decision (the terminal's light-theme look, the LLM column set,
   the narrow layout's stacking).
