@@ -174,10 +174,11 @@ pkgs.testers.runNixOSTest {
     dbs = {"db1": db1, "db2": db2}
 
     def cluster(name):
-        out = dbs[name].succeed(
-            f"patronictl -c /etc/patroni-hub-test-{name}.yaml list -f json hub-test"
+        status, out = dbs[name].execute(
+            f"patronictl -c /etc/patroni-hub-test-{name}.yaml list -f json hub-test 2>/dev/null"
         )
-        return json.loads(out)
+        # Before etcd and Patroni are up the call fails; that is "no members yet".
+        return json.loads(out) if status == 0 and out.strip() else []
 
     def healthy(names):
         """One running leader and every other named member a streaming sync standby."""

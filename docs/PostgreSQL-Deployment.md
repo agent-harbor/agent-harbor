@@ -461,7 +461,12 @@ What the deployment provides:
   the node's address and the router's `serviceName`. It serves PostgreSQL,
   the REST API, the etcd listeners and Patroni's etcd client, so it carries
   both serverAuth and clientAuth. Keys are owned by `postgres` (and by
-  `etcd` for the etcd copy), mode 0600.
+  `etcd` for the etcd copy), mode 0600. The certificates must be complete
+  by RFC 5280: Patroni runs on Python 3.13, which verifies strictly by
+  default and refuses a CA certificate without `keyUsage` (keyCertSign) and a
+  leaf without an authority key identifier. Give the router's members a
+  `tlsName` the certificate carries as a DNS name: HAProxy's `verifyhost`
+  does not match IP address entries.
 - **Secrets as files:** the replication, rewind, REST API and hub role
   passwords, the repository passphrase, and the repository's credentials
   (`backup.environmentFile`, `PGBACKREST_*` variables). None of them goes

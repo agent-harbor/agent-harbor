@@ -19,7 +19,9 @@ in
 rec {
   serviceName = "hub-db.test";
 
-  # A CA and one certificate per host, each with both serverAuth and
+  # A CA and one certificate per host, complete by RFC 5280: Patroni runs on
+  # Python 3.13, whose default VERIFY_X509_STRICT rejects a CA without
+  # keyUsage and a leaf without an authority key identifier. Each has both serverAuth and
   # clientAuth (the same certificate serves PostgreSQL, the Patroni REST API,
   # the etcd listeners and Patroni's etcd client). `hosts` is
   # name -> address; every certificate also names `serviceName`.
@@ -29,10 +31,16 @@ rec {
       mkdir -p $out
       cd $out
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-        -subj "/CN=hub-db test CA" -keyout ca.key -out ca.crt
+        -subj "/CN=hub-db test CA" -keyout ca.key -out ca.crt \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "subjectKeyIdentifier=hash"
       # An unrelated CA: a client that trusts it must refuse every node.
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-        -subj "/CN=hub-db unrelated CA" -keyout wrong-ca.key -out wrong-ca.crt
+        -subj "/CN=hub-db unrelated CA" -keyout wrong-ca.key -out wrong-ca.crt \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "subjectKeyIdentifier=hash"
       rm wrong-ca.key
       ${lib.concatStrings (
         lib.mapAttrsToList (name: address: ''
@@ -41,7 +49,10 @@ rec {
           printf '%s\n' \
             "subjectAltName=IP:${address},DNS:${name},DNS:${serviceName}" \
             "extendedKeyUsage=serverAuth,clientAuth" \
-            "keyUsage=digitalSignature,keyEncipherment" > ${name}.ext
+            "keyUsage=critical,digitalSignature,keyEncipherment" \
+            "basicConstraints=critical,CA:FALSE" \
+            "subjectKeyIdentifier=hash" \
+            "authorityKeyIdentifier=keyid,issuer" > ${name}.ext
           openssl x509 -req -in ${name}.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
             -days 3650 -extfile ${name}.ext -out ${name}.crt
         '') hosts

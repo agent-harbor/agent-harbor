@@ -345,9 +345,11 @@ let
       certfile = cfg.tls.certFile;
       keyfile = cfg.tls.keyFile;
       cafile = cfg.tls.caFile;
-      # Unsafe endpoints (switchover, restart, reinitialize) need the password;
-      # the health checks the routers poll do not.
-      authentication.username = "patroni";
+      # Unsafe endpoints (switchover, restart, reinitialize) need the
+      # credentials, which reach Patroni as PATRONI_RESTAPI_USERNAME and
+      # PATRONI_RESTAPI_PASSWORD (environmentFiles below); the health checks
+      # the routers poll do not. Neither is in this file: patronictl reads it
+      # too, and fails to load a username without its password.
     };
     # Used by patronictl and by Patroni itself for the REST calls it makes to
     # the other members.
