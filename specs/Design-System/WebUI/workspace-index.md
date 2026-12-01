@@ -501,7 +501,8 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   Retry, Reset filter, milestone chips that act, and switcher counters
   ≥ 24 × 24 px; cards are whole-card targets; ≥ 4 px between neighbouring
   targets.
-- **WSI-66** **Focus:** 2 px `--border-active` ring on the tabs, sort,
+- **WSI-66** **Focus:** the focus ring (3 px `--focus-ring-width`, 6 px in
+  large-screen mode) in `--border-active` on the tabs, sort,
   filter, counters and the listbox (the active card gets the ring when the
   listbox has keyboard focus); mouse focus shows none.
 - **WSI-67** **Keyboard paths:** WSI-29 in the list; Tab order: top bar →

@@ -463,7 +463,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
+          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-ring `}
           aria-expanded={showAll()}
           title={
             showAll()
@@ -505,7 +505,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                   e.stopPropagation();
                   props.onToggleManagerPopup?.();
                 }}
-                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lane-7)]"
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-ring"
                 aria-label="Message Manager"
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"

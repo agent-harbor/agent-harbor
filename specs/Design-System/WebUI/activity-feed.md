@@ -414,7 +414,8 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
   (AFP-AREQ2); the menu uses the shared popup surface (WUI-AREQ2) and is
   fully keyboard operable (arrows, Enter, Escape returns focus to the row).
 - **FEED-48** Keyboard focus on a row (the feed's arrow-key navigation) is a
-  visible 2 px focus indicator with ≥ 3:1 contrast that does not overlap
+  visible focus ring (3 px `--focus-ring-width`, 6 px in large-screen
+  mode; `--border-active`, ≥ 3:1) that does not overlap
   the neighbouring rows' text; a row selected from elsewhere (a link
   `?at=`, LLM's GUI button, the timeline strip) is outlined or tinted
   distinctly from focus, and the cue fades after ≤ 3 s or stays until the
@@ -439,7 +440,8 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
   obscrures too much of the content. Making it smaller would be
   apprecaited." It is opaque on the popup surface (`--surface-popup`,
   `--border-popup`, `--shadow-popup`), the arrow in `--brand-primary`, the
-  border `--brand-primary` on hover, a 2 px `--brand-primary` focus ring;
+  border `--brand-primary` on hover, the focus ring (`--focus-ring-width`
+  in `--border-active`);
   it is a real button, reached with Tab and activated with Enter or Space.
   When events arrived since the reader scrolled up, a badge on its top-right
   corner counts them (`--brand-primary` fill, `--text-inverse` text, 11 px,
@@ -594,7 +596,8 @@ the gap to the next row.
   (the visual may be smaller); question/approval buttons ≥ 32 px high.
 - **FEED-76** Icon-button states are the shared ones: rest (icon at
   `--text-secondary`), hover (`--surface-hover` fill, icon `--text-primary`),
-  active (pressed fill), focus-visible (2 px ring ≥ 3:1, tokens, not
+  active (pressed fill), focus-visible (the `focus-ring` utility, 3 px /
+  6 px large-screen, `--border-active` ≥ 3:1, not
   `ring-cyan-400/50`), disabled (≤ 50 % opacity and `not-allowed` cursor
   with a tooltip saying why).
 - **FEED-77** Whole-row click (select / focus) must not fire when the user

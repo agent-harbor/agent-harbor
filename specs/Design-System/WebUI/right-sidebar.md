@@ -506,8 +506,9 @@ radius`. In light, the tone text uses the 600-weight hues (≥ 4.5:1 on
   toggle, close) ≥ 24 × 24 px. Today the card buttons are ~22 px
   (`py-0.5 text-xs`) and fail.
 - **RSB-71** Every interactive element has distinct rest, hover, active,
-  focus-visible and disabled states; focus-visible is a 2 px ring in
-  `--border-active` offset from the element, visible on cards, rows, tabs,
+  focus-visible and disabled states; focus-visible is the focus ring
+  (3 px `--focus-ring-width`, 6 px in large-screen mode) in
+  `--border-active`, visible on cards, rows, tabs,
   chips and inside popups. Mouse focus shows no ring.
 - **RSB-72** Keyboard paths: Tab reaches the tab list (arrow keys move
   between tabs, roving tabindex), the filter box, the advanced toggle, then

@@ -294,8 +294,9 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 - **VIEW-54** LLM keyboard (LTV-AREQ6): `j`/`k`, `J`/`K`, `n`/`N`,
   Enter/Esc, `1`–`6`, `/`, `e`/`a`/`t`, `f`, `g`/`T`, `c`, `z`, listed in
   All shortcuts and as contextual hints in the status bar while the view
-  is shown (TDP-AREQ21); a focused list row is visibly focused (the 2 px
-  focus ring), distinct from selected.
+  is shown (TDP-AREQ21); a focused list row is visibly focused (the focus
+  ring, 3 px `--focus-ring-width`, 6 px in large-screen mode), distinct
+  from selected.
 - **VIEW-55** Terminal keys go to the agent except the page's reserved
   chords (Ctrl+Shift+L, the leader); the status bar's contextual hints in
   TUI say so ("Keys go to the agent · Ctrl+Shift+L Links").

@@ -250,7 +250,8 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 
 - **TDP-36** Landmarks: `header`, the two `aside`s, `main` (centre),
   `footer`/status; the focus order is top bar → left → centre (strip, view,
-  card) → right → status bar; a visible focus ring everywhere (2 px, ≥ 3:1).
+  card) → right → status bar; a visible focus ring everywhere
+  (3 px `--focus-ring-width`, 6 px in large-screen mode, ≥ 3:1).
 - **TDP-37** `Escape` peels one layer: lightbox → popup/menu → open question
   form → nothing; it never collapses a sidebar or switches the view.
 - **TDP-38** Page shortcuts (Next `Alt+]`, priority keys, `Ctrl+K`) do not
