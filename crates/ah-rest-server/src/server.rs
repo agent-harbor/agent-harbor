@@ -1016,6 +1016,10 @@ impl Server {
         }
         let state = state;
 
+        // The `any` path of a plugin intent reaches a session's origin daemon
+        // through this state (`plugin_intents::answer_session`).
+        crate::plugin_intents::register_intent_state(state.clone());
+
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
             // A real-hosted deployment re-verifies ACP callers' live org
             // membership on the same request pool the REST middleware uses.
