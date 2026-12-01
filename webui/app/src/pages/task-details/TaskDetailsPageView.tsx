@@ -657,9 +657,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         slot={setEmbeddedViewerSlot}
         holdsViewer={reframedState.viewerInForm()}
         elsewhere={
-          <p class="m-0 px-3 py-2 text-xs text-secondary" data-testid="embedded-viewer-elsewhere">
-            {label()} is shown in the centre column.
-          </p>
+          // The asker on this page: its viewer is in the column (the operator
+          // picked its transcript). Another session: its own page, until the
+          // page has a viewer per session (it reads one session's views).
+          <Show
+            when={reframedState.askerFocused(reframed())}
+            fallback={openSessionNotice(askerId(), label())}
+          >
+            <p class="m-0 px-3 py-2 text-xs text-secondary" data-testid="embedded-viewer-elsewhere">
+              {label()} is shown in the centre column.
+            </p>
+          </Show>
         }
       />
     );

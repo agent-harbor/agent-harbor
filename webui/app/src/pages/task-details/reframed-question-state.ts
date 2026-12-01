@@ -104,6 +104,10 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     original(reframed)?.createdAt ?? reframedItem(reframed)?.enteredAt ?? reframed.createdAt;
   const askerId = (reframed: FeedbackResponseItem): string =>
     reframed.reframes?.sessionId ?? reframed.sessionId ?? '';
+  // Whether the asker is the session this page reads (its feed, terminal and
+  // LLM traffic); on another page (the Manager's own, say) it is not.
+  const askerFocused = (reframed: FeedbackResponseItem) =>
+    askerId(reframed) === deps.focusedSessionId();
   const askerLabel = (reframed: FeedbackResponseItem): string => {
     const asker = askerId(reframed);
     return deps.feedbackRequestAsker(
@@ -189,10 +193,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
   const viewerInForm = () => {
     const reframed = reframedShown();
     return (
-      !!reframed &&
-      askerId(reframed) === deps.focusedSessionId() &&
-      embeddedOpen() &&
-      pairedTranscript() === 'manager'
+      !!reframed && askerFocused(reframed) && embeddedOpen() && pairedTranscript() === 'manager'
     );
   };
   const askedAtMs = (reframed: FeedbackResponseItem): number | undefined => {
@@ -260,6 +261,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     isAsync,
     askedAt,
     askerId,
+    askerFocused,
     askerLabel,
     sessionStatusOf,
     embeddedShown,

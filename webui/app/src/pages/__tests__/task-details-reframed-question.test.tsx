@@ -370,6 +370,21 @@ describe('a reframed question on the task page', () => {
   });
 });
 
+describe("a reframed question on another session's page", () => {
+  it('offers "Open <session>" for an asker this page does not read, never another session\'s views', async () => {
+    const base = agentsTaskDetailsFixture(3);
+    // The Manager's own page: the focused session is the fork; the asker is
+    // the reviewer, whose feed, terminal and LLM traffic this page does not read.
+    const feedback = reframedQuestionExamples('rev-sec', base.session.id);
+    renderPage({ ...base, feedback }, { openFeedbackId: REFRAMED }, []);
+    const view = await screen.findByTestId('embedded-session-view');
+    const open = await within(view).findByTestId('open-session-page');
+    expect(open.textContent).toMatch(/^Open /);
+    expect(within(view).queryByTestId('center-view-activity-host')).toBeNull();
+    expect(within(view).queryByTestId('terminal-panel')).toBeNull();
+  });
+});
+
 describe('what the Manager did, on the item', () => {
   it('"Manager composing" with a Stop on the original row', async () => {
     const base = agentsTaskDetailsFixture(2);
