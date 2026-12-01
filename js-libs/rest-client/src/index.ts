@@ -1091,3 +1091,15 @@ export type {
   LlmTrafficUsage,
   TerminalAtMoment,
 } from './llm-traffic.js';
+
+// Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
+export type {
+  VoiceRing,
+  VoiceRingEvent,
+  VoiceRingKind,
+  VoiceRingOutcome,
+  VoiceRingRespondResult,
+  VoiceRingResponse,
+  VoiceSurface,
+} from './voice-rings.js';

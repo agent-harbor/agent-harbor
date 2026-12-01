@@ -1220,42 +1220,53 @@
     - [ ] 3. The app's fallback. With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
     - [ ] 4. Confirmations from =os=. A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
 
+    Status note (2026-11-29): M9e is in progress, not completed. Its code is on
+    =agents=, and its verification is partly evidenced: the daemon, lease and
+    registry tests cover delivery, but the two-viewer test with the other
+    viewer's screen asserted unchanged is not written; the Electron route, policy
+    and timing tests cover the fallback and confirmations, but the task page's
+    =?panel=<cost|context|account>= parameter is not on =agents= (the
+    =m9e-webui= commit =27f64f06fa= is unverified), so the no-viewer fallback has
+    no page to open; the real URL handler test from =os= is not written. The
+    end-to-end test from an Extension moved to M9h, and the granted-popup path it
+    needs is M9h's first two deliverables.
+
 *** Verification
     - test_name: delivery to a viewer
       file: daemon and =ah-tui= tests with two real viewers of different sessions
       description: A popup intent for one session opens that popup in the viewer of that session only; an account switch opens Switch Account's confirmation with =to= preselected; a viewer that exited is not delivered to.
-      status: pending (2026-11-29, partly done): the daemon, lease and registry tests are on agents; the two-viewer test with the other viewer's screen asserted unchanged is not written.
+      status: pending
       vacuity_guard: The other viewer's screen is asserted unchanged.
       negative_control: A registration naming another uid is refused.
     - test_name: the fallback and the confirmations
       file: Electron and WebUI tests
       description: With no viewer, the app opens the task page at the panel; a link with =session-popup = "ask"= asks first and delivers nothing on cancel or timeout.
-      status: pending (2026-11-29, partly done): the Electron route, policy and timing tests are on agents; the task page's ?panel= parameter is not on agents (m9e-webui 27f64f06fa, unverified), so the no-viewer fallback has no page to open; the WebUI test is not written.
+      status: pending
       vacuity_guard: The confirmed link opens the panel.
       negative_control: A cancelled confirmation leaves the screen unchanged.
     - test_name: end to end from =os=
       file: tests for =ah-url-handler= and =ah open= against a running dashboard
       description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending (2026-11-29): the real URL handler test is not written.
+      status: pending
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: end to end from an Extension
       file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
       description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
-      status: pending (moved to M9h, 2026-11-29, operator decision): the fixture Extension's popup is M9h's end-to-end test.
+      status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
 
     - test_name: end to end from an Extension (M9d's verification, moved here)
       file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
       description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
-      status: pending (moved to M9h, 2026-11-29): this is M9h's end-to-end test of M9d.
+      status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9d, M9e, M9f
    :executor: status-bar-q2 (ah-status-row)
    :END:
