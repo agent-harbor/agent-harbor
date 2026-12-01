@@ -158,6 +158,7 @@ pub mod operation_execution;
 pub mod operation_registry;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
+pub(crate) mod unknown_sessions;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
