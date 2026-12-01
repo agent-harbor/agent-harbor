@@ -4278,7 +4278,7 @@ the widest answer the approver may choose.
 **Always stores a standing approval.** It is **Approve during session** for every
 later session that the profile or the policy covers: a record of the capability,
 the scope entries and limits approved, with **no expiry**: it lasts until someone
-removes it (the ceiling check at each launch still applies). It
+removes it. It
 changes no effect and no ceiling. At each launch the standing approval is
 issued as a session grant, **inside the ceiling of that moment**, and is dropped,
 with a note to the operator, if the ceiling no longer allows it. **Always is
@@ -4290,10 +4290,11 @@ approver may write there:
   person credential, as for every write of the capability policy, and the screen
   shows the `preview` of the change first.
 - **The execution profile** ([Execution Profiles](Execution-Profiles.md#standing-approvals),
-  _Approved 2026-12-01 by ZK (standing approvals, without expiry)_): the standing approval is added to the profile's
+  _Approved 2026-12-01 by ZK (standing approvals, without expiry)._): the standing approval is added to the profile's
   `standing-approvals` grant, which can only restate what the layers above allow.
-  A change is a new revision that applies from the next launch (a running session
-  keeps the revision it is bound to). The approver needs the permission that
+  A change is a new revision that applies to launches resolving the profile live or
+  through a binding re-pinned to it (a running session keeps its revision), under
+  the merge and launch rules of that section. The approver needs the permission that
   publishing a revision already needs, the permission to manage the team's
   resources.
 

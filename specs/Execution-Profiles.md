@@ -94,32 +94,52 @@ untrusted value a configured layer replaced is not the run's.
 
 ### Standing approvals
 
-> **Status:** ✓ Amendment. _Approved 2026-12-01 by ZK (standing approvals, without expiry)._ It carries out the profile route of
-> decision DI9 of [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
+> **Status:** ✓ Amendment, approved and not yet implemented.
+> _Approved 2026-12-01 by ZK (standing approvals, without expiry)._ It carries out the
+> profile route of decision DI9 of
+> [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
 > on the operator's ruling of 2026-12-01 (relayed by fm-mgr) that the approver's
 > **Always** answer may edit the execution profile.
 
 A **standing approval** records that a person approved a connector capability for
-later sessions: `{ capability, scope, limits }`, where `capability` is a
-connector or tool capability key of the capability policy (not a name of the closed
-vocabulary above), `scope` the scope entries approved, `limits` their limits. **A standing approval has no expiry**: it lasts until
-someone removes it from the profile (a new revision). The field is a grant like
-`capabilities`:
+later sessions: `{ capability, scope, limits }`, where `capability` is a connector or
+tool capability key of the capability policy (not a name of the closed vocabulary
+above), `scope` the scope entries approved and `limits` their limits. **A standing
+approval has no expiry**: it lasts until someone removes it from the profile (a new
+revision).
 
-- it is **intersected** across contributors, so a profile can only restate what the
-  layers above it already allow, and never widens them;
-- it is part of the published revision (sorted, so equal definitions stay one
-  revision), so a change is a **new revision**, applied from the next launch; a
-  running session keeps the revision it is bound to;
-- at launch each entry is issued as a session capability grant **inside the
-  ceiling of that moment** and is dropped, with a note to the operator, when the
-  capability policy no longer allows it. It changes no effect and no ceiling.
+- **Merge.** Entries are matched on `capability`. A layer that sets the field
+  narrows it: an entry survives only if every layer that sets the field has it, with
+  the intersection of their `scope` and the stricter `limits`. A layer that leaves
+  the field unset does not constrain it, and one that sets `[]` grants nothing, as
+  for every grant. So a layer above never authorizes anything; **the bound that
+  authorizes is the capability policy's ceiling at launch**. **Always** writes the
+  profile layer the session resolved through, and the screen reports the effective
+  result, saying so when a layer above would drop the entry. A child's list must be
+  a subset of its parent's (`narrow_child`).
+- **Revision.** The list is part of the published revision, sorted by `capability`
+  then by the RFC 8785 form of the entry, with `scope` sorted inside each entry, so
+  equal definitions stay one revision. An unset field is omitted, so existing
+  revisions keep their ids. A change is a **new revision**: it applies to launches
+  that resolve the profile live or through a binding re-pinned to the new revision,
+  and a running session keeps the revision it is bound to. **Always** has no profile
+  route for a launch that used no named profile.
+- **At launch** each entry is issued as a session capability grant **inside the
+  ceiling of that moment**. It is dropped, with a note to the operator, when the
+  capability policy no longer allows it, when its key is unknown (the connector is not
+  installed; publish does not check keys against the closed vocabulary), or when any
+  action or scope entry it reaches carries a high-risk tag (`money`, `send`,
+  `publish`, `delete`, `admin`), is of class `outward`, `spend` or `binding`, or is a
+  `hold` entry (the exclusions of DI9). Publish may refuse such an entry or leave it
+  to this check. It changes no effect and no ceiling.
 
-**The right.** Writing the field is publishing a revision, which needs the
-permission that publication already needs (`ah execution-profile publish`: the
-permission to manage the team's resources). No new right is added. The
-**Always** answer shows the profile route only to an approver who holds it, and
-the workspace-policy route needs `org.change`.
+**The right.** Writing the field is publishing a revision, which needs the permission
+that publication already needs (`ah execution-profile publish`: the permission to
+manage the team's resources). No new right is added. The approver also holds every
+capability the entry reaches (APR-AREQ4), as for **Approve during session**, and the
+session grant is issued under the approver's authority, not the launcher's. The
+**Always** answer shows the profile route only to an approver who holds the right,
+and the workspace-policy route needs `org.change`.
 
 ### Merge and narrowing rules
 
@@ -217,7 +237,8 @@ Publication normalizes a launchable contract into a revision document
 `{ schema-version, fields, pins }`: the workspace is stored as its `ws_`
 identity (never its name), the sandbox profile is pinned to the catalog's
 normalized revision (`pins.sandbox-profile = { name, revision, kind }`),
-grant and requirement lists are sorted, `description` is dropped. The
+grant and requirement lists are sorted (the `standing-approvals` entries by the key of
+[Standing approvals](#standing-approvals)), `description` is dropped. The
 revision is `sha256:` of its RFC 8785 canonical JSON, so the same definition
 is the same revision.
 
