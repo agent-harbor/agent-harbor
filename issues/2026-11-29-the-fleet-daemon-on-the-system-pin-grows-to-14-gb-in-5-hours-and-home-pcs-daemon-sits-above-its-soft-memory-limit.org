@@ -82,3 +82,34 @@
   load stays under the cap, every daemon's log has a "memory guard started"
   line, and the home-pc daemon logs no "crossed its soft memory limit" while
   its footprint is flat.
+
+* Addendum 2026-12-01: two more data points (from agent-upgrades / main-manager) and the wrapper
+
+  *Finding 1, more data:* nixos-ci-bare-001's system-pin daemon (i5bjkixm) is at
+  10.3 GB RSS after 10 h 24 min. Its fix (=bc62c9d533= + MEM5, MEM6, MEM8, all in 25.3)
+  cannot roll to the system-pin hosts until fsa-mgr's SDS30 first deliverable
+  lands (Linux release builds encrypt =daemon.sqlite= at start; no implicit conversion).
+
+  *Finding 3: one =ah claude= wrapper holds 5.5 GB after 15 h.* Read-only
+  (=/proc/754063=, bare-001, 2026-12-01 03:00 EET), session =voice-apps=,
+  =agent-harbor-cli-0.6.17= (=855k6na6=), up 15.2 h:
+  - RSS 5.49 GB, peak 7.32 GB; =RssAnon= 5.46 GB, =RssFile= 29 MB: all heap, no file mapping.
+  - 62 resident glibc arena heaps of exactly 64 MiB each (about 4 GB of the 5.5 GB):
+    the memory is spread over per-thread arenas, not one large allocation. 56 threads
+    (8 =sqlx-sqlite-wor=, 3 =ah-main=, =ah-worker-*=); it holds =daemon.sqlite= (+wal/shm)
+    open through the =sqlx= pool.
+  - Its Claude transcript is only 19 MB, so it is not a transcript-sized cache.
+  - No =AH_MEMORY_CAP*= in its environment and no guard line in its logs: it has no cap.
+  - The other wrappers on that host are at 0.45 to 0.69 GB after 10 to 15 h, so this
+    is one session's outlier, not the wrapper baseline. Not measured: what the
+    heap holds (needs a heap profile; the process was not touched).
+
+  Does 25.3 fix it? Unknown, said plainly. What is in =origin/agents= (0949f7841e,
+  re-read 2026-12-01): =8fee636c8b= bounds the /daemon's/ malloc arenas
+  (=crates/ah-rest-server/src/allocator.rs=, =mallopt=), and =ah-memory-guard= calls
+  =malloc_trim(0)= when it sheds, but there is no =mallopt= / =M_ARENA_MAX= in the
+  wrapper's startup, so a wrapper without the guard's shed (the 0.6.17 build has
+  none) keeps every arena it grew. A wrapper with the guard would shed and trim at
+  its soft limit; whether the arena count itself is bounded in a wrapper is not
+  verified. To decide: run a 25.3 wrapper on a heavy session for 15 h, or start one
+  with =MALLOC_ARENA_MAX=2= and compare its RSS.
