@@ -132,7 +132,7 @@ import type {
   SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
-  ExtraSku,
+  ExtensionSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
@@ -6461,7 +6461,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtraSku[]> {
+  async listExtraCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 

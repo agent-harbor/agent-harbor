@@ -54,7 +54,7 @@ import Marketplace from '../marketplace';
 
 const CATALOG: MarketplaceBrowseResponse = {
   registry: '/srv/market',
-  extras: [
+  extensions: [
     {
       name: 'figma-wireframing',
       title: 'Figma Wireframing',

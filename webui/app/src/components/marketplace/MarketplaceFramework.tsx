@@ -179,8 +179,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         // surface reflects a config reload's marketplace subsystem).
         mutateCatalog(prev => ({
           registry: prev?.registry ?? '',
-          extras: market.catalog.map(entry => {
-            const existing = prev?.extras?.find(e => e.name === entry.name);
+          extensions: market.catalog.map(entry => {
+            const existing = prev?.extensions?.find(e => e.name === entry.name);
             return (
               existing ?? {
                 name: entry.name,
@@ -326,11 +326,11 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
           }
         >
           <Show
-            when={(catalog()?.extras?.length ?? 0) > 0}
+            when={(catalog()?.extensions?.length ?? 0) > 0}
             fallback={<p class="text-sm text-secondary">No Extensions offered.</p>}
           >
             <div class="space-y-3" data-testid="marketplace-catalog">
-              <For each={catalog()?.extras ?? []}>
+              <For each={catalog()?.extensions ?? []}>
                 {extra => {
                   const pieces = pieceSummary(extra);
                   return (
