@@ -84,6 +84,7 @@
    | G7 | Node identity: =AH_NODE_ID= defaults to hostname+PID, =AH_DEPLOYMENT_ID= to =ah-local=; the PID file and volume checks assume one volume per server | =access_point.rs:4739=, =runtime.rs:3104= | Must be set explicitly; the volume check conflicts with shared state. |
    | G8 | Clients know one hub: =[llm-proxy] url= is a single origin; launches fetch the proxy registration from the hub and fail when it is down; only the account-limits reader honours =fallback_urls= (AL49) | =crates/ah-config-types/src/llm_proxy.rs:67=, =crates/ah-cli/src/llm_proxy_client.rs=, =crates/ah-account-limits-hub/src/lib.rs= | No client survives the loss of the replica or proxy it talks to. |
    | G9 | Rolling upgrades: no drain protocol (hand off topics, daemon streams and leases, then stop) and no rule that migrations are expand/contract so versions N and N+1 run together | — | Even with G1-G8 fixed, an upgrade that changes the schema is an outage. |
+   | G10 | The proxy's usage records (=ProxyUsageBus=) live only in the hub's memory: per-session backlogs and per-owner quotas, no store. A record becomes durable only when a device recorder reads it into its recording. Only the bindings are rows, written by one writer per process. Reported by agent-upgrades, 2026-12-01. | =crates/ah-rest-server/src/proxy_usage.rs:1159, 1228= | A record posted to A never reaches a follower on B; a replica restart loses every unread record; two binding writers can delete each other's rows. |
 
 ** MRP9's state inventory (planning and account selection)
 
@@ -103,6 +104,7 @@
    | Session roster and topics (HHP-M3/M4) | in memory, seeded from the DB | derived | Acceptable as a cache if every replica derives it from the DB and the change channel (G3) |
    | Sticky session-to-account bindings | the proxy's state dir: =capture-sessions/=, =session-affinity/=, =native-session-affinity/=, =account-bindings.json= | proxy-local files | Not hub state. LLM-HA's design carries them in the client request (FHA-AREQ9); the hub keeps the latest binding per account (=account_limit_latest_bindings=, EWS10) |
    | Live load per account | the proxy: =LiveBindings= (=selection.rs:2129=) | no | Other devices' load reaches a proxy only through the view; with two proxies each must publish its live load to the hub |
+   | The proxy's usage records (=llm_usage=) | the hub: =ProxyUsageBus= (=crates/ah-rest-server/src/proxy_usage.rs=); bindings in =ProxyUsageBindingStore= | records no, bindings yes | Defect (G10): records become rows, or the proxy re-sends until a recorder has read them |
    | Proxy registrations, device tokens, revocations | DB (=llm_proxy_registrations=, =llm_proxy_tokens=) | yes | Satisfies MRP9 |
 
    Each "defect" row is filed as an issue under =issues/= when FHA-M1 runs,
@@ -442,12 +444,12 @@
     - [X] =specs/Durable-Execution-State-and-HA.md= § 10: the product requirements FHA-AREQ1..9, 12 and 15, as proposed (2026-12-01).
     - [ ] § 10 extended with the change-channel design (FHA-M10), the drain protocol (FHA-M13) and the client failover rules (FHA-M12).
     - [X] MRP9's state inventory written into =specs/Credentials-Management.md= § Placement ("Hub state inventory against MAS-INV29"). Each defect row is filed: the limit book and live load in proxy memory, and =accounts.toml= under G6 (2026-12-01). The 2026-11-14 hub-redundancy issue is marked planned in FHA-M11.
-    - [X] One issue per gap G1-G9 (=issues/2026-12-01-hub-ha-g<n>-*.org=), each naming its FHA milestone (2026-12-01).
+    - [X] One issue per gap G1-G9 (=issues/2026-12-01-hub-ha-g<n>-*.org=), each naming its FHA milestone (2026-12-01). G10, the proxy's usage records held in the hub's memory, was found by agent-upgrades and filed the same day.
     - [X] =docs/PostgreSQL-Deployment.md= § "Encryption at rest" states the recommendation: in HA setups, unencrypted PostgreSQL on dedicated hosts; SQLCipher for single-host setups; storage-level encryption (Percona =pg_tde=) as an option for deployments that cannot dedicate their database hosts (2026-12-01, with this file).
 
 *** Verification
     - test_name: every_inventory_defect_has_an_issue
-      description: Each row marked defect in the MRP9 inventory and each gap G1-G9 links an issue file that exists.
+      description: Each row marked defect in the MRP9 inventory and each gap G1-G10 links an issue file that exists.
       status: passed (checked by hand 2026-12-01: every issue link in the inventory resolves, and nine G-issues exist)
 
 ** FHA-M2: The legacy tables are gone from the hub's daemon.sqlite
@@ -605,6 +607,7 @@
     - [ ] The ordering rule, agreed with hub-perf-lead on 2026-12-01: a replica publishes an event to its subscribers, local or remote, only after the event's row commits. HHP-M4's in-memory topic stays; only the publish moves after the commit. With PostgreSQL's group commit this adds one commit, a few milliseconds. In return, =Last-Event-ID= resume is exact across replicas, because no client ever holds a sequence number the database lacks. Rejected alternative: a resume that tolerates a missing sequence number, which cannot tell a gap from a lost event. The commit subscribers wait for is the append's own durability: the =events.ahr= write plus the database commit of the event's row. They never wait for the session index: HHP-M5's batched writer (500 ms debounce, batches of 64 sessions) maintains derived search state, and neither an append nor its publish waits for it (hub-perf-lead, 2026-12-01).
     - [ ] The roster, inbox, lifecycle feed, account-limits SSE, =llm_usage= bus, PTY/terminal and plugin frames fed by the change channel. The lifecycle journal's epoch is shared, so a client that moves replica does not resync.
     - [ ] G4: context asks, account switch asks, inbox claims and manual refreshes become database rows with deadlines, and are delivered by notice.
+    - [ ] G10: the proxy's usage records outlive a replica and reach every replica. Recommended: the posting handler commits each record as a row, unique on =(org, session, request_id)=, before it acknowledges the proxy. Rows keep the bus's bounds, the change channel carries a notice, and the bindings get one writer per deployment. The alternative is the proxy re-sending records until a recorder has read them. The choice is made with selection-and-accounts, the feed's sending side.
 
 *** Verification
     - test_name: subscriber_on_a_sees_events_appended_on_b_in_order
@@ -615,6 +618,9 @@
       status: pending
     - test_name: proxy_polling_b_receives_an_ask_posted_on_a
       description: A context ask posted on A is delivered to a proxy polling B before its deadline.
+      status: pending
+    - test_name: a_usage_record_posted_on_a_survives_a_restart_and_reaches_a_follower_on_b
+      description: The proxy posts a usage record to A and A acknowledges it. A is restarted before any recorder reads the record. A follower of the session on B then receives it once, and a re-post of the same request id is not delivered again.
       status: pending
     - test_name: no_subscriber_sees_an_uncommitted_event
       description: A replica killed between accepting an event and committing it leaves no subscriber, on either replica, holding that event's sequence number; the producer's retry commits it once.
