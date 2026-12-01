@@ -9387,7 +9387,13 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
   client moves:
   - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
     for the deployed agent-harbor.com website, whose marketplace browser calls
-    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+    it. This alias is temporary: the website's source calls the new route, and
+    the alias is removed once that build is deployed (M9g of the Status Row
+    plan;
+    issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
+    Until then the browse response also carries its catalog under the old
+    field name, `extras`, beside `extensions`; clients read `extensions`, and
+    the old field goes with the alias;
   - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
     platform serves (the `platform` workspace), keeps its name for the deployed
     platform clients

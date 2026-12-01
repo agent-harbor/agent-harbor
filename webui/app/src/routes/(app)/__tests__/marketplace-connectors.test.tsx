@@ -88,7 +88,7 @@ async function openConnectorsTab() {
 
 describe('renders department connectors catalog and write-gated proposal approval cards', () => {
   beforeEach(() => {
-    browseMarketplace.mockResolvedValue({ registry: '', extras: [] });
+    browseMarketplace.mockResolvedValue({ registry: '', extensions: [] });
     listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
     listSaasConnectors.mockResolvedValue(CONNECTORS);
     listDepartmentPresets.mockResolvedValue(PRESETS);
