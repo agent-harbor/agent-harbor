@@ -1573,3 +1573,35 @@ read` and the chrome title `No known input required`." For `control-center-error
   The same layout would go in §6 for names, in the Static-Site-Architecture §2.9 registry
   rows (`/idx/*/current.json` mutable, 0 s / s-maxage 5 + SWR), and in Publishing-And-Caching
   §4.
+
+### Q-1073 — DPA; new provider off (2026-12-01)
+
+- Decision: the DPA's objection timeline governs a new LLM sub-processor, and a new provider serves no existing SKU configuration until the Partner enables it.
+- Applies to: Inbox entry `re050/new:5` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d067/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1073.md`:
+  - **Drafted wording (a)**, program § 13.4 sub-processor bullet: "Changes to this list follow the
+    DPA (§6.4 notice, §6.5 objection). A newly added LLM sub-processor receives no content of an
+    existing SKU until the Partner enables it for that SKU (Schedule L §7.2)." PA § 13.4 says the
+    same and drops its own objection timing. Schedule L § 7.2 gains: "A provider added to Schedule D
+    after a SKU's configuration is disabled for that SKU until the Partner enables it."
+
+### Q-1083 — State only (2026-12-01)
+
+- Decision: the anonymous job `GET` returns only the coarse public state, with no time; `acceptedAt` is returned only in the `POST` response.
+- Applies to: Inbox entry `re050/new:15` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1083.md`:
+
+  **Drafted wording (option 1), §5.3.2 response table:**
+
+  > | `acceptedAt` | Returned to the requester by `POST` only; the anonymous `GET` omits it (Threat-Model BT-25) |
+
+  This finding is waiting in the ledger (F13).
+
+### Q-1082 — block suggestions check coverage; name search gets prefix postings (2026-12-01)
+
+- Decision: options a1 and b2. Block suggestions offer only blocks within published coverage; name search gets prefix
+  postings, so as-you-type autocomplete works.
+- **Wording pending:** the operator asked "but doesn't the spec already define how the prefix postings should be done?". A fork is checking the spec; if it already defines prefix postings,
+  the drafted wording cites that definition instead of restating it. Do not apply the draft in `Q-1082.md` until the
+  fork's result is recorded here.
+- Applies to: Inbox entry `re050/new:14` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
