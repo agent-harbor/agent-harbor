@@ -6,7 +6,7 @@
   :current_milestone: FHA-M0
   :manager: @agent-upgrades
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
-  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..13, including the amended FHA-AREQ6 and the new FHA-AREQ13 (content sealing and search, after FHA-Q4). FHA-Q1..Q6 are all decided (2026-12-01). Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
+  :next_steps: FHA-M0. The operator approves, amends or rejects FHA-AREQ1..12 and FHA-AREQ14, and answers FHA-Q7 (which hosts become dedicated database hosts). FHA-Q1..Q6 were decided on 2026-12-01, and FHA-AREQ13 is withdrawn. Nothing below starts before that. FHA-M1 (docs only) and FHA-M2 (dropping the 41 GB of legacy tables) can start the day the AREQs are approved.
   :executive_summary: The fleet hub becomes two active-active replicas of the public server on PostgreSQL, a primary plus a streaming standby on separate hosts, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy becomes a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL) and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files. The planner and admission state MRP9 gates on does not exist yet and must be built database-first. The path cuts the database over first, with the hub still on one host. A second replica follows only when FHA-AG1..AG3 pass.
   :END:
 
@@ -199,123 +199,42 @@
 
 ** Encryption at rest on PostgreSQL
 
-   *The requirement* (operator, 2026-12-01, answering FHA-Q4): "We chose
-   SQLCipher because we wanted to make it harder for other software running
-   on the machine to access the data. LUKS won't have this property.
-   Otherwise, I would choose agenix." The PostgreSQL design must therefore
-   keep SQLCipher's property, not only encrypt the disk.
+   Decided by the operator on 2026-12-01 (FHA-Q4, with the correction that
+   followed): "we can also accept the risk of an unencrypted PostgreSQL as
+   HA setups typically don't run the hub and the database on the same
+   machine where the user runs other software."
 
-   The *property (P)*: the hub's content can be read only by a process that
-   holds the hub's content key. The following never hold that key and see
-   only ciphertext:
-   - other software on the database hosts, including the =postgres= OS
-     user and a PostgreSQL superuser session;
-   - =pg_dump= output, base backups, the WAL archive, the standby, and a
-     stolen disk.
-
-   Out of scope, as with SQLCipher: root on a host where the hub runs, which
-   can read the hub process's memory and its key file. With PostgreSQL the
-   database hosts are not hub hosts, so P is stronger than SQLCipher's was:
-   root on a database host gets ciphertext.
-
-*** Three layers
-
-   1. *Disk baseline (decided, FHA-Q4)*: the data directory, the WAL and the
-      backup staging are on LUKS2 volumes, unlocked at boot with a key from
-      agenix. This covers a stolen or discarded disk and nothing more.
-   2. *Content sealing (proposed, FHA-AREQ6)*: the hub encrypts every content
-      column and blob before it reaches PostgreSQL, with keys only the hub
-      processes hold. This is what keeps P.
-   3. *Backups (decided, FHA-Q5)*: pgBackRest sends base backups and the WAL
-      archive to high-mem-server, encrypted by the tool (=repo-cipher=) with a
-      key that is neither the volume key nor the content key. Sealed columns
-      are ciphertext inside them anyway.
-
-   Every connection also uses TLS with =verify-full=: hub to database,
-   replication and backups. =pg_hba= allows only =hostssl=, from the replica
-   and database hosts.
-
-*** Options for keeping P
-
-   | | Application-level sealing in the hub (proposed) | PostgreSQL TDE (=pg_tde=) | LUKS only |
-   |-+-------------------------------------------------+---------------------------+-----------|
-   | Other software on the DB host, the =postgres= user, a superuser session | ciphertext | *plaintext*: TDE decrypts for every authorized session and for the server's own processes | plaintext |
-   | =pg_dump=, logical replication | ciphertext | *plaintext* | plaintext |
-   | Physical backups, WAL archive, standby, stolen disk | ciphertext | ciphertext (the key provider must not be backed up with them) | ciphertext only when the disk is off; backups plaintext unless the backup tool encrypts |
-   | Where the key lives | hub replica hosts only (agenix, readable by the hub's user) | the DB host's key provider (file, Vault or KMIP) | the DB hosts (agenix) |
-   | SQL over content (=WHERE=, =ORDER BY=, indexes, FTS) | not on sealed columns: queries filter on plaintext metadata, and search needs its own design (below) | unchanged | unchanged |
-   | Build and operations | a sealing layer in =ah-local-db=, a column classification and its lint, key rotation | Percona's =pg_tde= extension; full WAL encryption needs Percona's patched server, which nixpkgs does not ship (FHA-M1 checks this), so we would package and track it | none |
-   | Meets P | *yes* | no | no |
-
-   Recommendation: sealing (layer 2) on top of the LUKS baseline (layer 1).
-   =pg_tde= is not adopted: it fails P against the threat the operator named,
-   and it would add a PostgreSQL build we would have to maintain.
-
-*** The sealing design
-
-   - *Keys.* A hub content root key (the KEK), held in agenix and escrowed
-     the same way as the daemon database's SQLCipher key (SDS30's escrow,
-     with fsa-mgr). infra delivers it only to the hub replica hosts, as a file
-     only the hub's user can read. It never goes to the database hosts or the
-     backup host.
-   - *Envelope.* Each session gets a random 256-bit data key (DEK), and each
-     org another one for org-level objects. DEKs are stored wrapped by the
-     KEK in a =content_keys= table, with a key id and the KEK version.
-     Rotating the KEK rewraps that small table only. Deleting a DEK
-     crypto-shreds its data, including the copies in backups once they leave
-     the PITR window.
-   - *Cipher.* XChaCha20-Poly1305 with random 192-bit nonces. Two replicas
-     write concurrently, and random nonces of that size need no coordination
-     between them. macbook-2009 has no AES-NI, which does not matter here
-     because it never seals. The AAD binds each value to its table, column,
-     primary key and key id, so a value copied to another row fails to open.
-     Format: a version byte, the key id, the nonce, then ciphertext plus tag.
-   - *What is sealed:* session event payloads, prompts and messages, chat
-     and history bodies, recording chunks, session titles and summaries,
-     manager conversations, connector proposals, inbox item text, and the
-     semantic index's embeddings (embeddings can be inverted to text).
-   - *What stays plaintext*, because queries need it: ids, sequence numbers,
-     timestamps, kinds and statuses, sizes, org, team, user and account ids,
-     and host and executor names. The database host therefore sees who did
-     what, when and how much, but not the content. The operator approves this
-     list.
-   - *Classification.* Every column is classified =sealed= or =metadata= in
-     the spec. A schema lint fails any migration that adds an unclassified
-     column, and a test fails if a =sealed= column holds a value that is not a
-     sealed envelope.
-   - *Recording chunks.* The content address is an HMAC of the plaintext
-     under a per-org dedupe key, not a plain hash. Equal chunks still dedupe
-     within an org, and the database never sees a hash of the plaintext.
-   - *Hot path.* Live fan-out is served from the hub's memory, which is
-     already plaintext. Only the database write seals (microseconds per KB),
-     and only a late joiner's read from the database opens. FHA-M14 measures
-     both against HPA-AREQ2's append budget with the HHP harness.
-
-*** Search over sealed content
-
-   FTS5 inside the encrypted SQLite file kept search inside the key boundary
-   (SDS30's design). PostgreSQL's own full-text search cannot index sealed
-   columns. Three ways to keep search:
-
-   | | (A) Index derived in the hub (proposed) | (B) Blind index in PostgreSQL | (C) =pg_tde= + native FTS |
-   |-+----------------------------------------+-------------------------------+---------------------------|
-   | How | Each replica keeps a Tantivy index (full text and, later, vectors), derived from the sealed rows and kept current by the change channel. Its cursor is a database row per node. Segment files are encrypted with a key derived from the KEK, through an encrypting Tantivy =Directory=. | The hub tokenizes, then stores HMAC(per-org search key, token) postings in a GIN-indexed table. The hub ranks the candidates after opening them. | PostgreSQL =tsvector= over decrypted tables |
-   | Search features | ranking, phrase, prefix, fuzzy, vectors | exact tokens; prefixes only if pre-hashed (more storage); no fuzzy; ranking after opening | full |
-   | Leaks to the DB host | nothing | token equality and frequency per org (enough for frequency analysis of common words) | everything (fails P) |
-   | MRP9 | allowed: a cache rebuilt from rows | rows | rows |
-   | Costs | each replica builds its own index: CPU and disk on the replica hosts, and hours to rebuild ~40 GB of history (measured in FHA-M3). A replica that is catching up says so, and search is routed to the caught-up replica. | the index grows several times larger than the text, and every search makes a round trip to the database | see the table above |
-
-   Recommendation: (A), with (B) as the fallback if FHA-M3 measures a
-   rebuild that cannot finish within a working day on a replica host.
-
-*** Consequence for SDS30 (fsa-mgr)
-
-   The hub's =daemon.sqlite= and =history.sqlite= stop being its store at
-   the FHA-M7 cutover, and P moves to layer 2. FHA asks fsa-mgr to hold any
-   further conversion of the /hub's/ SQLite files that needs downtime (the 53
-   minutes of 2026-12-01), unless it lands before FHA-M7 is scheduled. SDS30
-   still applies to every daemon's per-host database. Its key escrow is the
-   model for the KEK's escrow.
+   - *Why SQLCipher was used, and where it still is.* SQLCipher was chosen
+     to make it harder for other software on the same machine to read the
+     hub's data. That threat exists where the hub shares a machine with the
+     user's own software: the self-hosted, single-node setup on SQLite. There
+     SQLCipher stays, and SDS30 continues.
+   - *The HA setup.* The database runs on dedicated hosts with no user
+     software (FHA-AREQ14), so that threat is absent. PostgreSQL is not
+     encrypted at the database level: no application-level sealing, no TDE,
+     no patched server. Search is PostgreSQL's own full-text search.
+   - *What remains:*
+     - LUKS2 under the data directory, the WAL and the backup staging,
+       unlocked at boot with a key from agenix (FHA-Q4). This covers a
+       stolen or discarded disk.
+     - pgBackRest sends base backups and the WAL archive to high-mem-server
+       (FHA-Q5), encrypted by the tool (=repo-cipher=) with a key separate
+       from the volume key, so the backup host holds only ciphertext.
+     - TLS with =verify-full= on every connection: hub to database,
+       replication, backups. =pg_hba= allows only =hostssl=, from the
+       replica and database hosts.
+   - *Residual risk, accepted:* anyone who is root on a database host, or
+     who holds the hub's database credentials, reads the data. The hub
+     replica hosts still run campaigns and hold those credentials. The
+     credential file is readable only by the hub's user, so the remaining
+     exposure is root on a replica host. That is the same as the hub's
+     process memory today.
+   - *Consequence for SDS30 (fsa-mgr):* after the FHA-M7 cutover the hub's
+     =daemon.sqlite= and =history.sqlite= are no longer its live store. FHA
+     asks fsa-mgr to hold any further conversion of the /hub's/ SQLite files
+     that needs downtime (the 53 minutes of 2026-12-01), unless it lands
+     before FHA-M7 is scheduled. SDS30 continues for every daemon's per-host
+     database and for single-node hubs.
 
 * Hosts
 
@@ -335,17 +254,18 @@
   - xps-nixos has memory and disk pressure from campaigns.
   - nixos-ci-bare-001..004 (i9-13900K, 64-128 GiB, NVMe) have had zero crashes
     since the BIOS flashes of 2026-10-19/20. They are CI runners and campaign
-    hosts, so each database or hub service runs in its own systemd slice with
-    guaranteed memory (=MemoryMin=), CPU and I/O weight, and a reserved disk
-    volume, so a build storm cannot starve it (FHA-AREQ11).
+    hosts. The two that carry the database become dedicated and leave that
+    duty (FHA-AREQ14). The hub replicas share hosts with campaigns, in their
+    own systemd slices with guaranteed memory (=MemoryMin=), CPU and I/O
+    weight, so a build storm cannot starve them (FHA-AREQ11).
 
   | Role | Proposed host | Why | Alternative |
   |------+---------------+-----+-------------|
-  | PostgreSQL primary | nixos-ci-bare-002 | 128 GiB, NVMe, stable since 2026-10-20 | nixos-ci-bare-003 |
-  | PostgreSQL standby (streaming, synchronous when connected) | nixos-ci-bare-001 | separate host, 64 GiB; it is the pin build host, so its slice reservation matters most | nixos-ci-bare-004 |
-  | Failover witness (etcd for Patroni; FHA-Q2, decided: automatic failover) | 3 members: nixos-ci-bare-001, nixos-ci-bare-002, macbook-2012 | etcd's write load is small; macbook-2012 is on its own battery | the third member on nixos-ci-bare-004 |
+  | PostgreSQL primary (dedicated host, FHA-AREQ14) | nixos-ci-bare-002 | 128 GiB, NVMe, stable since 2026-10-20; its runners and campaigns move off | another dedicated host (FHA-Q7) |
+  | PostgreSQL standby (streaming, synchronous when connected; dedicated host) | nixos-ci-bare-004 | separate host, 32 GiB, ample for this database; its light duties (locking, review, polling) move elsewhere | another dedicated host (FHA-Q7) |
+  | Failover witness (etcd for Patroni; FHA-Q2, decided: automatic failover) | 3 members: nixos-ci-bare-002, nixos-ci-bare-004, macbook-2012 | etcd's write load is small; macbook-2012 is on its own battery | the third member on nixos-ci-bare-004 |
   | Hub replica A | nixos-ci-bare-003 | 128 GiB; carries the full load alone in FHA-AG2 | — |
-  | Hub replica B | nixos-ci-bare-004 | 32 GiB: needs the slice cap on campaigns (hub RSS 5-7 GB today) | macbook-2012 only after HHP-M7 shows the full load fits in 4 threads |
+  | Hub replica B | nixos-ci-bare-001 | 64 GiB; the pin build host, so its slice reservation matters most (hub RSS 5-7 GB today) | macbook-2012 only after HHP-M7 shows the full load fits in 4 threads |
   | Front door (nginx + TLS on each replica host; clients hold both URLs) | the replica hosts | no shared virtual IP needed: NetBird can't carry one | keepalived VIP on 10.100.0.0/24 for home-net clients only |
   | LLM proxy primary | macbook-2012 | already holds the proxy state and CA names; no hub on it after FHA-M13 frees its CPU | nixos-ci-bare-003 |
   | LLM proxy fallback (stateless, tmpfs state) | macbook-2009 | operator decision; dossier role "cold-standby failover proxies" | — |
@@ -353,8 +273,21 @@
 
   Decided (FHA-Q1, 2026-12-01): the four nixos-ci-bare hosts share one
   room, circuit, UPS and switch. The operator accepts that: HA here covers
-  host and software failures, not the loss of the room. The placement
-  stands.
+  host and software failures, not the loss of the room.
+
+  *Dedicated database hosts (FHA-AREQ14, FHA-Q7).* An unencrypted
+  PostgreSQL is acceptable only because its hosts run no user software. The
+  first placement put the database on nixos-ci-bare-002 and -001, which are
+  CI-runner and campaign hosts, so it no longer fits. The proposal:
+  - nixos-ci-bare-002 (primary) and nixos-ci-bare-004 (standby) become
+    dedicated database hosts. Their GitHub runners, =vm-harness= and agent
+    campaigns move off. 004's current duties (locking, review, polling) are
+    light and can go to any other host. 32 GiB is ample for a database of a
+    few GB plus 44 GB of recordings.
+  - The hub replicas move to nixos-ci-bare-003 and -001, which keep running
+    campaigns, in reserved slices (FHA-AREQ11). They hold no data at rest.
+  - The cost: two of the four bare hosts leave CI and campaign duty. The
+    operator decides (FHA-Q7).
 
 * Proposed AREQs (for the operator's approval)
 
@@ -366,22 +299,24 @@
   - *FHA-AREQ3* [status:proposed]: The hub holds no state outside its database (MRP9). In-memory structures are caches: they rebuild from rows plus the change channel. Every local file listed in G6 becomes a table, or a shared secret delivered to both replicas by infra.
   - *FHA-AREQ4* [status:proposed]: A hub upgrade is a rolling restart: drain, upgrade and restart one replica at a time. Schema migrations are expand/contract, so versions N and N+1 run on one schema. The upgrade fails no client request and drops no live event.
   - *FHA-AREQ5* [status:proposed]: The SQLite→PostgreSQL cutover is one planned stop of at most 10 minutes, rehearsed on a copy of production first. A rehearsed rollback to SQLite stays possible for 14 days, up to the second replica going live.
-  - *FHA-AREQ6* [status:proposed, amended 2026-12-01 after FHA-Q4]: The hub keeps SQLCipher's property on PostgreSQL. Every content column and blob (event payloads, prompts and messages, chat and history bodies, recording chunks, titles and summaries, manager conversations, connector proposals, inbox text, embeddings) is sealed by the hub with XChaCha20-Poly1305 under per-session and per-org data keys. The data keys are wrapped by a root key that only the hub replica hosts hold (agenix, escrowed like the daemon database's key). Other software on the database hosts, a PostgreSQL superuser, =pg_dump=, backups, the standby and a stolen disk see only ciphertext for content. Only the metadata columns the operator approves stay plaintext. Under that, the disk baseline is LUKS2 unlocked from agenix (FHA-Q4). Backups go to high-mem-server encrypted by pgBackRest with a separate key (FHA-Q5). Every connection uses TLS with =verify-full=. =pg_tde= is not used: it does not keep the property.
+  - *FHA-AREQ6* [status:proposed, rewritten 2026-12-01 after FHA-Q4]: SQLCipher stays only for single-node hubs, where the hub shares a machine with the user's other software. The HA setup's PostgreSQL is not encrypted at the database level: no application-level sealing, no TDE, no patched server, and search is PostgreSQL's own full-text search. The rationale: its database hosts are dedicated (FHA-AREQ14), so no other software shares them. Underneath, the data, the WAL and the backup staging are on LUKS2, unlocked from agenix. Backups go to high-mem-server encrypted by pgBackRest with a separate key. Every connection uses TLS with =verify-full=.
   - *FHA-AREQ7* [status:proposed]: Losing one hub replica, by crash, kill or power loss, fails no client request. Clients retry on the other replica. Every non-idempotent request carries an idempotency key the server deduplicates in the database. Live streams resume by sequence number with no gap and no duplicate.
   - *FHA-AREQ8* [status:proposed]: Each singleton job (planner owner, claim executor, inventory per cloud account, pre-warm, history sync, account-limits import, crash recovery) runs under a database lease with a fencing term (M11/M14/M17). Every external effect it takes carries the term.
   - *FHA-AREQ9* [status:proposed, from LLM-HA]: The LLM proxy runs as a pair. Clients hold both proxy URLs and both CA pins, and switch to the fallback when the primary does not answer. Every request names the session's bound account, so the fallback adopts the sticky binding. Each proxy selects and switches accounts on its own while the hub is down. Launches do not need the hub to fetch the proxy registration: it is cached on the device.
   - *FHA-AREQ10* [status:proposed, from LLM-HA]: The fallback proxy on macbook-2009 keeps no durable state. Its state directory is tmpfs. Credentials and token answers are loaded from the hub or the vault at start and held in RAM. It writes no SQLite or WAL.
-  - *FHA-AREQ11* [status:proposed]: Database and hub services on shared CI hosts run in reserved systemd slices with guaranteed memory, CPU and I/O weight, and on a reserved disk volume. Campaign work cannot push them into swap or out of disk.
+  - *FHA-AREQ11* [status:proposed]: Hub replicas on shared CI hosts run in reserved systemd slices with guaranteed memory, CPU and I/O weight. Campaign work cannot push them into swap.
   - *FHA-AREQ12* [status:proposed]: The hub's database is backed up off-host continuously (base backups plus WAL archive) and supports point-in-time recovery. A restore drill runs monthly, and the restore barrier of HA M20 keeps restored replicas from acting on stale leases.
-  - *FHA-AREQ13* [status:proposed, new 2026-12-01]: Search over sealed content runs on an index derived in the hub. Each replica keeps a Tantivy index (full text, later vectors), built from the sealed rows and kept current by the change channel, with its segment files encrypted under a key derived from the hub's root key. The index is a cache under FHA-AREQ3: deleting it loses nothing. A replica whose index is catching up answers search through the other replica. The fallback, if the rebuild cannot finish within a working day on a replica host: a blind index in PostgreSQL (keyed-hash postings), accepting that it shows token frequencies to the database host.
+  - *FHA-AREQ13* [withdrawn 2026-12-01]: Search over sealed content. Withdrawn with the sealing design; search is PostgreSQL's own full-text search.
+  - *FHA-AREQ14* [status:proposed, new 2026-12-01]: The PostgreSQL primary and standby run on dedicated hosts: no GitHub runners, no =vm-harness=, no agent campaigns and no other user software. Only the database, Patroni, etcd, pgBackRest, monitoring agents and the host's own management run there. infra enforces this with a host role that refuses the runner and campaign modules, and with a check.
 
 ** Open questions (FHA-Q)
 
-   - *FHA-Q1* [decided 2026-12-01]: The nixos-ci-bare hosts share one room, circuit, UPS and switch. That is accepted: HA covers host and software failures, not the room. The placement stands.
+   - *FHA-Q1* [decided 2026-12-01]: The nixos-ci-bare hosts share one room, circuit, UPS and switch. That is accepted: HA covers host and software failures, not the room.
    - *FHA-Q2* [decided 2026-12-01]: Patroni + etcd, three members, *automatic failover* (the operator, relayed by agent-upgrades). Rejected: manual, scripted promotion.
    - *FHA-Q3* [decided 2026-12-01]: Recordings (44 GB, ~100 new per hour) are stored *in PostgreSQL, chunked*, so one replication and one backup cover everything (the operator, relayed by agent-upgrades). Rejected: an S3-compatible object store. Retention applies, and the reserved database volumes are sized for it in FHA-M6.
-   - *FHA-Q4* [decided 2026-12-01, changes the design]: agenix for the LUKS key. LUKS alone is not enough, because SQLCipher was chosen to keep other software on the machine from reading the data. That requirement becomes the amended FHA-AREQ6 (content sealing) and FHA-AREQ13 (search), both proposed.
+   - *FHA-Q4* [decided 2026-12-01]: agenix for the LUKS key. The HA database is not otherwise encrypted, because its hosts are dedicated (the operator's correction; FHA-AREQ6, FHA-AREQ14). SQLCipher stays for single-node hubs.
    - *FHA-Q5* [decided 2026-12-01]: Encrypted off-host backups go to high-mem-server.
+   - *FHA-Q7* (new, from FHA-AREQ14): Which two hosts become dedicated database hosts? Proposed: nixos-ci-bare-002 (primary) and -004 (standby). They give up their runners and campaigns, and the hub replicas move to -003 and -001. The alternative is buying or repurposing two small dedicated machines.
    - *FHA-Q6* [decided 2026-12-01]: Role name plus alias (the operator, relayed by agent-upgrades). Clients move to the role name =hub.home.arpa=, which covers both replicas, and list each replica's own name as a fallback (=fallback_urls=). =macbook-2012.home.arpa= stays as a client-side alias during the transition.
 
 * Plan
@@ -400,14 +335,13 @@
    | FHA-M3 | History store on PostgreSQL | =hub-ha-history= (to launch) | after FHA-M1 | FHA-M4, FHA-M6 | sds3-fix (history schema), Hub-Synced-Session-Search owner |
    | FHA-M4 | Local state to the database | =hub-ha-state= (to launch) | after FHA-M1 | FHA-M3, FHA-M6 | hub-perf-roster (lifecycle journal), vault owners |
    | FHA-M5 | Copy tool and rehearsals | =hub-ha-migrate= (to launch) | after FHA-M2 | FHA-M3, FHA-M4 | — |
-   | FHA-M6 | PostgreSQL pair (infra) | =hub-ha-infra= (to launch, infra repo) | after FHA-M0 (the questions are decided) | FHA-M3..M5 | infra owners of nixos-ci-bare hosts |
+   | FHA-M6 | PostgreSQL pair (infra) | =hub-ha-infra= (to launch, infra repo) | after FHA-Q7 is decided | FHA-M3..M5 | infra owners of nixos-ci-bare hosts |
    | FHA-M7 | Cutover | agent-upgrades through manual-deploy-lane, with hub-ha-migrate | after FHA-M3..M6 | — | every daemon host (no launches during the window) |
    | FHA-M8 | Replica-safe startup, identity, singleton leases | =hub-ha-replica= (to launch) | after FHA-M1 | FHA-M3..M7 | Durable-HA M14/M17/M18 owners |
    | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
    | FHA-M10 | Cross-replica fan-out and brokers | =hub-ha-fanout= (to launch) | after HHP-M4 lands | FHA-M9 | hub-perf-lead, hub-perf-fanout (ActiveSession), mgr-substrate@fm-mgr (inbox) |
    | FHA-M11 | MRP9 for the planning state | MRP campaign executor, with the lead | with MRP8 | FHA-M9, FHA-M10 | MRP campaign owner |
    | FHA-M12 | LLM proxy pair and client failover | =llm-ha@main-manager= if still live; else =hub-ha-proxy= (to launch) | after FHA-M0 | FHA-M3..M11 | ABG-M1 executor (binding crash consistency) |
-   | FHA-M14 | Content sealing and keys | =hub-ha-seal= (to launch) | after the amended FHA-AREQ6 is approved | FHA-M3, FHA-M4 | fsa-mgr (key escrow), hub-perf-lead (append budget), hub-ha-infra (KEK delivery) |
    | FHA-M13 | Second replica, rolling upgrades, the gates | lead + hub-ha-infra + agent-upgrades | after FHA-M7..M12 | — | hub-perf-lead (harness) |
 
 ** Acceptance gates
@@ -445,13 +379,11 @@
      New launches select accounts. 0 failed LLM requests after the client's
      retry.
    - *FHA-AG7, at rest*: on both database hosts, the data directory, the WAL
-     and the backups are on encrypted volumes or encrypted by the backup tool.
+     and the backup staging are on LUKS2 volumes, and the repository on
+     high-mem-server is encrypted by pgBackRest. The database hosts run no
+     user software (the FHA-AREQ14 check passes).
      A reboot unlocks unattended. A restore from the off-host backup to a
-     point in time succeeds. P holds: after a session with known marker
-     strings in its prompts, events, history and recording, none of the
-     markers appears in a superuser =SELECT= of any table, in =pg_dump=
-     output, in the WAL, or in the backup repository. No file on the
-     database or backup hosts holds the hub's root key.
+     point in time succeeds.
 
 * Milestones
 
@@ -463,8 +395,8 @@
    :END:
 
 *** Deliverables
-    - [ ] The operator approves, amends or rejects FHA-AREQ1..13, relayed by agent-upgrades.
-    - [X] Answers to FHA-Q1..Q6, all given on 2026-12-01. Q4 changed the design: see the amended FHA-AREQ6 and the new FHA-AREQ13.
+    - [ ] The operator approves, amends or rejects FHA-AREQ1..12 and FHA-AREQ14, relayed by agent-upgrades. FHA-AREQ13 was withdrawn on 2026-12-01.
+    - [ ] Answers to FHA-Q1..Q7. Q1..Q6 were decided on 2026-12-01; Q7 (the dedicated database hosts) is open.
 
 *** Verification
     - test_name: fha_areqs_carry_the_operators_decision
@@ -513,20 +445,12 @@
    :END:
 
 *** Deliverables
-    - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Bodies are sealed (FHA-M14), and search uses the hub-derived index of FHA-AREQ13: Tantivy with an encrypting =Directory=, fed by the change channel, its cursor a row per node. Results match the SQLite FTS5 store on the shared test corpus within a stated tolerance.
-    - [ ] The rebuild of the index from production-sized history measured on a replica host. If it cannot finish within a working day, the blind-index fallback is taken, and the operator is told before implementation continues.
-    - [ ] A replica whose index is catching up reports so; search is answered by the caught-up replica.
+    - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
     - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
 
 *** Verification
     - test_name: history_store_conformance_on_both_backends
       description: The history store's conformance suite runs against SQLite and PostgreSQL and gives the same results for writes, pagination and search.
-      status: pending
-    - test_name: search_index_is_a_rebuildable_cache
-      description: Deleting a replica's index directory and restarting gives the same search results after the rebuild, and search is answered by the other replica meanwhile.
-      status: pending
-    - test_name: index_files_hold_no_plaintext
-      description: After indexing a corpus with marker strings, no file in the index directory contains any marker.
       status: pending
     - test_name: postgres_mode_opens_no_sqlite_history
       description: A server started with AH_HUB_POSTGRES_URL serves history and search with no history.sqlite created in its state directory.
@@ -556,12 +480,12 @@
 ** FHA-M5: The copy tool is built and the cutover and rollback are rehearsed
    :PROPERTIES:
    :status: planned
-   :depends_on: FHA-M2, FHA-M3, FHA-M4, FHA-M14
+   :depends_on: FHA-M2, FHA-M3, FHA-M4
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =ah server db migrate --from <sqlite path> --to <postgres url>= with =--delta-since=, =--verify= and =--reverse=, as in "The copy tool" above. It reads the SQLCipher key the way the server does. It seals every =sealed= column on the way in (and opens on =--reverse=), so it runs only where the hub's root key is: on a hub replica host. Verification compares hashes of the plaintext.
+    - [ ] =ah server db migrate --from <sqlite path> --to <postgres url>= with =--delta-since=, =--verify= and =--reverse=, as in "The copy tool" above. It reads the SQLCipher key the way the server does.
     - [ ] The table list with each table's delta rule. A table with no safe rule fails the tool.
     - [ ] A rehearsal on a copy of production on a nixos-ci-bare host: full copy, an hour of synthetic writes, delta, verify, stop-to-healthy time. Then the reverse delta and a start on SQLite. Both timings recorded here.
     - [ ] The daemon upload buffer checked against 10 minutes of production ingest.
@@ -578,18 +502,19 @@
 ** FHA-M6: The PostgreSQL pair runs (infra)
    :PROPERTIES:
    :status: planned
-   :depends_on: FHA-M0 (FHA-Q1, Q2, Q4 and Q5 decided)
+   :depends_on: FHA-M0 (FHA-Q7 and FHA-AREQ14)
    :complexity: large
    :repo: metacraft-labs/infra
    :END:
 
 *** Deliverables
-    - [ ] PostgreSQL 17 on nixos-ci-bare-002 (primary) and nixos-ci-bare-001 (standby) under Patroni, with etcd members on 001, 002 and macbook-2012. =synchronous_mode: true=, not strict.
-    - [ ] LUKS2 volumes for the data, the WAL and the backup staging, with unattended unlock from agenix (FHA-Q4). Reserved slices (FHA-AREQ11).
+    - [ ] The two database hosts made dedicated (FHA-AREQ14): their runners, =vm-harness= and campaigns moved off, a =dedicated-database= host role that refuses those modules, and a check (=checks/t_db_hosts_run_no_user_software=).
+    - [ ] PostgreSQL 17 on nixos-ci-bare-002 (primary) and nixos-ci-bare-004 (standby) (per FHA-Q7) under Patroni, with etcd members on 002, 004 and macbook-2012. =synchronous_mode: true=, not strict.
+    - [ ] LUKS2 volumes for the data, the WAL and the backup staging, with unattended unlock from agenix (FHA-Q4).
     - [ ] The reserved volumes are sized for the database with recordings inside it (FHA-Q3). The basis: the live data measured in FHA-M2, plus 44 GB of recordings today, plus the measured growth over the retention period, with 2× headroom for WAL, VACUUM and a base backup. The sizing is recorded here, and an alert fires at 70 % full.
     - [ ] TLS everywhere with =verify-full=; =pg_hba= =hostssl= only, from the replica and database hosts.
     - [ ] On each hub replica host, a local HAProxy that routes to the current primary using Patroni's REST health check. sqlx does not support libpq multi-host URLs, so the hub connects to localhost.
-    - [ ] pgBackRest to high-mem-server (FHA-Q5), encrypted with =repo-cipher= under a key separate from the volume and content keys, with continuous WAL archiving. A monthly restore drill service and its alert.
+    - [ ] pgBackRest to high-mem-server (FHA-Q5), encrypted with =repo-cipher= under a key separate from the volume key, with continuous WAL archiving. A monthly restore drill service and its alert.
     - [ ] Alerts: replication lag, sync standby lost, failover happened, disk on the reserved volume, backup age.
     - [ ] A NixOS VM test: two database nodes plus etcd; kill the primary; the standby is promoted, and a client through HAProxy reconnects.
 
@@ -602,7 +527,7 @@
 ** FHA-M7: The hub runs on PostgreSQL (one replica, on macbook-2012)
    :PROPERTIES:
    :status: planned
-   :depends_on: FHA-M3, FHA-M4, FHA-M5, FHA-M6, FHA-M14
+   :depends_on: FHA-M3, FHA-M4, FHA-M5, FHA-M6
    :complexity: medium
    :END:
 
@@ -746,7 +671,7 @@
 *** Deliverables
     - [ ] G9: the drain protocol. A draining replica stops accepting, answers readiness =false=, hands off its daemon streams and topics (clients reconnect to the other replica), releases its leases and exits. Migrations are expand/contract, enforced by a test that runs the previous release against the new schema.
     - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader); nginx with TLS on both replica hosts. DNS per FHA-Q6: =hub.home.arpa= resolves to both replicas; each client config lists =hub.home.arpa= first and each replica's own name as a fallback; =macbook-2012.home.arpa= stays as a client-side alias until every client config has moved. The hub's TLS certificates (nginx) carry =hub.home.arpa=, each replica's name and the alias.
-    - [ ] Infra: replicas on nixos-ci-bare-003 and nixos-ci-bare-004 in reserved slices; a deploy that upgrades one replica at a time and waits for readiness; macbook-2012 keeps the primary proxy and an etcd member.
+    - [ ] Infra: replicas on nixos-ci-bare-003 and nixos-ci-bare-001 in reserved slices; a deploy that upgrades one replica at a time and waits for readiness; macbook-2012 keeps the primary proxy and an etcd member.
     - [ ] FHA-AG1, AG2, AG3 and AG6 run on production hosts and are recorded here. After that, the SQLite files are archived and the rollback window closes.
 
 *** Verification
@@ -757,38 +682,6 @@
       description: Under the harness load, draining and restarting each replica in turn fails no request and leaves no stream with a gap.
       status: pending
     - FHA-AG1, FHA-AG2, FHA-AG3, FHA-AG6 on production.
-
-** FHA-M14: Content is sealed with keys only the hub holds
-   :PROPERTIES:
-   :status: planned
-   :depends_on: FHA-M0 (amended FHA-AREQ6), FHA-M1
-   :complexity: large
-   :END:
-
-*** Deliverables
-    - [ ] The column classification (=sealed= or =metadata=) for every table, in =specs/Fleet-Hub-HA.md=, approved by the operator. A schema lint fails a migration that adds an unclassified column.
-    - [ ] A sealing layer in =ah-local-db=: envelope format, XChaCha20-Poly1305, AAD (table, column, primary key, key id), per-session and per-org DEKs wrapped by the KEK in =content_keys=, and the KEK loaded from a file path the server is given. Both backends, so one schema serves SQLite and PostgreSQL. On SQLite, SQLCipher stays as well.
-    - [ ] KEK rotation (rewrap) and crypto-shredding (deleting a DEK) as =ah server keys= commands, both tested.
-    - [ ] Recording chunks addressed by HMAC under a per-org dedupe key.
-    - [ ] infra: the KEK in agenix, escrowed like the daemon database key (with fsa-mgr's SDS30 escrow), delivered only to the hub replica hosts, mode 0400, owned by the hub's user.
-    - [ ] Seal and open cost measured with the HHP harness against HPA-AREQ2's append budget.
-
-*** Verification
-    - test_name: sealed_columns_hold_only_envelopes
-      description: After the server e2e suite on PostgreSQL, every value in every sealed column parses as an envelope, and none contains the suite's marker strings.
-      status: pending
-    - test_name: a_value_moved_to_another_row_fails_to_open
-      description: Copying a sealed value to another row, column or table makes the hub refuse it with an integrity error.
-      status: pending
-    - test_name: kek_rotation_keeps_every_value_readable
-      description: After a KEK rotation, every sealed value opens with the new KEK, and the old KEK opens nothing.
-      status: pending
-    - test_name: shredding_a_session_key_makes_its_content_unreadable
-      description: After a session's DEK is deleted, its events, history and recording chunks fail to open, and other sessions are unaffected.
-      status: pending
-    - test_name: unclassified_column_fails_the_schema_lint
-      description: A migration that adds a column missing from the classification fails the lint.
-      status: pending
 
 * Coordination
 
