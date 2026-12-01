@@ -1,0 +1,56 @@
+#+TITLE: The shared-authority catalog test's own =cargo nextest list= is refused by the cargo wrapper's focused-build guard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 0ced2d3d3a (origin/agents, clean worktree, Linux debug build, dev shell); the CLK2 branch merged with it (71441b7280) fails the same way
+  :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (=e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=, the =prebuild_nested_cargo_catalog_targets= setup test); scripts/focused_test_targets.py (the =guard= behind =dev-bin/cargo=)
+  :END:
+
+* Observed
+
+  Found while running the CLK2 gates of
+  =milestones/2026-11-16-Clickable-Identifiers.milestones.org=. On a clean
+  worktree of =origin/agents= (=0ced2d3d3a=), run under
+  =scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh --
+  scripts/rust-test-binary-env.sh cargo nextest run -p cargo-test-catalog=
+  with the filter
+  =binary_id(=cargo-test-catalog::nextest_resource_config_tests) & test(=e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group)=:
+
+  #+begin_example
+  FAIL [   4.245s] (2/2) cargo-test-catalog::nextest_resource_config_tests e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group
+  panicked at crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs:10919:5:
+  cargo nextest list must enumerate every shared-authority mutation target; log=.../shared-pgcrypto-authority-binaries-metadata-*.log
+  #+end_example
+
+  The log shows the test's own =cargo nextest list -p ah-cli -p
+  ah-m16-redteam-check -p ah-rest-server -p acp-client-runs-scenario --test
+  executor_gateway_org_lease --test guest_session_kvm_e2e ...= (19 =--test=
+  targets) exiting 1, refused by the guard:
+
+  #+begin_example
+  error: cargo nextest: refusing to build every test target of ah-cli (492 test targets),
+  ah-rest-server (401 test targets), acp-client-runs-scenario (133 test targets) for a
+  filtered run (several packages: give --test/--lib for the ones you need).
+  #+end_example
+
+  The command already names every target it needs with =--test=, so it
+  builds no more than those binaries; the guard's several-package branch
+  (=scripts/focused_test_targets.py=, =guard=) refuses it anyway. The
+  =prebuild_nested_cargo_catalog_targets= setup test fails with the same
+  message in the same run.
+
+* Expected
+
+  The guard's contract (=issues/2026-11-27-the-focused-test-recipe-builds-every-test-binary-of-the-package-whatever-the-filter-selects.org=):
+  it bounds a filtered build that would otherwise build every test target
+  of a heavy package. A command that bounds its build itself with
+  =--test= targets is the remedy the refusal asks for, so the guard passes
+  it, and the catalog test enumerates its targets.
+
+* Confirmation
+
+  Rerun the command above on =origin/agents=; the test fails with the
+  refusal until the guard passes a several-package command whose targets are
+  named with =--test=.
