@@ -1,0 +1,120 @@
+#+TITLE: The fleet hook re-anchor pass leaves checkouts that need their owner: retired-name workspaces, preserved-hook conflicts, one vanished directory
+
+* Issue
+  :PROPERTIES:
+  :status: open (owners of the listed workspaces and checkouts; routed by agent-upgrades to main-manager)
+  :recorded: 2026-12-01
+  :observed_in: =fleet-hook-chains --apply --re-anchor --repro ~/.nix-profile/bin/repro --jobs 1= run on 2026-12-01 over the whole of nixos-ci-bare-002, -003, -004, gpu-server-002 and high-mem-server (the departed hook-installer left the pass incomplete; pushes fail without it)
+  :area: =~/dotfiles/bin/fleet-hook-chains=, =repro hooks ensure --vcs --re-anchor= (repro 0.2.35; 0.2.38 on gpu-server-002)
+  :related: gpu-server-001 (not part of this pass, see the end)
+  :END:
+
+* Observed
+
+  The pass re-anchored most checkouts (handshake ok): 5486 on bare-002, 5355 on
+  bare-003, 2320 on bare-004, 583 on gpu-server-002, 1290 on high-mem-server.
+  The tool restores a checkout byte for byte when a step fails, so none of the
+  checkouts below was left half-changed. Three groups remain; each needs its
+  owner, not the pass. Per-host logs: =/tmp/fhc-full-<host>.json= and =.err=.
+
+* 1. Retired-name workspaces (left alone, as agreed)
+
+  Their settings file is still =.repro-workspace.toml= (schema
+  =reprobuild.workspace.bootstrap.v1=). repro 0.2.35 does not read that name and
+  refuses every checkout under the workspace, so the tool restored each.
+
+  *Exact fix, per workspace:* rename =.repro-workspace.toml= to
+  =repro-workspace.toml= and rewrite it as
+  =schema = "reprobuild.workspace.settings.v1"= (the refusal message prints the
+  expected form). Then re-run the tool on that workspace.
+
+  | Host | Workspace (under =~=) | Checkouts refused |
+  |------+------------------------+-------------------|
+  | bare-002 | =ah/fsa-corpus= | 12 |
+  | bare-002 | =m/fixes/fix-db-backend-cargo-lock-is-stale-against-t= | 92 |
+  | bare-003 | =fix-staging/fix-codetracer-ci-dev-env-does-not-compile-i= | 87 |
+  | bare-004 | =m/fixes/xr-isonim= | 134 |
+  | bare-004 | =m/fixes/fix-window-capture-gates-recorded-blocked-al= | 93 |
+  | bare-004 | =m/fixes/fix-origin-chain-rowchains-signal-is-unclass= | 92 |
+  | bare-004 | =m/fixes/fix-nim-trace-writer-wrapper-drops-a-types-s= | 92 |
+  | bare-004 | =fix-staging/jbr-recording= | 91 |
+  | bare-004 | =pr-triage/prt-ct= (=avm6-workspace=, =obs4-workspace-manifest=) | 4 |
+  | bare-004 | =m/fixes/ro-ws= | 1 |
+  | gpu-server-002 | =m/isonim-forum= | 121 |
+  | gpu-server-002 | =m/vivafolio-release= | 102 |
+  | gpu-server-002 | =m/isonim-mail= | 93 |
+  | gpu-server-002 | =ah/fleet-creds-proxy= | 12 |
+  | gpu-server-002 | =ah/inbound-email= | 11 |
+  | gpu-server-002 | =ah/fleet-creds-lite= | 7 |
+  | gpu-server-002 | =ah/safety-prompts= | 7 |
+  | high-mem-server | =m/push-hooks-snapshot= | 138 |
+  | high-mem-server | =m/reproos= | 127 |
+  | high-mem-server | =m/blocktracer-all-blockchains= | 120 |
+  | high-mem-server | =m/unified-login-and-releases= | 116 |
+  | high-mem-server | =m/blocktracer-determinism= | 111 |
+  | high-mem-server | =m/ct-reprobuild-pin= | 54 |
+  | high-mem-server | =bq2.lzFRQX5f/qualification= (and =workspace=) | 12 (+1) |
+  | high-mem-server | =m/reprobuild-pool-fix= | 7 |
+  | high-mem-server | =bq.9axNxe8A/workspace= | 1 |
+  | high-mem-server | =m/repro-sync= | 1 |
+
+  The counts are the tool's per-line output and can be off by a few. Workspaces
+  whose directory is a scratch name (=bq.*=) may be abandoned and better
+  deleted than converted: the owner decides.
+
+* 2. Preserved-hook conflicts (hand merge)
+
+  repro will not install a managed hook over a user-owned one when the
+  displaced copy (=<stage>.repro-local=, or the same slot) already holds a
+  /different/ preserved hook. It refuses and restores.
+
+  *Exact fix, per checkout:* merge the checks you want from the user-owned hook
+  and from the preserved copy into one hook by hand (the refusal message names
+  both files), remove the other, then re-run the tool on that checkout.
+
+  | Host | Checkout (under =~=) | Stage | Files |
+  |------+-----------------------+-------+-------|
+  | bare-003 | =m/fixes/fix-reprobuild-test-adapters-has-no-downstre= and its =reprobuild= | pre-commit | =.git/hooks/pre-commit= and =pre-commit.repro-local= (also =pre-commit.legacy=, =pre-commit.repro-managed= present) |
+  | gpu-server-002 | =m/dev=, =m/dev/reprobuild=, =m/dev/codetracer-launcher= | pre-push | =m/dev/.repo/project-objects/{reprobuild,codetracer-launcher}.git/hooks/pre-push= (user-owned) and its preserved copy |
+  | high-mem-server | =m/dev/agent-harbor/platform=, and the =platform= checkouts under =m/infra-golden-fix/ah/agent-harbor=, =m/infra-gosti-rollout/ah/agent-harbor=, =m/infra-m3-alerts/ah/agent-harbor=, =m/infra-sigpipe/ah/agent-harbor= | pre-commit | =.git/hooks/pre-commit= (for =m/dev/agent-harbor/platform= under =.git/modules/platform/hooks/=), user-owned |
+
+  On high-mem-server the five show =exit 0; repro hooks ensure: exit 1=: the
+  prek step passed and the repro step refused.
+
+* 3. One vanished directory
+
+  bare-002 =m/promo/promo-codetracer-native-backend/codetracer-visual-replay=:
+  the prek install failed because the directory no longer exists; hooks were
+  restored. *Fix:* the owner removes the stale worktree registration (or
+  restores the directory). Nothing for the tool.
+
+* Also left alone
+
+  - Prek-only checkouts (their own =pre-commit= hook, "left for its owner"),
+    exit 0: about 10 on bare-003, 62 on bare-004, 37 on gpu-server-002, 101 on
+    high-mem-server, a few on bare-002. They have no repro hook to re-anchor.
+  - high-mem-server =~/ah/dev/agent-harbor=: legacy 'repo-workspaces-managed'
+    hooks, left as instructed (files: =post-commit=,
+    =post-commit.repo-workspaces-managed=, =pre-auto-gc=, =pre-commit=,
+    =pre-push=, =pre-push.legacy=, =pre-push.repo-workspaces-managed=). The tool
+    has no exclude option, so the whole-host run there used 233 explicit roots
+    that omit it; hidden directories and checkouts directly under =$HOME= were
+    probably not covered on that host.
+  - Skipped because a push or commit was running, retried once on 2026-12-01:
+    re-anchored now: bare-003 =ah/fixes/hub-ha-legacy= and its =reprobuild-pm=,
+    high-mem-server =ah/fixes/saas-connectors-hm=. Still skipped (a push
+    running again): bare-003 =ah=, =ah/fixes/rxc-sites=, =ah/fixes/tui-session-run=;
+    gpu-server-002 =ah/fixes/rxc-bt=, =ah/fixes/rxc-ct=; high-mem-server
+    =ah/call-surfaces-ws= and =ah/call-surfaces-ws/agent-harbor=. Not retried:
+    gpu-server-002 =m/isonim-forum/verno= (mid-commit, left as instructed). The
+    skipped ones are live sessions' checkouts; re-run the tool on them when
+    their pushes are done.
+  - gpu-server-001: stopped after 2 of 9 checkouts (the PATH =repro= there is
+    0.2.19, whose hook contract the handshake rejects); it needs the
+    system/home switch agent-upgrades is routing.
+
+* Host condition
+
+  gpu-server-002's =/home= is 94% full (866 GB, 60 GB free) at the end of the
+  pass. The pass writes only hook files, so it did not cause this; it needs an
+  owner who can free space before a build or a snapshot-heavy job lands there.

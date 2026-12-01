@@ -266,6 +266,26 @@ export function createStandInSettingsServices(
       },
     },
     clipboard,
+    // A hub with no Web Push key: the Notifications tab says it is not set up.
+    push: {
+      api: {
+        vapidKey: async () => null,
+        register: async () => 'stand-in',
+        list: async () => [],
+        remove: async () => undefined,
+        test: async () => 'accepted',
+      },
+      browser: {
+        supported: () => true,
+        permission: () => 'default',
+        requestPermission: async () => 'default',
+        subscription: async () => null,
+        subscribe: () => Promise.reject(new Error('The stand-in has no push service.')),
+        unsubscribe: async () => undefined,
+      },
+      deviceId: () => 'stand-in-device',
+      platform: 'web',
+    },
     voice: {
       startCapture: () =>
         Promise.reject(new VoiceCaptureUnavailableError('The stand-in has no microphone.')),
