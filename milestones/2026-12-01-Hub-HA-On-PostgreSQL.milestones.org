@@ -1,0 +1,749 @@
+#+TITLE: Hub High Availability on PostgreSQL Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-01
+  :current_milestone: FHA-M1
+  :manager: hub-ha
+  :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
+  :next_steps: FHA-AREQ1..9, 12 and 15 were approved on 2026-12-01. The first wave is launched under hub-ha: hub-defects (FHA-M2), hub-ha-history (FHA-M3), hub-ha-state (FHA-M4), hub-ha-nixos (FHA-M6) and hub-ha-replica (FHA-M8); the lead does FHA-M1. The second wave (FHA-M5, FHA-M12 by a new driver hub-ha-proxy, FHA-M9, FHA-M10) follows as slots free.
+  :executive_summary: A hub (the server in single-owner mode) runs as two active-active replicas on one PostgreSQL database, a primary plus a streaming standby, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy runs as a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL), and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files even in PostgreSQL mode. The planner and admission state that MRP9 gates on do not exist yet, and must be built database-first. A deployment's own rollout (hosts, names, cutover window, backups) is planned by that deployment, outside this file.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement FHA-AREQ1..9, 12 and 15. A hub upgrade is a rolling restart with no outage. Losing one hub replica, the database primary or one LLM proxy fails no client request. The hub holds no state outside its database (MRP9).
+  :related_specs: [[file:../specs/Durable-Execution-State-and-HA.md::## 10. Hub high availability on PostgreSQL][Durable-Execution-State-and-HA.md § 10 (FHA-AREQs)]], [[file:../specs/Credentials-Management.md][Credentials-Management.md § Placement (MAS-INV29, OD-13)]], [[file:../specs/One-Click-Cloud-Launchers.md][One-Click-Cloud-Launchers.md (single-owner PostgreSQL mode)]], [[file:../specs/REST-Service/API.md::#### Hot-path performance architecture][REST-Service/API.md § Hot-path performance architecture (HPA-AREQ1)]], [[file:../docs/PostgreSQL-Deployment.md][docs/PostgreSQL-Deployment.md]]
+  :related_milestones: [[file:Durable-Execution-State-and-HA.milestones.org][Durable-Execution-State-and-HA]] (M1-M11 done, M12-M20 planned), [[file:2026-11-15-Model-Access-And-Reserve-Planning.milestones.org][Model-Access-And-Reserve-Planning]] (MRP8, MRP9), [[file:2026-11-24-Hub-Hot-Path-Performance.milestones.org][Hub-Hot-Path-Performance]] (HHP-M3..M6), [[file:2026-11-30-Account-Binding-and-Selection-Gaps.milestones.org][Account-Binding-and-Selection-Gaps]] (ABG-M1), [[file:2026-11-05-Operator-Requests-Ledger.milestones.org][Operator-Requests-Ledger]] (LLM-HA)
+  :END:
+
+  The requirements are in =specs/Durable-Execution-State-and-HA.md= § 10.
+  The operator's decisions of 2026-12-01 behind them:
+  - HA reuses the hosted platform's design: PostgreSQL, a primary plus a
+    streaming standby, and two hub replicas with database-claimed
+    active-active coordination.
+  - The LLM proxy runs as a pair with client failover (LLM-HA, 2026-11-13).
+  - MRP9's invariant is the gate for the planning state.
+  - On encryption at rest, single-host setups keep SQLCipher. HA on
+    dedicated database hosts runs unencrypted PostgreSQL, the recommended
+    configuration. Storage-level encryption is an option.
+  - Deployment choices (hosts, names, the cutover window, backup targets)
+    belong to each deployment, not to the product.
+
+  The ids (=FHA-AREQ<n>=, =FHA-M<n>=, =FHA-AG<n>=) are kept from the first
+  draft of this plan. FHA-M7 (a deployment's cutover) and FHA-M14 (withdrawn)
+  are not product milestones.
+
+* Gap analysis
+
+** What a single-owner hub can use as it is (Durable-Execution-State-and-HA M1-M11)
+
+   The store layer is ready for PostgreSQL and for two writers. The HA tables
+   (=instance_leases=, =operations=, =commands=, =executor_gateways=,
+   =shards=, =server_nodes=, =session_events=, =event_append_log=,
+   =org_cell_routes=) are in both genesis migrations. Every store goes
+   through the dialect rewriter. The public binary runs single-owner on
+   PostgreSQL when =AH_HUB_POSTGRES_URL= is set
+   (=crates/ah-cli/src/daemon/hub_database.rs:32=,
+   =crates/ah-local-db/src/connection.rs:2856=). Migrations run under the
+   sqlx advisory lock, so two replicas starting together are safe.
+
+   | M | Delivers | Hub on PostgreSQL | Two replicas on one DB |
+   |---+----------+-------------------+------------------------|
+   | M1 | Instance lease store | usable | safe (idempotent per =lease_id=) |
+   | M2 | Cloud-VM launcher | usable | safe (writes go through the M4 outbox) |
+   | M3 | Reconciler/reaper | usable | *unsafe*: liveness reads the in-memory presence registry (=crates/ah-cli/src/agent/reconciler.rs:1749=), so an executor on the other replica looks dead; no =inventory_leases= yet (M17) |
+   | M4 | Outbox, shards, =server_nodes=, DB-time leases, executor epoch fence | usable | safe (=FOR UPDATE SKIP LOCKED=; shard claim by conditional UPDATE) |
+   | M5 | Gateways, durable command queue, =OwnerRouter=, SSE cursor | partly | *not wired for the hub*: =OwnerRouter= is built only in a test; the durable router needs =byo_executor_enabled= (=crates/ah-rest-server/src/dependencies.rs:5844=); the hub runs =SessionExecution::Local= |
+   | M6 | Hot-upgrade salvage window | usable | partly (depends on M3's liveness) |
+   | M7 | Placement and pre-warm | usable | racy: dedupe is list-then-create (=crates/ah-cli/src/agent/prewarm.rs:172=) |
+   | M8 | Admission, safety store, presence checkpoint, read routing | usable | safety store on local disk; read router has no production caller; the HA gates run harness binaries, not two =ah server= processes |
+   | M9 | Org→cell directory | not needed (one cell) | — |
+   | M10 | Session isolation defaults | independent of the DB | — |
+   | M11 | =PostgresShardCoordinator=, =DbClaimedShardExecutor=, =ShardActor= | code exists | *not wired*: no runtime caller outside tests |
+
+   From M12-M20 a two-replica hub needs M14 (an explicit coordination mode, with the
+   compare-and-swap on =shards.epoch= on the live path), M17 (one inventory
+   owner per cloud account), M18 (safety store consistent with the lease;
+   reconnecting leases live after a restart) and M20 (a restore barrier in
+   the database). M12 (one fencing key) is cheap and wanted. M13, M15, M16
+   and M19 are not prerequisites.
+
+** What the self-hosted single-owner server lacks for two replicas
+
+   None of M12-M20 covers these. Each becomes an FHA milestone.
+
+   | # | Gap | Where | Consequence with two replicas |
+   |---+-----+-------+-------------------------------|
+   | G1 | Startup reconciliation treats the database as its own: it fails every active VM session and interrupts every running session not in /its/ =live_runners= | =crates/ah-cli/src/daemon/runtime.rs:2219-2267= | Restarting replica B kills replica A's sessions. A rolling restart is an outage. |
+   | G2 | Daemon reverse streams, executor presence, =StaticExecutorRouter= and =DynamicHostRegistry= are per process | =crates/ah-rest-server/src/daemon_channel.rs:333=, =executor_presence.rs:769=, =crates/ah-cli/src/agent/access_point.rs:2870= | A request on A for a daemon connected to B answers =503 origin_unreachable=. The reconciler on A reaps B's executors. |
+   | G3 | Live fan-out is in-process: session topics (=ActiveSessions=, HHP-M4), the roster, inbox, lifecycle journal, account-limits SSE, the =llm_usage= bus, PTY/terminal WebSockets, plugin frames. No LISTEN/NOTIFY anywhere. | =crates/ah-rest-server/src/active_session.rs:1166=, =roster.rs:139=, =session_lifecycle.rs=, =account_limits/relay.rs:140=, =proxy_usage.rs:612=, =executor.rs:5435=, =plugin_frames.rs:571= | A subscriber on A never sees an event appended on B. |
+   | G4 | Brokers held only in memory: context asks, account switch asks (proxy polls), inbox claims, manual account-limit refresh | =context_asks.rs:129=, =account_switch_asks.rs:102=, =inbox_claims.rs:31=, =account_limits/manual.rs:351= | The ask lands on A while the proxy polls B: =holder_unreachable=. Two schedulers decide one inbox item. |
+   | G5 | Leaderless loops every replica runs: reconciler, crash recovery, pre-warm, presence checkpoint, history sync, campaign telemetry, account-limits import and scheduler | =runtime.rs:3090-3323=, =history_sync.rs:127=, =executor.rs:3040=, =runtime.rs:4486= | Double work at best, double reaping at worst. (The scheduled-tasks runner is already safe: it claims each fire durably.) |
+   | G6 | State in local files or a per-host SQLite even in PostgreSQL mode: =history.sqlite= (SQLCipher + FTS5), recordings (44 GB), the agent-notification queue, the session-queue watcher's =SqlitePool=, the lifecycle journal file, the safety-action store, webui password and passkeys, =api-keys/=, =bootstrap/=, identity and CA, the vault, =connector-proposals=, =manager-conversations=, =areq-stage-clock.json=, =accounts.toml= read by the account-limits view | =runtime.rs:2155-2195, 2217, 2483=; =crates/ah-local-db/src/history/fts_store.rs=; =session_queue.rs:213=; =session_lifecycle_persist.rs= | Each replica has its own copy, or none. |
+   | G7 | Node identity: =AH_NODE_ID= defaults to hostname+PID, =AH_DEPLOYMENT_ID= to =ah-local=; the PID file and volume checks assume one volume per server | =access_point.rs:4739=, =runtime.rs:3104= | Must be set explicitly; the volume check conflicts with shared state. |
+   | G8 | Clients know one hub: =[llm-proxy] url= is a single origin; launches fetch the proxy registration from the hub and fail when it is down; only the account-limits reader honours =fallback_urls= (AL49) | =crates/ah-config-types/src/llm_proxy.rs:67=, =crates/ah-cli/src/llm_proxy_client.rs=, =crates/ah-account-limits-hub/src/lib.rs= | No client survives the loss of the replica or proxy it talks to. |
+   | G9 | Rolling upgrades: no drain protocol (hand off topics, daemon streams and leases, then stop) and no rule that migrations are expand/contract so versions N and N+1 run together | — | Even with G1-G8 fixed, an upgrade that changes the schema is an outage. |
+
+** MRP9's state inventory (planning and account selection)
+
+   MRP9 (=planned=, depends on MRP8) requires that the planner owner and its
+   =(owner, term, epoch)= lineage, the limit book, the admission owner and its
+   opened-session ledger, claim ids, reservations and the burn model are rows
+   or pure functions of rows. What exists today:
+
+   | State | Where today | Persisted? | Status against MRP9 |
+   |-------+-------------+------------+---------------------|
+   | Planner owner, reservations, burn model | /does not exist/ (no =ah-capacity-planner= crate, no =reserve_plan= table) | — | Build it database-first in MRP8; FHA adds the lease with a fencing term |
+   | Admission owner, opened-session ledger | /does not exist on the hub/. The 5-hour gate is a pure library (=crates/ah-credentials/src/admission.rs=) run by the launcher and the proxy. | proxy: =account-admissions.json= | Build database-first (MRP8/OD-13) |
+   | Limit book (=limited_until=, windows, gate hysteresis, bounds, episodes) | the proxy: =Mutex<BookInner>= in =crates/llm-api-proxy/src/remote/selection.rs:391= | no ("a restart only forgets the hysteresis"); windows also reach the hub's DB through ingest | Defect: in memory at the proxy. Hub side: the book becomes rows the proxies read and write |
+   | Claim ids | DB: =credential_pool_claims=, one open claim per account by partial unique index | yes | Satisfies MRP9; the claim /executor/ needs a lease |
+   | Account-limits view | =crates/ah-rest-server/src/account_limits/view.rs:96= | cache rebuilt from the DB (≤ 10 s on PostgreSQL via the change digest) | Satisfies MRP9 except that it =stat='s =accounts.toml=, a local file |
+   | Roster of connected daemons and executors | in memory (G2) | no; daemons reconnect | Defect for two replicas: presence becomes rows with an owning node |
+   | Session roster and topics (HHP-M3/M4) | in memory, seeded from the DB | derived | Acceptable as a cache if every replica derives it from the DB and the change channel (G3) |
+   | Sticky session-to-account bindings | the proxy's state dir: =capture-sessions/=, =session-affinity/=, =native-session-affinity/=, =account-bindings.json= | proxy-local files | Not hub state. LLM-HA's design carries them in the client request (FHA-AREQ9); the hub keeps the latest binding per account (=account_limit_latest_bindings=, EWS10) |
+   | Live load per account | the proxy: =LiveBindings= (=selection.rs:2129=) | no | Other devices' load reaches a proxy only through the view; with two proxies each must publish its live load to the hub |
+   | Proxy registrations, device tokens, revocations | DB (=llm_proxy_registrations=, =llm_proxy_tokens=) | yes | Satisfies MRP9 |
+
+   Each "defect" row is filed as an issue under =issues/= when FHA-M1 runs,
+   as MRP9's first deliverable requires.
+
+* Migration path: SQLite (SQLCipher) to PostgreSQL
+
+** Order: the database first, the second replica last
+
+   1. Shrink (FHA-M2). Drop the legacy history tables that the SDS3 cutover
+      left in =daemon.sqlite= (issue 2026-11-22). On a long-lived hub they
+      are most of the file.
+   2. Make the single server whole on PostgreSQL (FHA-M3, FHA-M4). The chat
+      history store and the per-host SQLite stores that the server keeps in
+      PostgreSQL mode (G6) get PostgreSQL implementations. Recordings move
+      into the database as chunks.
+   3. Build the copy tool and its rehearsal (FHA-M5), and the database pair
+      as a NixOS configuration (FHA-M6).
+   4. A deployment cuts over with its hub still on one host, pointed at
+      PostgreSQL. It moves one thing at a time, so each rollback stays
+      simple.
+   5. Make the server safe as one of two (FHA-M8..M11), then add the second
+      replica (FHA-M13).
+
+** The copy tool (=ah server db migrate=)
+
+   No SQLite→PostgreSQL tool exists. =One-Click-Cloud-Launchers.md= says the
+   backend selector never migrates data. The tool:
+   - opens the source with the SQLCipher key (the same key path the server
+     uses), read-only, from a consistent snapshot (=VACUUM INTO= or the
+     backup copy);
+   - copies table by table in foreign-key order, in keyset batches, and is
+     resumable;
+   - verifies each table by row count and an ordered content hash computed
+     on both sides;
+   - copies a /delta/ after a watermark: append-only tables by id, mutable
+     tables by =updated_at= where they have one, and in full where they don't
+     (they are small once the legacy tables are gone); FHA-M5 lists every
+     table's delta rule, and a table with no safe rule blocks the tool;
+   - runs in reverse (PostgreSQL→SQLite delta) for the rollback.
+
+** Cutover and rollback (what a deployment runs)
+
+   - Before: a full copy from the latest backup into PostgreSQL, verified.
+   - At the cutover: stop the hub, copy the delta since the backup, verify,
+     then start the hub with =AH_HUB_POSTGRES_URL= set. Daemons and wrappers
+     buffer and reconnect, and LLM proxies keep serving from their own
+     state.
+   - The bound: the deployment sets it from its rehearsal (FHA-AREQ5). If
+     the rehearsal exceeds it, the cutover does not run.
+   - Rollback: keep the SQLite files read-only for a stated window. Within
+     it, stop the hub, apply the reverse delta to a copy of them, verify,
+     and start on SQLite. The point of no return is the second replica going
+     live.
+
+** Encryption at rest on PostgreSQL
+
+   Decided by the operator on 2026-12-01 (FHA-AREQ6): "we can also accept the risk of an unencrypted PostgreSQL as
+   HA setups typically don't run the hub and the database on the same
+   machine where the user runs other software."
+
+   - *Why SQLCipher was used, and where it still is.* SQLCipher was chosen
+     to make it harder for other software on the same machine to read the
+     hub's data. That threat exists where the hub shares a machine with the
+     user's own software: the self-hosted, single-node setup on SQLite. There
+     SQLCipher stays, and SDS30 continues.
+   - *The HA setup: unencrypted PostgreSQL is the recommended
+     configuration.* In an HA setup the hub and the database run on
+     dedicated hosts where no user runs other software (FHA-AREQ14), so
+     SQLCipher's threat is absent and database-level encryption is not
+     needed. PostgreSQL is not encrypted at the database level: no
+     application-level sealing, no TDE, no patched server. Search is
+     PostgreSQL's own full-text search. The operator, 2026-12-01: "running
+     without encryption is more acceptable under the circumstances that I
+     mentioned and we can document that".
+   - *What remains:*
+     - LUKS2 under the data directory, the WAL and the backup staging,
+       unlocked at boot with a key the host holds. This covers a stolen or
+       discarded disk.
+     - pgBackRest sends base backups and the WAL archive off-host,
+       encrypted by the tool (=repo-cipher=) with a key separate from the
+       volume key, so the backup host holds only ciphertext.
+     - TLS with =verify-full= on every connection: hub to database,
+       replication, backups. =pg_hba= allows only =hostssl=, from the
+       replica and database hosts.
+   - *Residual risk, accepted:* anyone who is root on a database host, or
+     who holds the hub's database credentials, reads the data. The
+     credential file on the hub hosts is readable only by the hub's user.
+   - *SDS30:* SQLCipher and SDS30's at-rest conversion continue for every
+     daemon's per-host database and for single-node hubs. A hub that moves
+     to PostgreSQL leaves its SQLite files behind at the cutover.
+
+*** Optional: storage-level encryption, the SQLCipher analogue (FHA-AREQ15)
+
+   Operator, 2026-12-01: "If there is a solution, we should offer it as an
+   option." It is documented as optional, for deployments that cannot
+   dedicate their database hosts. It is not on the default path and gates
+   nothing.
+
+   The analogue of SQLCipher: pages are encrypted on disk, and the keyed
+   server reads plaintext. A client holding database credentials reads
+   plaintext too, which is the same as SQLCipher giving plaintext to any
+   client holding its key. Another process that reads the files without the
+   key gets ciphertext. Surveyed on 2026-12-01:
+
+   | Candidate | What is encrypted | Patroni / streaming | pgBackRest | PostgreSQL FTS | Licence, packaging | Verdict |
+   |-----------+-------------------+---------------------+------------+----------------+--------------------+---------|
+   | Percona Server for PostgreSQL 17/18 with =pg_tde= | Tables using the =tde_heap= access method, with their indexes; the WAL (GA in 17.5.3). *Not* encrypted: system catalogs and temporary files that spill past =work_mem= (limitations page, pg_tde 2.2.2). | Patroni supported, with a Percona-tested configuration; a streaming replica reads the encrypted WAL. =pg_receivewal= and Barman are not supported. | Supported with =pg_tde_archive_decrypt= / =pg_tde_restore_encrypt= and =archive-async=, =archive-header-check= and =checksum-page= off. The archived WAL reaches pgBackRest decrypted, so =repo-cipher= is required (we use it anyway). | Unchanged: transparent | Open source, no licence fee. A patched server (=github.com/percona/postgres=, which adds the SMGR and WAL hooks) plus the extension. Not in nixpkgs: we would build both and follow Percona's releases, which trail upstream minors. | *Recommended option* |
+   | Cybertec PostgreSQL TDE | Whole cluster: data, WAL, temp | — | — | unchanged | Now part of the commercial CYBERTEC PostgreSQL Enterprise Edition; the open patches covered PostgreSQL 12-13 only | Out: needs a subscription |
+   | EDB TDE (EDB Postgres Advanced Server / Extended 15+) | Whole cluster: data files, WAL (CTR), temporary files | A physical replica uses the primary's keys | — | unchanged | Commercial EDB distributions | Out: needs a subscription |
+   | fscrypt (v2 policy) on the data directory | File contents and names, not metadata | transparent | transparent | unchanged | In the kernel; ext4/F2FS only (not ZFS or btrfs) | Out: per the kernel docs, once the key is added the plaintext is visible to every process that passes the permission checks, including root. Against running software it adds nothing to the 0700 data directory plus LUKS. |
+   | gocryptfs (or eCryptfs) per-user mount | File contents | — | — | — | FUSE; eCryptfs is obsolete | Out: PostgreSQL on FUSE costs fsync and I/O performance and is an unsupported configuration. Root can still read through the postgres user. |
+
+   *Recommendation for the option:* Percona Server for PostgreSQL 17 with
+   =pg_tde=.
+   - Every table encrypted: =default_table_access_method = tde_heap=, with
+     =pg_tde.enforce_encryption= on. WAL encryption on.
+   - pgBackRest uses Percona's archive wrappers, plus =repo-cipher=.
+   - The key provider. Percona labels its keyring /file/ provider for
+     development only and recommends Vault, OpenBao or KMIP for production.
+     The module supports the file provider, with the key delivered by the
+     deployment and readable only by the =postgres= user, which matches
+     SQLCipher, whose key also lives on the same machine. It also supports
+     Vault/OpenBao for deployments that want keys off the host. That is
+     another service that must be up for PostgreSQL to start.
+   - Gaps that remain: the system catalogs (schema names, statistics) and
+     spilled temporary files stay plaintext. They are covered by LUKS when
+     offline. =temp_tablespaces= can point at a tablespace on tmpfs to keep
+     spills off the disk.
+   - Cost: we build and track a patched server and stay on Percona's
+     release cadence. Citus and TimescaleDB are unavailable (we use neither).
+
+* Requirements
+
+  FHA-AREQ1..9, 12 and 15, in =specs/Durable-Execution-State-and-HA.md= §
+  10, all =[status:proposed]= on 2026-12-01. FHA-AREQ10 and FHA-AREQ11
+  (the fallback proxy's host, reserved slices on shared hosts) are
+  deployment choices. FHA-AREQ13 was withdrawn. FHA-AREQ14's general rule
+  (dedicated database hosts) is part of FHA-AREQ6.
+
+* Plan
+
+** Executors
+
+   Launched by agent-upgrades after FHA-M0. Each works in its own worktree
+   from =agents=, lands through the landing queue, and reports to the lead.
+   Five at once at most.
+
+   | Milestone | Track | Executor (proposed) | Starts | Runs in parallel with | Coordinates with |
+   |-----------+-------+---------------------+--------+-----------------------+------------------|
+   | FHA-M0 | AREQ approval | the operator, through agent-upgrades | now | — | — |
+   | FHA-M1 | Spec, inventory, issues, docs | lead (=nixos-ci-bare-003:hub-ha=) | after FHA-M0 | FHA-M2 | MRP campaign owner (MRP9 text) |
+   | FHA-M2 | Drop the legacy tables | =hub-defects@agent-upgrades= | after FHA-M0 | FHA-M1, FHA-M3 | fsa-mgr (SDS30) |
+   | FHA-M3 | History store on PostgreSQL | =hub-ha-history= (to launch) | after FHA-M1 | FHA-M4, FHA-M6 | sds3-fix (history schema), Hub-Synced-Session-Search owner |
+   | FHA-M4 | Local state to the database | =hub-ha-state= (to launch) | after FHA-M1 | FHA-M3, FHA-M6 | hub-perf-roster (lifecycle journal), vault owners |
+   | FHA-M5 | Copy tool and rehearsal | =hub-ha-migrate= (to launch) | after FHA-M2 | FHA-M3, FHA-M4 | — |
+   | FHA-M6 | Database pair as a NixOS configuration | =hub-ha-nixos= (to launch) | after FHA-M0 | FHA-M3..M5 | — |
+   | FHA-M8 | Replica-safe startup, identity, singleton leases | =hub-ha-replica= (to launch) | after FHA-M1 | FHA-M3..M6 | Durable-HA M14/M17/M18 owners |
+   | FHA-M9 | Cross-replica routing to daemons and executors | =hub-ha-replica= (continues) | after FHA-M8 | FHA-M10 | — |
+   | FHA-M10 | Cross-replica fan-out and brokers | =hub-ha-fanout= (to launch) | after HHP-M4 lands | FHA-M9 | hub-perf-lead, hub-perf-fanout (ActiveSession), mgr-substrate@fm-mgr (inbox) |
+   | FHA-M11 | MRP9 for the planning state | MRP campaign executor, with the lead | with MRP8 | FHA-M9, FHA-M10 | MRP campaign owner |
+   | FHA-M12 | LLM proxy pair and client failover | =hub-ha-proxy= (to launch, second wave; llm-ha hands its findings over, decided 2026-12-01) | after FHA-M0 | FHA-M3..M11 | ABG-M1 executor (binding crash consistency) |
+   | FHA-M13 | Rolling upgrades, client failover, the gates | lead + hub-ha-nixos | after FHA-M8..M12 | — | hub-perf-lead (harness) |
+   | FHA-M15 (optional) | Percona pg_tde option | =hub-ha-tde= (to launch) | only when a deployment needs it | anything; it gates nothing | hub-ha-nixos |
+
+** Driver briefs (released 2026-12-01, when the operator approved FHA-AREQ1..9, 12 and 15)
+
+   Waves, five executors at most at once:
+   - First wave, at approval: FHA-M2, FHA-M3, FHA-M4, FHA-M6 and FHA-M8.
+     The lead does FHA-M1 alongside them.
+   - Second wave, as first-wave slots free: FHA-M5 (after FHA-M2), FHA-M12,
+     FHA-M9 (continuing FHA-M8's executor), and FHA-M10 (once HHP-M4 has
+     landed).
+   - FHA-M11 runs with the MRP campaign's MRP8. FHA-M13 is the lead's, with
+     hub-ha-nixos.
+
+   Every brief carries these rules:
+   - Read this file, =specs/Durable-Execution-State-and-HA.md= § 10 and
+     agent-harbor's =AGENTS.md= first.
+   - Work in your own worktree from =agents=, land through the landing
+     queue, and report to =nixos-ci-bare-003:hub-ha@agent-upgrades=.
+   - Test-first: each deliverable comes with the test its verification
+     names, and a fix ships with a regression test that you have watched
+     fail on revert.
+   - Run the tests the change adds and the package tests of each crate you
+     touch, not the complete suite.
+   - Do not spawn helpers.
+   - No attribution trailers.
+   - This file describes no deployment, and briefs must not either. Fleet
+     work goes to dotfiles' =milestones/2026-12-01-Fleet-Hub-HA.milestones.org=.
+
+   - =hub-defects@agent-upgrades= (FHA-M2): drop the legacy history tables
+     left by the SDS3 cutover (issue 2026-11-22). Guard the drop with a
+     parity check against the history store, so a partial copy refuses.
+     Test =legacy_history_tables_are_dropped_only_after_parity=. The
+     migration must not run =VACUUM= itself: reclaiming the space is a
+     deployment's planned step. Coordinate with fsa-mgr (SDS30), who rewrites
+     the same file.
+   - =hub-ha-history= (FHA-M3): a PostgreSQL implementation of the history
+     store behind the trait =crates/ah-local-db/src/history/fts_store.rs=
+     implements. Use =tsvector= with a GIN index, plus =pg_trgm= where FTS5
+     trigram queries are used. Ranking and results must match FTS5 on the
+     shared corpus within a stated tolerance; state the tolerance in the
+     test. In PostgreSQL mode the server opens no =history.sqlite=. Tests:
+     =history_store_conformance_on_both_backends=,
+     =postgres_mode_opens_no_sqlite_history=. Coordinate with sds3-fix
+     (history schema) and the Hub-Synced-Session-Search owner.
+   - =hub-ha-state= (FHA-M4): give every G6 store a table on both backends
+     (gap table, "What the self-hosted single-owner server lacks"). Start
+     with the agent-notification queue and the session-queue watcher's raw
+     =SqlitePool=, because they block a read-only state directory. Then
+     move recordings in as content-addressed chunks with retention.
+     Identity, the CA and bootstrap secrets are read-only inputs the
+     deployment delivers. Tests:
+     =postgres_mode_runs_with_a_read_only_state_dir=,
+     =recordings_survive_a_replica_host_change=. Coordinate with
+     hub-perf-roster: the lifecycle journal file moves into a table with a
+     shared epoch.
+   - =hub-ha-nixos= (FHA-M6, later FHA-M13 with the lead): a NixOS
+     hub-database module with PostgreSQL 17 under Patroni and etcd
+     (=synchronous_mode= on, not strict). TLS with =verify-full= and
+     =hostssl=-only =pg_hba=. pgBackRest with =repo-cipher= and WAL
+     archiving, and a restore-drill unit. The local HAProxy router as part
+     of the hub module's replica role. Exportable alert rules. The volume
+     layout is an option: the deployment provides encrypted volumes. NixOS
+     VM tests =t_hub_pg_failover= and =t_hub_pg_backup_restore=.
+     Product-generic: no host names, addresses or fleet secrets.
+   - =hub-ha-replica= (FHA-M8, then FHA-M9):
+     - G1 first: startup reconciliation touches only sessions whose lease
+       names this node, and adopts sessions whose owner's lease has
+       expired (=crates/ah-cli/src/daemon/runtime.rs:2219=).
+     - Then G5: put each singleton under M14's explicit mode, with M11's
+       =DbClaimedShardExecutor=. Pull M17's =inventory_leases= forward.
+     - Then G7: require node identity in multi-replica mode.
+     - Tests: =restarting_one_replica_leaves_the_others_sessions_running=
+       and =each_singleton_runs_once_across_two_replicas=. These need a
+       two-process test harness on one PostgreSQL. Build it once, so that
+       FHA-M9, FHA-M10 and FHA-M13 reuse it.
+     - Coordinate with the owners of Durable-HA M14, M17 and M18.
+   - =hub-ha-migrate= (FHA-M5, second wave): =ah server db migrate= with
+     =--delta-since=, =--verify= and =--reverse=. Write a delta rule for
+     every table; the tool refuses a table without one. It opens SQLCipher
+     sources the way the server does. Document the rehearsal procedure in
+     =docs/PostgreSQL-Deployment.md=. Tests:
+     =migrate_round_trip_preserves_every_row=,
+     =migrate_refuses_a_table_without_a_delta_rule=.
+   - =hub-ha-proxy= (FHA-M12, second wave; a new driver, decided
+     2026-12-01; llm-ha hands its findings over):
+     - On the client, =[llm-proxy] urls= as an ordered list with pins,
+       failover and calm failback, and the bound account on every request.
+       Cache the registration on the device.
+     - A stateless proxy mode that refuses a disk state directory.
+     - Live load per account published to the hub.
+     - ABG-M1 (the affinity record written before =session.json=) must
+       land first.
+     - Tests: =fallback_proxy_adopts_the_bound_account=,
+       =launch_succeeds_with_hub_down_from_cached_registration=,
+       =stateless_proxy_refuses_a_disk_state_dir=.
+   - =hub-ha-fanout= (FHA-M10, second wave, after HHP-M4):
+     - The =pg_notify= change channel. The notice carries topic and
+       sequence only, never the payload, and a periodic re-read repairs a
+       lost notice.
+     - Publish only after the append's own commit, never waiting for the
+       session index.
+     - Feed the roster, inbox, lifecycle, account-limits SSE, the
+       =llm_usage= bus, PTY and plugin frames, and the asks and claims,
+       from the channel.
+     - Measure the acceptance numbers in the FHA-M10 table on the HHP
+       harness.
+     - Coordinate with hub-perf-lead and hub-perf-fanout.
+
+** Acceptance gates
+
+   Each runs in the two-replica NixOS VM tests under the production-shaped load of the HHP harness
+   (=bench/hub-hot-paths/=), with live sessions recording, daemons following
+   the lifecycle feed and wrappers on the usage stream. "Failed request"
+   means a client-visible failure /after/ the client's own retry. The
+   harness counts request outcomes and sequence-number gaps and duplicates
+   per stream.
+
+   - *FHA-AG1, rolling upgrade*: replica A is drained, upgraded and
+     restarted, then replica B, to a build with an expand migration. Pass:
+     0 failed requests, 0 gaps or duplicates in any live stream, 0 sessions
+     interrupted or failed, p99 within 2× the steady-state p99 during the
+     window.
+   - *FHA-AG2, replica loss*: one replica is killed (SIGKILL, then a power-off
+     in a VM test) at a random moment, three times per replica. Pass: 0 failed
+     requests; every live stream resumes on the other replica within 10 s with
+     no gap or duplicate; no session the dead replica held is lost (its leases
+     expire and the survivor adopts them).
+   - *FHA-AG3, MRP9 restart*: MRP9's restart-from-database test (kill the hub
+     at every step of a trace, restart on the same rows, the same decisions),
+     run against PostgreSQL. It also runs with two replicas, killing whichever
+     holds the planner-owner lease. The two-hub simulation (partition, delayed
+     notice, restart) passes.
+   - *FHA-AG4, database failover*: the primary is killed under load. Pass: the
+     standby is promoted within 30 s; no transaction a client saw committed
+     is lost; requests in flight are retried, with 0 failed after retry.
+   - *FHA-AG5, migration*: the rehearsal on a production-sized fixture
+     shows table parity (counts and hashes) and reports the stop-to-healthy
+     time. The rollback rehearsal also passes.
+   - *FHA-AG6, proxy loss*: with the primary proxy killed, then with the hub
+     also stopped, running sessions keep their bound accounts on the fallback.
+     New launches select accounts. 0 failed LLM requests after the client's
+     retry.
+   - *FHA-AG7, at rest*: the NixOS module's defaults match FHA-AREQ6 (the
+     data directory, the WAL and the backup staging on the deployment's
+     encrypted volumes, the repository encrypted by pgBackRest), and a
+     restore to a point in time succeeds.
+
+* Milestones
+
+** FHA-M0: The product requirements are decided
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] The operator approved FHA-AREQ1..9, 12 and 15 on 2026-12-01, relayed by agent-upgrades.
+
+*** Verification
+    - test_name: fha_areqs_carry_the_operators_decision
+      description: Each FHA-AREQ in specs/Durable-Execution-State-and-HA.md § 10 carries [status:approved] or [status:rejected] with the date.
+      status: passed
+
+** FHA-M1: The spec, MRP9's inventory and the defects are written
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M0 (the AREQs approved)
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] =specs/Durable-Execution-State-and-HA.md= § 8 corrected: the clustering coordinator is in this repository; what is not wired is stated (2026-12-01, with this file).
+    - [X] =specs/Durable-Execution-State-and-HA.md= § 10: the product requirements FHA-AREQ1..9, 12 and 15, as proposed (2026-12-01).
+    - [ ] § 10 extended with the change-channel design (FHA-M10), the drain protocol (FHA-M13) and the client failover rules (FHA-M12).
+    - [X] MRP9's state inventory written into =specs/Credentials-Management.md= § Placement ("Hub state inventory against MAS-INV29"). Each defect row is filed: the limit book and live load in proxy memory, and =accounts.toml= under G6 (2026-12-01). The 2026-11-14 hub-redundancy issue is marked planned in FHA-M11.
+    - [X] One issue per gap G1-G9 (=issues/2026-12-01-hub-ha-g<n>-*.org=), each naming its FHA milestone (2026-12-01).
+    - [X] =docs/PostgreSQL-Deployment.md= § "Encryption at rest" states the recommendation: in HA setups, unencrypted PostgreSQL on dedicated hosts; SQLCipher for single-host setups; storage-level encryption (Percona =pg_tde=) as an option for deployments that cannot dedicate their database hosts (2026-12-01, with this file).
+
+*** Verification
+    - test_name: every_inventory_defect_has_an_issue
+      description: Each row marked defect in the MRP9 inventory and each gap G1-G9 links an issue file that exists.
+      status: passed (checked by hand 2026-12-01: every issue link in the inventory resolves, and nine G-issues exist)
+
+** FHA-M2: The legacy tables are gone from the hub's daemon.sqlite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M0
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] A migration that drops the legacy tables the SDS3 history cutover copied and never dropped, guarded by a check that the history store holds every row first. =VACUUM= afterwards, in a planned window.
+    - [ ] The live data size of =daemon.sqlite= measured and recorded here; it sets FHA-M5's copy budget.
+
+*** Verification
+    - test_name: legacy_history_tables_are_dropped_only_after_parity
+      description: On a fixture with legacy tables and a partial history copy, the migration refuses; with full parity it drops them, and the server starts and serves the history.
+      status: pending
+
+** FHA-M3: Chat history runs on PostgreSQL
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
+    - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
+
+*** Verification
+    - test_name: history_store_conformance_on_both_backends
+      description: The history store's conformance suite runs against SQLite and PostgreSQL and gives the same results for writes, pagination and search.
+      status: pending
+    - test_name: postgres_mode_opens_no_sqlite_history
+      description: A server started with AH_HUB_POSTGRES_URL serves history and search with no history.sqlite created in its state directory.
+      status: pending
+
+** FHA-M4: In PostgreSQL mode the server keeps no state in local files
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Tables, on both backends, for the G6 stores: the agent-notification queue, the session-queue watcher (through the dialect layer, not a raw =SqlitePool=), the lifecycle journal and its epoch, the safety-action store, webui password and passkeys, API keys, connector proposals, manager conversations, the AREQ stage clock, and the account registry the account-limits view reads.
+    - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
+    - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
+    - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
+
+*** Verification
+    - test_name: postgres_mode_runs_with_a_read_only_state_dir
+      description: A server on PostgreSQL with its state directory mounted read-only (logs elsewhere) completes the server e2e smoke suite.
+      status: pending
+    - test_name: recordings_survive_a_replica_host_change
+      description: A recording written through server A is read in full through server B on the same database, with a different state directory.
+      status: pending
+
+** FHA-M5: The copy tool is built, and the cutover and rollback can be rehearsed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M2, FHA-M3, FHA-M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =ah server db migrate --from <sqlite path> --to <postgres url>= with =--delta-since=, =--verify= and =--reverse=, as in "The copy tool" above. It reads the SQLCipher key the way the server does.
+    - [ ] The table list with each table's delta rule. A table with no safe rule fails the tool.
+    - [ ] The rehearsal procedure, documented in =docs/PostgreSQL-Deployment.md=: a full copy of a backup, an hour of synthetic writes, the delta, verification, the measured stop-to-healthy time, then the reverse delta and a start on SQLite. Each deployment runs it on a copy of its own database before its cutover.
+    - [ ] The daemon upload buffer sized for a stated cutover length (configurable), with a test that a daemon loses no upload across a hub stop of that length.
+
+*** Verification
+    - test_name: migrate_round_trip_preserves_every_row
+      description: A fixture database with every table populated is copied to PostgreSQL, written to, reverse-delta'd to SQLite, and both sides hash equal per table.
+      status: pending
+    - test_name: migrate_refuses_a_table_without_a_delta_rule
+      description: A schema with a table missing from the delta rules makes the tool exit non-zero before copying.
+      status: pending
+    - FHA-AG5 on a production-sized fixture.
+
+** FHA-M6: The PostgreSQL pair is a supported NixOS configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M0
+   :complexity: medium
+   :END:
+
+   The product half of running the pair. Placing it on real hosts is each
+   deployment's work.
+
+*** Deliverables
+    - [ ] The NixOS hub-database module: PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
+    - [ ] The local router on each replica host (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
+    - [ ] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age.
+
+*** Verification
+    - test_name: t_hub_pg_failover (NixOS VM test)
+      description: Two database nodes plus etcd; killing the primary promotes the standby within 30 s, a write committed before the kill is present after it, and a client through the local router reconnects.
+      status: pending
+    - test_name: t_hub_pg_backup_restore (NixOS VM test)
+      description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node, and restored replicas start behind the M20 restore barrier.
+      status: pending
+
+** FHA-M8: A replica starts, stops and runs singletons as one of two
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] G1: startup reconciliation interrupts only the sessions whose lease names this node, and adopts sessions whose owner's lease has expired. Running sessions are leased in =server_nodes= with database time (M4 leases; M18's reconnecting-lease rule).
+    - [ ] G5 and FHA-AREQ8: each singleton job under a lease with a fencing term, through M14's explicit mode switch set to DB-claimed active-active and M11's =DbClaimedShardExecutor=. M17's =inventory_leases= is a prerequisite and is pulled forward.
+    - [ ] G7: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= required (refused when missing) in multi-replica mode. The PID file and volume check are per node.
+    - [ ] Pre-warm dedupe by a unique key instead of list-then-create.
+
+*** Verification
+    - test_name: restarting_one_replica_leaves_the_others_sessions_running
+      description: Two ah server processes on one PostgreSQL database each run sessions; restarting B leaves A's sessions running and B's sessions are re-adopted or resumed, never marked interrupted while their lease is live.
+      status: pending
+    - test_name: each_singleton_runs_once_across_two_replicas
+      description: With two replicas, each singleton job's effects carry a single fencing term at a time; killing the holder moves the job to the other replica within one lease period.
+      status: pending
+
+** FHA-M9: Requests reach the daemon or executor wherever it is connected
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] G2: presence of daemons and executors as rows with the owning node and a lease. The reconciler's liveness check reads the rows.
+    - [ ] Requests for a daemon or executor on another replica go through M5's durable command queue and =OwnerRouter=, enabled in the hub's mode, not only for BYO executors. Request/response calls with a deadline use a direct mTLS forward between replicas, picked by the owner row.
+    - [ ] After a replica dies, its daemons reconnect to the survivor, and the rows move with them.
+
+*** Verification
+    - test_name: a_request_on_a_reaches_a_daemon_connected_to_b
+      description: With a daemon connected to replica B, a REST request to replica A that needs the daemon succeeds.
+      status: pending
+    - test_name: reconciler_on_a_does_not_reap_bs_executor
+      description: An executor connected to B is never reaped by A's reconciler while its presence lease is live.
+      status: pending
+
+** FHA-M10: Live events and brokers work across replicas
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M8, HHP-M4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The change channel: on commit, an append to =session_events= (and to each other live table) issues =pg_notify= with the topic and the sequence number. Each replica's =ActiveSession= topic publishes remote events read by sequence number from the database. Payloads are never sent through NOTIFY (its 8 KB limit). A periodic re-read repairs a lost notice. The delay bound is stated and measured.
+    - [ ] The ordering rule, agreed with hub-perf-lead on 2026-12-01: a replica publishes an event to its subscribers, local or remote, only after the event's row commits. HHP-M4's in-memory topic stays; only the publish moves after the commit. With PostgreSQL's group commit this adds one commit, a few milliseconds. In return, =Last-Event-ID= resume is exact across replicas, because no client ever holds a sequence number the database lacks. Rejected alternative: a resume that tolerates a missing sequence number, which cannot tell a gap from a lost event. The commit subscribers wait for is the append's own durability: the =events.ahr= write plus the database commit of the event's row. They never wait for the session index: HHP-M5's batched writer (500 ms debounce, batches of 64 sessions) maintains derived search state, and neither an append nor its publish waits for it (hub-perf-lead, 2026-12-01).
+    - [ ] The roster, inbox, lifecycle feed, account-limits SSE, =llm_usage= bus, PTY/terminal and plugin frames fed by the change channel. The lifecycle journal's epoch is shared, so a client that moves replica does not resync.
+    - [ ] G4: context asks, account switch asks, inbox claims and manual refreshes become database rows with deadlines, and are delivered by notice.
+
+*** Verification
+    - test_name: subscriber_on_a_sees_events_appended_on_b_in_order
+      description: 1,000 events appended concurrently through B are received through A exactly once, in sequence order.
+      status: pending
+    - test_name: follower_switching_replica_resumes_without_gap
+      description: A follower on A that reconnects to B with Last-Event-ID receives exactly the missed events.
+      status: pending
+    - test_name: proxy_polling_b_receives_an_ask_posted_on_a
+      description: A context ask posted on A is delivered to a proxy polling B before its deadline.
+      status: pending
+    - test_name: no_subscriber_sees_an_uncommitted_event
+      description: A replica killed between accepting an event and committing it leaves no subscriber, on either replica, holding that event's sequence number; the producer's retry commits it once.
+      status: pending
+    - Acceptance numbers. Agreed with hub-perf-lead on 2026-12-01. Measured with the HHP harness (=bench/hub-hot-paths/=, =ah-hub-loadgen=) at the reference workload on two replicas, with followers spread evenly across them. =ah-hub-loadgen= counts sequence-number gaps and duplicates per stream and reports them in its JSON.
+      | Measure | Target |
+      |---------+--------|
+      | Commit-to-subscriber latency, same replica (the cost of publishing after the commit) | p50 ≤ 5 ms, p99 ≤ 20 ms |
+      | HPA-AREQ2's fan-out target, append accepted to frame on every subscriber's socket. With publish-after-commit, "accepted" includes the commit. | p99 ≤ 20 ms plus the measured commit p99 (on PostgreSQL, one group commit; HPA-AREQ2 targets the whole append, the =events.ahr= write plus the row's commit, at p50 ≤ 2 ms, p99 ≤ 10 ms) |
+      | Commit-to-subscriber latency, other replica (notice plus read by sequence number) | p50 ≤ 20 ms, p99 ≤ 100 ms |
+      | End-to-end append-to-follower latency against single-replica HHP-M4 on the same hardware | p99 no worse than 1.25× |
+      | A lost notice is repaired by the periodic re-read within | 1 s (re-read interval ≤ 500 ms) |
+      | Gaps and duplicates per stream over a 30-minute run, including one replica switch per follower | 0 and 0 |
+      | Database load of the change channel at 10× the reference ingest (370 KB/s of appends) | ≤ 0.25 core on the primary, NOTIFY queue below 10 % |
+      | Replica switch: a follower that reconnects to the other replica receives its first missed event within | 1 s of connecting |
+
+** FHA-M11: The planning state lives in the database (MRP9 on the hub)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP8, FHA-M8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] MRP8's planner built database-first: =reserve_plan= rows with =(owner, term, epoch)= lineage, the admission owner's opened-session ledger, reservations and the burn model as rows. The planner-owner and claim-executor leases come from FHA-M8.
+    - [ ] The limit book as hub rows that each proxy writes (its 429s and windows) and reads, so two proxies share one book while the hub is up. The proxy keeps a local copy for when the hub is down (FHA-M12).
+    - [ ] MRP9's deliverables: the inventory test, the restart-from-database test, the change-channel protocol (shared with FHA-M10) and the two-hub simulation.
+
+*** Verification
+    - =crates/ah-capacity-planner/tests/hub_state_inventory.rs= and =hub_failover_sim.rs= (MRP9's named tests), against PostgreSQL.
+    - FHA-AG3.
+
+** FHA-M12: The LLM proxy runs as a pair with client failover
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Client: =[llm-proxy] urls= (an ordered list; =url= stays as a one-element alias) with both CA pins. Failover after a connect failure or a deadline, with calm failback (HA-Q4 of 2026-11-18). The client never falls back to direct provider access.
+    - [ ] Every proxied request carries the session's bound account. The proxy's selection order already puts a named account first (=selection.rs:12-24=), so the fallback adopts the binding. ABG-M1 (affinity record written before =session.json=) lands first.
+    - [ ] The proxy registration (both URLs, both CA fingerprints) cached on each device with its expiry, so launches work while the hub is down.
+    - [ ] Each proxy publishes its live load per account to the hub, and reads the other's through the view.
+    - [ ] A stateless proxy mode: =StateDirectory= must be tmpfs (startup refuses a disk path); credentials and token answers come from the hub or the vault at start into RAM, so a fallback must be warm /before/ the hub goes down; TLS accepts ChaCha20 for hosts without AES-NI. (FHA-AREQ9)
+    - [ ] =rotate-ca= issues a proxy CA covering several proxy names, and clients accept the pin list.
+
+*** Verification
+    - test_name: fallback_proxy_adopts_the_bound_account
+      description: A session bound to account X on proxy P keeps account X on proxy F after P is killed, with no selection event on F.
+      status: pending
+    - test_name: launch_succeeds_with_hub_down_from_cached_registration
+      description: With the hub stopped, ah launches through the proxy pair using the cached registration.
+      status: pending
+    - test_name: stateless_proxy_refuses_a_disk_state_dir
+      description: The proxy in stateless mode refuses to start when its state directory is not tmpfs.
+      status: pending
+    - FHA-AG6.
+
+** FHA-M13: Rolling upgrades, client failover and the two-replica gates
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-M8, FHA-M9, FHA-M10, FHA-M11, FHA-M12
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] G9: the drain protocol. A draining replica stops accepting, answers readiness =false=, hands off its daemon streams and topics (clients reconnect to the other replica), releases its leases and exits. Migrations are expand/contract, enforced by a test that runs the previous release against the new schema.
+    - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader), tried in order, with the role name first.
+    - [ ] The NixOS hub module supports a replica role: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= set, the local router to the primary, readiness for the deploy to wait on, and a one-replica-at-a-time upgrade order.
+    - [ ] FHA-AG1, AG2, AG3 and AG6 pass in the two-replica NixOS VM tests under the hot-path harness. Each deployment repeats them on its own hosts.
+
+*** Verification
+    - test_name: previous_release_runs_on_the_new_schema
+      description: The previous release's server passes the e2e smoke suite against a database migrated by the new release.
+      status: pending
+    - test_name: drain_hands_off_without_a_failed_request (NixOS VM test, two replicas)
+      description: Under the harness load, draining and restarting each replica in turn fails no request and leaves no stream with a gap.
+      status: pending
+    - FHA-AG1, FHA-AG2, FHA-AG3, FHA-AG6 in the NixOS VM tests.
+
+** FHA-M15 (optional): Storage-level encryption with Percona pg_tde
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FHA-AREQ15 approved, FHA-M13
+   :complexity: large
+   :optional: t
+   :END:
+
+   Not on the default path; nothing waits for it. Scheduled when a deployment that cannot dedicate its database hosts needs it, or on the operator's request.
+
+*** Deliverables
+    - [ ] Nix packages for Percona Server for PostgreSQL 17 (from =github.com/percona/postgres= at a release tag) and =pg_tde=. Their licences checked and recorded. A pin updated with each Percona release, with an alert when it lags the upstream minor by more than 30 days.
+    - [ ] A NixOS module switch (=services.agent-harbor.database.tde.enable=): the server package swapped in; =shared_preload_libraries= with =pg_tde=; =default_table_access_method = tde_heap=, =pg_tde.enforce_encryption= on, WAL encryption on; the file key provider with a key the deployment delivers (=postgres=-only, 0400), or Vault/OpenBao; a =temp_tablespaces= tablespace on tmpfs.
+    - [ ] Patroni settings from Percona's tested configuration; pgBackRest with =pg_tde_archive_decrypt= / =pg_tde_restore_encrypt=, =archive-async=, =archive-header-check= and =checksum-page= off, and =repo-cipher=.
+    - [ ] The copy tool (FHA-M5) writing into =tde_heap= tables, so a cutover can go straight to the option. A conversion path for an existing unencrypted cluster (=ALTER TABLE ... SET ACCESS METHOD tde_heap=, a rewrite) with its downtime measured.
+
+*** Verification
+    - test_name: t_hub_pg_tde_failover (NixOS VM test)
+      description: Two Percona pg_tde nodes under Patroni with etcd. Killing the primary promotes the standby, and a write committed before the kill is present after it.
+      status: pending
+    - test_name: t_hub_pg_tde_backup_restore (NixOS VM test)
+      description: A pgBackRest full backup plus WAL archive of an encrypted cluster restores to a point in time on a fresh node holding the key, and the restored data matches.
+      status: pending
+    - test_name: tde_files_hold_no_plaintext
+      description: After the server e2e suite with marker strings in prompts, events, history and recordings, no marker appears in any file under the data directory or in pg_wal, except for the documented gaps (catalogs, temp files), which are listed.
+      status: pending
+    - test_name: history_store_conformance_on_pg_tde
+      description: The history store's conformance suite, full-text search included, passes on the Percona server with every table tde_heap.
+      status: pending
+
+
+* Coordination
+
+  - *hub-perf-lead* (Hub-Hot-Path-Performance). HHP's in-memory topics,
+    roster and views stay as the fast path. Under FHA-AREQ3 they must be
+    caches that a replica rebuilds from rows plus the change channel. Agreed
+    on 2026-12-01: events are published only after the append's own commit,
+    never waiting for the session index (FHA-M10). The lifecycle journal's
+    file (HHP-M3) moves into the database. =ah-hub-loadgen= counts
+    sequence-number gaps and duplicates per stream, so every FHA gate runs
+    on the HHP harness. On PostgreSQL, group commit is the database's own.
+  - *fsa-mgr* (SDS30, the gated at-rest conversion). SQLCipher stays for
+    single-node hubs and for every daemon's per-host database (FHA-AREQ6).
+    A hub that moves to PostgreSQL leaves its SQLite files behind at its
+    cutover. FHA-M2's drop of the legacy tables should land before any
+    further rewrite of a hub's =daemon.sqlite=.
+  - *llm-ha@main-manager* (the ledger's LLM-HA owner). FHA-M12 implements
+    LLM-HA's product side. Agent-upgrades and main-manager decide whether
+    llm-ha executes FHA-M12 or hands it over.
+  - *MRP campaign owner*: FHA-M11 is MRP8/MRP9 built against PostgreSQL. The
+    MRP15 follow-on ("the hub-redundancy follow-on file") is this file.
+  - *Durable-HA M14/M17/M18/M20 owners*: FHA-M8 pulls M14 and M17 forward.

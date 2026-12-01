@@ -753,6 +753,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_session_events`: its event log;
 /// * `cloud_event_sink_checkpoints`: what each sink received.
 ///
+/// The cloud-session launcher's records (Claude-Code-Web.md § Design:
+/// preflight, launcher and depletion policy, CLD-M3; migration
+/// `20261130000100_cloud_launcher`):
+///
+/// * `cloud_account_records`: preflight results and usage readings, shared
+///   through `/api/v1/cloud-sessions` by the open server only;
+/// * `cloud_launches`: the host gate's launch log, kept in a device's own
+///   database and served by no route.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -883,7 +892,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 52] = [
+const UNSERVED_TENANT_TABLES: [&str; 54] = [
     "agents",
     "runtimes",
     "operations",
@@ -911,6 +920,8 @@ const UNSERVED_TENANT_TABLES: [&str; 52] = [
     "cloud_session_watch",
     "cloud_session_events",
     "cloud_event_sink_checkpoints",
+    "cloud_account_records",
+    "cloud_launches",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
