@@ -14,6 +14,7 @@ import type { SettingsServices } from './services';
 export const SETTINGS_TABS = [
   { id: 'general', label: 'General' },
   { id: 'voice', label: 'Voice' },
+  { id: 'notifications', label: 'Notifications' },
   { id: 'keyboard', label: 'Keyboard Shortcuts' },
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
