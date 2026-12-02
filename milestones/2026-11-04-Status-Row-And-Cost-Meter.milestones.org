@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M4 landed on agents at b925790842e (2026-11-14). M13 landed at 6736447b24a (2026-11-14), so M7's Switch Account dependency is met. M11 (per-agent side-call catalogue) landed on agents on 2026-11-15. Queue on nixos-ci-bare-001: M6 (in progress on a separate worktree), then M7. M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. On nixos-ci-bare-003, M9 and M10 (leader key, LRK-AREQ2, approved by the operator 2026-11-11) are reviewed and landed, M15a (the shared status-row popup, SVSB-AREQ11) and M15 (the version item and version popup, SVSB-AREQ12, approved by the operator 2026-11-15) are reviewed and landed through the landing queue. On nixos-ci-bare-003, M2d (the usage feed's reconnect loop) and M2c (the remote proxy's usage posts that timed out at the pin 22 hub) are reviewed and landed through the landing queue. M2d needs a new =agent-harbor= pin and a restart of m4's recorders to take effect; M2c NEEDS-DEPLOY: the hub's server and the proxy host's llm-api-proxy. On nixos-ci-bare-003, M2e (the remote proxy keeps the usage records the hub does not take in a backlog bounded by size, kept in its state directory during an outage, instead of giving up after five posts) is reviewed and lands through the landing queue, owned by this campaign at the request of agent-upgrades and proxy-age-mgr; it needs only the proxy host's llm-api-proxy deployed, and M9b follows it. On nixos-ci-bare-003, M15b (the =.ahr= replay viewer's leader, ah-agent-record.md §6.0.5 LRK-AREQ9, with its leader-mode row, the version popup in a replay and the attach viewer's version popup, Session-Viewer-Status-Bar.md SVSB-AREQ12) is reviewed and lands through the landing queue; the operator decides whether the replay viewer should open with its instruction overlay closed (issues/2026-11-17-the-replay-viewer-opens-with-its-instruction-overlay-focused-so-its-leader-does-nothing-until-esc.org). M9b and M9c (the intents layer, =404a80ea99a4=) are landed on nixos-ci-bare-003 (per-viewer widget content; =ah config= warns of an undeclared contributed widget; the intents layer approved by the operator on 2026-11-25), and M10's =a= follower is wired by M7 with the account popup. On nixos-ci-bare-003, M6b (the operator's decisions of 2026-11-23: a subscription request's real cost is its plan cost, shown as =≈$=, with the estimate's state and interval in the cost popup and a =planEstimate= basis in the usage summary; the plan-worth listing covers every plan, model class and mode with observations or a prior; plan tiers mapped by evidence, assumed until the operator confirms them; no WebUI plans view) is reviewed and landed on agents in a5baec93b77f (2026-11-29), with its review's fixes (one shared =AppState= in the router's middleware; read-then-write SQLite transactions that take the writer first); it NEEDS-DEPLOY: the hub's server and the =ah= binary (the viewer) go out together. On nixos-ci-bare-003, M6c (the window meter's weight per token kind fitted from fleet data, then the prior rescaled to each account's cache mix) is landed on agents with M6b in a5baec93b77f (2026-11-29); its first part was reviewed on 2026-11-28, and its second part, the operator's answer of 2026-11-29, reviewed on 2026-11-29, fits every hypothesis of how a provider meters its accounts (H1 a scale per account, H2 a scale per plan, H3 weights per account, H3c weights per plan cohort, H4 a scale per account and day), compares them by BIC with a held-out guard and records weights only under the hypothesis the evidence supports. It NEEDS-DEPLOY the proxy host's =llm-api-proxy= (=ah_llm_proxy_account_tokens_total= with its =plan= label); what is left of M6c is, in order: deploy that proxy; collect several days of that counter in Prometheus; export a fixture and run the comparison, which fits every hypothesis (=cargo run -p ah-credentials --features test-support --example meter_weights=), and a reviewed change records weights only if the verdict supports a hypothesis under which the provider's accounts share them. Until then every prior stays =unrescaled=, and the 2026-11-15 issue stays open.
-  :last_updated: 2026-11-29
+  :last_updated: 2026-12-01
   :current_milestone: M6c
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with Switch Account, a shared TUI picker and account picker, and WebUI parity for the cost, context and runway features.
   :manager: @ah-status-row
@@ -95,6 +95,8 @@
    2026-11-23 (manager): M2e, approved by the operator, is this host's top priority: during the hub outage of 2026-11-22 (22:38 to 22:44) the remote proxy on macbook-2012 gave up on 24 usage batches, 395 records, after five refused posts each (issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org). agent-upgrades and proxy-age-mgr asked this campaign to own it.
 
    2026-11-27 (manager): M6c starts on nixos-ci-bare-003 in a fresh worktree from =origin/agents= with M6b merged, before M6b lands. Its prerequisite, =ah_llm_proxy_account_tokens_total=, is not on agents (EWS12's usage families count upstream exchanges with a model label, not the served requests per account), so M6c adds it first, then the regression of =utilization_ratio= movement on served tokens by kind across accounts and the prior's rescale. Heavy steps run one at a time on arch, under its lock.
+
+   2026-12-01 (manager): M9g's deliverables 1 and 2 are done and its verification passes; it stays in progress only for deliverable 3, removing the temporary =/api/v1/marketplace/extras= alias and the browse response's old =extras= field, which waits on the agent-harbor.com website being redeployed. Its parts landed as =a19f9e27a731=, =b2b6e6c83eb8= and =0c71efd6e45f= (=status-bar-m9g2=: the "no extras surface is left" check, seen failing first; the website on the new route; =ExtraSku= and =ExtraCta= renamed; the browse response sending both field names), and =status-bar-m9g3= renames the remaining WebUI and website identifiers and copy.
 
    2026-11-29 (manager): M9f and M9d are completed: status-bar-m9b landed on =agents= in the consolidated landing as =b19904bcb527= (18:34 UTC). M9d's end-to-end popup test went to M9e and is now M9h's. M9g is in progress on status-bar-m9g, merged with =agents= and pushed for the landing queue.
 
@@ -367,13 +369,74 @@
    LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
 
 *** Deliverables
-    - [ ] The proxy stamps a per-capture-session =seq= on each usage record from 1, kept with the backlog across a restart (=usage-backlog.json=).
+    - [ ] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
+    - [ ] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
+    - [ ] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
+    - [ ] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
     - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
     - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
+    - [ ] The recorder ignores a =seq= it holds with the same request id (a re-post), and keeps a record whose =seq= goes backwards with a new request id, counting it once and marking the figures partial from there; it never drops a record for its =seq=.
+    - [ ] The session event route serves the live tail without first loading the whole history: a device recorder's =GET /api/v1/sessions/{id}/events= stalled while the hub loaded the session's history (main-manager, 2026-12-01; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=, "Separate bugs on the read path" 1; the same pattern as =issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org=). Needed whichever way the hub keeps records: a record a recorder cannot read is late, or lost at the next restart.
+    - [ ] Recorders stop looping on =404= from the same route: a session the hub does not serve is retried on LRC-AREQ1's refusal backoff (the step grows to 5 minutes), and the hub answers =404= only for a session it will not serve, not for one whose stream it has not yet set up (same issue, item 2).
 
 *** Verification
     - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
       description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap.
+      status: pending
+    - test_name: a_dropped_record_leaves_a_counted_hole
+      file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
+      description: records stamped 1-4 where the queue is full at record 2 and the hub answers the post holding record 4 with a final =4xx=; the posted =seq= values are 1 and 3, and =ah_llm_proxy_usage_feed_dropped_total= counts one =queue_full= and one =refused=. Control: with room and a =200=, 1-4 are posted and nothing is counted.
+      status: pending
+    - test_name: the_seq_counter_survives_a_proxy_restart_without_a_backlog
+      file: =crates/llm-api-proxy= tests (selection-and-accounts)
+      description: a capture session's records 1-3 are posted and taken (the backlog file is removed); the proxy restarts and the session's next record is stamped 4, read from =usage-seq.json=. Control: with =usage-seq.json= removed before the restart the next record is stamped 1, which the reader test below handles.
+      status: pending
+    - test_name: a_repost_keeps_its_original_seq
+      file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
+      description: a batch of records 5-8 answered =400 llm_usage_item_invalid= for record 7 is split and re-posted; the hub receives 5, 6 and 8 with those numbers, and record 7 is counted =refused=. Variant: a backlog re-post after a timeout carries the same numbers as the first post.
+      status: pending
+    - test_name: the_reader_ignores_a_reposted_seq_and_keeps_a_backward_one
+      file: the recorder's live usage feed tests (=ah_tui::live_usage_feed=)
+      description: after 1-3, a second 3 with the same request id is ignored and the figures stay complete; then a 2 with a new request id (a reused number) is kept, counted once, and marks the figures partial. Control: a stream of 1-3 with no repeat stays complete.
+      status: pending
+    - test_name: the_event_stream_serves_the_live_tail_before_the_history_loads
+      description: a session with a large stored history (thousands of events) and a live record posted while its stream opens; the record reaches the reader within a second of the post, before the history load finishes. Control: the same session with a small history.
+      status: pending
+    - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
+      description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
+      status: pending
+
+** M2g: Optional durable usage records at the hub (LRC-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2f
+   :END:
+
+   LLM-Request-Capture.md LRC-AREQ7 (operator decision, 2026-12-01: "persistence should be optional and disabled by default"; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=). With =llm-proxy.persist-usage= on, the hub commits each post's usage records as database rows before it answers, so a hub restart, or a session no recorder reads, loses none; off (the default), today's behaviour stands and M2f's =seq= gap is the only trace. FHA-M10 (Hub HA on PostgreSQL) defers its cross-replica fan-out of usage records to this milestone, and an HA hub turns the setting on. The proxy side does not change: selection-and-accounts own =crates/llm-api-proxy/src/remote/usage_feed.rs= and test the real hub in both modes on their side; their LSM8-D16 splits a batch refused with =400 llm_usage_item_invalid=.
+
+   Governing text: LLM-Request-Capture.md LRC-AREQ7 and LRC-AREQ1 ("Remote proxy"); REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage= ("Stored records"); Configuration.md § =[llm-proxy]= Section (server).
+
+*** Deliverables
+    - [ ] The server settings =llm-proxy.persist-usage= (boolean, off) and =llm-proxy.usage-retention-days= (integer, 30), read by =ah-rest-server= and =ah server start= through =ServerConfig::apply_llm_proxy_section=, from the layers =allow-plain-http= is read from.
+    - [ ] A migration adding =llm_proxy_usage_records=: organization, session, =requestId=, =seq=, capture session, owner, the record as posted and its write time; unique on (organization, session, =requestId=), indexed for a session's rows in (capture session, =seq=) order and for the retention sweep.
+    - [ ] With the setting on, =POST /api/v1/llm-proxy/usage= writes its records with one batched =INSERT … ON CONFLICT DO NOTHING= in one transaction and answers after the commit; the answer covers the whole post or none; a re-posted record is counted in =accepted= ("taken") and not forwarded again; a capture session's notice is not stored as a usage row.
+    - [ ] The commit is bounded at 5 seconds: past it the hub answers =503= with =Retry-After=; a saturated writer answers =429= with =Retry-After= without trying; a busy hub never answers a final =4xx=.
+    - [ ] A malformed item refuses its post with =400= and the stable code =llm_usage_item_invalid= naming the item and field, in either mode.
+    - [ ] After a restart, =GET /api/v1/sessions/{id}/events= serves the session's stored rows in (capture session, =seq=) order before the live records; the device recorder and the WebUI receive them and count each request id once.
+    - [ ] A retention sweep deletes rows older than =usage-retention-days= days, and a session's rows go with the session.
+
+*** Verification
+    - test_name: a_hub_restart_between_post_and_read_loses_no_usage_record
+      file: an =ah-rest-server= integration test with a real database, restarting the hub
+      description: written first and seen failing. With =persist-usage= on, the proxy's client posts five records of one capture session (=seq= 1-5) and the hub answers =200=; the hub restarts before any reader connects; a reader then opening the session's event stream receives all five in =seq= order, and no gap marker. Control: the same run with the setting off reads no records and a gap for =seq= 1-5 when the next record (=seq= 6) arrives.
+      status: pending
+      vacuity_guard: the control with the setting off shows the gap, so the test can fail.
+      negative_control: a re-post of the same five records after the restart is answered =200= with =accepted= 5, stores no new row and forwards nothing again.
+    - test_name: a_busy_hub_answers_transiently_and_never_acknowledges_an_uncommitted_post
+      description: with the write lock held past 5 seconds, a post is answered =503= with =Retry-After= and no row of it is visible; once the lock is released the re-post is answered =200= and all of its rows are committed. A malformed record refuses the post with =400 llm_usage_item_invalid= naming its index.
+      status: pending
+    - test_name: stored_usage_records_expire_after_the_retention_bound
+      description: with =usage-retention-days= 1, a row written two days ago (clock-controlled) is deleted by the sweep and a row written today is kept; deleting the session deletes its rows.
       status: pending
 
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
@@ -1189,14 +1252,15 @@
    Governing text: REST-Service/API.md § Extensions; CLI/extensions.md; the open items of =2026-09-25-Extensions.milestones.org= M3 to M6.
 
 *** Deliverables
-    - [ ] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
-    - [ ] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
+    - [x] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
+    - [x] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history. Done (2026-12-01): the last surfaces went with =status-bar-m9g2= (the website's browse call, =ExtraSku=, =ExtraCta=) and =status-bar-m9g3= (=listExtras=, the WebUI's =extras= tab ids, services, test ids and launch-options props, and the website's "Extras Marketplace" copy). Uses of the word left in the code mean something else (a notification's =payload.extras=, the migrations that read a retired =extras= key) or are local names (the TUI settings dialog's =extras= state); the platform repository's copy of the Marketplace view model keeps its names until =issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org= is done.
+    - [ ] 3. The temporary aliases go once the website is redeployed. The agent-harbor.com website's source calls =GET /api/v1/marketplace/extensions= and reads the browse response's =extensions= field; until the build that does is deployed, the server keeps =/api/v1/marketplace/extras= as an alias and sends the browse response's catalog under both =extensions= and the old =extras= (manager, 2026-12-01; REST-Service/API.md § Extensions; =issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org=). Once it is deployed, the alias, the old field and their =ALLOWED= entry in the check are removed.
 
 *** Verification
     - test_name: no extras surface is left
-      file: a repository check run by the test suite
+      file: =crates/ah-extensions/tests/no_extras_surface.rs=
       description: No =ah-extra.json= reader, =/api/v1/extras= or =/api/v1/plugin/extras= route, =ah extras= alias or =Extra*= public type remains outside recorded history and the aliases the manager approved.
-      status: pending
+      status: passing (2026-12-01, =status-bar-m9g2=): written first and seen failing on agents (the website's =/marketplace/extras= call, =ExtraSku= twice, =ExtraCta=), passing after the rename; =ALLOWED= holds only the temporary =/api/v1/marketplace/extras= alias and its spec line (deliverable 3).
       vacuity_guard: The check finds a planted =/api/v1/extras= route.
       negative_control: History notes in milestones and dated spec notes are not reported.
 
@@ -1214,7 +1278,7 @@
 *** Deliverables
     - [ ] 1. The viewer registry. Each session viewer (the live recorder's view, =ah session view=, =ah session attach=, the =.ahr= replay viewer) registers with the user's daemon like a dashboard (daemon-chosen id, peer-credential pid and uid, its own =processStartTime=, bound to its connection, renewed every 3 s), naming the session it shows and updating it when that changes.
     - [ ] 2. Delivery. A decided session popup or account switch is delivered to the live viewers of its session, the most recently focused first (=delivered= or =no-viewer=); the viewer opens the popup, or its account popup with Switch Account's confirmation and =to= preselected, and its window is brought forward as a dashboard's is.
-    - [ ] 3. The app's fallback. With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
+    - [X] 3. The app's fallback (built on status-bar-m9e as eb2b2bed93, 2026-12-02: the task page reads =?panel=cost|context|account= and opens that popup; the parser and route tests pass, and the TaskDetails stories pass 86 of 87, the failing CardForkMode also failing on the base, issues/2026-12-02-card-fork-mode-story-play-test-fails-on-the-base-commit.org). With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
     - [ ] 4. Confirmations from =os=. A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
 
     Status note (2026-11-29): M9e is in progress, not completed. Its code is on
@@ -1272,20 +1336,22 @@
 
    Governing text: Intents.md § Where the layer runs ("Dispatch", authoritative 2026-11-29); Plugin-Framework.md § Per-viewer slot content (protocol 1.4); Handling-AH-URL-Scheme.md § Intent delivery to session viewers.
 
+   Status (2026-12-01): in_progress. Landed: the viewed path (deliverable 1), as 6320f24a00f9 on agents. Its evidence: plugin_intent_grants 4/4 and ah-tui account_switch_picker 9/9, both on the merged base ce965cf7cf. Deliverable 2 (the any path) is built on the existing daemon channel (REST-Service/API.md, kind =viewerIntent=; Intents.md § Where the layer runs), and its unit tests pass. Open: the M9d end-to-end test (=plugin_intent_end_to_end=) runs the real host and the HTTP routes, including the grant revocation through =POST /extensions/{name}/grants/revoke=; its result is recorded in the verification items below. 2026-12-02: the any path's daemon-process test passes with one attached viewer, and it failed before the tenant fix (=plugin_intent_tenant_org=, =granted_intent_reaches_viewer_m9h=); both are committed on status-bar-m9h (a70d39e1e8, 0d55cf4488), not yet landed. Open: the two-viewer daemon run, the ah-tui revocation check, and the notice-route check.
+
 *** Deliverables
-    - [ ] 1. The viewed path. The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
+    - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
     - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
     - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
-      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension installed through the one install path (M9f)
+      file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
       status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
-      file: =crates/ah-rest-server= and =crates/ah-cli= tests with the real daemon and a real session viewer
+      file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
       status: pending
       vacuity_guard: The other session's viewer is asserted unchanged.

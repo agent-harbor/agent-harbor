@@ -180,7 +180,7 @@ export function TenantList(props: TenantListProps) {
             <select
               value={statusFilter()}
               onChange={e => setStatusFilter(e.currentTarget.value as TenantStatus | '')}
-              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-2 pr-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
               aria-label="Filter by status"
             >
               <option value="">All Statuses</option>

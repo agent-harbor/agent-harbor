@@ -8257,6 +8257,40 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8479,6 +8513,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
         }
     }
 
@@ -11386,16 +11421,35 @@ pub struct MarketplaceExtensionSummary {
 }
 
 /// Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
-/// plus the published-Extra catalog (already filtered by any `q` search term).
+/// plus the published-Extension catalog (already filtered by any `q` search term).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceBrowseResponse {
     /// The registry root that was enumerated.
     pub registry: String,
-    /// The published Extras, sorted by name (matching `q` when provided).
+    /// The published Extensions, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<MarketplaceExtensionSummary>,
+    // Kept only for the deployed agent-harbor.com website, which reads it until
+    // its build that reads `extensions` is deployed; every client in this
+    // repository reads `extensions` (REST-Service/API.md § Marketplace, M9g
+    // deliverable 3). A plain comment, so the public OpenAPI does not cite them.
+    /// Deprecated: the same catalog under its old name, sent for clients that
+    /// still read it and removed once they have moved. Read `extensions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<MarketplaceExtensionSummary>,
+}
+
+impl MarketplaceBrowseResponse {
+    /// A browse response carrying `catalog` under both names (see `extras`).
+    pub fn new(registry: String, catalog: Vec<MarketplaceExtensionSummary>) -> Self {
+        Self {
+            registry,
+            extras: catalog.clone(),
+            extensions: catalog,
+        }
+    }
 }
 
 // =============================================================================

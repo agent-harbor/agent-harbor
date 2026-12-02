@@ -1236,7 +1236,7 @@ As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, 
 ◐ The read-only query and interest registration are implemented (RSF-M3,
 2026-11-30); the promotion monitor's use of them is planned. Decided
 2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
-amendments below are approval: pending.
+amendments below: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
 
 The promotion monitor (the Agent Harbor PMON plugin) reads Git-visible facts,
 such as branches, tips, default branch, freshness and ahead/behind, from the
@@ -1272,8 +1272,8 @@ capability, `repositories.read`, in plugin protocol 1.7
   A repository the fetcher has not fetched yet answers "not fetched yet", not
   an empty repository.
 
-As implemented (amended in RSF-M3, approval: pending; the
-details the text above left open):
+As implemented, the details the text above left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
 
 - **The query** is one `repositories/query` naming the URL (at most 2048
   bytes) and up to 64 relations, answered by one `repositories/result`
@@ -1312,7 +1312,8 @@ plugin per tenant, the consumer `plugin-<id>`'s live interests in that
 tenant's organization's model, so one tenant at 200 does not limit another.
 _Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._
 
-Interest as implemented (amended in RSF-M3, approval: pending; the details the decisions left open):
+Interest as implemented, the details the decisions left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
 
 - **The request** is one `repositories/register` naming the URL, answered
   by one `repositories/register-result` with the canonical form or an error

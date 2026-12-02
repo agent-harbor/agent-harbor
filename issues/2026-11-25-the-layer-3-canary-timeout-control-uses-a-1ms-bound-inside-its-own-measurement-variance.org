@@ -1,0 +1,93 @@
+#+TITLE: Layer 3's canary-timeout control bounds the veto at 1ms, inside its own measurement variance, so it passes or fails on host load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 3b53cd7a6e (origin/agents) plus the S5 working tree
+  :area: tests/safety-harness/tests/layers_fail_closed.rs (layer3_a_canary_that_does_not_finish_is_refused), tests/safety-harness/src/fixtures.rs (assert_refuses_before_any_step)
+  :END:
+
+* Observed
+
+  =layer3_a_canary_that_does_not_finish_is_refused= simulates a layer 3 that
+  cannot be proven by giving the enforcement canary a bound it should not be
+  able to meet:
+
+  #+begin_src rust
+    config.veto.as_mut().expect("veto").timeout = Duration::from_millis(1);
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("did not refuse"), "{err}");
+    assert!(err.reason.contains("bound"), "{err}");
+  #+end_src
+
+  When the canary *does* finish inside 1ms the veto is genuinely proven, so
+  =establish= correctly proceeds, a scenario step runs, and the shared
+  fail-closed helper trips instead:
+
+  #+begin_example
+    thread 'layer3_a_canary_that_does_not_finish_is_refused' panicked at
+    tests/safety-harness/src/fixtures.rs:282:5:
+    a scenario step ran although layer 3 (proven isolation before any
+    destructive command) is missing
+  #+end_example
+
+  On one tree, one host, one afternoon:
+
+  | run                            | result                                 |
+  |--------------------------------+----------------------------------------|
+  | full suite (67 tests, 128.2s)  | FAIL in 0.516s                         |
+  | the same test standalone       | PASS in 9.473s (1 passed, 66 skipped)  |
+
+  The earlier recorded run of the same suite (2026-11-20, 371.8s total, a
+  loaded host) passed it. The failing and passing runs differ in host load,
+  not in code.
+
+* Why 1ms is the wrong bound
+
+  The quantity being bounded is the veto's request/response round trip over
+  the command-trace socket. It was measured directly while investigating
+  issue #701 (see =specs/Command-Execution-Tracing.md= and the 2026-11-23
+  section of that issue): about 95us per write, roughly 23 writes for a
+  187KB environment totalling about 2ms, with an in-process median of
+  2.1-2.3ms under load and sub-millisecond figures when warm and unloaded.
+
+  A 1ms bound therefore sits *inside* the natural spread of the thing it is
+  timing. The test does not assert a property of the harness; it asserts
+  that this host is slow right now. That makes it fail open as a control:
+  on a fast or unloaded host it stops exercising "a canary that does not
+  finish" at all, and the fail-closed assertion it trips is reporting the
+  test's own setup, not a defect in layer 3.
+
+* Expected
+
+  The control should make the canary provably unable to finish, by
+  construction rather than by racing a clock -- for example a canary launch
+  that cannot return (the =HangingLauncher= shape layer 3's preflight tests
+  already use) with a bound comfortably above the measured round trip, so
+  the refusal is deterministic on any host. Whatever the shape, the test
+  should fail only when =establish= accepts an unproven layer 3.
+
+* Not a regression in the defence
+
+  Layer 3 itself behaves correctly in both outcomes: it refuses when the
+  canary does not complete, and it proceeds when the canary completes and
+  the veto answers. The test, its helper =assert_refuses_before_any_step=,
+  and the canary verdict path in =tests/safety-harness/src/lib.rs= all
+  predate the S5 macOS arm and are outside its diff; S5 was the change that
+  happened to measure the suite on an unloaded host and surface this.
+
+* Reproduction
+
+  #+begin_src sh
+    # inside the dev shell; fails intermittently, more often unloaded
+    nix develop . -c just test-rust-package ah-safety-harness \
+      layer3_a_canary_that_does_not_finish_is_refused
+    # and in-suite, where it failed on 2026-11-25
+    nix develop . -c just test-rust-package ah-safety-harness
+  #+end_src
+
+  Per AGENTS.md ("Using Agent Harbor agentically"), a confirmed issue becomes
+  a minimized regression test before it becomes a fix: the test wanted here
+  is one that pins the refusal to the canary's inability to finish and not to
+  elapsed wall-clock on the measuring host.

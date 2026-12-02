@@ -1,0 +1,91 @@
+#+TITLE: The pre-commit clippy hook cannot see a cfg arm for another platform, so a Linux-only error passes review on a Mac and bounces at the gate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: the passing pre-commit run on m4 (macOS 26.5.1, =Darwin 25.5.0=, arm64); the failing gate run on the landing-queue host for =anti-halting-channel= @ =980519b7307c=; fixed on that branch by =d3e0b2aed78c=, landed in =5d7aeab3ab3a=
+  :area: =scripts/hooks/clippy-scope.py= and the =clippy (touched packages and their dependents)= pre-commit hook; the =clippy-workspace= pre-push hook and the landing queue'"'"'s gate
+  :related: [[file:2026-11-30-a-landing-queue-bounce-delivered-no-notice-and-its-detail-field-held-only-warnings.org]] (the same bounce; that one is about how the bounce was reported, this one about why local review could not have caught it)
+  :END:
+
+A commit can pass every local clippy hook on one platform and still carry a
+compile error for another, because clippy only ever compiles the arms the host
+platform selects. The pre-commit hook scopes by *package*; the blind spot is by
+*target*, so no scoping change closes it.
+
+* Observed
+
+S5'"'"'s commit =c9648e1868ea= staged =tests/safety-harness/src/fixtures.rs=. In
+one change it introduced
+
+: // Only the Linux launcher that breaks layer 2 names these.
+: #[cfg(target_os = "linux")]
+: use crate::{SbxHelperLauncher, resolve_sbx_helper};
+
+and removed the file'"'"'s only Linux use of =SbxHelperLauncher= (a former
+=SbxHelperLauncher::new(helper)= call). Only =resolve_sbx_helper= still had a
+user, inside =impl DynamicModeLauncher=.
+
+The pre-commit =clippy (touched packages and their dependents)= hook selected
+=ah-safety-harness= correctly and **passed**, on macOS. The whole-workspace
+=clippy-workspace= pre-push hook did not run either, because the branch is
+registered with the landing queue, which lints the merged batch itself.
+
+The queue'"'"'s gate then bounced the push red:
+
+: error: unused import: `SbxHelperLauncher`
+:   --> tests/safety-harness/src/fixtures.rs:44:13
+: error: could not compile `ah-safety-harness` (lib) due to 1 previous error
+
+=-D unused-imports= is implied by =-D warnings=.
+
+* Why no local run could have caught it
+
+On macOS a =#[cfg(target_os = "linux")]= item is not compiled at all, so the
+unused import does not exist as far as clippy is concerned. This is not a
+scoping miss: the hook chose exactly the right package. The hook'"'"'s unit of
+selection is the package, while the unit of blindness is the target triple.
+
+The same holds in the other direction: a =cfg(target_os = "macos")= arm is
+invisible to every Linux host, which is every CI runner and the gate itself. So
+macOS-only code is linted **only** on a developer'"'"'s Mac, and Linux-only code
+**only** at the gate.
+
+* Cost, as measured on this one instance
+
+- One full landing cycle spent on a one-line fix.
+- The bounce carried no =error:= line in its record (see the related issue), so
+  locating it needed shell access to the gate host.
+- Proving the fix needed a Linux host with 58 GiB free, because the only way to
+  compile the arm is to be on that platform. The Mac that wrote the code could
+  not verify its own fix.
+
+* Expected
+
+Any of these would be an improvement; they are listed cheapest first.
+
+1. The hook *says* what it cannot see: when a staged Rust file contains a
+   =cfg(target_os = ...)= arm naming a platform other than the host, print one
+   line saying that arm was not linted and that the gate is the authority for
+   it. Costs nothing and removes the false confidence, which is the actual
+   harm here.
+2. A check-only cross pass where the toolchain allows it
+   (=cargo clippy --target <other>= needs only =rustc= target support for
+   =cargo check=-style work, not a linker), gated on the target being
+   installed, skipped with a printed reason otherwise -- never silently.
+3. Decide the gate is the authority and record that in
+   =docs/contributors/how-to-fix-pre-commit-issues.md=, so the next person
+   reads it before spending a cycle.
+
+Whichever is chosen, a reviewer should stop treating a green pre-commit clippy
+as evidence about another platform'"'"'s arms.
+
+* Reproduction
+
+1. On a Mac, in a crate with a =#[cfg(target_os = "linux")]= =use= statement,
+   delete the last Linux user of one imported name.
+2. Stage that file and commit. The =clippy (touched packages and their
+   dependents)= hook passes.
+3. Push the branch (registered with the landing queue, so nothing is linted)
+   and watch the gate bounce it with =unused import= under =-D warnings=.

@@ -74,7 +74,7 @@
 }
 
 .gsc-button:focus-visible {
-  outline: 2px solid color-mix(in oklab, var(--brand-primary) 60%, transparent);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 0;
 }
 

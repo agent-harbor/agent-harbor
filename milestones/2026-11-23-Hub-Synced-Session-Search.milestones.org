@@ -5,7 +5,7 @@
 :current_milestone: HSS1
 :manager: @session-search-mgr
 :next_steps: HSS1 is the current milestone; see its entry below. (Added 2026-11-29 so the milestone lint passes; the manager may replace it.)
-:last_updated: 2026-11-23
+:last_updated: 2026-12-02
 :executive_summary: Operator request 2026-11-17: every agent session and chat from every device is indexed on the hub and searchable from any device: in the WebUI (search box in the storybook position of the dashboard and task-details pages) and in a CLI with sophisticated query operators for humans and agents. Scope decided: OSS hub (tenant zero, macbook-2012) first; commercial tenants later.
 :END:
 
@@ -13,7 +13,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 
 | Host            | Queue                  | Notes                                                              |
 |-----------------+------------------------+--------------------------------------------------------------------|
-| gpu-server-002  | HSS2 HSS3 HSS4 HSS5    | platform-neutral Rust and WebUI; same host as the FSA driver       |
+| gpu-server-002  | HSS2 HSS3 HSS4 HSS8 HSS5 | platform-neutral Rust and WebUI; same host as the FSA driver       |
 | m4              | HSS1 HSS6              | rollout, macOS stores, browser-automation chats; verifies on a Mac |
 | high-mem-server | HSS7                   | acceptance runbook against the live hub                            |
 
@@ -23,7 +23,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 :related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
 :END:
 
-The governing requirements are HSS-AREQ1 to HSS-AREQ6 in
+The governing requirements are HSS-AREQ1 to HSS-AREQ9 in
 [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
 decisions below are recorded there.
 
@@ -36,6 +36,17 @@ decisions below are recorded there.
   history) belong to the FSA campaign. HSS1 waits on FSA13 being deployed.
 - =ah search --sessions= takes free text, =--agent=, =--server=, =--format=.
   It has no query operators.
+
+** Ordering with SDS30 (fsa-mgr, operator decision 2026-12-01)
+SDS30 "Drop the blind indices; search from FTS5 inside the encrypted
+databases" (driver nixos-ci-bare-002:sds-blind-drop@fsa-mgr) lands before the
+backend work of HSS2, HSS3, HSS4 and HSS8. Those milestones query only the
+FTS5 store interfaces (=SessionIndexStore=, =ChatSessionStore= on
+=Fts5HistoryStore=), never the blind-index tables. The filter-language parser,
+the key catalogue and the WebUI box with its =?= menu do not touch storage and
+start in parallel. HSS drivers leave =build_session_blind_index=, the blind-index
+tables, the BM25 ranker, the encrypted FTS snapshot and =ah chat-history search=
+to SDS30, and merge =origin/agents= before starting backend work.
 
 ** Operator decisions (to be recorded in the governing spec as authoritative)
 1. Scope: OSS hub first, commercial tenants later. Per-tenant database and
@@ -54,22 +65,80 @@ decisions below are recorded there.
 
 ** HSS1: Hub deployed with FSA13 and the whole fleet's history uploaded
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA13 in the dotfiles =agent-harbor= pin
 :complexity: medium
 :END:
 *** Deliverables
-- [ ] Pin carries FSA13 (=cafcc2e7c7=); macbook-2012 switched to it.
+- [x] Pin carries FSA13 (=cafcc2e7c7=); macbook-2012 switched to it.
+  Done by agent-upgrades: pin 25.3, which carries FSA13, has run on the hub
+  since 2026-12-01 00:55. The hub now runs the 25.3 hotfix line (Build F).
+  Recorded from the manager's report of 2026-12-02.
 - [ ] m4's import retried: the 2,909 refused sessions upload, no
   =database is locked= errors.
+  The manager runs it from a shell after hub-hff4 (see "State on
+  2026-12-02"). m4's hourly launchd import cannot reach the hub, so it
+  cannot retry them
+  ([[file:../issues/2026-12-01-the-macos-hourly-session-import-cannot-reach-the-hub-no-route-to-host.org][issue]],
+  owned by agent-upgrades).
 - [ ] Staggered rollout of the enabled import: small batches, home-pc last,
   hub load and database growth checked between batches; eli-pc via
-  =home-switch.ps1=.
+  =home-switch.ps1=. The plan is "Rollout plan" below.
 - [ ] Per-host count of local sessions against hub-held sessions.
+  Blocked: no read-only route of the hub says which of a host's imported
+  sessions it holds without reading each session's whole recording
+  ([[file:../issues/2026-12-02-the-hub-has-no-read-only-route-that-says-which-of-a-hosts-imported-sessions-it-holds.org][issue]]).
+  The route the issue proposes needs a spec change approved by a human.
 *** Verification
 - test_name: hub session count per host
   description: After every host's first import, =ah search --sessions --format json= lists sessions from each host and none of the uploads were refused.
   status: pending
+*** Implementation Details
+**** State on 2026-12-02 (manager's report)
+- The hub (macbook-2012) has run pin 25.3, which carries FSA13, since
+  2026-12-01 00:55. It now runs the 25.3 hotfix line (Build F).
+- The hub's history writes have failed since 2026-12-01 01:58, blocked by a
+  stuck SDS3 segment-upgrade transaction. The fix is hotfix hub-hff4,
+  followed by a paced catch-up. Until both are done, every count read from
+  the hub is unreliable: sessions uploaded since 01:58 may be missing from
+  the index while their uploads succeeded.
+- The macOS hosts' hourly launchd import cannot reach the hub ("No route to
+  host"; the issue linked from the m4 row is owned by agent-upgrades). m4's
+  retry is therefore a shell run by the manager after hub-hff4.
+**** Rollout plan
+The switch is on for every host: dotfiles =config/session-import.json= has
+=enable: true=, =excludeHosts: []=. A host starts importing at its next
+=home-switch=, and its first run uploads its whole history. The rollout
+therefore stages the switches. The switch is read at =home-switch= time,
+so listing a host in =excludeHosts= stops its import only once the host is
+switched again. Every switch is made by the manager or by agent-upgrades,
+never by a driver.
+
+1. *Before the first batch.* hub-hff4 is deployed and its paced catch-up
+   has finished. The hub's history writes succeed again, and no
+   =database is locked= or pool-timeout errors are in its log. Record the
+   baseline: the database size, the blob store size and the hub's memory.
+2. *m4 first.* The manager's shell run of
+   =ah session import --upload --server macbook-2012= on m4 retries the
+   2,909 refused sessions. The m4 row closes when that run reports no
+   =failed= session.
+3. *Small batches, one or two hosts each:* the Linux servers first, then
+   the remaining macOS hosts. Each macOS host is run from a shell until the
+   launchd issue is fixed. Then eli-pc, through =home-switch.ps1=, which
+   installs the hourly scheduled task. home-pc goes last, alone.
+4. *For each host in a batch:* run the per-host count before the switch.
+   Switch the host (or run the import from a shell), wait for its first
+   run to finish, and read its import log. Then run the count again. The
+   count is blocked on its issue. Until it exists, the host's own report
+   (=ah session import --upload --dry-run --all --json=, which writes
+   nothing) gives the local side only.
+5. *Between batches:* check the hub's load. Its device-token introspection
+   answered throughout, there were no pool timeouts or
+   =database is locked= errors, and its memory stayed bounded. Check the
+   database and blob-store growth against the sizes the batch uploaded. The
+   next batch starts only after the hub has stayed healthy through one
+   full hourly cycle of every host switched so far. If a check fails, stop:
+   list the batch's hosts in =excludeHosts= and switch them again.
 
 ** HSS2: Extend the shared filter language for session search
 :PROPERTIES:
@@ -85,12 +154,21 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
 - [ ] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
+- [ ] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+  =issue:=, =milestone:=; a query with no scope searches every kind.
 - [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
-- [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
-  (=pg_trgm=-backed) where the language lacks them.
+- [ ] The text operators are those the FTS5 store supports (SDS30,
+  Encrypted-Chat-History-Database.md): phrases, =prefix*=, and substring
+  match through trigrams. There is NO regular-expression operator; the
+  grammar does not define one, and a query that uses one gets the HSS2
+  error naming the operator. Typo tolerance appears only as suggestions
+  ("did you mean"), never as matches. Boolean =OR=, =-term= negation and
+  grouping are kept only if the store runs them natively; SDS30's spec
+  decides, and this plan follows it. PostgreSQL with =pg_trgm= is the hosted
+  platform's direction (FSA12), not today's hub.
 - [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
   compiled to WASM for completion, or a served key catalogue); the key
   catalogue also feeds the =?= menu so help and completion cannot drift.
@@ -130,6 +208,11 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
+- [ ] The box is the upper-right search box and searches everything
+  (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
+- [ ] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+  scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
+  through the =?= completion. Listed in the Keyboard Shortcuts settings table.
 - [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
   from the HSS2 catalogue; choosing one inserts =key:= without the question
   mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
@@ -181,6 +264,18 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
+- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+  nixos-ci-bare-003). Today =PgContentStore=
+  (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
+  bundle import (=import_target=, =upsert_imported_session=,
+  =bundle_session_ids=) and to the backfill sync state (=sync_state=,
+  =apply_envelope_page=, =store_sync_read=); add them there, with the same
+  tests as the SQLite store. The hourly =ah session import --upload= is not
+  affected: it goes through the session index, which PostgreSQL serves.
+- [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
+  the hits and their order agree across the two stores but the bm25 scores
+  differ; the HSS3 JSON output must not promise a score that is comparable
+  across hubs unless that issue is fixed.
 *** Verification
 - test_name: chat sync idempotence
   description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
@@ -189,7 +284,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 ** HSS7: Acceptance runbook on the hub
 :PROPERTIES:
 :status: planned
-:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
+:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6 HSS8
 :complexity: medium
 :END:
 *** Deliverables
@@ -200,4 +295,24 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Verification
 - test_name: a session found from a second device
   description: From a second device, the CLI and the WebUI find a session that ran on another host, with the same hits. (Restated from the first deliverable on 2026-11-29 so the milestone lint passes; the manager may replace it.)
+  status: pending
+
+** HSS8: Issues and milestones in the search
+:PROPERTIES:
+:status: planned
+:depends_on: HSS2
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] The =issue:= and =milestone:= scopes (HSS-AREQ7) are served from the
+  daemon's workspace index: its in-memory issue index and the milestone
+  files it already reads (Agentic-Issue-Tracking.md).
+- [ ] The search box merges their hits with the session hits when no scope is
+  given, labelled by kind, and links each to its page.
+- [ ] A scope-only query (=issue:= alone) lists the newest items.
+- [ ] Hosted tenants see only their own checkout's items (tenant scoping as in
+  FSA11).
+*** Verification
+- test_name: non-session scopes e2e
+  description: Against a seeded workspace, =issue:= and =milestone:= find the seeded items, an unscoped query finds sessions and items together, and another tenant's items never appear.
   status: pending

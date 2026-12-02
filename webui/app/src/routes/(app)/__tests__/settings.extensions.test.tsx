@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MetaProvider } from '@solidjs/meta';
 
-const listExtras = vi.hoisted(() => vi.fn());
+const listExtensions = vi.hoisted(() => vi.fn());
 const addExtra = vi.hoisted(() => vi.fn());
 const removeExtra = vi.hoisted(() => vi.fn());
 const getUserPreferences = vi.hoisted(() => vi.fn());
@@ -18,7 +18,7 @@ vi.mock('~/lib/api', () => ({
   telemetryHealthClient: {},
   telemetryBadgeClient: {},
   apiClient: {
-    listExtras,
+    listExtensions,
     addExtra,
     removeExtra,
     getUserPreferences,
@@ -51,7 +51,7 @@ function renderSettings() {
   ));
 }
 
-describe('Settings extras panel (D9)', () => {
+describe('Settings Extensions panel (D9)', () => {
   beforeEach(() => {
     getUserPreferences.mockResolvedValue({});
     getVoiceTtsBackends.mockResolvedValue({
@@ -59,7 +59,7 @@ describe('Settings extras panel (D9)', () => {
       defaultTtsEngineId: null,
       engines: [],
     });
-    listExtras.mockResolvedValue({
+    listExtensions.mockResolvedValue({
       default: ['figma', 'playwright'],
       installed: ['figma'],
       clamped: ['playwright'],
@@ -83,7 +83,7 @@ describe('Settings extras panel (D9)', () => {
 
     await waitFor(() => expect(screen.getByText('figma')).toBeTruthy());
     expect(screen.getByText('playwright')).toBeTruthy();
-    expect(listExtras).toHaveBeenCalledTimes(1);
+    expect(listExtensions).toHaveBeenCalledTimes(1);
 
     // The list-response diagnostics render as badges.
     expect(screen.getByText('installed')).toBeTruthy();
@@ -101,7 +101,7 @@ describe('Settings extras panel (D9)', () => {
 
     await waitFor(() => expect(addExtra).toHaveBeenCalledWith({ name: 'aws-cli' }));
     // The panel refetches the list after a successful mutation.
-    await waitFor(() => expect(listExtras).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listExtensions).toHaveBeenCalledTimes(2));
   });
 
   it('removes an Extension through the client and refetches the list', async () => {
@@ -112,7 +112,7 @@ describe('Settings extras panel (D9)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove figma' }));
 
     await waitFor(() => expect(removeExtra).toHaveBeenCalledWith('figma'));
-    await waitFor(() => expect(listExtras).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listExtensions).toHaveBeenCalledTimes(2));
   });
 
   it('surfaces an error when adding an Extension fails', async () => {

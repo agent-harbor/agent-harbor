@@ -102,7 +102,7 @@ browser only: a touch screen (`pointer: coarse`), not already the installed app
 - **Not now** hides the banner on that browser (its local storage) until the site's data is
   cleared. Installing from the browser's menu stays possible.
 
-_☐ Proposed 2026-11-29 (PHN-M1: the spec named only an iOS guide), approval pending._
+_Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 
 References: [web.dev, How to provide your own in-app install experience](https://web.dev/articles/customize-install);
 [MDN, `display-mode`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/display-mode).
@@ -131,6 +131,14 @@ Delivered by Notification-Routing's Push sink over Web Push
 2. subscribes with the hub's VAPID public key and registers the subscription with a device label
    the user can edit;
 3. lists the user's devices in Settings, each removable, with "Send a test notification".
+
+It uses Notification-Routing's push-subscription routes
+([Notification-Routing.md § Push subscriptions](Notification-Routing.md#push-subscriptions)).
+A hub without a VAPID key answers the key's route `503`, and the page says notifications are not
+set up on that hub. The device id is a random id the browser keeps, and the label defaults to the
+phone's kind ("Android phone", "iPhone"). A single-user daemon authenticates no user, so the routes
+need one named: when the daemon answers that no user is known, the PWA names `operator`, the role
+the WebUI's notifications already address. _☐ Proposed 2026-12-01 (PHN-M2), approval pending._
 
 A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
 `notification`, `call` or `retract`. A push never carries secrets or session content beyond
@@ -238,8 +246,7 @@ voice-mgr), which decided the points but not this wording:
 - The charge cap is the phone's own (for example, Battery Defender on a Pixel), checked on each
   phone; no custom ROM.
 
-☐ Proposed, approval pending (2026-11-29), from the operator's request that the terminal listen
-with the screen off (relayed by voice-mgr):
+From the operator's request that the terminal listen with the screen off (2026-11-29). _Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 
 - **The screen is off unless needed.** The microphone service keeps capturing with the screen
   off; only its start needs a visible app. So Home starts the service while visible, at boot and
