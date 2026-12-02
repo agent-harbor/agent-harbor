@@ -2827,7 +2827,7 @@ and `project_id` query filters.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `managerComposing`: a Manager is composing an answer for the item now
-  (decided 2026-11-26 by operator, relayed by fm-mgr, B35: the user sees
+  (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
   [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
   ☐ Proposed, approval pending (FM25, 2026-11-28): the field is
@@ -2899,8 +2899,7 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
-- <a id="the-users-send-wins"></a>**The user's send wins** (decided
-  2026-11-26 by operator, relayed by fm-mgr, B35). The claim is a cost guard
+- <a id="the-users-send-wins"></a>**The user's send wins.** _Approved 2026-11-26 by ZK (B35)._ The claim is a cost guard
   between Managers and never blocks the user. The user's send claims the
   item at send time and wins: it is never refused for a Manager's claim, it
   ends that claim, and it cancels the Manager's evaluation of the item, so
@@ -2997,8 +2996,7 @@ loop's decision point and an agentic campaign manager all claim here.
     passage does not change how a `smart` loop's decision point or an agentic
     campaign manager claims under its own session id (above).
 
-    **Decided: option (a)** (decided 2026-11-26 by operator, relayed by
-    fm-mgr, B36). The fleet connection's credential is the user's own: the
+    **Decided: option (a)** _Approved 2026-11-26 by ZK (B36)._ The fleet connection's credential is the user's own: the
     `ah` CLI resolves the same token or key for `--server <name>`, so this
     server cannot tell the scheduler's call from the user's CLI call with the
     same credential, and a single-user server without REST authentication
@@ -3055,8 +3053,7 @@ loop's decision point and an agentic campaign manager all claim here.
 
 - `POST /api/v1/inbox/items/{itemId}/stop-manager`
 
-The user stops a Manager composing an answer for an item (decided
-2026-11-26 by operator, relayed by fm-mgr, B35: a button to stop the
+The user stops a Manager composing an answer for an item (_Approved 2026-11-26 by ZK (B35)._ A button to stop the
 Manager's activity; [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
 ☐ Proposed, approval pending (FM25, 2026-11-28):
 

@@ -2347,8 +2347,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    it. Each step is one commit, written test-first (the test is recorded red
    before the fix), landed through the queue.
 
-   Operator decisions of 2026-11-26 (decided 2026-11-26 by operator, relayed
-   by fm-mgr):
+   Operator decisions of 2026-11-26 (/Approved 2026-11-26 by ZK (B34, B35, B36)./):
    - B34, consent gates evaluation: consent means the session's
      =--auto-answer= configuration. A session not configured with
      auto-answering gets no automated Manager action, not even =continue=;
@@ -2401,16 +2400,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       decision gains "Who may call", the relay's caller identity and "Two
       schedulers, one answer"; the =managerDecision=, =claimItem= and
       =releaseClaim= kinds say whom the origin answers them for.
-      B36 (decided 2026-11-26 by operator, relayed by fm-mgr): the open
+      B36 (/Approved 2026-11-26 by ZK (B36)./): the open
       choice is decided, option (a).
-    - =specs/Manager-Agent.md= (S6; B34, decided 2026-11-26 by operator,
-      relayed by fm-mgr, not approval-pending): § The evaluation scheduler,
+    - =specs/Manager-Agent.md= (S6; /Approved 2026-11-26 by ZK (B34)./, not approval-pending): § The evaluation scheduler,
       "Which boundary" and "Sessions on other servers", "Consent": a session with no stored set gets no evaluation (not
       =continue=); the scheduler checks the session's auto-answer categories
       against the item's kind before it evaluates (no Manager spawn, no
       claim) and leaves non-permitted items to the operator; the owner's
       re-check stays as a race guard.
-    - S7 (B35, decided 2026-11-26 by operator, relayed by fm-mgr; the
+    - S7 (/Approved 2026-11-26 by ZK (B35)./; the
       details ☐ Proposed, approval pending (FM25, 2026-11-28)):
       =specs/Manager-Agent.md= § The evaluation scheduler, "The user's send
       wins" (and "Re-planning and cancelling"); =specs/Inbox-Prioritization.md=
@@ -2910,8 +2908,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       watcher's =pragma data_version= in its statement capture; that is
       pre-existing and fixed upstream by 8deb120b7b (hub-perf-roster), not
       here.
-    - S7 (2026-11-28, mgr-substrate; B35, decided 2026-11-26 by operator,
-      relayed by fm-mgr). The user's send wins:
+    - S7 (2026-11-28, mgr-substrate; /Approved 2026-11-26 by ZK (B35)./). The user's send wins:
       - =manager_consent::guarded='s session-answering routes (=prompt=,
         =input=, =permissions/{reqId}=, =feedback/{request}/respond=, the
         sudo and domain approval decisions, and a task feedback answer

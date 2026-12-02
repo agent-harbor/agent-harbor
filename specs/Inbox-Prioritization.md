@@ -840,7 +840,7 @@ confidence and drafter, and a **Send draft** button. The explanation line gains
 
 ## Manager Composing
 
-Decided 2026-11-26 by operator, relayed by fm-mgr (B35): the user must see
+_Approved 2026-11-26 by ZK (B35)._ The user must see
 that a Manager is composing an answer for an item, without that blocking
 them from typing their own answer, and has a button to stop the Manager's
 activity. The user's send always claims the item at send time and wins,

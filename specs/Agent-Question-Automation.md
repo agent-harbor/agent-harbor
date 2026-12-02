@@ -250,7 +250,7 @@ The evaluation scheduler does not take that `continue` on its own, though:
 a session whose set names none of the four gated categories (no set, `none`,
 or `safety-prompts` alone) is not configured with auto-answering, and the
 scheduler gives it no automated Manager action at all, its items left to the
-operator (decided 2026-11-26 by operator, relayed by fm-mgr;
+operator (_Approved 2026-11-26 by ZK (B34)._
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
 "Which boundary").
 
@@ -490,8 +490,7 @@ timeline, measured from the moment it entered the inbox:
   operator answered is discarded. A Manager composing an answer when the
   operator sends theirs never delays or refuses it: the operator's send wins,
   ends the Manager's claim and cancels its evaluation, and the inbox shows
-  the Manager composing with a button to stop it (decided 2026-11-26 by
-  operator, relayed by fm-mgr, B35;
+  the Manager composing with a button to stop it (_Approved 2026-11-26 by ZK (B35)._
   [Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
 - **An item on the operator's screen is not answered for them.** While the operator
   has the item open (its task-details page shows it), the `time-to-answer` timer is

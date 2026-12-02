@@ -3390,8 +3390,7 @@ was given, and so it does not schedule evaluations.
   (`DecisionTimes`).
 - **Re-planning and cancelling.** A timer is re-planned when the session's
   warmth estimate changes. It is cancelled when the operator answers, which ends
-  the timeline, and an evaluation running then is cancelled with it ("The
-  user's send wins", decided 2026-11-26 by operator, relayed by fm-mgr, B35).
+  the timeline, and an evaluation running then is cancelled with it ("The user's send wins"; _Approved 2026-11-26 by ZK (B35)._).
   It is held while the operator has the item open, as the answering timeline
   says.
 - **At the fire time** the scheduler first checks that the session's
@@ -3546,8 +3545,7 @@ was given, and so it does not schedule evaluations.
   - **A claim is not a hold.** The operator's own answer is never refused
     for a claim: the operator outranks every Manager, and their answer ends
     the item and with it the claim.
-  - <a id="the-users-send-wins"></a>**The user's send wins** (decided
-    2026-11-26 by operator, relayed by fm-mgr, B35). The user sees that a
+  - <a id="the-users-send-wins"></a>**The user's send wins.** _Approved 2026-11-26 by ZK (B35)._ The user sees that a
     Manager is composing an answer for an item, and that never stops them
     from typing their own: the inbox views show "Manager composing" on the
     item, with a button that stops the Manager's activity
@@ -3610,8 +3608,7 @@ was given, and so it does not schedule evaluations.
     A session without a block is not evaluated, and neither is an item whose
     kind its categories do not cover: the scheduler reads the consent before
     it claims the item on the owner, so such an item is never claimed or
-    handed to the Manager (decided 2026-11-26 by operator, relayed by
-    fm-mgr, B34; "Which boundary" below). The owner checks consent again
+    handed to the Manager (_Approved 2026-11-26 by ZK (B34)._ See "Which boundary" below.) The owner checks consent again
     when the decision arrives (below), as a race guard.
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
@@ -4009,8 +4006,7 @@ These points the decisions above leave to the implementation:
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. Consent is the session's
-  `--auto-answer` configuration (decided 2026-11-26 by operator, relayed by
-  fm-mgr, B34; it replaces the approved rule that a session with no stored
+  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ It replaces the approved rule that a session with no stored
   set was evaluated under a boundary allowing only `continue`). A session
   that is not configured with auto-answering gets no automated Manager
   action, not even `continue`: a session with no stored set, or a set that
