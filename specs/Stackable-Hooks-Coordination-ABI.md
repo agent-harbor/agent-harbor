@@ -260,7 +260,9 @@ typedef struct {
 - **The depth** of the current thread is
   `(uintptr_t) pthread_getspecific(busy->key)`, after
   `pthread_once(&busy->once, create_key)` has created the key, with no
-  destructor.
+  destructor. A participant runs that `pthread_once` in its first
+  constructor, before it raises its depth anywhere (see "For monitors" for
+  a monitor that gets there first).
 - **Why not a plain exported thread-local variable:** on macOS, `dlsym` of a
   thread-local returns its descriptor, not an address. A key behind a plain
   data symbol reads the same way on both platforms.
@@ -337,9 +339,32 @@ images of the blessing ("Interaction with build-tool monitors"). For each
 such image, the monitor:
 
 1. opens a handle with `dlopen(<path>, RTLD_NOLOAD)`;
-2. reads that image's own `__STACKABLE_BUSY` with `dlsym(handle, …)`, which
-   returns the image's definition, not the first-loaded one;
-3. caches the instance's address and key.
+2. looks up `__STACKABLE_BUSY` with `dlsym(handle, …)`, and confirms with
+   `dladdr` that the instance it found is defined **in that image**
+   (`dli_fname`, compared after `realpath`). A lookup through a handle
+   searches the image and then its load-time dependencies, so for an image
+   that exports no instance (older than version 1) it can return a
+   dependency's, possibly another participant's. When the instance is not
+   the image's own, the client is treated as having no depth (below);
+3. makes sure the key exists before reading it: it calls
+   `pthread_once(&busy->once, routine)` with a routine of its own that
+   creates **that instance's** key (`pthread_key_create(&busy->key, NULL)`;
+   `pthread_once` passes its routine no argument, so the monitor needs one
+   routine per instance). A participant creates its own key the same way in
+   its first constructor, before it raises its depth, so whichever side runs
+   first creates the key exactly once. Nobody reads `busy->key` before the
+   `pthread_once` on that instance has returned: a key not yet created could
+   alias another library's;
+4. caches the instance's address and key.
+
+**A client loaded later.** An image loaded with `dlopen` after the monitor
+initialised is found neither at initialisation nor in a loader callback
+(`dl_iterate_phdr` callers and dyld's add-image callback run under the
+loader lock, where `dlopen` is not allowed). The monitor resolves such a
+client lazily, on the first hooked call after the image appears, by the
+steps above. Until then, the client's work counts as the application's.
+That is conservative (nothing of the application's is hidden), but it costs
+the attribution the blessing exists for.
 
 On each hooked call, it reads those keys' values with `pthread_getspecific`,
 which is one call per trusted image. An event raised while a trusted
