@@ -2091,3 +2091,23 @@ read` and the chrome title `No known input required`." For `control-center-error
 - Drafted wording, verbatim from `Q-1111.md`:
 
   **Draft wording for (c):** "Auto-trust covers only a directory the same command created by cloning, and only when its `url_prefix` is in the user's `[foreign_env] auto_trust_prefixes` (HL-1 user or system layer; never the shared settings file). Every other `.envrc` stays blocked and is listed in the command's report."
+
+### Q-1112 — Account for it now (2026-12-02)
+
+- Decision: the bootstrap trusted base is accounted for now, in the spec and its plan, rather than deferred.
+- Applies to: Inbox entry `re052/new:11` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1112.md`:
+
+  **Draft wording for (a)+(b)** (append to §"Trusted root"): "The bootstrap is executed by a host Reprobuild, so that executor, the compiler and runtime it was built with, and the kernel it runs on are part of the trusted base alongside `hex0-seed`. The seed-only property covers the binaries the chain produces. The executor leaves the trusted base only through diverse execution: the chain is run again by an executor built independently of the first, and every output must agree byte for byte."
+
+### Q-1114 — Earliest verified onset (2026-12-02)
+
+- Decision: when two voice triggers fire, the one with the earliest verified onset wins.
+- Applies to: Inbox entry `re053/new:2` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d082/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1114.md`:
+
+  **Recommendation:** option 1. Drafted wording, appended to `specs/Voice-Apps.md` § Arbitration:
+
+  > Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one utterance starts at most one session. The hub verifies the candidates in the order of their onsets; the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger word inside the winning excerpt is part of the request the winner receives.
+
+  Gap record once decided: ledger `L-F4` (an integration test of the hub's arbitration).

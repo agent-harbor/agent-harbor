@@ -509,10 +509,10 @@ Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, a
 Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg accept AMD64 Bash under x64 emulation? (codetracer-pm, d078 #25)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	answered	needs-operator	2026-12-02	2026-12-02
-Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	open	needs-operator		
-Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	open	needs-operator		
-Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	open	needs-operator		
-Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	open	needs-operator		
+Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	open	needs-operator	2026-12-02	
+Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	open	needs-operator	2026-12-02	
 Q-1116	agent-harbor	inbox re053/new:4	Session that hangs before its first request (d084 Q1, finding 19)	open	needs-operator		
 Q-1117	agent-harbor	inbox re053/new:5	Evidence that an intervention prevented a halt (d084 Q2, finding 20)	open	needs-operator		
 Q-1118	agent-harbor	inbox re053/new:6	Completed, unlanded branch in the AREQ ledger (d084 Q3, finding 22)	open	needs-operator		
