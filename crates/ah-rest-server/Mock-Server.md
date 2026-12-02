@@ -14,10 +14,14 @@ whether scenario files are supplied at startup.
 
 ### 1. Scenario playback
 
-When one or more `--scenario` paths are provided (or discovered via
-`AH_SCENARIO_DIR` / the default `tests/scenarios/webui` directory), the server
-loads the YAML scenario files and uses `ScenarioSessionStore` to drive
-pre-recorded session timelines.
+When scenario files are found, the server loads them and uses
+`ScenarioSessionStore` to drive pre-recorded session timelines. They come from
+the first of these that applies:
+
+1. the `--scenario` paths;
+2. `AH_SCENARIO_DIR`;
+3. `tests/scenarios/webui` under the working directory, when it exists and
+   `--no-default-scenarios` is not given.
 
 **Scenario selection** uses Levenshtein distance matching
 (`ScenarioMatcher::best_match`) between the `prompt` field of the incoming
@@ -48,7 +52,7 @@ This matching strategy is shared with `llm-api-proxy` and is implemented in the
 
 ### 2. Programmatic control
 
-When no scenario files are supplied, the server uses `MockControlSessionStore`
+When none of these supplies scenario files, the server uses `MockControlSessionStore`
 and exposes the `/__mock__/*` control API for E2E tests to inject state and
 verify behaviour programmatically.
 
@@ -147,15 +151,16 @@ Retrieve captured requests, optionally filtered by URL pattern and/or method.
 
 ## CLI flags
 
-| Flag                            | Default           | Description                                           |
-| ------------------------------- | ----------------- | ----------------------------------------------------- |
-| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address                                          |
-| `--cors`                        | off               | Enable CORS headers                                   |
-| `--log-level <LEVEL>`           | `info`            | Log level (`trace`, `debug`, `info`, `warn`, `error`) |
-| `--scenario <PATH>`             | _(none)_          | Scenario file or directory (repeatable)               |
-| `--scenario-speed <MULTIPLIER>` | `1.0`             | Playback speed multiplier (e.g. `0.2` = 5x faster)    |
-| `--scenario-linger-secs <SECS>` | _(none)_          | Keep connections open after timeline finishes         |
-| `--scenario-define KEY=VAL`     | _(none)_          | Symbol for scenario rule evaluation (repeatable)      |
+| Flag                            | Default           | Description                                                                                  |
+| ------------------------------- | ----------------- | -------------------------------------------------------------------------------------------- |
+| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address                                                                                 |
+| `--cors`                        | off               | Enable CORS headers                                                                          |
+| `--log-level <LEVEL>`           | `info`            | Log level (`trace`, `debug`, `info`, `warn`, `error`)                                        |
+| `--scenario <PATH>`             | _(none)_          | Scenario file or directory (repeatable)                                                      |
+| `--scenario-speed <MULTIPLIER>` | `1.0`             | Playback speed multiplier (e.g. `0.2` = 5x faster)                                           |
+| `--scenario-linger-secs <SECS>` | _(none)_          | Keep connections open after timeline finishes                                                |
+| `--scenario-define KEY=VAL`     | _(none)_          | Symbol for scenario rule evaluation (repeatable)                                             |
+| `--no-default-scenarios`        | off               | Do not discover `tests/scenarios/webui`; a harness that needs programmatic control passes it |
 
 ## Environment variables
 
