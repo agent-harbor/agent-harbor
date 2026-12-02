@@ -129,6 +129,8 @@ const HISTORY_MAX_AGE_MS = 60_000;
 
 /** A session the lifecycle feed names that the tree lacks is read this long after the change. */
 export const MISSING_SESSION_DEBOUNCE_MS = 300;
+/** The first lists wait this long at most for the session list, to paint together. */
+const FIRST_PAINT_WAIT_MS = 1_500;
 /** More unknown sessions than this at once re-read the list instead of each. */
 const MISSING_SESSIONS_MAX = 20;
 
@@ -238,6 +240,11 @@ export function createWorkspaceSidebarVM(
   // must not undo what a later read brought.
   let listsSeq = 0;
   let lastListsRead = 0;
+  // The first paint waits for the session list (at most FIRST_PAINT_WAIT_MS),
+  // so the tree does not draw its conversations and plans first and then
+  // jump as the sessions arrive.
+  let firstSessions!: () => void;
+  const firstSessionsAnswered = new Promise<void>(resolve => (firstSessions = resolve));
   const readLists = async () => {
     const seq = ++listsSeq;
     lastListsRead = now();
@@ -245,6 +252,14 @@ export function createWorkspaceSidebarVM(
       services.tree.listConversations(),
       services.tree.listInitiatives(),
     ]);
+    if (!sessionsAnswered) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        firstSessionsAnswered,
+        new Promise<void>(resolve => (timer = setTimeout(resolve, FIRST_PAINT_WAIT_MS))),
+      ]);
+      clearTimeout(timer);
+    }
     listsAnswered = true;
     answered();
     if (seq !== listsSeq) return;
@@ -282,6 +297,7 @@ export function createWorkspaceSidebarVM(
         const pending = queued;
         queued = undefined;
         sessionsAnswered = true;
+        firstSessions();
         results.sessions = s;
         if (s.status === 'fulfilled') {
           // The list replaces the rows; a removed session is not looked up any more.

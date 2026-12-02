@@ -63,6 +63,8 @@ class FakeEventSource {
 
   /** The browser's error: `CLOSED` when it gave up (a non-2xx answer), else it would retry. */
   fail(closed: boolean) {
+    // A closed EventSource reports nothing more.
+    if (this.readyState === FakeEventSource.CLOSED && !closed) return;
     this.readyState = closed ? FakeEventSource.CLOSED : FakeEventSource.CONNECTING;
     this.onerror?.(new Event('error'));
   }

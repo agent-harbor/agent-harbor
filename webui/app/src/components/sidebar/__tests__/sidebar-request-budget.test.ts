@@ -209,6 +209,37 @@ describe('the sidebar over ten minutes (OBS-M16)', () => {
     });
   });
 
+  it('draws the lists at most 1.5 s after they arrive when the session list is slow, then fills in the sessions', async () => {
+    const counts: Counts = {};
+    const lifecycle = createStandInLifecycle(createFixtureHomeApi());
+    const tree = createFixtureHomeApi();
+    const slow: WorkspaceTreeApi = {
+      ...tree,
+      listSessions: () =>
+        new Promise(resolve => setTimeout(() => resolve(tree.listSessions()), 5_000)),
+    };
+    const services = createStandInWorkspaceSidebarServices({
+      tree: createFixtureHomeApi(),
+      lifecycle,
+      pollMs: POLL_IDLE_MS,
+      fleet: false,
+    });
+    services.tree = { ...countedTree(services.tree, counts), listSessions: slow.listSessions };
+    const { vm, dispose } = createRoot(d => ({
+      vm: createWorkspaceSidebarVM(services, { selection: () => null }),
+      dispose: d,
+    }));
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(vm.tree().conversations.active).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(200);
+    // The cap passed: conversations and plans are drawn without the sessions.
+    expect(vm.tree().conversations.active.length).toBeGreaterThan(0);
+    expect(statusOf(vm, 'sess-ux-home')).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(statusOf(vm, 'sess-ux-home')).toBe('running');
+    dispose();
+  });
+
   it('re-reads the session list when the feed says resync', async () => {
     const counts: Counts = {};
     const lifecycle = createStandInLifecycle(createFixtureHomeApi());
