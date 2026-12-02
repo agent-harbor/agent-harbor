@@ -183,6 +183,7 @@ export function RelatedOptionsForm(props: RelatedOptionsFormProps): JSX.Element 
                 >
                   {pair => (
                     <Matrix
+                      feedbackId={props.feedbackId}
                       linkify={props.linkify}
                       onOpenFile={props.onOpenFile}
                       related={props.related}
@@ -324,6 +325,7 @@ function OptionList(props: {
  * chosen, and Enter or Space chooses the cell.
  */
 function Matrix(props: {
+  feedbackId: string;
   related: RelatedOptions;
   pair: MatrixPair;
   selection: RelatedSelection;
@@ -356,6 +358,10 @@ function Matrix(props: {
     return [0, 0];
   });
   const cells: HTMLTableCellElement[][] = [];
+  // A column's description shows under its header, where touch and keyboard
+  // users see it too, and each of its cells points to it.
+  const columnDescriptionId = (c: number) =>
+    `related-${props.feedbackId}-${props.pair.column}-${c}-description`;
 
   const onKeyDown = (event: KeyboardEvent, r: number, c: number) => {
     // The cell is the control (the grid pattern), so it answers Enter and
@@ -387,9 +393,20 @@ function Matrix(props: {
             {rows().header} \ {columns().header}
           </th>
           <Index each={columns().options}>
-            {column => (
-              <th scope="col" class="p-1 text-left text-xs font-medium text-secondary">
+            {(column, c) => (
+              <th scope="col" class="p-1 text-left align-bottom text-xs font-medium text-secondary">
                 {column().label}
+                <Show when={column().description}>
+                  {description => (
+                    <span id={columnDescriptionId(c)} class="block font-normal">
+                      <Description
+                        text={description()}
+                        linkify={props.linkify}
+                        onOpenFile={props.onOpenFile}
+                      />
+                    </span>
+                  )}
+                </Show>
               </th>
             )}
           </Index>
@@ -428,7 +445,7 @@ function Matrix(props: {
                       aria-label={`${row().label} × ${column().label}`}
                       aria-selected={chosen() ? 'true' : 'false'}
                       aria-disabled={can() ? undefined : 'true'}
-                      title={column().description}
+                      aria-describedby={column().description ? columnDescriptionId(c) : undefined}
                       data-testid="related-matrix-cell"
                       data-available={can() ? 'true' : 'false'}
                       class="h-8 rounded text-center text-xs focus-ring"

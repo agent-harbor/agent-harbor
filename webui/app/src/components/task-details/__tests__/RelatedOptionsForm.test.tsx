@@ -214,6 +214,22 @@ describe('a matrix of two questions', () => {
     expect(grid.querySelector('[aria-pressed]')).toBeNull();
   });
 
+  it("shows a column's description under its header, and each of its cells points to it", () => {
+    layout(800, 1280);
+    const item = matrix();
+    item.questions![1]!.options[1]!.description = 'Runs beside the hub; no laptop needed.';
+    renderRequest(item);
+    const header = screen.getByRole('columnheader', { name: /On the hub/ });
+    expect(header.textContent).toContain('Runs beside the hub; no laptop needed.');
+    const cell = screen.getByRole('gridcell', { name: 'Postgres × On the hub' });
+    expect(cell.getAttribute('title')).toBeNull();
+    const described = document.getElementById(cell.getAttribute('aria-describedby')!);
+    expect(described?.textContent).toBe('Runs beside the hub; no laptop needed.');
+    // A column without a description points nowhere.
+    const plain = screen.getByRole('gridcell', { name: 'Postgres × Managed cloud' });
+    expect(plain.getAttribute('aria-describedby')).toBeNull();
+  });
+
   it('asks the two questions in order below 600 px, and when the grid does not fit', () => {
     layout(800, 390);
     renderRequest(matrix());
