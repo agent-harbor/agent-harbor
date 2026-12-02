@@ -283,6 +283,19 @@ pub(crate) async fn caller_may_address_session(
         crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
         crate::roster::team_of(&topics, session_id)
     });
+    // HF4: an id a request found to be no session of the organization moments
+    // ago (`crate::unknown_sessions`) is answered from memory, before any
+    // read: clients keep polling sessions that are gone, and each such
+    // request otherwise waited for the pools to answer `404`. The roster,
+    // asked first, holds every active session, so one created since is
+    // found there.
+    if held.is_none()
+        && crate::unknown_sessions::recently_unknown(tenant_ctx.org_id().as_str(), session_id)
+        && fleet_session_of(state, session_id).is_none()
+    {
+        return Ok(false);
+    }
+    let lookup_started = std::time::Instant::now();
     // HHP-M6: a row the roster does not hold, read once on the read pool
     // with its team (memoized for the request); a row with no organization,
     // or none at all, asks the store.
@@ -330,9 +343,24 @@ pub(crate) async fn caller_may_address_session(
             // one of its connected servers, which the session handlers answer
             // through the daemon's fleet (`handlers::fleet_sessions`); every
             // other session route still finds no such session here.
-            Ok(fleet_session_of(state, session_id).is_some())
+            if fleet_session_of(state, session_id).is_some() {
+                return Ok(true);
+            }
+            crate::unknown_sessions::remember(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                lookup_started,
+            );
+            Ok(false)
         }
-        None => Ok(false),
+        None => {
+            crate::unknown_sessions::remember(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                lookup_started,
+            );
+            Ok(false)
+        }
         Some(Some(owning_team)) => {
             Ok(team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team))
         }
