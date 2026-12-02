@@ -9764,8 +9764,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   "A binding outlasts a hub restart"). The stored time of the owner's last item
   is refreshed at most every ten minutes, and a binding's row is deleted when
   the binding goes. The hub keeps each session's records
-  in memory, and a restart loses them: at most 4096 records and 4 MiB
-  per session. Each owner may hold at most 1024 sessions and 16 MiB per
+  in memory, and unless it stores them (**Stored records**, below) a restart
+  loses them: at most 4096 records and 4 MiB per session. Each owner may hold at most 1024 sessions and 16 MiB per
   organization, its records and the live channel's buffered copies of them
   counted; an owner over that drops its own least recently used session, never
   anyone else's. Each organization may hold at most 64 MiB, its live channel's
@@ -9778,7 +9778,9 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   records. It forwards them on
   `GET /api/v1/sessions/{ah_session_id}/events` ([Logs and Events](#logs-and-events),
   "Usage records"). A token without the scope is `403`. A malformed item refuses
-  the whole batch (`400`): an empty or over-long id, a malformed `token_sha256`, a
+  the whole batch with `400` and the stable code `llm_usage_item_invalid`, whose
+  message names the item's index and the field (the proxy splits a refused
+  batch to isolate the item, and logs the code and message): an empty or over-long id, a malformed `token_sha256`, a
   record naming another session, a record with an empty `requestId`, or a record
   field over its bound (`requestId`,
   `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
@@ -9787,6 +9789,27 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+
+  **Stored records** (`llm-proxy.persist-usage`, off by default;
+  [LLM-Request-Capture.md LRC-AREQ7](../LLM-Request-Capture.md#lrc-areq7)).
+  With the setting on, the hub writes a post's records as rows of
+  `llm_proxy_usage_records` with one batched `INSERT … ON CONFLICT DO NOTHING`
+  in one transaction, and answers only after it commits. A row is unique on
+  (organization, session, `requestId`) and keeps the record's `seq`, its
+  capture session and its owner. The answer covers the whole post: `200` means
+  every record in it is committed, and the hub never answers `200` for a post
+  part of which is not. A record whose row exists is a re-post: it is counted in
+  `accepted` and neither stored nor forwarded again. An item without `record`
+  (a capture session's notice) is not stored as a usage row; the binding it
+  makes is stored as above. The hub gives the commit at most 5 seconds and
+  answers `503` with `Retry-After` when it cannot commit within that; it
+  answers `429` with `Retry-After` when its writer is saturated and it does not
+  try. A busy hub never answers a final `4xx`. After a restart, the session's
+  stored rows are served on `GET /api/v1/sessions/{ah_session_id}/events`,
+  ordered by capture session and `seq`, before the live records. A row is
+  deleted `llm-proxy.usage-retention-days` days after it was written (default
+  30), and with its session. With the setting off, nothing is stored and a
+  restart loses the records no reader has taken; the reader sees a `seq` gap.
 
   **The hub answers in time.** The proxy gives a post 10 seconds
   (`DEFAULT_SERVER_TIMEOUT`), so the hub answers well within that while it is

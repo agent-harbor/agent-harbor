@@ -106,6 +106,13 @@ pub struct PtyRecorderConfig {
     /// ([`crate::non_interactive::recorded_session_is_non_interactive`]), so
     /// `false` here does not by itself mean "interactive".
     pub non_interactive: bool,
+    /// The session cgroup's `cgroup.procs` the child joins before it
+    /// executes the command (Agent Session Supervision §5, milestone M4).
+    /// When set, the PTY child is this executable in
+    /// [`ah_proc_contain::session_join`]'s mode, which joins the cgroup and
+    /// then executes the command in place, or exits without starting it when
+    /// the join fails. Unix only; ignored elsewhere.
+    pub session_cgroup_join: Option<std::path::PathBuf>,
 }
 
 pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
@@ -263,6 +270,7 @@ impl Default for PtyRecorderConfig {
             env_remove: Vec::new(),
             cwd: None,
             non_interactive: false,
+            session_cgroup_join: None,
         }
     }
 }
@@ -810,7 +818,31 @@ impl PtyRecorder {
             &mut args,
             &mut env_vars,
         );
-        let mut cmd_builder = CommandBuilder::new(cmd);
+        // The recorded command, which decisions below still read (the
+        // telemetry credentials it may export) after `cmd` names the wrapper.
+        let recorded_cmd = cmd;
+        // The session cgroup is joined by the PTY child itself, after every
+        // decision above was made on the recorded command: the wrapper
+        // changes only what is executed first, not the command.
+        #[cfg(unix)]
+        let (cmd, args) = match config.session_cgroup_join.as_deref() {
+            Some(procs) => match ah_proc_contain::session_join::wrap(cmd, &args, procs) {
+                Ok((program, wrapped)) => (std::borrow::Cow::Owned(program), wrapped),
+                Err(error) => {
+                    // Fail closed: the join mode without a cgroup exits
+                    // without starting anything, and says why.
+                    tracing::warn!(%error, "cannot name the session cgroup to the PTY child");
+                    (
+                        std::borrow::Cow::Borrowed("/proc/self/exe"),
+                        vec![ah_proc_contain::session_join::ARGUMENT.to_owned()],
+                    )
+                }
+            },
+            None => (std::borrow::Cow::Borrowed(cmd), args),
+        };
+        // `&*cmd`: a `Cow<str>` on Unix, the borrowed `&str` elsewhere; an
+        // `as_ref()` would leave the target type ambiguous on the latter.
+        let mut cmd_builder = CommandBuilder::new(&*cmd);
         cmd_builder.args(&args);
 
         // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
@@ -833,7 +865,7 @@ impl PtyRecorder {
         // The telemetry vendors' credentials stop here unless the recorded
         // command exports itself (`telemetry_credentials_withheld_from`).
         let mut withheld = config.env_remove.clone();
-        withheld.extend(telemetry_credentials_withheld_from(cmd));
+        withheld.extend(telemetry_credentials_withheld_from(recorded_cmd));
         for key in ambient_command_trace_env_keys()
             .iter()
             .chain(ambient_vault_secret_env_keys())
