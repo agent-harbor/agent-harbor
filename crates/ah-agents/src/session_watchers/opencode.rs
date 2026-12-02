@@ -1630,10 +1630,18 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
-        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // untrusted-database hardening, and no file is created or written
+        // beside the store (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        // Its `quick_check` runs once per state of the store in this process
+        // (`IntegrityScan::QuickCheckOncePerFileState`): a bulk import reads
+        // every session of one store, and a whole-file scan per session made
+        // an import of a 72 MB store of 8,781 sessions take a day (m4,
+        // 2026-12-01).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let directory_column = Self::sqlite_directory_column(&conn)?;
         let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
         let query = format!(
@@ -1686,10 +1694,18 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
-        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // untrusted-database hardening, and no file is created or written
+        // beside the store (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        // Its `quick_check` runs once per state of the store in this process
+        // (`IntegrityScan::QuickCheckOncePerFileState`): a bulk import reads
+        // every session of one store, and a whole-file scan per session made
+        // an import of a 72 MB store of 8,781 sessions take a day (m4,
+        // 2026-12-01).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
@@ -4255,7 +4271,8 @@ mod tests {
     }
 
     /// OpenCode's store belongs to OpenCode: every read (the one-shot
-    /// selection and listing, and the watcher's poll) leaves its directory as
+    /// selection and listing, the watcher's poll, and the import's
+    /// whole-session read) leaves its directory as
     /// it was, creating no `-wal` or `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
@@ -4287,6 +4304,14 @@ mod tests {
                 )
                 .expect("poll the store");
                 assert!(!scan.events.is_empty(), "the poll read the session");
+                // `ah session import`'s whole-session read of the same store.
+                let records = crate::session_watchers::store_records::opencode_sqlite_records(
+                    db_path,
+                    Some("ses_sqlite"),
+                )
+                .expect("read the session's records")
+                .expect("the session is in the store");
+                assert!(!records.records.is_empty(), "the import read the session");
             },
         );
     }

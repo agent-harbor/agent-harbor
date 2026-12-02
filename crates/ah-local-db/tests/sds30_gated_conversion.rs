@@ -31,7 +31,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ah_local_db::daemon_db_conversion::{
-    ConversionError, ConversionPhase, ConversionProgress, ConversionRequest, convert_database,
+    ConversionError, ConversionPhase, ConversionProgress, ConversionRequest, KeyEscrow,
+    convert_database,
 };
 use ah_local_db::{Database, PoolConfig, sqlite_file_is_plaintext};
 use ah_vault_crypto::SymmetricKey;
@@ -130,7 +131,7 @@ async fn convert(
     let result = convert_database(&ConversionRequest {
         database,
         backup,
-        key_escrow: escrow,
+        key_escrow: KeyEscrow::File(escrow),
         key,
         progress: &sink,
         progress_interval: Duration::from_millis(5),
@@ -454,5 +455,171 @@ async fn the_replaced_plaintext_inode_holds_no_plaintext() {
     assert!(
         !old.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
         "no plaintext row is left in the replaced inode"
+    );
+}
+
+/// Run `git` in `dir` with a fixed identity and no hooks or signing; panics on
+/// failure.
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@test.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} in {}", dir.display());
+}
+
+/// SDS-AREQ15 for workstations: a declared escrow (the age file `ah server
+/// export-key` writes, and its fingerprint) is accepted only when it lies
+/// outside the database's directory, is an age file, names this key, and is
+/// committed and published in its repository. Each refusal leaves the
+/// database byte-identical; the published escrow then lets the conversion
+/// run. The age file here is an invented ciphertext stand-in: the check
+/// never decrypts it, which is the point of a declared escrow.
+#[tokio::test]
+async fn a_declared_escrow_is_accepted_only_when_committed_published_and_of_this_key() {
+    use ah_local_db::daemon_db_conversion::{
+        ESCROW_FINGERPRINT_SUFFIX, check_declared_escrow, escrow_fingerprint,
+    };
+    let root = tempfile::tempdir().expect("tempdir");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).expect("create the data directory");
+    let path = plaintext_fixture(&data).await;
+    let before = snapshot(&path);
+
+    // The infra checkout and its remote.
+    let remote = root.path().join("infra.git");
+    std::fs::create_dir_all(&remote).expect("create the remote");
+    git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let infra = root.path().join("infra");
+    std::fs::create_dir_all(infra.join("secrets")).expect("create the checkout");
+    git(&infra, &["init", "-q", "-b", "main"]);
+    git(
+        &infra,
+        &["remote", "add", "origin", remote.to_str().expect("utf-8")],
+    );
+    let secret = infra.join("secrets").join("daemon-db-workstation.age");
+    let fingerprint = {
+        let mut name = secret.as_os_str().to_os_string();
+        name.push(ESCROW_FINGERPRINT_SUFFIX);
+        PathBuf::from(name)
+    };
+    std::fs::write(
+        &secret,
+        b"age-encryption.org/v1\n-> X25519 invented-stanza\n--- mac\n",
+    )
+    .expect("write the secret");
+    std::fs::write(&fingerprint, escrow_fingerprint(&key())).expect("write the fingerprint");
+
+    let check = |what: &str| {
+        let result = check_declared_escrow(&path, &secret, &key());
+        assert_eq!(snapshot(&path), before, "{what}: the database changed");
+        result
+    };
+
+    // Not yet committed.
+    assert!(
+        matches!(
+            check("untracked"),
+            Err(ConversionError::EscrowNotPublished { .. })
+        ),
+        "an untracked escrow is refused"
+    );
+    git(&infra, &["add", "secrets"]);
+    git(&infra, &["commit", "-q", "-m", "escrow"]);
+    assert!(
+        matches!(
+            check("unpushed"),
+            Err(ConversionError::EscrowNotPublished { .. })
+        ),
+        "a commit on no remote-tracking branch is refused"
+    );
+    git(&infra, &["push", "-q", "origin", "main"]);
+    check("published").expect("a committed, published escrow of this key is accepted");
+
+    // Another key's fingerprint.
+    std::fs::write(
+        &fingerprint,
+        escrow_fingerprint(&SymmetricKey::from_bytes([0x6c; 32])),
+    )
+    .expect("rewrite the fingerprint");
+    assert!(
+        matches!(
+            check("another key"),
+            Err(ConversionError::EscrowFingerprintMismatch(_))
+        ),
+        "an escrow of another key is refused"
+    );
+    git(&infra, &["checkout", "-q", "--", "secrets"]);
+
+    // Modified after publishing.
+    std::fs::write(
+        &secret,
+        b"age-encryption.org/v1\n-> X25519 edited\n--- mac\n",
+    )
+    .expect("edit the secret");
+    assert!(
+        matches!(
+            check("modified"),
+            Err(ConversionError::EscrowNotPublished { .. })
+        ),
+        "a modified escrow is refused"
+    );
+    git(&infra, &["checkout", "-q", "--", "secrets"]);
+
+    // Not an age file.
+    let plain = infra.join("secrets").join("not-age");
+    std::fs::write(&plain, DAEMON_KEY).expect("write a plain key");
+    assert!(
+        matches!(
+            check_declared_escrow(&path, &plain, &key()),
+            Err(ConversionError::EscrowNotAge(_))
+        ),
+        "a file that is not an age file is refused"
+    );
+
+    // Inside the database's directory.
+    let inside = data.join("daemon-db-workstation.age");
+    std::fs::copy(&secret, &inside).expect("copy the secret inside");
+    assert!(
+        matches!(
+            check_declared_escrow(&path, &inside, &key()),
+            Err(ConversionError::EscrowInsideDatabaseDirectory { .. })
+        ),
+        "a declared escrow inside the directory is refused"
+    );
+    std::fs::remove_file(&inside).expect("remove it");
+
+    // The published escrow lets the conversion run.
+    let reports = Mutex::new(Vec::new());
+    let sink = |progress: &ConversionProgress| {
+        reports.lock().expect("the report list").push(progress.clone());
+    };
+    convert_database(&ConversionRequest {
+        database: &path,
+        backup: &root.path().join("backup"),
+        key_escrow: KeyEscrow::Declared(&secret),
+        key: &key(),
+        progress: &sink,
+        progress_interval: Duration::from_millis(5),
+    })
+    .await
+    .expect("the conversion runs with a published declared escrow");
+    assert!(
+        !sqlite_file_is_plaintext(&path).expect("header"),
+        "encrypted"
     );
 }

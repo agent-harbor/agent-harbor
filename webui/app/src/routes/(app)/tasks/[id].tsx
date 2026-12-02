@@ -10,21 +10,27 @@
  * Storybook renders the very same page over fake services.
  */
 
+import { useSearchParams } from '@solidjs/router';
+
 import { useInbox } from '../../../contexts/InboxContext';
 import { useTaskDetailsServices } from '../../../pages/task-details/services-context';
 import { createTaskDetailsPagesVM } from '../../../pages/task-details/task-details-pages-vm';
+import { taskPagePanel } from '../../../pages/task-details/task-page-panel';
 import { TaskDetailsWarmPageView } from '../../../pages/task-details/TaskDetailsWarmPageView';
 
 export default function TaskDetailsPage() {
   const services = useTaskDetailsServices();
   const inbox = useInbox();
-  return (
-    <TaskDetailsWarmPageView
-      vm={createTaskDetailsPagesVM(services, {
-        next: () => inbox?.nextSessionId() ?? null,
-        prev: () => inbox?.prevSessionId() ?? null,
-        opening: () => inbox?.openingSessionId() ?? null,
-      })}
-    />
+  const [search] = useSearchParams();
+  // Built once per mounted route, not in the JSX prop: the view reads its props lazily.
+  const vm = createTaskDetailsPagesVM(
+    services,
+    {
+      next: () => inbox?.nextSessionId() ?? null,
+      prev: () => inbox?.prevSessionId() ?? null,
+      opening: () => inbox?.openingSessionId() ?? null,
+    },
+    taskPagePanel(search),
   );
+  return <TaskDetailsWarmPageView vm={vm} />;
 }

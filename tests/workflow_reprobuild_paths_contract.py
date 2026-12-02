@@ -53,7 +53,12 @@ SCRIPT_ASSIGNMENT = re.compile(r"\b(REPROBUILD_[A-Z0-9_]+)=([^\s\"']*)")
 # Jobs whose repro setup actions need REPROBUILD_REPO_ROOT before the
 # reprobuild sibling exists. Each must export it in an earlier step.
 EXPORT_BEFORE_REPRO_JOBS = (("release.yml", "build-windows-x64"),)
+# The workflows run these from a checkout of metacraft-github-actions at the
+# `mga-ref` dispatch input (tests/workflow_action_pins_contract.py); the
+# remote spellings are kept so a job is still found if one returns.
 REPRO_SETUP_ACTIONS = (
+    "./.mga/setup-reprobuild",
+    "./.mga/setup-dev-env",
     "metacraft-labs/metacraft-github-actions/setup-reprobuild@",
     "metacraft-labs/metacraft-github-actions/setup-dev-env@",
 )

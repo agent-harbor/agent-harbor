@@ -907,12 +907,9 @@ impl Fts5HistoryStore {
         Ok(out)
     }
 
-    /// The records whose blind-index tokens would hold every character
-    /// 3-gram of every word of `words`: the SDS8 store's narrowing
-    /// (`EncryptedChatHistoryStore::trigram_candidates`), found through the
-    /// segment tables and checked against the tokens each record's payload
-    /// yields (`Fts5HistoryStore::record_candidates`); `None` when no word
-    /// has a 3-gram.
+    /// The records the segment tables find for every character 3-gram of
+    /// every word of `words` (`Fts5HistoryStore::record_candidates`); `None`
+    /// when no word has a 3-gram, so the index cannot narrow the search.
     async fn own_trigram_candidates(
         &self,
         words: &[String],

@@ -54,7 +54,7 @@ use ah_agents::AgentExecutor;
 use ah_agents::session::export_directory;
 use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
-    ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
+    ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata, ToolResult,
 };
 use ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER;
 #[cfg(any(all(feature = "zfs", unix), test))]
@@ -62,7 +62,7 @@ use ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_owning_branch;
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef, WorkingCopyMode};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
-use ah_rest_api_contract::SessionLogLevel;
+use ah_rest_api_contract::{SessionLogLevel, SessionToolStatus};
 use ah_running_agent::{
     AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
     RunningAgentResult, SharedRunningAgent,
@@ -1084,7 +1084,7 @@ impl ProductionResumeMachinery {
         //    last as the launch prompt), producing the per-agent launch config
         //    with the correct `--resume`/`--session` flag.
         let snapshot_ref = starting_snapshot_ref(&ctx);
-        let forked = match forker
+        let mut forked = match forker
             .fork_session_with_messages(
                 &snapshot_ref,
                 &timeline,
@@ -1101,6 +1101,14 @@ impl ProductionResumeMachinery {
                 )));
             }
         };
+
+        // The session's workspace is where its lost execution ran. The
+        // recorded history the fork was seeded from can be behind that
+        // execution's own transcript (the process was lost before the
+        // recorder took its last turns, or any of them), so the launcher is
+        // told where to find the transcript and resumes the more complete of
+        // the two (`ah_agents::resumed_session::recover_lost_claude_session`).
+        forked.launch_config.recover_from_cwd = Some(ctx.workspace_path.clone());
 
         // 3. AgentExecutor::import_session — export the regenerated native
         //    session file into a session archive and import it into the fork
@@ -1209,23 +1217,91 @@ async fn import_native_session(
 ///
 /// If a command-trace-observed timeline exists it is used as the base (it is
 /// the richest reconstruction); the persisted AHR event stream is then folded
-/// in so user/agent messages recorded via the unified-delivery path (M1) are
-/// part of the canonical history the resumed process continues from.
+/// in so the conversation the session had is the canonical history the
+/// resumed process continues from: the user turns, the agent's messages and
+/// its tool calls with their results.
+///
+/// A tool call is recorded as a `ToolUse` and its outcome as a `ToolResult`
+/// naming the same `tool_execution_id`; the two are folded into one
+/// [`ObservedEventKind::ToolExecution`] at the call's position, whose event id
+/// is that execution id, so a writer can give the regenerated call the id the
+/// agent gave it. A call recorded twice (a start and a completion) is one
+/// call. A call with no recorded result stays dangling
+/// ([`ToolResult::no_result`]), for the writer to handle as it declares; a
+/// result with no recorded call is left out, since a conversation cannot
+/// carry a tool result without its call.
 pub fn reconstruct_timeline(ctx: &ResumeContext) -> ObservedEventTimeline {
     let mut timeline = ctx.observed_timeline.clone().unwrap_or_else(|| {
         let metadata = SessionMetadata::new(ctx.session_id.clone(), ctx.workspace_path.clone());
         ObservedEventTimeline::new(ctx.agent_type.clone(), metadata)
     });
 
+    // The calls folded so far, by execution id: the index of their
+    // `ToolExecution` in `timeline.events`.
+    let mut calls: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (idx, event) in ctx.history.iter().enumerate() {
-        if let Some(observed) = rest_event_to_observed(event, idx) {
-            timeline.push_event(observed);
+        match event {
+            RestSessionEvent::ToolUse(tool) => {
+                let execution_id = String::from_utf8_lossy(&tool.tool_execution_id).into_owned();
+                if !execution_id.is_empty() && calls.contains_key(&execution_id) {
+                    continue;
+                }
+                let id = if execution_id.is_empty() {
+                    format!("ahr-{idx}")
+                } else {
+                    calls.insert(execution_id.clone(), timeline.events.len());
+                    execution_id
+                };
+                timeline.push_event(ObservedEvent::new(
+                    id,
+                    ObservedEventKind::ToolExecution {
+                        tool_name: String::from_utf8_lossy(&tool.tool_name).into_owned(),
+                        args: serde_json::from_slice(&tool.tool_args).unwrap_or_else(|_| {
+                            serde_json::Value::String(
+                                String::from_utf8_lossy(&tool.tool_args).into_owned(),
+                            )
+                        }),
+                        result: ToolResult::no_result(),
+                        duration_ms: 0,
+                    },
+                    0,
+                ));
+            }
+            RestSessionEvent::ToolResult(tool) => {
+                let execution_id = String::from_utf8_lossy(&tool.tool_execution_id);
+                let Some(&call) = calls.get(execution_id.as_ref()) else {
+                    continue;
+                };
+                let output = String::from_utf8_lossy(&tool.tool_output).into_owned();
+                let outcome = if matches!(tool.status, SessionToolStatus::Failed) {
+                    ToolResult::error(output)
+                } else {
+                    ToolResult::success(output)
+                };
+                if let Some(ObservedEventKind::ToolExecution { result, .. }) =
+                    timeline.events.get_mut(call).map(|event| &mut event.kind)
+                {
+                    *result = outcome;
+                }
+            }
+            _ => {
+                if let Some(observed) = rest_event_to_observed(event, idx) {
+                    timeline.push_event(observed);
+                }
+            }
         }
     }
     timeline
 }
 
-/// Convert a persisted REST [`SessionEvent`] into an [`ObservedEvent`] for
+/// The prefixes the native session-file projection
+/// (`ah_agents::session_watchers::recorder_ingest`) records an agent's message
+/// and its thinking under, as log lines.
+const SESSION_FILE_AGENT_PREFIX: &str = "[session-file:agent] ";
+const SESSION_FILE_THINKING_PREFIX: &str = "[session-file:thinking] ";
+
+/// Convert a persisted REST [`SessionEvent`] other than a tool call or result
+/// ([`reconstruct_timeline`] pairs those) into an [`ObservedEvent`] for
 /// timeline reconstruction. Only the message-bearing events are meaningful for
 /// native session-file regeneration; other envelope kinds are dropped.
 fn rest_event_to_observed(event: &RestSessionEvent, idx: usize) -> Option<ObservedEvent> {
@@ -1242,10 +1318,22 @@ fn rest_event_to_observed(event: &RestSessionEvent, idx: usize) -> Option<Observ
             let text = String::from_utf8_lossy(&log.message).to_string();
             // The unified-delivery path records delivered user messages as
             // `"user: <message>"` log lines; reconstruct them as user turns so
-            // they are continuous with the pre-dormant history.
+            // they are continuous with the pre-dormant history. The native
+            // session-file projection records the agent's own messages and
+            // its thinking under a prefix that is not part of the message.
             let kind = if let Some(rest) = text.strip_prefix("user: ") {
                 ObservedEventKind::UserMessage {
                     content: rest.to_string(),
+                }
+            } else if let Some(rest) = text.strip_prefix(SESSION_FILE_AGENT_PREFIX) {
+                ObservedEventKind::AgentMessage {
+                    content: rest.to_string(),
+                    is_thinking: false,
+                }
+            } else if let Some(rest) = text.strip_prefix(SESSION_FILE_THINKING_PREFIX) {
+                ObservedEventKind::AgentMessage {
+                    content: rest.to_string(),
+                    is_thinking: true,
                 }
             } else {
                 ObservedEventKind::AgentMessage {

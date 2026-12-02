@@ -1906,6 +1906,63 @@ impl RecordingAggregator {
         }
     }
 
+    /// Store a runner's report (a heartbeat or its end record) in the
+    /// session's obligation (`specs/Agent-Session-Supervision.md` §3.3,
+    /// operator decision 2026-11-25; `SessionObligationStore::record_runner_report`).
+    ///
+    /// Only a report on the session's recorder control connection counts: the
+    /// kernel attests that connection's peer outside every sandbox, while any
+    /// process may open an event producer in the session's name, and a forged
+    /// heartbeat would keep a dead runner looking alive. A report that names
+    /// another session, or that does not read as a report, is dropped. Nothing
+    /// of it is written to the recording or sent upstream.
+    async fn store_runner_report(&self, session_id: &str, report_json: &[u8], source: FrameSource) {
+        if source != FrameSource::RecorderControl {
+            debug!(
+                session_id = %session_id,
+                "dropping a runner report from an event producer; only the recorder control \
+                 connection may report"
+            );
+            return;
+        }
+        let report =
+            match ah_domain_types::session_supervision::RunnerReport::from_json(report_json) {
+                Ok(report) => report,
+                Err(error) => {
+                    warn!(session_id = %session_id, %error, "dropping a malformed runner report");
+                    return;
+                }
+            };
+        if report.session_id != session_id {
+            warn!(
+                session_id = %session_id,
+                reported = %report.session_id,
+                "dropping a runner report that names another session"
+            );
+            return;
+        }
+        let Some(index) = &self.inner.recordings_index else {
+            return;
+        };
+        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
+            debug!(session_id = %session_id, "no session row; the runner report is not stored");
+            return;
+        };
+        let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
+        match store.record_runner_report(&report).await {
+            Ok(outcome) => debug!(
+                session_id = %session_id,
+                kind = ?report.kind,
+                epoch = ?report.execution_epoch,
+                ?outcome,
+                "runner report"
+            ),
+            Err(error) => {
+                warn!(session_id = %session_id, %error, "could not store the runner report");
+            }
+        }
+    }
+
     /// Hand a recorder's terminal frame to the controller's follower hub.
     async fn publish_terminal_frame(&self, session_id: &str, frame: TaskManagerMessage) {
         if let Some(controller) = self.prompt_controller.as_ref() {
@@ -1934,16 +1991,32 @@ impl RecordingAggregator {
         // write into another session's terminal.
         let terminal = source == FrameSource::RecorderControl;
         match msg {
+            // A runner's report travels only in a carrier frame (below); one
+            // sent as an event of its own is dropped, never written, uploaded
+            // or served (Agent Session Supervision §3.3: it carries PIDs and a
+            // cgroup path, which product events keep out).
+            TaskManagerMessage::SessionEvent(SessionEvent::RunnerReport(_)) => {
+                debug!(session_id = %session_id, "dropping a runner report sent as an event");
+            }
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event_observed(session_id, &event).await;
                 self.persist_selected_model(session_id, &event).await;
             }
             TaskManagerMessage::SessionEventSeq(payload) if payload.is_usage_timing_carrier() => {
-                // A usage-timing carrier (`USAGE_TIMING_CARRIER_SEQ`): kept for
-                // the record that follows, never written, uploaded or counted
-                // against the session's sequence numbers.
-                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
-                    let _ = usage_timing.fold(carrier);
+                // A carrier (sequence number 0): never written, uploaded or
+                // counted against the session's sequence numbers.
+                match payload.decode_event() {
+                    // A usage-timing carrier (`USAGE_TIMING_CARRIER_SEQ`): kept
+                    // for the record that follows.
+                    Ok(carrier @ SessionEvent::LlmUsageTiming(_)) => {
+                        let _ = usage_timing.fold(carrier);
+                    }
+                    // A runner's report (`RUNNER_REPORT_CARRIER_SEQ`; Agent
+                    // Session Supervision §3.3): only from the attested runner.
+                    Ok(SessionEvent::RunnerReport(report)) => {
+                        self.store_runner_report(session_id, &report.report_json, source).await;
+                    }
+                    _ => {}
                 }
             }
             TaskManagerMessage::SessionEventSeq(payload) => {
@@ -1969,6 +2042,16 @@ impl RecordingAggregator {
                             let Some(event) = usage_timing.fold(event) else {
                                 continue;
                             };
+                            // A runner's report under a number of its own is
+                            // dropped, as above.
+                            if matches!(event, SessionEvent::RunnerReport(_)) {
+                                debug!(
+                                    session_id = %session_id,
+                                    seq,
+                                    "dropping a runner report outside its carrier"
+                                );
+                                continue;
+                            }
                             self.write_event_observed(session_id, &event).await;
                             self.persist_selected_model(session_id, &event).await;
                             if index == 0 {

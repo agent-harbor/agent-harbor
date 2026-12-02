@@ -165,8 +165,8 @@ impl OwnedDirKind {
     /// `tempfile::Builder::prefix`.
     pub fn prefix(self) -> &'static str {
         match self {
-            Self::HarnessRoot => "ah-safety-",
-            Self::HomeProbe => ".ah-safety-home-probe-",
+            Self::HarnessRoot => crate::HARNESS_ROOT_PREFIX,
+            Self::HomeProbe => crate::HOME_PROBE_PREFIX,
         }
     }
 

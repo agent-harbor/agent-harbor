@@ -92,9 +92,42 @@ impl PromptAssembler {
         context: &DecisionContext,
         consent: &ConsentBoundary,
     ) -> Result<AssembledPrompt, PromptError> {
-        let situation = decision_point.situation();
+        self.assemble_situation(decision_point.situation(), decision_point, context, consent)
+    }
+
+    /// Assemble the Draft answer prompt for a waiting item that reached its
+    /// draft step (`time-to-prepare-draft`), per
+    /// `specs/Manager-Agent-Invocations.md` §Draft answer.
+    ///
+    /// The situation is [`ManagerSituation::DraftAnswer`] whatever the item's
+    /// kind: a parked question and an ended turn are both drafted, and
+    /// `{{IMPLEMENTER_STATE}}` / `{{QUESTION}}` tell the fork which it is.
+    /// The invocation records a proposal and delivers nothing, so its template
+    /// carries no consent boundary; the boundary passed to the shared
+    /// substitution is never rendered.
+    pub fn assemble_draft_answer(
+        &self,
+        decision_point: &DecisionPoint,
+        context: &DecisionContext,
+    ) -> Result<AssembledPrompt, PromptError> {
+        self.assemble_situation(
+            ManagerSituation::DraftAnswer,
+            decision_point,
+            context,
+            &ConsentBoundary::conservative(),
+        )
+    }
+
+    /// Assemble `situation`'s template over the decision-point context.
+    fn assemble_situation(
+        &self,
+        situation: ManagerSituation,
+        decision_point: &DecisionPoint,
+        context: &DecisionContext,
+        consent: &ConsentBoundary,
+    ) -> Result<AssembledPrompt, PromptError> {
         let cache_prefix = self.raw_template(situation)?;
-        let full = self.substitute(&cache_prefix, decision_point, context, consent)?;
+        let full = self.substitute(&cache_prefix, situation, decision_point, context, consent)?;
         // The campaign's soft spend warning, after everything else so the
         // cache prefix is untouched (`specs/Spend-Circuit-Breakers.md`
         // §"Boundary 2", item 2).
@@ -261,6 +294,7 @@ impl PromptAssembler {
     fn substitute(
         &self,
         template: &str,
+        situation: ManagerSituation,
         decision_point: &DecisionPoint,
         context: &DecisionContext,
         consent: &ConsentBoundary,
@@ -383,13 +417,16 @@ impl PromptAssembler {
             out = out.replace(&placeholder, value);
         }
 
-        // Guard: no known placeholder should survive for the situations M0
-        // owns (Heartbeat-Decision, Answer-Implementer-Question). Channel /
+        // Guard: no known placeholder should survive for the situations this
+        // substitution fully owns (Heartbeat-Decision,
+        // Answer-Implementer-Question, Draft-Answer). Channel /
         // personal-assistant templates carry variables wired by M5; those are
-        // not asserted here. We only fail on the two M0 situations.
+        // not asserted here.
         if matches!(
-            decision_point.situation(),
-            ManagerSituation::HeartbeatDecision | ManagerSituation::AnswerImplementerQuestion
+            situation,
+            ManagerSituation::HeartbeatDecision
+                | ManagerSituation::AnswerImplementerQuestion
+                | ManagerSituation::DraftAnswer
         ) {
             if let Some(leftover) = find_unfilled_placeholder(&out) {
                 return Err(PromptError::UnfilledPlaceholder(leftover));
@@ -508,6 +545,60 @@ mod tests {
         // And the cache prefix must not contain a substituted bias value.
         assert!(!p1.cache_prefix.contains("0.10"));
         assert!(!p1.cache_prefix.contains("0.90"));
+    }
+
+    #[test]
+    fn draft_answer_prompt_fills_every_placeholder() {
+        // Both kinds of waiting item are drafted: a parked question and an
+        // ended turn (`Manager-Agent-Invocations.md` §Draft answer).
+        let mut ctx = DecisionContext::neutral("/repo/specs");
+        ctx.plan = Some("milestones/x.org MQ4".into());
+        ctx.manager_journal_dir = Some("/repo/.ah/manager-journal".into());
+        for dp in [
+            DecisionPoint::parked("fr-9", "Which cache backend?", vec!["m".into()]),
+            DecisionPoint::turn_end("Done; should I also port the CLI?", vec![]),
+        ] {
+            let assembled = assembler().assemble_draft_answer(&dp, &ctx).expect("assemble");
+            assert!(assembled.cache_prefix.contains("Manager — Draft Answer"));
+            assert!(find_unfilled_placeholder(&assembled.full).is_none());
+            assert!(assembled.full.contains("/repo/specs"));
+            assert!(assembled.full.contains("milestones/x.org MQ4"));
+            assert!(assembled.full.contains("/repo/.ah/manager-journal"));
+            assert!(assembled.full.contains(dp.implementer_state.tag()));
+            // Static instructions precede the injected context.
+            let body = assembled.full.find("settled-by-spec").unwrap();
+            let injected = assembled.full.find("/repo/specs").unwrap();
+            assert!(body < injected);
+        }
+    }
+
+    #[test]
+    fn draft_answer_cache_prefix_is_stable_across_differing_contexts() {
+        let a = assembler();
+        let dp1 = DecisionPoint::parked("fr-1", "Q1?", vec!["m".into()]);
+        let dp2 = DecisionPoint::turn_end("Report.", vec![]);
+        let mut ctx1 = DecisionContext::neutral("/root/a");
+        ctx1.autonomy_bias = 0.1;
+        let mut ctx2 = DecisionContext::neutral("/root/b");
+        ctx2.autonomy_bias = 0.9;
+        ctx2.plan = Some("plan-b".into());
+
+        let p1 = a.assemble_draft_answer(&dp1, &ctx1).unwrap();
+        let p2 = a.assemble_draft_answer(&dp2, &ctx2).unwrap();
+        assert_eq!(
+            p1.cache_prefix, p2.cache_prefix,
+            "cache prefix must not vary with injected context"
+        );
+        assert_ne!(p1.full, p2.full);
+        assert!(!p1.cache_prefix.contains("0.10"));
+        assert!(!p1.cache_prefix.contains("0.90"));
+        // Every placeholder sits in the trailing Injected Context section.
+        let injected = p1.cache_prefix.rfind("## Injected Context").unwrap();
+        let body = p1.cache_prefix.rfind("# Manager — Draft Answer").unwrap();
+        assert!(
+            find_unfilled_placeholder(&p1.cache_prefix[body..injected]).is_none(),
+            "the Draft-Answer body must not interpolate variables"
+        );
     }
 
     #[test]
