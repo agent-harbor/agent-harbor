@@ -686,14 +686,17 @@
     - test_name: adopted_sessions_may_pass_the_bound_but_the_next_new_binding_is_refused
       description: N adopted sessions may take one account past its bound of 25; the next new binding there is refused, counting the adopted ones; the over-cap counter and alarm name the adoption.
       status: pending
-    - test_name: a_moved_session_stops_counting_at_the_primary_after_the_stream_grace
-      description: With both proxies up (split brain), a session whose relay moved to F stops counting in P's live load once stream-grace has passed.
+    - test_name: a_moved_session_stops_counting_at_the_primary_once_the_hub_reports_its_adoption
+      description: With both proxies up (split brain), P stops counting a session F adopted once the hub reports the adoption, within one fence read; never earlier by any presence rule.
       status: pending
-    - test_name: an_old_relay_session_counts_for_the_whole_live_window
-      description: A session opened without presence (an older relay) counts in live load for the whole live window, as today, though it renews nothing.
+    - test_name: an_idle_session_counts_for_the_whole_live_window
+      description: An idle session whose client is alive keeps counting in live load for the whole live window of step 4, measured by that window's own activity rule (whatever step 4 says, before and after EWS14), and an older relay counts the same way; the test asserts against the window, never a fixed duration.
       status: pending
-    - test_name: connected_sessions_count_as_today_with_presence_capable_relays
-      description: With presence-capable relays that stay connected, a single proxy's live load equals today's count for the same sessions.
+    - test_name: a_primary_cut_off_from_the_hub_counts_a_moved_session_until_the_hub_returns
+      description: With the hub unreachable, P keeps counting a session F adopted (the accepted over-count) until the hub answers again or the live window ends; the cap only tightens.
+      status: pending
+    - test_name: a_double_count_after_a_hub_outage_is_logged_and_counted_on_reconciliation
+      description: When the hub answers again, P logs each session it counted while another proxy had adopted it, stops counting it, and account_double_counted_sessions_total{agent} rises by one per session.
       status: pending
     - test_name: a_stale_fallback_record_does_not_override_the_bound_account
       description: F's own affinity record older than the live window does not win over bound_account; a fresh one does (bound_account_differs).
