@@ -331,3 +331,7 @@ turns the new files into review bundles afterwards.
 - 2026-12-01 — Q-1106: the shipping Linux x64 launcher is built from the digest-pinned Debian image with a pinned apt snapshot.
 - 2026-12-01 — Q-1107: x86_64-darwin is withdrawn; no Intel Mac build, and the Marketing promotion and download pages drop it (not the recommendation).
 - 2026-12-01 — VPN-12 input: the manager retrieved one ChatGPT conversation, "E2E Messengers P2P VPNs" (gmail profile), to private storage; a title-based search may miss others, and the operator was told.
+- 2026-12-02 — Q-1108: CI App tokens are scoped per job with `repositories:`, and secret-receiving actions are pinned by commit SHA.
+- 2026-12-02 — Q-1109: the Windows ARM64 leg requires a native ARM64 Bash; emulated AMD64 Bash does not count (not the recommendation).
+- 2026-12-02 — Q-1110: root workspace verification is optional; by default the user's URL over HTTPS or SSH is trusted, with `--trust` or a managed layer as the opt-in.
+- 2026-12-02 — Q-1111: a freshly cloned `.envrc` is auto-trusted only for allow-listed URL prefixes.
