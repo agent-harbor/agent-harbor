@@ -20,8 +20,8 @@ DESCRIPTION
   the pinned sandbox profile, the workspace, the dependency closure (each
   repository with the reason it was added and whether the repository grant
   covers it), the executor requirements, the credential references,
-  capabilities and standing approvals (each entry with the layer that set it,
-  and a note when a layer above drops it or the launch would drop it), the
+  capabilities and standing approvals (each entry with every layer that set it,
+  and a note when a layer drops it), the
   revision the profile would publish as, and field-level
   diagnostics.
 
@@ -77,7 +77,8 @@ DESCRIPTION
   profile needs (Execution Profiles, Standing approvals). A profile with error
   diagnostics is refused with them. A standing-approvals entry is published as
   written; an entry the launch will drop (an unknown key, or one reaching a
-  high-risk action) is reported as a warning.
+  high-risk action) is reported as a warning, from the capability policy and
+  the installed connectors the server can read.
 
 OPTIONS
   --workspace <ID|NAME>      The workspace whose configuration scope the profile

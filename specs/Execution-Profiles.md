@@ -84,7 +84,8 @@ A layer's origin records its trust tier. The resolver itself refuses
 nothing by tier; admission does: an untrusted-tier layer (a repository's own
 configuration, a workspace file at an unenrolled revision) that set
 `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `network`,
-`allow-lower-tier-sandbox`, `allow-wildcard-egress` or `sub-sessions` — the
+`allow-lower-tier-sandbox`, `allow-wildcard-egress`, `sub-sessions` or
+`standing-approvals` (a person must have approved each entry) — the
 fields that decide how the run and its children are confined, the last
 carrying the children's sandbox — is an `untrusted-layer` refusal naming the
 field and the layer. This is the profile-level form of the sandbox catalog's
@@ -94,7 +95,8 @@ untrusted value a configured layer replaced is not the run's.
 
 ### Standing approvals
 
-> **Status:** ✓ Amendment, approved and not yet implemented.
+> **Status:** ☐ Amendment, approved and not yet implemented (the field is not in
+> the schema before its milestone).
 > _Approved 2026-12-01 by ZK (standing approvals, without expiry)._ It carries out the
 > profile route of decision DI9 of
 > [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
@@ -105,40 +107,56 @@ A **standing approval** records that a person approved a connector capability fo
 later sessions: `{ capability, scope, limits }`, where `capability` is a connector or
 tool capability key of the capability policy (not a name of the closed vocabulary
 above), `scope` the scope entries approved and `limits` their limits. **A standing
-approval has no expiry**: it lasts until someone removes it from the profile (a new
-revision).
+approval has no expiry**: it lasts until someone removes it from the profile. The
+entry does not record who approved it: the approval is audited when **Always** writes
+it, and at launch the grant is issued under the policy ceiling and the right the
+profile's publisher held, not under a person's.
 
-- **Merge.** Entries are matched on `capability`. A layer that sets the field
-  narrows it: an entry survives only if every layer that sets the field has it, with
-  the intersection of their `scope` and the stricter `limits`. A layer that leaves
-  the field unset does not constrain it, and one that sets `[]` grants nothing, as
-  for every grant. So a layer above never authorizes anything; **the bound that
-  authorizes is the capability policy's ceiling at launch**. **Always** writes the
-  profile layer the session resolved through, and the screen reports the effective
-  result, saying so when a layer above would drop the entry. A child's list must be
-  a subset of its parent's (`narrow_child`).
+- **Keys.** `capability` is unique within one layer's list (a duplicate is a
+  `duplicate-standing-approval` error at resolution and publish).
+- **Merge.** Entries are matched on `capability` across every contributor of the
+  profile resolution (the layers, a binding's `execution-overrides` and a launch's
+  explicit overrides). A contributor that sets the field narrows it: an entry
+  survives only if every contributor that sets the field has it, with the
+  intersection of their `scope` and, per limit, the stricter value (a limit that only
+  one contributor states applies). An entry whose scope intersects to nothing is
+  dropped. A contributor that leaves the field unset does not constrain it, and one
+  that sets `[]` grants nothing, as for every grant. No contributor above the profile
+  authorizes anything: **the bound that authorizes is the capability policy's
+  ceiling at launch**. An untrusted-tier layer may not set the field (the
+  `untrusted-layer` refusal above). **Always** writes the profile's own layer, and
+  the screen reports the effective result, saying so when another contributor would
+  drop the entry. A child's list must be a subset of the **entries its parent was
+  issued** (same capability, scope within, limits no looser); the child's grants are
+  issued again for the child's session, not inherited.
 - **Revision.** The list is part of the published revision, sorted by `capability`
-  then by the RFC 8785 form of the entry, with `scope` sorted inside each entry, so
-  equal definitions stay one revision. An unset field is omitted, so existing
-  revisions keep their ids. A change is a **new revision**: it applies to launches
-  that resolve the profile live or through a binding re-pinned to the new revision,
-  and a running session keeps the revision it is bound to. **Always** has no profile
-  route for a launch that used no named profile.
+  (unique), with each `scope` sorted by the RFC 8785 form of its entries. An unset
+  field is omitted, so existing revisions keep their ids, and `[]` is published as
+  `[]` (it differs from unset, because it constrains the other contributors). A
+  live launch sees an edit of the layer at once; a launch through a binding sees it
+  when the binding is re-pinned to the new revision. A running session keeps what it
+  was issued. **Always** writes the layer by a configuration write that needs the
+  right to write that layer's configuration, and then publishes. A launch that
+  resolved through a pinned revision has no layer to write: **Always** then offers a
+  new draft, publish and re-pin, and none for a launch that used no named profile.
 - **At launch** each entry is issued as a session capability grant **inside the
-  ceiling of that moment**. It is dropped, with a note to the operator, when the
-  capability policy no longer allows it, when its key is unknown (the connector is not
-  installed; publish does not check keys against the closed vocabulary), or when any
-  action or scope entry it reaches carries a high-risk tag (`money`, `send`,
-  `publish`, `delete`, `admin`), is of class `outward`, `spend` or `binding`, or is a
-  `hold` entry (the exclusions of DI9). Publish may refuse such an entry or leave it
-  to this check. It changes no effect and no ceiling.
+  ceiling of that moment**, which is `approvalCeiling = "grant"` of the capability
+  and the capability policy's limits: an entry wider than either is **dropped**, with a
+  note to the operator, not clamped. It is also dropped when the policy no longer
+  allows the capability, when its key is unknown (the connector is not installed),
+  or when any action or scope entry it reaches carries a high-risk tag (`money`,
+  `send`, `publish`, `delete`, `admin`), is of class `outward`, `spend` or `binding`,
+  or is a `hold` entry (the exclusions of DI9). Publish does not check keys against
+  the closed vocabulary and accepts such an entry; it warns, from the capability
+  policy and the installed connectors it can read, of one the launch will drop. It
+  changes no effect and no ceiling.
 
-**The right.** Writing the field is publishing a revision, which needs the permission
-that publication already needs (`ah execution-profile publish`: the permission to
-manage the team's resources). No new right is added. The approver also holds every
-capability the entry reaches (APR-AREQ4), as for **Approve during session**, and the
-session grant is issued under the approver's authority, not the launcher's. The
-**Always** answer shows the profile route only to an approver who holds the right,
+**The right.** Publishing a revision needs the permission that publication already
+needs (`ah execution-profile publish`: the permission to manage the team's
+resources); writing the layer needs the right to write the profile's configuration.
+No new right is added. The approver also holds every capability the entry reaches
+(APR-AREQ4) when **Always** writes it, as for **Approve during session**. The
+**Always** answer shows the profile route only to an approver who holds both rights,
 and the workspace-policy route needs `org.change`.
 
 ### Merge and narrowing rules
@@ -275,8 +293,10 @@ the resolved fields with their origins, the pinned sandbox profile, the
 workspace, the dependency closure (each repository with its reasons and
 whether the grant covers it; a dependency outside the grant is a
 `closure-outside-grant` error), the executor requirements, the credential
-references and capabilities, the revision the profile would publish as, and
-the diagnostics.
+references, capabilities and standing approvals (each with every contributor
+that set it and what the layers drop; what the **launch** would drop needs the
+capability policy and is not part of the pure preview), the revision the profile
+would publish as, and the diagnostics.
 
 The preview is pure. The closure comes from the workspace materializer's
 `plan`, run in the pure sandbox, over the resolution snapshot the preparer
