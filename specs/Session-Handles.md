@@ -378,6 +378,15 @@ names the handle as the identifier to quote.
   so a launch that writes no row drops it, as it drops `--description`.
   Examples are `--no-record` with no recorder holding a row, and `ah code`
   or `ah acp client` outside a recorder.
+- **Renames across servers.** `ah session rename` renames the session on the
+  server the CLI addresses, normally the daemon of the session's machine. The
+  daemon's registration carries the session's name, and a registration whose
+  name differs from the one the session holds on a server moves the handle
+  there under SH-AREQ8's rules: when no live session of the scope holds the
+  name. Otherwise the server keeps the name it gave, and its answer says so.
+  A superseded session's registration never takes a name back. A session
+  adopts a server's name at most once and never after a rename (SH-AREQ3), so
+  a server that kept its name does not undo the rename on the daemon.
 - **Launches through `--server`.** The CLI refuses `--name` together with
   `--server` until milestone M5 carries the name in the task request,
   instead of dropping the name silently.

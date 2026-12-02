@@ -151,6 +151,14 @@ impl Hub {
         self.send(request).await
     }
 
+    /// `PATCH` of `body` to `path`, under the server's base URL.
+    async fn patch(&mut self, path: &str, body: Value) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        self.log.line(&format!("PATCH {url} {body}"));
+        let request = self.client.patch(&url).json(&body);
+        self.send(request).await
+    }
+
     /// `DELETE` of `path`, under the server's base URL.
     async fn delete(&mut self, path: &str) -> (u16, Value) {
         let url = format!("{}{path}", self.base_url);
@@ -1424,5 +1432,192 @@ async fn sh_areq10_binding_without_a_live_holder_names_the_last_one() {
     let renewed = listed_binding(&mut hub, "main-manager").await;
     assert_eq!(renewed["holder"]["id"], "s-2", "{}", hub.hint());
     assert!(renewed.get("lastHolder").is_none(), "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// The names in a session's `handleHistory`, oldest first, with each one's
+/// release reason (`-` while held).
+fn history(session: &Value) -> Vec<String> {
+    session["handleHistory"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {}",
+                        entry["handle"]["display"].as_str().unwrap_or_default(),
+                        entry["releaseReason"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// SH-AREQ8: `PATCH /api/v1/sessions/{id}` with `name` renames a live
+/// session in its scope and keeps the old name in its history; a name a live
+/// session of the scope holds is refused naming it, an invalid name is
+/// refused before anything changes, the session is addressable by its
+/// handle, and an ended session cannot be renamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq8_rename_moves_the_handle() {
+    let mut hub = Hub::start("sh-areq8-rename").await;
+    for (id, name) in [("s-a", "fix-parser"), ("s-b", "other@mgr")] {
+        let (status, _) = hub.register(id, "origin-a", running("build-07", Some(name))).await;
+        assert_eq!(status, 201, "{}", hub.hint());
+    }
+
+    let (status, renamed) =
+        hub.patch("/api/v1/sessions/s-a", json!({ "name": "fix-lexer@mgr" })).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&renamed),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(
+        history(&renamed),
+        vec!["build-07:fix-parser renamed", "build-07:fix-lexer@mgr -"],
+        "{}",
+        hub.hint()
+    );
+    let (_, resolved) = hub
+        .get(
+            "/api/v1/sessions/resolve",
+            &[("ref", "build-07:fix-lexer@mgr")],
+        )
+        .await;
+    assert_eq!(resolved["id"], "s-a", "{}", hub.hint());
+    let (_, listed) = hub.get("/api/v1/sessions", &[]).await;
+    let listed = listed["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == "s-a"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        display(&listed),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+
+    // A held name is refused naming its holder; nothing changes.
+    let (status, refused) = hub.patch("/api/v1/sessions/s-a", json!({ "name": "other@mgr" })).await;
+    assert_eq!(status, 409, "{}", hub.hint());
+    assert!(
+        refused.to_string().contains("s-b"),
+        "names the holder; {}",
+        hub.hint()
+    );
+    // An invalid name is refused with the rule, a priority beside it unapplied.
+    let (status, refused) = hub
+        .patch(
+            "/api/v1/sessions/s-a",
+            json!({ "name": "Fix Lexer", "priority": "high" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{}", hub.hint());
+    assert!(
+        refused.to_string().contains("invalid session name"),
+        "{}",
+        hub.hint()
+    );
+    let (_, unchanged) = hub.get("/api/v1/sessions/s-a", &[]).await;
+    assert_eq!(
+        display(&unchanged),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+    assert_ne!(unchanged["priority"], "high", "{}", hub.hint());
+
+    // Addressed by its handle, as every `{id}` route is (SH-AREQ7).
+    let (status, again) = hub
+        .patch(
+            "/api/v1/sessions/build-07:fix-lexer@mgr",
+            json!({ "name": "fix-lexer-2" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(again["id"], "s-a", "{}", hub.hint());
+    assert_eq!(
+        display(&again),
+        Some("build-07:fix-lexer-2"),
+        "{}",
+        hub.hint()
+    );
+    // The freed names are free again.
+    let (status, _) = hub.patch("/api/v1/sessions/s-b", json!({ "name": "fix-parser" })).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+
+    // An ended session keeps its name.
+    let (status, _) = hub
+        .register(
+            "s-done",
+            "origin-a",
+            ended("build-07", "finished", "2026-11-29T10:00:00Z"),
+        )
+        .await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.patch("/api/v1/sessions/s-done", json!({ "name": "revived" })).await;
+    assert_eq!(status, 409, "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// SH-AREQ8 across machines: a session renamed on its machine is registered
+/// again with its new name, and the hub moves its handle; a name a live
+/// session holds on the hub is not taken over, and a superseded session never
+/// takes its name back.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq8_reregistration_carries_a_rename_to_the_hub() {
+    let mut hub = Hub::start("sh-areq8-reregistration").await;
+    let (status, _) =
+        hub.register("s-a", "origin-a", running("build-07", Some("old-window"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.register("s-b", "origin-a", running("build-07", Some("busy"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+
+    let (status, answer) =
+        hub.register("s-a", "origin-a", running("build-07", Some("new-window"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&answer),
+        Some("build-07:new-window"),
+        "{}",
+        hub.hint()
+    );
+    let (_, session) = hub.get("/api/v1/sessions/s-a", &[]).await;
+    assert_eq!(
+        history(&session),
+        vec!["build-07:old-window renamed", "build-07:new-window -"],
+        "{}",
+        hub.hint()
+    );
+
+    // Held on the hub: the session keeps the name it has, and the answer
+    // says so.
+    let (status, answer) = hub.register("s-a", "origin-a", running("build-07", Some("busy"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&answer),
+        Some("build-07:new-window"),
+        "{}",
+        hub.hint()
+    );
+
+    // s-c replaces s-b's handle; s-b re-registering its old name keeps
+    // nothing it gave up.
+    let mut replacing = running("build-07", Some("busy"));
+    replacing["replace"] = json!(true);
+    let (status, _) = hub.register("s-c", "origin-a", replacing).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.register("s-b", "origin-a", running("build-07", Some("busy-2"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    let (_, resolved) = hub.get("/api/v1/sessions/resolve", &[("ref", "build-07:busy")]).await;
+    assert_eq!(resolved["id"], "s-c", "{}", hub.hint());
+    let (_, superseded) = hub.get("/api/v1/sessions/s-b", &[]).await;
+    assert_eq!(superseded["handle"]["superseded"], true, "{}", hub.hint());
     hub.stop().await;
 }

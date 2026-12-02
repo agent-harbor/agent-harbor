@@ -177,6 +177,38 @@ session already has records nothing. An unknown level is refused before any
 request is sent. A fork or a child session took its parent's level when it was
 created and is not affected by later changes to the parent.
 
+### ah session rename
+
+```text
+ah session rename <SESSION_ID> <NAME> [OPTIONS]
+
+DESCRIPTION: Rename a live session
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session: an id, a handle (host:name, @name) or an id prefix
+  NAME                        Its new name (Session-Handles.md SH-AREQ2)
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "name": "<NAME>" }` and prints the
+session's id and its new handle in full (the updated session with the global
+`--json`). The name is taken in the scope of the session's handle
+([Session-Handles.md](../Session-Handles.md) SH-AREQ8). A name that breaks
+SH-AREQ2's grammar is refused before any request is sent, naming the rule. A
+name a live session of the scope holds is refused, naming that session
+(SH-AREQ5). An ended session cannot be renamed. The old name stays in the
+session's handle history, which `ah session show` prints under `Names:`.
+
+A session renamed on its machine's daemon carries the new name to every server
+it is registered with in its next registration, and each server moves its
+handle when the name is free there. The fleet's tmux launcher renames a session
+whenever its window is renamed (`~/dotfiles/bin/tmux-ah-rename`).
+
 ### ah session list
 
 ```text
@@ -2426,8 +2458,9 @@ options) accepts:
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see
-[Which description](#ah-session-new). `--name`, `--replace`, `ah session
-rename` and handle resolution are specified in
+[Which description](#ah-session-new). `--name`, `--replace`, the `name:`
+column of `list`, the `Name:` line of `show` and [`ah session
+rename`](#ah-session-rename) are implemented; handle resolution is specified in
 [Session-Handles.md](../Session-Handles.md) and tracked by its milestone.
 The rest of this item is planned.
 

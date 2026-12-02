@@ -6654,6 +6654,16 @@ pub async fn session_view(
             "the responsibilities a session holds could not be read"
         ),
     }
+    // Every name it has held (SH-AREQ5, SH-AREQ8), for `ah session show`.
+    // Supplementary, like the responsibilities.
+    match crate::session_handles::handle_history_of(&state.db, &tenant_ctx, &session_id).await {
+        Ok(history) => view.handle_history = history,
+        Err(error) => tracing::warn!(
+            %error,
+            session_id,
+            "the handle history of a session could not be read"
+        ),
+    }
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
@@ -11165,10 +11175,42 @@ pub async fn update_session(
     // contract is 400 for an unknown level, the same as every other invalid
     // request here.
     let Json(request) = body.map_err(|rejection| ServerError::BadRequest(rejection.body_text()))?;
-    let Some(priority) = request.priority else {
+    // The name is checked before anything is written, so a body with a valid
+    // priority and an invalid name changes nothing (SH-AREQ2: refused, never
+    // rewritten).
+    let name = request
+        .name
+        .as_deref()
+        .map(|name| {
+            ah_domain_types::session_handle::SessionName::parse(name)
+                .map_err(|error| ServerError::BadRequest(format!("invalid session name: {error}")))
+        })
+        .transpose()?;
+    if request.priority.is_none() && name.is_none() {
         return Err(ServerError::BadRequest(
-            "nothing to update: the body names no field (supported: priority)".to_string(),
+            "nothing to update: the body names no field (supported: priority, name)".to_string(),
         ));
+    }
+
+    if let Some(name) = name {
+        if fleet.is_some() {
+            // A session of a connected server is named there; its daemon's
+            // registration carries a rename the other way only.
+            return Err(ServerError::Conflict(format!(
+                "session {session_id} runs under another server; rename it there"
+            )));
+        }
+        // SH-AREQ8 under SH-AREQ5: a held name is a conflict naming its
+        // holder, an ended session cannot be renamed.
+        crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
+            .await
+            .map_err(ServerError::Database)?;
+        // The sessions' lists and the inbox read the handle per request; the
+        // ingest facts of the session cache its row.
+        crate::ingest_facts::invalidate(&state, &session_id);
+    }
+    let Some(priority) = request.priority else {
+        return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
     };
 
     if let Some((upstream, entry)) = fleet {
@@ -11222,8 +11264,21 @@ pub async fn update_session(
             })?;
     }
 
+    if request.name.is_some() {
+        return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
+    }
     let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     Ok(Json(SessionView::new(updated.session)))
+}
+
+/// The answer to a rename: the session as `GET /api/v1/sessions/{id}`
+/// shows it, its new handle and its handle history included.
+async fn renamed_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<SessionView> {
+    session_view(state, tenant_ctx, session_id, SessionDetail::Registration).await
 }
 
 /// Cancel a session and delete it: the only way to abandon a session

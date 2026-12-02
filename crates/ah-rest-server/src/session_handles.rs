@@ -49,7 +49,8 @@ use ah_rest_api_contract::{
     AMBIGUOUS_RESPONSIBILITY_CODE, AmbiguousSessionReference, RESPONSIBILITY_NAMES_A_PERSON_CODE,
     RESPONSIBILITY_NOT_BOUND_CODE, RESPONSIBILITY_WITHOUT_LIVE_HOLDER_CODE,
     ResponsibilityCandidate, ResponsibilityLastHolder, ResponsibilityRefusal,
-    SESSION_ID_PREFIX_MIN_LEN, SessionHandleView, SessionReferenceCandidate,
+    SESSION_ID_PREFIX_MIN_LEN, SessionHandleHistoryEntry, SessionHandleView,
+    SessionReferenceCandidate,
 };
 use axum::{
     extract::{Request, State},
@@ -191,6 +192,110 @@ pub async fn handle_views(
     let views = handle_views_on(tx.as_mut(), org_id, session_ids).await?;
     tx.commit().await?;
     Ok(views)
+}
+
+/// Every name `session_id` has held in `tenant`, oldest first, as
+/// `GET /api/v1/sessions/{id}` lists it (SH-AREQ5, SH-AREQ8). Empty for a
+/// session that never held a name of its own (a child session, one written
+/// before handles) and on a store that claims no handles.
+pub async fn handle_history_of(
+    db: &Database,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> ah_local_db::Result<Vec<SessionHandleHistoryEntry>> {
+    if !serves_handles(db) {
+        return Ok(Vec::new());
+    }
+    let org_id = tenant.org_id().as_str();
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let history = SessionHandles::history(tx.as_mut(), org_id, session_id).await?;
+    tx.commit().await?;
+    Ok(history.iter().map(history_entry).collect())
+}
+
+/// One binding as the handle history shows it. A released binding, or one
+/// whose holder has ended, is marked superseded, as [`handle_views`] marks
+/// the handle a session no longer holds.
+fn history_entry(binding: &HandleBinding) -> SessionHandleHistoryEntry {
+    let (released_at, release_reason) = match &binding.released {
+        Some((at, reason)) => (Some(at.clone()), Some(reason.as_str().to_string())),
+        None => (None, None),
+    };
+    SessionHandleHistoryEntry {
+        handle: SessionHandleView::of(&binding.handle).superseded(binding.released.is_some()),
+        requested: binding.requested,
+        bound_at: binding.bound_at.clone(),
+        released_at,
+        release_reason,
+    }
+}
+
+/// Rename `session_id` in `tenant` to `name` (SH-AREQ8), in one tenant
+/// transaction: the name is taken in the scope of the session's last
+/// binding, the old one is kept in its history released as `renamed`.
+///
+/// Refusals are the store's, and the caller answers them as conflicts: a
+/// live session of the scope holding `name`
+/// ([`ah_local_db::Error::SessionNameHeld`], naming it), a session that has
+/// ended or never held a name ([`ah_local_db::Error::Conflict`]). A store
+/// that claims no handles refuses every rename the same way, since it has no
+/// name to change. Renaming a session to the name it holds changes nothing.
+pub async fn rename(
+    db: &Database,
+    tenant: &TenantContext,
+    session_id: &str,
+    name: &SessionName,
+) -> ah_local_db::Result<HandleBinding> {
+    if !serves_handles(db) {
+        return Err(ah_local_db::Error::Conflict(
+            "this server keeps no session names (Session-Handles.md M7)".to_string(),
+        ));
+    }
+    let org_id = tenant.org_id().as_str();
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let binding = SessionHandles::rename_on(tx.as_mut(), org_id, session_id, name, false).await?;
+    tx.commit().await?;
+    Ok(binding)
+}
+
+/// Apply the name a re-registration carries to a session another machine's
+/// daemon registered (SH-AREQ8: the session was renamed on its machine, and
+/// the hub follows), on `conn`, the registration's tenant transaction.
+///
+/// Only a session that holds a name here is renamed, and only to a name
+/// free in that name's scope: a superseded session never takes a name back
+/// (SH-AREQ5), and a name another live session holds here is not taken over,
+/// as a first registration's is not. In both cases the session keeps the
+/// name it has, and the registration's answer carries that one. Returns
+/// whether the name changed.
+pub async fn follow_registered_name(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    name: &SessionName,
+) -> ah_local_db::Result<bool> {
+    let Some(current) = SessionHandles::current_for(conn, org_id, session_id).await? else {
+        return Ok(false);
+    };
+    if current.handle.name == *name || !current.holder_live {
+        return Ok(false);
+    }
+    // Under a savepoint: a refusal the store reaches after releasing the old
+    // name (a claim racing in) is rolled back to it, so the registration's
+    // transaction, which commits either way, never leaves the session
+    // without a name.
+    let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
+    match SessionHandles::rename_on(savepoint.as_mut(), org_id, session_id, name, false).await {
+        Ok(_) => {
+            savepoint.commit().await?;
+            Ok(true)
+        }
+        Err(ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_)) => {
+            savepoint.rollback().await?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What a session reference names (SH-AREQ7).
