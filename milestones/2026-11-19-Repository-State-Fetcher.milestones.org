@@ -601,50 +601,65 @@
 
 ** RSF-M4: =repositories.read= prefixes, comparisons and change notices (protocol 1.8)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: RSF-M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Plugin protocol 1.8, one additive minor over 1.7: the optional =branchPrefix= of =repositories/query=, =repositories/compare= / =repositories/compare-result= and the =repositories/changed= notification; schema, goldens, the 1.7 record kept beside the others and the additive test over every recorded minor.
-    - [ ] Branch prefix: a query with =branchPrefix= (at most 255 bytes) lists only the branches starting with it, at most 1000 by name with =branchesTruncated=.
-    - [ ] Compare: a =base= revision and either =heads= (at most 64 revisions) or a =branchPrefix= (at most 1000 matching branches, =truncated= beyond); per remote of the canonical form and per head, =known=, =ahead= (commits the base lacks), =behind= and =committedAt= (the head tip's committer date), computed through =MirrorReader= with only model tips or full commit ids reaching Git.
-    - [ ] Change notices: each =RepositoryEvent= of a remote whose canonical form the plugin holds a live interest in for that tenant reaches that tenant's worker as =repositories/changed= (canonical form, generation, the branches created, moved or deleted with old and new tips, the default branch's change, or the new state); not durable.
-    - [ ] The TypeScript host: =ctx.repositories.query(url, { branchPrefix })=, =ctx.repositories.compare(...)= and =ctx.repositories.onChanged(handler)=, with the same tenant stamping and refusals as RSF-M3.
+    - [X] Plugin protocol 1.8, one additive minor over 1.7: the optional =branchPrefix= of =repositories/query=, =repositories/compare= / =repositories/compare-result= and the =repositories/changed= notification; schema, goldens, the 1.7 record kept beside the others and the additive test over every recorded minor.
+    - [X] Branch prefix: a query with =branchPrefix= (at most 255 bytes) lists only the branches starting with it, at most 1000 by name with =branchesTruncated=.
+    - [X] Compare: a =base= revision and either =heads= (at most 64 revisions) or a =branchPrefix= (at most 1000 matching branches, =truncated= beyond); per remote of the canonical form and per head, =known=, =ahead= (commits the base lacks), =behind= and =committedAt= (the head tip's committer date), computed through =MirrorReader= with only model tips or full commit ids reaching Git.
+    - [X] Change notices: each =RepositoryEvent= of a remote whose canonical form the plugin holds a live interest in for that tenant reaches that tenant's worker as =repositories/changed= (canonical form, generation, the branches created, moved or deleted with old and new tips, the default branch's change, or the new state); not durable.
+    - [X] The TypeScript host: =ctx.repositories.query(url, { branchPrefix })=, =ctx.repositories.compare(...)= and =ctx.repositories.onChanged(handler)=, with the same tenant stamping and refusals as RSF-M3.
 
 *** Verification
     - test_name: a_prefix_query_lists_only_the_matching_branches
       file: crates/ah-rest-server/tests/plugin_repositories_read.rs
       description: Over a real local bare remote fetched by the real fetcher with =main=, =agents=, =agents-to-dev-a= and =agents-to-dev-b=: a query with =branchPrefix: "agents-to-dev-"= lists the two, a prefix matching nothing lists none (still =fetched: true=), and a prefix over 255 bytes is =invalid=.
-      status: pending
+      status: passing
     - test_name: compare_answers_what_git_answers_and_runs_no_plugin_revision
       file: crates/ah-rest-server/tests/plugin_repositories_read.rs
       description: Compare =main= with the =agents-to-dev-*= branches by prefix and by a list: =ahead=, =behind= and =committedAt= equal =git rev-list --left-right --count= and =git log -1 --format=%cI= run on the remote; an unknown branch and an expression such as =main~1= answer unknown; both or neither of =heads= and =branchPrefix=, and 65 heads, are =invalid=; another tenant's model, the ungranted plugin and the shared tier are refused.
-      status: pending
+      status: passing
     - test_name: a_push_reaches_the_interested_plugin_once_as_repositories_changed
       file: crates/ah-rest-server/tests/plugin_repositories_read.rs
       description: A plugin holding interest in a repository receives one =repositories/changed= naming the moved branch with its old and new tips after a push to the remote and the next round; the same tenant's plugin without interest, and another tenant's plugin with interest in the same URL, receive none.
-      status: pending
+      status: passing
     - test_name: repositories read 1.8 in the host
       file: js-libs/plugin-host/tests/repositories-read.test.ts
       description: The host passes =branchPrefix=, round-trips =repositories/compare= with the worker's tenant stamped and fields reduced to the capability's, delivers =repositories/changed= to the right tenant's worker only, and a plugin without the grant gets no notices.
-      status: pending
+      status: passing
     - test_name: test_minor_1_8_is_additive_over_every_recorded_minor
       file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
       description: 1.8 is additive over every recorded minor, 1.7 among them; its goldens are accepted by every recorded host mock.
-      status: pending
+      status: passing
 
 *** Spec Changes
     - spec: specs/Repository-State-Fetcher.md, specs/Plugin-Framework.md
       sections: Repository-State-Fetcher.md § "Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)"; Plugin-Framework.md § "Repositories read" (the protocol 1.8 bullet) and § "Plugin Protocol" (the 1.8 paragraph)
-      summary: The three facts the promotion monitor's decision 3 (2026-11-26) expects and RSF-M3 lacks: a branch-prefix filter, =repositories/compare= (per head: commits the base lacks, the reverse, the tip's committer date) and the =repositories/changed= notification for the repositories a plugin holds interest in, as protocol 1.8.
-      commits: the commit "docs(rsf): plan RSF-M4" on badges-launchers
+      summary: The three facts the promotion monitor's decision 3 (2026-11-26) expects and RSF-M3 lacks: a branch-prefix filter, =repositories/compare= (per head: commits the base lacks, the reverse, the tip's committer date) and the =repositories/changed= notification for the repositories a plugin holds interest in, as protocol 1.8. Amended in RSF-M4 (approval: pending): an "as implemented" block in Repository-State-Fetcher.md § "Promotion monitor, part two" (the prefix's byte-wise match and its scope, the compare answer's shape, the batched =git log --no-walk= instead of =log -1= per head, the notice's fields, who receives it, what "not durable" drops, the host's own checks) and the matching sentence in Plugin-Framework.md § "Repositories read"; the 1.8 message lines in § "Plugin Protocol"; status markers to implemented.
+      commits: the commit "docs(rsf): plan RSF-M4" on badges-launchers; the RSF-M4 commit on rsf-m4
       approval: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ The details (limits, message shapes, which plugins receive notices): approval: pending
 
 *** Implementation Details
+    Protocol 1.8 (2026-12-01, rsf-m4): =ah-plugin-protocol/src/repositories.rs= gains =branchPrefix= on =RepositoriesQueryParams=, =RepositoriesCompareParams= (with =check=: both or neither of =heads= and =branchPrefix=, more than 64 heads, a prefix over 255 bytes, an empty or over-long revision are malformed), =CompareHead= / =CompareRemote= / =RepositoriesCompareResultParams=, =ChangedBranch= / =RepositoriesChangedParams= and =check_branch_prefix=. The schema gains the three methods and =branchPrefix=; five goldens (=repositories_query_prefix=, =repositories_compare=, =repositories_compare_result=, =repositories_compare_result_refused=, =repositories_changed=); the 1.7 baseline and schema are recorded beside the others, =contract-v1.json= re-frozen at 1.8, =test_minor_1_7= now checks the recorded 1.7 (as 1.6's did when 1.7 was frozen) and =test_minor_1_8_is_additive_over_every_recorded_minor= the current contract.
+
+    Core (=ah-rest-server/src/plugin_repositories.rs=): the checks every request shares (request id, shared tier, shape, canonical URL, grant) are one generic =decide_request= over a =CapabilityRequest= trait, used by =decide=, =decide_register= and the new =decide_compare=; =read= filters the listed branches by prefix (=with_prefix=, the relations still resolve against every branch); =answer_compare= resolves the base and each head as relations do and calls =MirrorReader::compare= in =spawn_blocking=, only model tips or full commit ids passed. =MirrorReader::compare= (=ah-repository-fetcher/src/reader.rs=) runs one =git log --no-walk=unsorted --ignore-missing --format='%H %cI'= over the heads and one =rev-list --left-right --count head...base= per held head. Notices: =spawn_change_notices= subscribes to =RepositoryFetcher::subscribe= and, per event, =change_notices= finds the plugins whose consumer =plugin-<id>= holds a live interest keyed by the changed remote's canonical form (=RepositoryFetcher::live_interests_in=, new) and tags each with =plugin_sessions::tenant_of_org= (new); =PluginHostSupervisor::send_repositories_changed= queues it (bounded, 1024) and the supervision loop writes it only to a running generation whose =hello= granted the plugin (the pump records the grants into an =Arc<Mutex<RepositoriesGrants>>= the loop reads); notices queued while no generation ran are dropped. =server.rs= starts the task beside the interest renewal (dependency task "plugin repository change notices"). The pump's three repository arms share =answer_off_loop=.
+
+    TypeScript host: =ctx.repositories.query(url, { branchPrefix })=, =compare(url, base, { heads } | { branchPrefix })= and =onChanged(handler)= (=worker.mjs=, =plugin-api.ts=); =LiveServiceHost= shares =repositoriesPreflight= across query, compare and register, checks prefixes and comparisons itself (=branchPrefixOf=, =comparisonOf=) and has =deliverRepositoriesChanged= (the broker's grant checked again); =serve.ts= adds the compare round-trip (fields reduced to the capability's) and routes an inbound =repositories/changed= to the routed tenant's worker of the named plugin when that tenant enabled it, without =plugin= in what the worker sees.
+
+    Found and fixed: =repositories_read.rs= =only_fields_marked_repository_url_name_repositories= (RSF-M3) asserted serde_json's map order, which is insertion order when a crate built in the same invocation enables =preserve_order= (=schemars= does for several workspace crates); built together with =ah-rest-server= it failed. It now asserts the set.
+
+    Red (2026-12-01): the five tests were written first. The TypeScript one ran against the 1.7 host and failed at its first step (the query's =branchPrefix= did not reach the core); 7 other tests of the file passed. A queue mix-up on the shared host let the Rust green run start before the Rust red run, so the Rust red was run afterwards on the same tree with the implementation set aside (its files back at their pre-implementation state and the new goldens and 1.7 record removed, the new tests kept; =spawn_change_notices= a stub that forwards nothing, so the test file compiles): =a_prefix_query_lists_only_the_matching_branches= listed =agents= too (the prefix ignored), =compare_answers_what_git_answers_and_runs_no_plugin_revision= and =a_push_reaches_the_interested_plugin_once_as_repositories_changed= timed out at nextest's 60 s (no compare answer, no notice), =test_minor_1_8_is_additive_over_every_recorded_minor= found no 1.7 record; 26 run, 19 passed. Green: =plugin_repositories_read= 5/5, =plugin_sessions_query= 3/3, the =plugin_repositories=, =plugin_sessions=, =plugin_host_supervisor= and dependency-task unit tests of =ah-rest-server=, all of =ah-plugin-protocol= (x6 included), =ah-repository-fetcher= lib, =reader_relations=, =scheduling=, =repository_set=: 195 run, 194 passed and the order-dependent RSF-M3 test above failed; after its fix it passed in the red run, which builds the same packages together. plugin-host vitest: 27 files, 230 tests; =tsc --noEmit= clean.
 
 *** Key Source Files
+    - =crates/ah-plugin-protocol/src/{repositories,messages}.rs=, =crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json=, =crates/ah-plugin-protocol/fixtures/goldens/repositories_{query_prefix,compare,compare_result,compare_result_refused,changed}.json=, =crates/ah-plugin-protocol/fixtures/v1-baseline/{contract-v1.json,contract-v1.7.json,plugin-protocol-1.7.schema.json}=
+    - =crates/ah-rest-server/src/plugin_repositories.rs=, =crates/ah-rest-server/src/{plugin_host_supervisor,plugin_sessions,server}.rs=
+    - =crates/ah-repository-fetcher/src/{reader,keeps,lib}.rs=
+    - =js-libs/plugin-host/src/{live-services,plugin-api,protocol,serve}.ts=, =js-libs/plugin-host/src/worker.mjs=
+    - Tests: =crates/ah-rest-server/tests/plugin_repositories_read.rs=, =crates/ah-plugin-protocol/tests/{repositories_read,x6_stabilization,unknown_fields}.rs=, =crates/ah-repository-fetcher/tests/reader_relations.rs=, =js-libs/plugin-host/tests/repositories-read.test.ts= (fixtures =tests/fixtures/plugins-repositories/=)
 
 *** Outstanding Tasks
-    - Build test-first.
+    - The promotion monitor's use of the three facts (its own PMON milestone).
+    - The "as implemented" amendments in Repository-State-Fetcher.md § "Promotion monitor, part two" and Plugin-Framework.md § "Repositories read" await approval.
