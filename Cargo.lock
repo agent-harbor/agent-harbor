@@ -1592,6 +1592,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",
+ "ah-plugin-protocol",
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
@@ -1839,6 +1840,7 @@ version = "0.6.18"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-process-output",
+ "ah-vault",
  "ah-vm",
  "anyhow",
  "async-trait",
@@ -1846,8 +1848,12 @@ dependencies = [
  "chrono",
  "hex",
  "mockall 0.13.1",
+ "rand 0.8.6",
+ "rcgen",
  "reqwest 0.12.28",
+ "ring",
  "roxmltree",
+ "rsa",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -1857,8 +1863,10 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
