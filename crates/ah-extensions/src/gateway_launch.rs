@@ -61,15 +61,38 @@ pub enum ConnectorOrigin {
     Installed,
 }
 
-/// The variable through which the REST server's task launch hands its
-/// credentialed connectors to the `ah agent start` it spawns (Department SaaS
-/// Connectors M7d): their Extension directories, as a platform path list
-/// (`std::env::join_paths`). The server resolves and materializes a task's
-/// Extensions itself and holds no vault; the launcher it spawns starts the
-/// session's egress broker for these connectors, materializes their
-/// credentials as broker placeholders and gives their servers (which reach
-/// it in its `--mcp-config`) the broker's proxy and CA.
+/// The variable through which the REST server's task launch hands connectors
+/// of the task's own set to the launcher it spawns (`ah <agent>`, `ah agent
+/// start` or `ah acp client`): their Extension directories, as a platform path
+/// list (`std::env::join_paths`). Which connectors are handed over is
+/// [`is_handed_off_connector`].
+///
+/// The server resolves and materializes a task's Extensions itself, holds no
+/// vault and runs no LLM proxy; the launcher does both. For a connector that
+/// declares credentials it starts the session's egress broker, materializes
+/// the credentials as broker placeholders and gives the connector's servers
+/// (which reach it in its `--mcp-config`) the broker's proxy and CA
+/// (Department SaaS Connectors M7d). For a connector that declares
+/// `shield_patterns` it resolves them ([`connector_shield_patterns`]) and
+/// hands their union to the session's LLM proxy, refusing the launch when the
+/// agent's LLM traffic would not pass through that proxy (M7f, operator
+/// decision E). The name predates M7f, when only credentialed connectors were
+/// handed over; it is kept because it is the contract between the two
+/// processes.
 pub const HANDED_OFF_CONNECTORS_ENV: &str = "AH_BROKERED_CONNECTOR_EXTENSIONS";
+
+/// Whether a REST server's task launch hands the Extension `manifest` to the
+/// launcher it spawns ([`HANDED_OFF_CONNECTORS_ENV`]): a connector
+/// (`[connector_policy]`) that declares a session credential (`[[credentials]]`,
+/// which only the launcher's broker may hold) or at least one
+/// `shield_patterns` entry (which only the session's LLM proxy, started by the
+/// launcher, can apply). Executor credentials are not counted: they are never
+/// bound into the session.
+pub fn is_handed_off_connector(manifest: &ExtraManifest) -> bool {
+    manifest.connector_policy.as_ref().is_some_and(|policy| {
+        !manifest.credentials.is_empty() || !policy.shield_patterns.is_empty()
+    })
+}
 
 /// The subcommand words that reach the gateway: `ah extensions
 /// connector-gateway`.
@@ -163,6 +186,15 @@ pub enum GatewayLaunchError {
         /// What routes the launch's LLM traffic around the shielding proxy.
         why: String,
     },
+    /// A connector declares a `shield_patterns` name that is not in the
+    /// department registry ([`connector_shield_patterns`]).
+    #[error("refusing to launch: connector '{connector}' declares {unknown}")]
+    UnknownShieldPattern {
+        /// The connector Extension.
+        connector: String,
+        /// The registry's refusal, naming the pattern and the known names.
+        unknown: ah_active_proxy::shield::UnknownShieldPattern,
+    },
     /// A `third_party_no_store` session enables connectors that declare
     /// credentials, session or executor
     /// ([`refuse_credentialed_connectors_in_third_party_session`]).
@@ -244,7 +276,10 @@ pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
 /// and on to the provider untokenized while the connector appears shielded, so
 /// each such path calls this with `why`, a description of what routes the
 /// traffic around the proxy, before anything is translated, materialized or
-/// started. A launch whose connectors declare no pattern is allowed.
+/// started: the local launch on an unshielded route, a REST server's task that
+/// may be handed off without its Extension selection, a role's set, and the
+/// remote-executor delivery. A launch whose connectors declare no pattern is
+/// allowed.
 pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
     why: &str,
@@ -276,6 +311,41 @@ pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
         patterns,
         why: why.to_string(),
     })
+}
+
+/// The union of the connectors' `shield_patterns` among `manifests`, resolved
+/// in the department registry, in first-seen order and without duplicates
+/// (Department SaaS Connectors M7f, operator decision E;
+/// `specs/Outbound-Secret-Shielding.md` § Department pattern registry).
+///
+/// This is the one resolution every launch path runs before anything is
+/// materialized: the local `ah <agent>` launch over its own set and over the
+/// connectors a REST server's task launch handed it
+/// ([`HANDED_OFF_CONNECTORS_ENV`]), and the REST server over the task's set
+/// before it is materialized into the workspace. Fails closed: a name outside
+/// the registry refuses the launch, naming the connector and the pattern. An
+/// Extension without a `[connector_policy]` contributes nothing.
+pub fn connector_shield_patterns<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+) -> Result<Vec<ah_active_proxy::shield::ShieldPattern>, GatewayLaunchError> {
+    let mut union: Vec<ah_active_proxy::shield::ShieldPattern> = Vec::new();
+    for (name, manifest) in manifests {
+        let Some(policy) = manifest.connector_policy.as_ref() else {
+            continue;
+        };
+        let resolved = ah_active_proxy::shield::resolve_patterns(&policy.shield_patterns).map_err(
+            |unknown| GatewayLaunchError::UnknownShieldPattern {
+                connector: name.to_string(),
+                unknown,
+            },
+        )?;
+        for pattern in resolved {
+            if !union.contains(&pattern) {
+                union.push(pattern);
+            }
+        }
+    }
+    Ok(union)
 }
 
 /// How a launch path delivers a connector's credentials to the session
@@ -947,6 +1017,69 @@ mod tests {
             "capture is off",
         )
         .expect("connectors declaring no pattern are not refused");
+    }
+
+    /// M7f: the one resolution every launch path runs is the union of the
+    /// connectors' patterns in first-seen order without duplicates; an
+    /// unknown name refuses, naming the connector and the pattern; a
+    /// non-connector contributes nothing.
+    #[test]
+    fn connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names() {
+        use ah_active_proxy::shield::ShieldPattern;
+        let a = shield_manifest("ledger-a", &["iban", "routing_number"]);
+        let b = shield_manifest("ledger-b", &["routing_number", "tax_id_ein_ssn"]);
+        let plain: ExtraManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
+        let union =
+            connector_shield_patterns([("ledger-a", &a), ("plain", &plain), ("ledger-b", &b)])
+                .expect("known names resolve");
+        assert_eq!(
+            union,
+            vec![
+                ShieldPattern::Iban,
+                ShieldPattern::RoutingNumber,
+                ShieldPattern::TaxIdEinSsn
+            ]
+        );
+
+        let unknown = shield_manifest("crm-c", &["iban", "customer_email"]);
+        let err = connector_shield_patterns([("ledger-a", &a), ("crm-c", &unknown)])
+            .expect_err("an unknown name refuses");
+        let message = err.to_string();
+        assert!(
+            matches!(&err, GatewayLaunchError::UnknownShieldPattern { connector, unknown }
+                if connector == "crm-c" && unknown.name == "customer_email"),
+            "{err:?}"
+        );
+        assert!(
+            message.starts_with(
+                "refusing to launch: connector 'crm-c' declares shield pattern \"customer_email\""
+            ),
+            "{message}"
+        );
+    }
+
+    /// M7f: a REST server's task launch hands the launcher every connector
+    /// that declares a session credential or a shield pattern, and nothing
+    /// else.
+    #[test]
+    fn handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones() {
+        let shielded = shield_manifest("ledger-a", &["iban"]);
+        let plain_connector = shield_manifest("ledger-plain", &[]);
+        let mut credentialed = shield_manifest("ledger-key", &[]);
+        credentialed.credentials = toml::from_str::<ExtraManifest>(
+            "name = \"k\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
+             [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = { env = \"LEDGER_KEY\" }\n",
+        )
+        .unwrap()
+        .credentials;
+        let not_a_connector: ExtraManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
+        assert!(is_handed_off_connector(&shielded));
+        assert!(is_handed_off_connector(&credentialed));
+        assert!(!is_handed_off_connector(&plain_connector));
+        assert!(!is_handed_off_connector(&not_a_connector));
     }
 
     /// A fake installation: an `ah` file, and the built-in connector server

@@ -44,7 +44,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use ah_active_proxy::shield::{ShieldPattern, resolve_patterns};
+use ah_active_proxy::shield::ShieldPattern;
 use ah_agents::extras_translate::{
     self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
 };
@@ -697,7 +697,9 @@ pub fn give_connector_servers_broker_access(
 }
 
 /// The connectors a REST server's task launch handed to this launch
-/// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), each loaded
+/// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]: those of the
+/// task's set that declare a credential or a shield pattern,
+/// [`ah_extensions::gateway_launch::is_handed_off_connector`]), each loaded
 /// and validated from its Extension directory. Empty when the variable is
 /// unset; an entry that does not load refuses the launch, since the server
 /// already gave the agent that connector's server.
@@ -732,6 +734,17 @@ pub fn handed_off_connectors() -> Result<Vec<ResolvedExtra>> {
 /// their servers are given the broker's proxy and CA. Refused, before
 /// anything is written, like a launch of this process's own connectors
 /// ([`refuse_connectors_before_launch`]).
+///
+/// Department SaaS Connectors M7f (operator decision E): the handed-over
+/// connectors' `shield_patterns` are resolved here (an unknown name refuses
+/// the launch before anything is written) and added to the patterns this
+/// launch hands the session's LLM proxy ([`add_department_shield_patterns`]),
+/// beside those of its own set. The launch is called with them exported
+/// before its agent command is built, and the wrapper step refuses it on
+/// every route that does not carry them to a shielding proxy (capture off,
+/// the remote LLM proxy's relay, no capture wrapper, a wrapper without them),
+/// so a REST server's task runs its connectors' patterns in its own proxy or
+/// does not run.
 pub fn apply_handed_off_connectors(
     handed: &[ResolvedExtra],
     config: &mut AgentLaunchConfig,
@@ -739,6 +752,7 @@ pub fn apply_handed_off_connectors(
     broker: Option<&ConnectorBrokerAccess>,
 ) -> Result<CredentialInjection> {
     refuse_connectors_before_launch(handed, session_id, broker.is_some())?;
+    add_department_shield_patterns(&connector_shield_patterns(handed)?);
     for item in handed {
         for credential in &item.extra.manifest.credentials {
             if let InjectTarget::Env(env_name) = &credential.inject_as {
@@ -924,21 +938,13 @@ fn materialize_and_apply_for_session(
 /// connector and the pattern (`specs/Outbound-Secret-Shielding.md`
 /// § Department pattern registry). An Extension without a
 /// `[connector_policy]` contributes nothing.
+///
+/// The resolution is the shared one the REST server's task launch also runs
+/// ([`ah_extensions::gateway_launch::connector_shield_patterns`]).
 pub fn connector_shield_patterns(resolved: &[ResolvedExtra]) -> Result<Vec<ShieldPattern>> {
-    let mut names: Vec<&str> = Vec::new();
-    for item in resolved {
-        let Some(policy) = item.extra.manifest.connector_policy.as_ref() else {
-            continue;
-        };
-        resolve_patterns(&policy.shield_patterns).map_err(|unknown| {
-            anyhow!(
-                "refusing to launch: connector '{}' declares {unknown}",
-                item.extra.name()
-            )
-        })?;
-        names.extend(policy.shield_patterns.iter().map(String::as_str));
-    }
-    resolve_patterns(names).map_err(|unknown| anyhow!("refusing to launch: {unknown}"))
+    Ok(ah_extensions::gateway_launch::connector_shield_patterns(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?)
 }
 
 /// Whether a launch's LLM traffic passes through the session's shielding
@@ -995,6 +1001,27 @@ pub fn export_department_shield_patterns(patterns: &[ShieldPattern]) {
         let joined: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
         std::env::set_var(key, joined.join("\u{1f}"));
     }
+}
+
+/// Add `patterns` to those already exported for the launch being prepared
+/// ([`export_department_shield_patterns`]), keeping first-seen order without
+/// duplicates: a launch hands its proxy the union of its own connectors'
+/// patterns and of those a REST server's task launch handed it
+/// ([`apply_handed_off_connectors`]).
+pub fn add_department_shield_patterns(patterns: &[ShieldPattern]) {
+    if patterns.is_empty() {
+        return;
+    }
+    let mut union: Vec<ShieldPattern> = exported_department_shield_patterns()
+        .iter()
+        .filter_map(|name| ShieldPattern::parse(name))
+        .collect();
+    for pattern in patterns {
+        if !union.contains(pattern) {
+            union.push(*pattern);
+        }
+    }
+    export_department_shield_patterns(&union);
 }
 
 /// The department pattern names this process exported for the launch being
@@ -3425,6 +3452,89 @@ mod tests {
         let names: Vec<&str> = manifests.iter().map(|(name, _)| *name).collect();
         let per_scope = vec![(Scope::User, v(&names))];
         resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap()
+    }
+
+    /// Department SaaS Connectors M7f, the REST hand-over: the patterns of the
+    /// connectors a REST server's task launch handed over
+    /// (`HANDED_OFF_CONNECTORS_ENV`) are added to those of the launch's own
+    /// set, deduplicated in first-seen order, and reach the session proxy's
+    /// command line (the real `secret_shielding_launch_args`); a handed-over
+    /// connector naming an unknown pattern refuses the launch and adds no
+    /// pattern. Real manifests
+    /// on disk, the real loader and registry; nothing is a test double.
+    #[test]
+    #[serial_test::serial(env)]
+    fn handed_off_connectors_add_their_shield_patterns_to_the_proxy() {
+        crate::unit_test_log::logged(
+            "handed_off_connectors_add_their_shield_patterns_to_the_proxy",
+            |log| {
+                let _env = crate::test_env::EnvSnapshot::take();
+                std::env::remove_var("AH_SECRET_SHIELD_MODE");
+                std::env::remove_var("AH_THIRD_PARTY_GRANT");
+                let temp = tempfile::TempDir::new().unwrap();
+                // The launch's own set already exported its patterns.
+                export_department_shield_patterns(&[ShieldPattern::Iban]);
+                let resolved = resolve_from_store(
+                    temp.path(),
+                    &[(
+                        "ledger-rest",
+                        shielded_connector("ledger-rest", &["routing_number", "iban"]),
+                    )],
+                );
+                std::env::set_var(
+                    ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV,
+                    std::env::join_paths([&resolved[0].dir]).unwrap(),
+                );
+                let handed = handed_off_connectors().map_err(|e| format!("{e:#}"))?;
+                let home = temp.path().join("home");
+                let mut config = AgentLaunchConfig::new(&home);
+                apply_handed_off_connectors(&handed, &mut config, Some("s"), None)
+                    .map_err(|e| format!("a pattern-only connector needs no broker: {e:#}"))?;
+                let exported = exported_department_shield_patterns();
+                log.line(format!("exported: {exported:?}"));
+                log.ensure(
+                    exported == ["iban", "routing_number"],
+                    "the union of the launch's own and the handed-over patterns",
+                )?;
+                let (args, _secrets_file) = crate::agent_launchers::secret_shielding_launch_args();
+                let carried: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--shield-department-pattern")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                log.line(format!("proxy shielding args: {args:?}"));
+                log.ensure(
+                    carried == ["iban", "routing_number"],
+                    "the session proxy's command line carries each pattern once",
+                )?;
+
+                // An unknown name in a handed-over connector refuses the launch.
+                export_department_shield_patterns(&[]);
+                let unknown = resolve_from_store(
+                    &temp.path().join("unknown"),
+                    &[(
+                        "crm-rest",
+                        shielded_connector("crm-rest", &["iban", "customer_email"]),
+                    )],
+                );
+                let refused = apply_handed_off_connectors(&unknown, &mut config, Some("s"), None)
+                    .err()
+                    .ok_or("an unknown pattern must refuse the hand-over")?;
+                let message = format!("{refused:#}");
+                log.line(format!("refusal: {message}"));
+                log.ensure(
+                    message.contains(
+                        "connector 'crm-rest' declares shield pattern \"customer_email\"",
+                    ),
+                    "the refusal names the connector and the unknown pattern",
+                )?;
+                log.ensure(
+                    exported_department_shield_patterns().is_empty(),
+                    "a refused hand-over adds no pattern",
+                )?;
+                Ok(())
+            },
+        );
     }
 
     /// Department SaaS Connectors M7f (decision E): two connectors whose

@@ -41,6 +41,53 @@ pub const REQUEST_CAPTURE_ENV: &str = "AH_REQUEST_CAPTURE";
 /// made from inside a captured session is not wrapped a second time.
 pub const REQUEST_CAPTURE_ACTIVE_ENV: &str = "AH_REQUEST_CAPTURE_ACTIVE";
 
+/// The variable through which a launch hands the union of its connectors'
+/// department `shield_patterns` (`\x1f`-separated registry names) to the
+/// session's LLM proxy, read when the capture wrapper's command line is built
+/// (Department SaaS Connectors M7f; `ah-cli`'s `secret_shielding_launch_args`
+/// and `extras_launch::export_department_shield_patterns`).
+pub const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
+
+/// The department pattern names a launch exported in
+/// [`SHIELD_DEPARTMENT_PATTERNS_ENV`], read through `env`; empty when none.
+pub fn exported_department_shield_patterns(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    env(SHIELD_DEPARTMENT_PATTERNS_ENV)
+        .map(|raw| {
+            raw.split('\u{1f}')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Refuse to `exec` an agent directly while department shield patterns are
+/// exported (Department SaaS Connectors M7f, operator decision E: a launch
+/// whose LLM traffic bypasses the shielding proxy is refused).
+///
+/// The patterns run only in the `llm-api-proxy` capture wrapper. An agent
+/// that replaces the launcher's process image ([`crate::AgentExecutor::exec`])
+/// has no wrapper around it, so its connectors' data would reach the provider
+/// untokenized. The launcher normally refuses such a launch earlier, from its
+/// own resolution; this is the backstop at the one boundary every unwrapped
+/// launch crosses, and the only check for patterns the launch did not resolve
+/// itself (the connectors a REST server's task launch hands over).
+pub fn refuse_unwrapped_exec_with_department_shield_patterns(
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let patterns = exported_department_shield_patterns(env);
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to launch: this launch's connectors declare shield_patterns {patterns:?}, \
+         which run in the session's LLM proxy, but transparent request capture is off for this \
+         launch, so the agent would run with no llm-api-proxy around it; the connectors' data \
+         would reach the provider untokenized"
+    ))
+}
+
 /// What `AH_REQUEST_CAPTURE` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestCaptureSetting {
@@ -184,6 +231,35 @@ pub fn process_env(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// M7f: the exec backstop refuses while department patterns are exported,
+    /// naming them, and allows an exec when none is (unset, empty, or only
+    /// separators).
+    #[test]
+    fn an_unwrapped_exec_is_refused_while_department_patterns_are_exported() {
+        use super::{
+            SHIELD_DEPARTMENT_PATTERNS_ENV, refuse_unwrapped_exec_with_department_shield_patterns,
+        };
+        let with = |value: Option<&str>| {
+            let value = value.map(str::to_string);
+            move |key: &str| {
+                (key == SHIELD_DEPARTMENT_PATTERNS_ENV).then(|| value.clone()).flatten()
+            }
+        };
+        let refusal = refuse_unwrapped_exec_with_department_shield_patterns(with(Some(
+            "iban\u{1f}routing_number",
+        )))
+        .expect_err("exported patterns refuse a raw exec");
+        assert!(
+            refusal.contains("shield_patterns [\"iban\", \"routing_number\"]")
+                && refusal.contains("transparent request capture is off"),
+            "{refusal}"
+        );
+        for none in [None, Some(""), Some("\u{1f}")] {
+            refuse_unwrapped_exec_with_department_shield_patterns(with(none))
+                .unwrap_or_else(|refusal| panic!("{none:?}: {refusal}"));
+        }
+    }
+
     use super::*;
     use std::collections::HashMap;
 

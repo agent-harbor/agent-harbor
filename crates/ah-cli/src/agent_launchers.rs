@@ -938,7 +938,8 @@ fn recording_notification_socket(session_id: &str) -> String {
 /// department `shield_patterns` (`\x1f`-separated registry names) from the
 /// Extras resolution to [`secret_shielding_launch_args`] (Department SaaS
 /// Connectors M7f).
-pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
+pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str =
+    ah_agents::request_capture::SHIELD_DEPARTMENT_PATTERNS_ENV;
 
 /// TPWI M16 deliverable 2. One spelling of the marker, shared with
 /// `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three

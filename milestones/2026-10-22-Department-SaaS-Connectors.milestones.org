@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr); M7b is completed (landed 2026-11-29, `be610611c7`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). Still `approval: pending`: every M7f entry, the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr); M7b is completed (landed 2026-11-29, `be610611c7`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). M7f's Spec Changes entries 1 to 4 were approved 2026-11-30 by ZK; the operator's ruling of that day replaced the REST-server and remote-executor refusals of entries 5 to 7 with shielding on every launch path, slice S1 (a task the REST server launches itself) is built, and S2 and S3 wait on SaaS M8 slices B1 and B2. Still `approval: pending`: M7f's rewritten entries 5 to 7, the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
   :last_updated: 2026-11-29
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1887,8 +1887,11 @@
     - [x] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
     - [x] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
     - [x] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
-    - [x] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. The local `ah <agent>` launch path refuses an unshielded route (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); a task the REST server launches (locally, on a remote REST executor or in a delegated VM) and a launch on a remote executor (`--sandbox-type devcontainer` or `vm`, local and cloud orchestrators) carry no patterns to a proxy and refuse every pattern-declaring connector before any side effect, in one shared wording (`refuse_shield_patterns_without_a_shielding_proxy`).
-    - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
+    - [x] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. The local `ah <agent>` launch path refuses an unshielded route (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); every path that does not yet hand the patterns to the session's proxy refuses every pattern-declaring connector before any side effect, in one shared wording (`refuse_shield_patterns_without_a_shielding_proxy`). Built 2026-11-17 (d58525f73c) with the REST server's task launch and the remote executors among the refusing paths; the operator's ruling of 2026-11-30 (below) replaces those refusals with shielding, path by path.
+    - [x] (S1, operator ruling 2026-11-30: the patterns reach the session's LLM proxy on every launch path, through the existing remote-launch abstraction, derived on the receiving side from the session's delivered selection.) Every receiving launch that ends in the local launch code feeds the union of the session's effective connectors' `shield_patterns` to the session's LLM proxy: a task the REST server launches itself, including a task another server hands to it over REST once that hand-off delivers the selection. The server resolves the patterns with the shared `ah_extensions::gateway_launch::connector_shield_patterns` (an unknown name refuses the task before provisioning and again before materialization) and hands each pattern-declaring connector of the task's set to the launcher it spawns in `AH_BROKERED_CONNECTOR_EXTENSIONS`; the launcher adds their patterns to its own (`apply_handed_off_connectors`) and refuses an unshielded route as the local launch does. A role's set, which nothing hands to its sessions' proxies, still refuses such a connector. Done 2026-11-30.
+    - [ ] (S2, after SaaS M8 slice B1 delivers the selection on the remote REST hand-off and `ah agent start --executor`.) Lift the sending-side refusal of a task handed off by its image starting point to a remote REST access point (the executor's pre-provisioning check, `ServerLaunchRoute::MayHandOff`) once `dispatch_remote_rest_task` delivers the task's `extras`: the receiving server shields it through S1. `ah agent start --executor` drops the selection today, so nothing of it runs until B1.
+    - [ ] (S3, after SaaS M8 slice B2 delivers the selection to the executor daemon's `ExecuteAgent`.) Make the executor daemon's `execute_agent` (devcontainer and vm executors, local and cloud orchestrators; hosted and bring-your-own placements; the guest of a delegated cloud VM) derive the patterns from the selection it is delivered and resolves, run them in the session's capture proxy there (the in-VM `TlsMitmProxy` of `spawn_session_mitm_proxy` is built with `request_shield_runtime: None` and runs only with `AH_IN_VM_MITM_ENABLE=1`; a relay-served guest session uses the host relay), and refuse the launch where no shielding proxy runs; then lift the remote-executor refusal in `AgentStartArgs::run` and `remote_extras_bundle_env` and the delegated-VM part of the image hand-off refusal.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); Spec Changes entries 1 to 4 approved 2026-11-30 by ZK. Entries 5 to 7, rewritten 2026-11-30 to the operator's ruling (every launch path hands the patterns to the session's proxy, derived on the receiving side; a path that cannot deliver the selection refuses the task; S2/S3 paths stated as a dated gap), are pending.
 
 *** Verification
     - test_name: e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them
@@ -1917,20 +1920,52 @@
       file: crates/ah-extensions/src/gateway_launch.rs
       description: The shared refusal names the declaring connectors in launch order and the deduplicated, first-seen union of their patterns with the caller's reason; connectors that declare no pattern neither appear in it nor cause it
       status: passing
-    - test_name: a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch
+    - test_name: a_rest_task_hands_its_shield_pattern_connector_to_the_launcher
       file: crates/ah-rest-server/tests/task_create_extras_consume.rs
-      description: A REST task naming a connector that declares shield_patterns is refused by the production TaskExecutor::start_task before its workspace is touched, naming the connector, its patterns and the REST launch as the reason; the session is failed and its own event record carries the refusal
-      status: passing
-      falsifying_mutation: Removing the executor's pre-provisioning refusal lets the launch past it (the consumption-time refusal then reports it without the "refusing to launch session" context)
-    - test_name: a_rest_task_without_shield_patterns_is_not_refused_at_launch
+      description: (S1; replaces a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch, whose refusal the operator's ruling of 2026-11-30 removed.) The production TaskExecutor::start_task of a REST task naming a connector that declares iban and routing_number materializes the connector's skill and starts the launcher with the connector's Extension directory in AH_BROKERED_CONNECTOR_EXTENSIONS, and records no shield-pattern refusal. The launcher is a stand-in (AH_BIN) recording its environment; the launcher's half is connector_shield_handed_off_launch.rs
+      status: passing 2026-11-30
+      falsifying_mutation: Applied 2026-11-30: making is_handed_off_connector count credentials only (the pre-S1 brokered-only hand-over) fails it: the launcher is started without AH_BROKERED_CONNECTOR_EXTENSIONS. On the pre-S1 code the task is refused before provisioning and no launcher starts
+    - test_name: a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them
       file: crates/ah-rest-server/tests/task_create_extras_consume.rs
-      description: Through the server's real resolution (task set and role set) and the real consumption seam, a pattern-declaring connector is refused with nothing materialized, and the same connector without patterns is allowed by both and its skill materialized
-      status: passing
-      falsifying_mutation: Removing the consumption-time refusal materializes the pattern-declaring connector
+      description: (S1; replaces a_rest_task_without_shield_patterns_is_not_refused_at_launch.) Through the server's real resolution (refuse_unlaunchable_connector_set) and consumption seam, a task set's pattern-declaring connector is allowed on ServerLaunchRoute::ThisServer, materialized and handed over (ConsumedExtras::handed_off_connectors), and refused before provisioning on MayHandOff; a role set's one is refused by both; an unknown pattern name is refused on every route and before anything is materialized; a connector declaring neither credential nor pattern is allowed everywhere and not handed over
+      status: passing 2026-11-30
+      falsifying_mutation: Applied 2026-11-30 (with the previous one): the task set handed off nothing (handed_off_connectors == [])
     - test_name: an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector
       file: crates/ah-rest-server/tests/task_create_extras_consume.rs
-      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
-      status: passing
+      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check of a task that may be handed off (ServerLaunchRoute::MayHandOff) still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
+      status: passing 2026-11-30
+    - test_name: connector_check_route_counts_an_image_starting_point_as_a_hand_off
+      file: crates/ah-rest-server/src/executor/tests/mod.rs
+      description: (S1.) TaskExecutor::connector_check_route over real sessions and a real starting-point store: an exact image starting point is MayHandOff; the same repository resolving to its branch, and a contract-prepared view, are ThisServer
+      status: passing 2026-11-30
+      falsifying_mutation: Applied 2026-11-30: returning ThisServer for an image artifact or a dirty source-only delta fails the first assertion (left: ThisServer)
+    - test_name: a_handed_off_connectors_patterns_shield_the_rest_launched_session
+      file: crates/ah-cli/tests/connector_shield_handed_off_launch.rs
+      description: (S1.) The real ah claude --account <fixture> --non-interactive --no-sandbox, started as the REST server starts its launcher (the connector's directory in AH_BROKERED_CONNECTOR_EXTENSIONS), wraps a stand-in agent in the real llm-api-proxy raw-tls-mitm-launch whose argv carries --shield-department-pattern iban and routing_number before the child command; a Messages request whose tool_result carries an IBAN and a routing number reaches a recording provider with distinct [AH_TKN_<hex>] tokens only (leak oracle over raw, base64, base64url, hex and URL encodings), the rest of the tool result intact
+      status: passing 2026-11-30
+      vacuity_guard: The provider must receive exactly one request containing the tool result's unshielded remainder ("amount 1200.00") and at least two distinct tokens, and the stand-in must get HTTP 200 through the wrapper
+      falsifying_mutation: Applied 2026-11-30, and again 2026-12-01 in review: dropping add_department_shield_patterns from apply_handed_off_connectors fails it at the leak oracle, which runs before the argv check: the IBAN reached the provider raw and URL-encoded (the wrapper argv also carries no --shield-department-pattern); handed_off_connectors_add_their_shield_patterns_to_the_proxy fails too
+    - test_name: a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy
+      file: crates/ah-cli/tests/connector_shield_handed_off_launch.rs
+      description: (S1.) The same launch with --no-monitoring (no llm-api-proxy wraps the agent; the launch exec's the agent) exits non-zero with the exec backstop's refusal naming the patterns ["iban", "routing_number"] and "transparent request capture is off" (on the recorder's output); the stand-in agent never starts and nothing reaches the provider. Its first run, before the backstop existed, failed: the launch exited 0 and the stand-in ran with no proxy (ANTHROPIC_BASE_URL unset)
+      status: passing 2026-11-30
+      falsifying_mutation: Applied 2026-11-30: dropping the exec backstop from AgentExecutor::exec fails it (ah claude exits 0 and the stand-in runs with no proxy), as did the first run before the backstop existed; dropping add_department_shield_patterns fails it the same way
+    - test_name: handed_off_connectors_add_their_shield_patterns_to_the_proxy
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: (S1.) apply_handed_off_connectors over a real handed-over connector adds its patterns to the launch's own exported ones (deduplicated, first-seen) and the real secret_shielding_launch_args carries each once as --shield-department-pattern; a handed-over connector naming an unknown pattern refuses and adds nothing
+      status: passing 2026-11-30
+    - test_name: an_unwrapped_exec_is_refused_while_department_patterns_are_exported
+      file: crates/ah-agents/src/request_capture.rs
+      description: (S1.) The exec backstop refuses while AH_SHIELD_DEPARTMENT_PATTERNS names patterns, naming them and "transparent request capture is off", and allows an exec when it is unset, empty or only separators
+      status: passing 2026-11-30
+    - test_name: connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: (S1.) The one shared resolution every launch path calls: the union of the connectors' patterns in first-seen order without duplicates; an unknown name refuses with UnknownShieldPattern naming the connector and the pattern
+      status: passing 2026-11-30
+    - test_name: handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: (S1.) is_handed_off_connector holds for a connector declaring a session credential or a shield pattern, and for nothing else
+      status: passing 2026-11-30
     - test_name: a_remote_executor_launch_with_a_shield_pattern_connector_is_refused
       file: crates/ah-cli/tests/connector_shield_remote_executor.rs
       description: The real ah binary launching on --sandbox-type vm and devcontainer refuses a connector declaring shield_patterns before argument validation and before any executor boots, naming the connector, its patterns and the remote executor; the same launch of a connector declaring none passes the check
@@ -1951,36 +1986,36 @@
       sections: Architecture; Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Where the patterns run: the session's LLM proxy"); The interceptor; Implementation; Key Integration Tests
       summary: The connectors' shield_patterns run in the session's LLM proxy (decision E). The launch resolves their union (unknown name refuses it before anything is materialized) and passes it as repeatable --shield-department-pattern flags; the proxy mints department tokens into the one PlaceholderMap so one rehydrator restores both kinds in trusted-local sessions; any department pattern makes the session strict (unscannable, >8 MiB or >128-deep bodies blocked) even with [secret-shielding] mode off; a launch whose LLM traffic bypasses the proxy (capture off, endpoint override, remote relay, no wrapper) is refused when a connector declares patterns; under third_party_no_store the gateway refuses a read-only or write-gated call whose arguments carry a token. Item 3 is delivered for the local launch path; the REST server's task materialization and remote executors do not yet carry the patterns. The Architecture diagram no longer claims contract dollar figures are tokenized.
       commits: b6faa83abd
-      approval: pending
+      approval: _Approved 2026-11-30 by ZK (M7f Spec Changes entries 1-4: live shielding of connector data on the local launch)._
     - spec: specs/Outbound-Secret-Shielding.md
       sections: Department pattern registry; Implementation; Key Integration Tests
       summary: Specifies the proxy surface (--shield-department-pattern, resolved before any side effect), one PlaceholderMap fed through a TokenMinter with no re-tokenizing of tokens, strict mode whenever a department pattern is present, one SecretShielded event per pattern named pattern:<name>, and the launch and gateway refusals.
       commits: b6faa83abd
-      approval: pending
+      approval: _Approved 2026-11-30 by ZK (M7f Spec Changes entries 1-4: live shielding of connector data on the local launch)._
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
       summary: Connector shield patterns are not a [secret-shielding] key; they come from the session's connectors as --shield-department-pattern flags and force strict shielding even when mode is off, and a launch whose LLM traffic bypasses the proxy is refused.
       commits: b6faa83abd
-      approval: pending
+      approval: _Approved 2026-11-30 by ZK (M7f Spec Changes entries 1-4: live shielding of connector data on the local launch)._
     - spec: specs/CLI/proposals.md
       sections: ah extensions connector-gateway
       summary: New --session-trust-class option (the grant marker is a floor; trusted-local under a grant refuses to start); in a third-party-no-store session a read-only or write-gated call whose arguments carry an [AH_TKN_…] placeholder is refused with a tool error and neither forwarded nor held.
       commits: b6faa83abd
-      approval: pending
+      approval: _Approved 2026-11-30 by ZK (M7f Spec Changes entries 1-4: live shielding of connector data on the local launch)._
     - spec: specs/Department-SaaS-Connectors.md
-      sections: Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Paths that cannot shield refuse"); Key Integration Tests
-      summary: Only the local `ah <agent>` launch hands the patterns to the proxy. A task the REST server launches (local, remote REST executor or delegated VM) and a launch on a remote executor (devcontainer or vm, local or cloud orchestrator) refuse a connector declaring patterns, before the workspace is provisioned or the executor booted, naming the connectors, the patterns' union and the reason in one shared wording; item 3 no longer says those paths are open. Key Integration Tests lists the REST and remote-executor refusal tests.
-      commits: d58525f73c
+      sections: Credential Vault Acquisition and Egress Brokering (status; item 1, "A task the REST server launches"); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data ("Every launch path hands the patterns to the session's proxy", which replaces "Paths that cannot shield refuse"); Implementation; Key Integration Tests
+      summary: Rewritten 2026-11-30 to the operator's ruling of that day, which did not approve the earlier text (only the local launch hands the patterns to the proxy; the REST server's task launches and remote executors refuse pattern-declaring connectors). Every launch path hands the patterns to the session's LLM proxy, and the side that starts the agent derives them from the session's own Extension selection (the set it resolved, or the selection a hand-off delivered, as SaaS M8 delivers it), never by a second transport, resolving them with one shared function (`connector_shield_patterns`, an unknown name refusing wherever it is found); a hand-off that cannot deliver the selection refuses the task (REST-Service/API.md "A task's Extensions are delivered or the task is refused"; § `--with` Selection item 2), so a connector never runs unshielded. Built (S1): a task the REST server launches itself (including one another server hands to it over REST) hands its pattern-declaring connectors to its launcher in `AH_BROKERED_CONNECTOR_EXTENSIONS`, which adds their patterns to its proxy's `--shield-department-pattern` flags or refuses an unshielded route; a role's set still refuses them. Dated gap (2026-11-30), refused until M8 delivers the selection and S2/S3 lift the refusal: a task an image starting point may hand off (remote REST access point or delegated cloud VM; refused before provisioning when the starting point resolves to an image or does not resolve), `ah agent start --executor` (drops the selection today), and a launch on a remote executor (`--sandbox-type devcontainer` or `vm`; the executor daemon's `execute_agent` runs no department shielding and receives no manifests, and a hosted placement delivers no selection, so none of its connectors runs). Item 3 and the M7d hand-off text say the same; Key Integration Tests lists the S1 tests.
+      commits: (the reviewer fills them in)
       approval: pending
     - spec: specs/Outbound-Secret-Shielding.md
-      sections: Department pattern registry; Key Integration Tests
-      summary: The REST server's task launch and remote executors refuse pattern-declaring connectors before any side effect, since only the local launch hands the patterns to the proxy. Key Integration Tests lists the unscannable-body and over-8-MiB blocking tests.
-      commits: d58525f73c
+      sections: Department pattern registry
+      summary: Rewritten 2026-11-30 to the operator's ruling. New "Every launch path" item: the side that starts the agent derives the patterns from the session's own Extension selection and passes them to the proxy it wraps the agent in, through one shared resolution; a hand-off that cannot deliver the selection refuses the task (SaaS M8). The local launch and a task the REST server launches itself do so; as of 2026-11-30 a task an image starting point hands off, a launch on a remote executor and a role's set refuse such connectors before any side effect (`ah agent start --executor` drops the selection), until M7f S2 and S3. Key Integration Tests already lists the unscannable-body and over-8-MiB blocking tests (unchanged).
+      commits: (the reviewer fills them in)
       approval: pending
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
-      summary: The refused unshielded launches include every task the REST server launches and every launch on a remote executor.
-      commits: d58525f73c
+      summary: Rewritten 2026-11-30 to the operator's ruling: every launch path derives the patterns from the session's own Extension selection and hands them to the session's proxy; the local launch and a task the REST server launches itself do; as of 2026-11-30 a task an image starting point hands off, a launch on a remote executor and a role's set refuse such connectors until their hand-off delivers the selection.
+      commits: (the reviewer fills them in)
       approval: pending
 
 *** Implementation Details
@@ -2056,6 +2091,107 @@
     backends); `remote_extras_bundle_env` refuses again over the set it
     bundles. A Direct API launch reaches the REST server and is refused there.
 
+    S1 (2026-11-30, operator ruling of that day; this
+    replaces the REST-server half of the "Unshielded paths" paragraph above).
+    Every launcher the REST server spawns (`ah <agent>`, `ah agent start`,
+    `ah acp client`, all `AgentStartArgs::run`) ends in the local launch code
+    that already shields (`apply_launch_extras`,
+    `prepare_agent_command_with_optional_request_capture`), so no launch code
+    was duplicated and `start.rs` is unchanged. One shared resolution moved to
+    `ah_extensions::gateway_launch::connector_shield_patterns` (new
+    `GatewayLaunchError::UnknownShieldPattern`, same wording; `ah-active-proxy`
+    moved from a dev-dependency to a dependency of `ah-extensions`), which
+    `extras_launch::connector_shield_patterns` now calls. Hand-over:
+    `gateway_launch::is_handed_off_connector` (a connector declaring a session
+    credential or a shield pattern) decides `ConsumedExtras::handed_off_connectors`
+    (formerly `brokered_connectors`), which the executor passes in
+    `AH_BROKERED_CONNECTOR_EXTENSIONS` (`push_handed_off_connectors_env`, first
+    launch and relaunch). In the launcher `apply_handed_off_connectors`
+    (called last in `apply_launch_extras` on both of its paths) resolves the
+    handed-over connectors' patterns and adds them to the exported ones
+    (`add_department_shield_patterns`), so the wrapper's checks refuse every
+    unshielded route (capture off, relay, no wrapper, a wrapper without them)
+    before the agent starts. Those checks are in
+    `prepare_agent_command_with_optional_request_capture`, which the launch
+    with capture off does not reach: it `exec`s the agent
+    (`exec_agent_with_optional_request_capture`), and the local launch's own
+    set is refused before that by `department_shield_for_launch`, but
+    handed-over patterns were not (found by
+    `a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy`,
+    whose first run started the agent unshielded). The backstop is at the exec
+    boundary, `ah-agents`' `refuse_unwrapped_exec_with_department_shield_patterns`,
+    called by `AgentExecutor::exec` and Codex's `exec`; the variable's name
+    moved to `ah_agents::request_capture::SHIELD_DEPARTMENT_PATTERNS_ENV`.
+    A pattern-only connector starts no broker
+    (`start_connector_broker` returns early without a credentialed connector).
+    Server checks (`extras_consume::refuse_connector_set_on_server_launch`,
+    now taking `ConnectorSetUse`): the task set on
+    `ServerLaunchRoute::ThisServer` has its patterns resolved (unknown name
+    refused), the task set on `MayHandOff` and every role set are refused with
+    `HANDOFF_UNSHIELDED_WHY` / `ROLE_SET_UNSHIELDED_WHY`.
+    `refuse_unlaunchable_connector_set` gained the `route` argument and
+    checks the task set and the role sets separately. The executor computes
+    the route before provisioning (`TaskExecutor::connector_check_route`): a
+    contract-prepared view, a repository branch or a filesystem snapshot is
+    `ThisServer`; an image artifact or a dirty source-only delta (the only
+    resolutions whose launch, inside `provision_workspace`, can return a
+    remote REST access point or a delegated VM), or a resolution error
+    (fail closed), is `MayHandOff`. Untouched (M8 B1/B2 files, and S2/S3):
+    `start.rs` (`refuse_remote_executor_shield_patterns`,
+    `remote_extras_bundle_env`, `build_direct_remote_task_request`),
+    `dispatch_remote_rest_task`, `remote_rest_create_task_request_for_session`,
+    `hosted_placement.rs`. The executor daemon's `execute_agent`
+    (`in_vm_local_services.rs`) was not changed: it starts the agent binary
+    itself, its in-VM capture proxy (`spawn_session_mitm_proxy`) has
+    `request_shield_runtime: None`, and it receives the Extensions only as
+    the pre-translated bundle (no manifests, so no patterns to derive) or,
+    from a hosted placement, not at all; what it is delivered is M8 B2's
+    design, so S3 waits for it.
+
+    Evidence for S1 (2026-11-30, each step its own hold of the heavy-build
+    lock): `cargo check -p ah-extensions -p ah-rest-server -p ah-cli --tests`
+    clean (no warning in these crates); `just test-rust-package-focused
+    ah-extensions` 330/330; ah-rest-server `binary(=task_create_extras_consume)
+    | (binary_id(=ah-rest-server) & (test(/extras_consume/) |
+    test(/shield_pattern/) | test(connector_check_route_counts_an_image_starting_point_as_a_hand_off)
+    | test(/handed_off/) | test(/relaunch/)))` 21/21; ah-agents
+    `binary_id(=ah-agents) & (test(/request_capture/) | test(/exec/))` 49/49;
+    `just test-rust-package ah-cli` over `binary(=connector_shield_handed_off_launch)
+    | binary(=connector_shield_remote_executor) | binary(=connector_broker_launch)
+    | binary(=connector_gateway_cli) | binary(=account_limits_capture_launch) |
+    (binary_id(=ah-cli) & (test(/extras_launch/) | test(/extras::gateway/) |
+    test(/secret_shielding/)))` 92/93 with the one failure the reworded
+    assertion fixed (the refusal reaches the recorder's stdout, not stderr),
+    then `binary(=connector_shield_handed_off_launch)` plus the unit test 3/3;
+    llm-api-proxy `binary(=department_shield_live) | (binary_id(=llm-api-proxy)
+    & test(/shield/))` 30/30. Falsifying mutations (each restored byte-identical
+    afterwards) are recorded on the Verification entries. The ah-rest-server
+    library binary as a whole (`binary_id(=ah-rest-server)`): 2421/2427, the
+    six failures (`a_direct_sessions_view_identifies_it_without_placeholders`,
+    `recording_summaries_resume_where_the_stored_fold_stopped`,
+    `test_ni_od5_…`, `test_ni_od6_…`,
+    `the_process_gets_the_servers_agent_environment`,
+    `every_server_spawn_is_scrubbed_or_explained`) failing identically on the
+    base tree with the change stashed. `prek run --files` over every changed
+    file (clippy `-D warnings` on the touched packages and their dependents,
+    rustfmt, cspell, the milestone and spec linters) passes;
+    `fleet-nix-build -- .#ah` builds.
+
+    Review (2026-12-01, independent reviewer): the four falsifying mutations
+    re-applied and each failed its tests (hand-over of credentialed connectors
+    only, an image starting point counted as `ThisServer`, no
+    `add_department_shield_patterns`, no exec backstop); the e2e test now
+    checks the provider's body before the wrapper's argv, and without
+    `add_department_shield_patterns` it fails at the leak oracle (the IBAN
+    reached the provider raw and URL-encoded). `just test-rust-package
+    ah-agents` 2131/2131. ah-rest-server, whole package in two holds (each
+    cut at the 90-minute limit, 141 of the last binaries' tests not run):
+    the lib's six failures above plus integration failures in code this
+    change does not touch, five of them (three debug-build stack overflows,
+    `acp_models`, `approval_surfaces`) failing identically with the change
+    stashed. ah-cli lib plus the connector, extras and shield integration
+    binaries 4843/4847, the four failures in untouched code.
+
     Deviation from the Verification text: the e2e test's patterns are the
     shipped `stripe-finance` plus `mercury-brex-treasury` lists (a finance
     launch), because `stripe-finance` alone declares no `tax_id_ein_ssn` and the
@@ -2100,9 +2236,11 @@
     (same filter) 5/5 and ah-cli (same filter) 44/44.
 
 *** Outstanding Tasks
-    - Carrying connector shield patterns to an LLM proxy for a REST-server-launched task or a remote executor is not built; those paths refuse pattern-declaring connectors (deliverable 4). Building it needs a scoped decision (which proxy runs where, and how the server's resolved set reaches it).
+    - [X] S1: a task the REST server launches itself hands its pattern-declaring connectors to its launcher, which runs their patterns in the session's LLM proxy (operator ruling 2026-11-30; Deliverables). Done 2026-11-30.
+    - [ ] S2 (blocked on SaaS M8 slice B1): lift the image-starting-point hand-off refusal for a remote REST access point once `dispatch_remote_rest_task` delivers the selection; the receiving server shields through S1. Deliverables.
+    - [ ] S3 (blocked on SaaS M8 slice B2): the executor daemon's `execute_agent` derives and runs the patterns (or refuses), then the remote-executor and delegated-VM refusals are lifted. Deliverables.
     - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
-    - Operator approval of the seven Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
+    - Operator approval of Spec Changes entries 5 to 7 (rewritten 2026-11-30 to the operator's ruling, `approval: pending`); entries 1 to 4 were approved 2026-11-30 by ZK. `:status:` stays `partially_completed` until they are approved and S2 and S3 are done.
 
 *** Key Source Files
     - `crates/ah-active-proxy/src/shield/session.rs`: `TokenMinter`, `tokenize_json_with`, `tokenize_text_with`, `is_token`, `contains_token`.
@@ -2115,8 +2253,12 @@
     - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
     - `crates/ah-cli/src/extras/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
     - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant; `refuse_shield_patterns_without_a_shielding_proxy`, the shared unshielded-launch refusal.
-    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unlaunchable_connector_set`, `SERVER_LAUNCH_UNSHIELDED_WHY`, the consumption-time refusal (`refuse_connector_set_on_server_launch`).
-    - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning refusal in `start_task_inner`.
+    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unlaunchable_connector_set`, `ServerLaunchRoute`, `HANDOFF_UNSHIELDED_WHY`, `ROLE_SET_UNSHIELDED_WHY`, the consumption-time checks (`refuse_connector_set_on_server_launch`), `ConsumedExtras::handed_off_connectors`.
+    - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning check in `start_task_inner`, `connector_check_route`, `push_handed_off_connectors_env`.
+    - `crates/ah-extensions/src/gateway_launch.rs`: `connector_shield_patterns` (the one shared resolution), `is_handed_off_connector`.
+    - `crates/ah-cli/src/agent/extras_launch.rs`: `apply_handed_off_connectors`, `add_department_shield_patterns`.
+    - `crates/ah-agents/src/request_capture.rs`: `refuse_unwrapped_exec_with_department_shield_patterns`, the exec backstop called by `AgentExecutor::exec` and Codex's `exec`.
+    - `crates/ah-cli/tests/connector_shield_handed_off_launch.rs` (new, S1).
     - `crates/ah-cli/src/agent/start.rs`: `refuse_remote_executor_shield_patterns` (also run by `remote_extras_bundle_env`).
     - `crates/ah-cli/tests/connector_shield_remote_executor.rs` (new).
     - `crates/llm-api-proxy/tests/department_shield_live.rs` (new).
@@ -2198,7 +2340,7 @@
     - [X] Decision I, approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. The daemon runs each approved write-gated call by starting the connector's declared command in a new sandbox (the session's profile, credentials only via the broker); a lost reply is ambiguous unless the connector declares the call idempotent. M7e's credential path waits on M7d (decision H, which M7d waited on, was decided 2026-11-19). The question as relayed: Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
     - [X] Decision J, approved 2026-11-27 by operator (relayed by fm-mgr): option (a). Implement the chat-binding fallback for proposal decisions now, through one function shared with `DefaultGranteeResolver` so the two resolvers cannot drift, and state in the spec and the plan that the path is not reachable today (multi-tenant servers answer 404 to proposals; single-user mode has no JWT principal). Built 2026-11-27 in M7b. The question as relayed: Decision J (blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
     Scope items that need a human's approval before the work they gate:
-    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7b's entry was approved 2026-11-28 by operator (relayed by fm-mgr); M7f's seven entries stay pending.
+    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7b's entry was approved 2026-11-28 by operator (relayed by fm-mgr); M7f's entries 1 to 4 were approved 2026-11-30 by ZK, and its entries 5 to 7, rewritten that day to the operator's ruling, stay pending.
     - [X] F1 (the out-of-uid broker serving connector hosts) is not part of M7: decision F chose the launcher broker (F3), and the platform extension of the out-of-uid TPWI broker to connector hosts with a tenant-vault handoff is its own future milestone, M8 (a platform spec change that only a human can approve); approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] I-(a) runs third-party Extension code with the operator's authority: approved with the sandbox decided, a new sandbox per approved call with the session's profile and credentials only via the broker; approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] Decision X, approved 2026-11-15 by operator (relayed by fm-mgr): broker only. `allowed_egress_hosts` is not fed into the sandbox network allowlist; a placeholder is useless off the broker, so direct egress leaks nothing.
