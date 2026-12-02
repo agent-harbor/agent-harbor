@@ -816,6 +816,40 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 
 ---
 
+## Container Form of the Hub (M7, approved 2026-11-29 by operator, relayed by fm-mgr)
+
+_Approved 2026-11-29 by operator, relayed by fm-mgr, with the rulings below (M7; requested for the
+hub's Docker image, whose own plan is outside this spec). Implementation is test-first, in slices._ The hub's container image runs
+`ah server start` from the release's portable `ah`, as uid 65532, with one volume at
+`/var/lib/ah` in the layout of § Directory Hierarchy (without `postgresql/` and `acme/`, which a
+container does not use). It shares with the appliance the release tag, the `ah server start` flags,
+the layout and the bootstrap-token flow; it does not share the build, and neither image replaces
+the other. Its differences, all in `ah server start` ([CLI/server.md](CLI/server.md)):
+
+1. **TLS in the process.** `--rest-tls-dir` serves the REST listener over HTTPS from the files of
+   `ah server tls-internal`, so a published port never carries the token, the owner key or a session
+   in clear text. The image's default is the internal-CA mode of § Mode 2: the same root, the same
+   `server-chain.crt` and `server.key`, the same `_fp_` pin in the token, verified by `ah login` as in
+   § CLI & WebUI Redemption. A custom certificate is mounted in the same layout (§ Mode 3). ACME is
+   not available in the container. A non-loopback bind without TLS is refused unless
+   `--rest-allow-plain-http` says otherwise.
+2. **First start without a shell.** `ah server start` runs the step of § First-Boot Generation
+   inside the process before it listens, whenever `AH_HUB_STATE_DIR` is set and the hub has not been
+   claimed (after the certificate exists, so the pin is known; no flag). The
+   plaintext token goes to `AH_BOOTSTRAP_RUNTIME_DIR`, which the image sets to `/dev/shm/ah-bootstrap`;
+   the owner reads it with `docker exec <container> ah server bootstrap-token`, the counterpart of
+   `ssh <host> sudo ah server bootstrap-token`. The ownership rules of § First-Boot Generation
+   hold unchanged: only the verifier is persisted, a claimed hub is never re-initialised.
+3. **The health probe** is `ah server healthcheck` (§ Health Check & Operational Verification).
+4. **The database password** may stay out of the environment: with `AH_HUB_POSTGRES_URL` carrying no
+   password, the hub's PostgreSQL client takes it from the libpq password file `PGPASSFILE` names
+   (`host:port:database:user:password`). Verified 2026-11-29 by
+   `test_hub_takes_the_postgres_password_from_pgpassfile`; no `_FILE` variable is needed.
+
+The appliance does not pass `--rest-tls-dir`, and its `ah-hub-first-boot.service` has already run
+the step when the hub starts, so the hub's own run changes nothing: its units and ordering
+(`ah-hub-tls-internal.service`, `ah-hub-first-boot.service`, nginx) are unchanged.
+
 ## Provider-Specific 1-Click Launchers & IaC Modules
 
 All provider templates live under `packaging/cloud-launchers/` and are tested in CI for schema
@@ -1232,6 +1266,10 @@ Every deployed appliance exposes:
   exempt from authentication (`auth_middleware`); every other route, including this one, is
   authenticated without a new exemption, which is why the detail does not go on `/healthz`.
   Not implemented: implementation is test-first after this wording is reviewed.
+- `ah server healthcheck` (M7, approved 2026-11-29 by operator, relayed by fm-mgr): the hidden local probe of the
+  hub's container image; it performs the `GET /api/v1/healthz` above against the local listener,
+  verifying the internal root, and exits `0` only on `200` with status `ok`
+  ([CLI/server.md](CLI/server.md#ah-server-healthcheck-hidden-m7-approved-2026-11-29-by-operator-relayed-by-fm-mgr)).
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
   reports connected fleet executors (the selection block, the certificate expiry and the connectivity

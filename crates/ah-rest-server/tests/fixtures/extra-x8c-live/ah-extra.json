@@ -1,9 +1,0 @@
-{
-  "id": "x8c-live",
-  "version": "0.1.0",
-  "experimental": true,
-  "parts": {
-    "plugins": ["plugin"],
-    "agentSkills": ["skills/x8c-live"]
-  }
-}

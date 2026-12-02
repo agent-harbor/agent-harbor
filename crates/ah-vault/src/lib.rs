@@ -43,6 +43,7 @@ pub mod error;
 pub mod hex;
 pub mod keystore_prompt;
 pub mod object;
+pub mod passphrase_change;
 pub mod paths;
 pub mod provenance;
 pub mod recovery;
@@ -60,8 +61,9 @@ pub use device::{
     identity_signed_all, new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use environment::{
-    VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
-    passphrase_or_reason, require_passphrase_from_environment,
+    EnvironmentPassphraseSource, VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV,
+    passphrase_from_environment, passphrase_from_environment_with_source, passphrase_or_reason,
+    require_passphrase_from_environment,
 };
 pub use error::{Result, VaultError};
 pub use object::{
@@ -70,6 +72,10 @@ pub use object::{
     credential_object_id, credential_status_object_id, handover_account_object_id,
     handover_object_id, handover_target, object_id, payment_method_object_id, projection_object_id,
     secret_id, session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
+};
+pub use passphrase_change::{
+    ChangeFailed, ChangeLock, ChangeStage, Committed, Recovery, StagedItem,
+    recover_interrupted_change,
 };
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};
