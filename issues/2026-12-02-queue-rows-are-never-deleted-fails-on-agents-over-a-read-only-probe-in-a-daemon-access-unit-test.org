@@ -2,11 +2,12 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: planned
   :recorded: 2026-12-02
   :observed_in: agent-harbor @ 7bc5fe83e61 (origin/agents)
   :area: crates/ah-notification-routing/tests/agent_session_queue.rs, crates/llm-api-proxy/src/daemon_access.rs
   :found_by: hub-ha-state (FHA-M4), while running ah-notification-routing's package tests
+  :owner: ra-cli-start (RA-M7a, the guard's owner)
   :END:
 
 * Observed
@@ -44,7 +45,16 @@
   attribution (=queue_signal::ForeignQueueWrites=, RA-M7a). A test that proves
   a pool refuses the statement passes it.
 
-* Possible fixes (not chosen here)
+* Fix (chosen 2026-12-02 by ra-cli-start, the guard's owner; relayed by hub-ha)
+
+  The guard is fixed; =daemon_access.rs= stays as it is. The scan skips every
+  =#[cfg(test)]= item of a source file. It finds the item's extent by matching
+  braces, ignoring comments, strings, raw strings and character literals, and
+  scans the whole file when it cannot follow one, so a file it cannot parse is
+  checked rather than excused. A unit test covers the stripper. ra-cli-start
+  lands it after its self-enroll 409 commit; this issue closes when that lands.
+
+* Possible fixes considered
 
   - The probe uses a write that names no queue table, or one the scan does not
     match (an =UPDATE= of the table, or a =DELETE= on another table): the
@@ -52,7 +62,6 @@
   - The guard also skips =#[cfg(test)]= modules of =src/= files. Harder to do
     exactly with a text scan.
 
-  The probe's owner (RA-M7b, =ra-db-routing=) and the guard's (RA-M7a,
-  =ra-cli-start=) should choose. FHA-M4 (=hub-ha-state=) does not change
-  either file. Its PostgreSQL watch does not depend on the rule this guard
-  protects, because PostgreSQL's =seq= identity is never reused.
+  FHA-M4 (=hub-ha-state=) changes neither file. Its PostgreSQL watch does not
+  depend on the rule this guard protects, because PostgreSQL's =seq= identity is
+  never reused.
