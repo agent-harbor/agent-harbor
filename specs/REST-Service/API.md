@@ -9774,10 +9774,12 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 - `POST /api/v1/llm-proxy/usage` (**proxy service token with the `llm-usage:write`
   scope**; tenant-exempt, the handler authenticates) → `200` `{ "accepted": N,
 "refused": M }`. Body `{ "items": [{ "capture_session_id", "ah_session_id",
-"device_id", "token_sha256", "record"?: SessionLlmUsageEvent }] }` (at most 500
-  items, unknown fields refused): the usage record of one request the proxy served
-  under a capture session, or, without `record`, the notice that the capture
-  session was opened. `token_sha256` is the SHA-256 of the device proxy token the
+"device_id", "token_sha256", "record"?: SessionLlmUsageEvent, "seq"?: integer }] }`
+  (at most 500 items, unknown fields refused): the usage record of one request the
+  proxy served under a capture session, or, without `record`, the notice that the
+  capture session was opened. `seq` is the record's number in its capture session,
+  from 1 ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Record numbers"); a notice has none, and a proxy that predates it sends none. `token_sha256` is the SHA-256 of the device proxy token the
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
   For a session the hub holds a row for, only an item of the session's launcher
@@ -9814,9 +9816,11 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   records. It forwards them on
   `GET /api/v1/sessions/{ah_session_id}/events` ([Logs and Events](#logs-and-events),
   "Usage records"). A token without the scope is `403`. A malformed item refuses
-  the whole batch with `400` and the stable code `llm_usage_item_invalid`, whose
-  message names the item's index and the field (the proxy splits a refused
-  batch to isolate the item, and logs the code and message): an empty or over-long id, a malformed `token_sha256`, a
+  the whole batch with `400` and a problem body carrying the stable code
+  `"code": "llm_usage_item_invalid"` and `"itemIndex"`, the item's position in the
+  batch from 0, whose `detail` names that index and the field, never the record's
+  content (the proxy splits a refused batch to isolate the item, and logs the code
+  and message): an empty or over-long id, a malformed `token_sha256`, a
   record naming another session, a record with an empty `requestId`, or a record
   field over its bound (`requestId`,
   `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
