@@ -106,7 +106,9 @@
 //! **as a whole**: the three families together, one series per label set in
 //! each. A label set is `(agent, account, cause)`, so that is 100 label sets.
 //! The tracker names at most [`MAX_NAMED_ACCOUNTS`] (32) `(agent, account)`
-//! pairs, in the order each first paid a cold-turn loss, which is
+//! pairs, in the order each was first declared (the accounts the proxy
+//! serves, at every scrape: [`ColdCacheFeed::declare`]) or first paid a
+//! cold-turn loss, which is
 //! 32 x 3 causes = 96 label sets; every later pair is folded into the one
 //! pair `agent="other", account="other"` (3 label sets more, 99 in all, 297
 //! series). The fold adds to the same counters, so the totals across series
@@ -288,6 +290,10 @@ pub enum ColdCause {
 }
 
 impl ColdCause {
+    /// Every cause, in label order: the closed set a declared account is
+    /// exported with at 0 ([`ColdCacheFeed::declare`]).
+    pub const ALL: [ColdCause; CAUSES] = [Self::Gap, Self::AccountSwitch, Self::Unknown];
+
     /// The `cause` label value.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -654,6 +660,51 @@ impl ColdCacheLossSnapshot {
     pub fn is_empty(&self) -> bool {
         self.series.is_empty()
     }
+
+    /// These counters minus `baseline` (an earlier snapshot of the same
+    /// tracker), series by series; a series of `baseline` stays, at what was
+    /// added since. Counters only rise, so nothing saturates in practice.
+    pub fn since(&self, baseline: &ColdCacheLossSnapshot) -> ColdCacheLossSnapshot {
+        // The exported value is a count of thousandths divided by 1000, so
+        // rounding recovers the count exactly.
+        let milli = |equivalents: f64| (equivalents * 1000.0).round() as u64;
+        let before: BTreeMap<(&str, &str, ColdCause), &ColdCacheSeries> = baseline
+            .series
+            .iter()
+            .map(|series| {
+                (
+                    (series.agent.as_str(), series.account.as_str(), series.cause),
+                    series,
+                )
+            })
+            .collect();
+        ColdCacheLossSnapshot {
+            series: self
+                .series
+                .iter()
+                .map(|series| {
+                    let key = (series.agent.as_str(), series.account.as_str(), series.cause);
+                    match before.get(&key) {
+                        Some(base) => ColdCacheSeries {
+                            turns: series.turns.saturating_sub(base.turns),
+                            write_tokens: series.write_tokens.saturating_sub(base.write_tokens),
+                            // Subtracted in the thousandths the tracker counts in,
+                            // so 15.7 - 12.5 renders as 3.2.
+                            loss_input_token_equivalents: milli(series.loss_input_token_equivalents)
+                                .saturating_sub(milli(base.loss_input_token_equivalents))
+                                as f64
+                                / 1000.0,
+                            ..series.clone()
+                        },
+                        None => series.clone(),
+                    }
+                })
+                .collect(),
+            classified: std::array::from_fn(|index| {
+                self.classified[index].saturating_sub(baseline.classified[index])
+            }),
+        }
+    }
 }
 
 /// Folds ledger entries into the cold-cache counters.
@@ -741,6 +792,27 @@ impl ColdCacheLossTracker {
     /// named or there is room to name it, else the folded pair.
     fn series_labels(&mut self, entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
         let labels = (self.labels)(entry);
+        self.admit(labels)
+    }
+
+    /// Declare `pairs` (the accounts the proxy serves) at 0 for every cause
+    /// (LOSS-AREQ3, LOSS-AREQ7): each is named while there is room, as a loss
+    /// would name it, else folded into the `other` pair, so a declared series
+    /// is exported at 0 before its first cold turn and `increase()` sees that
+    /// turn. Adds nothing to any counter; the series bound holds as for
+    /// losses (at most 32 named pairs and `other`, 297 series).
+    pub fn declare(&mut self, pairs: impl IntoIterator<Item = ColdCacheLabels>) {
+        for pair in pairs {
+            let labels = self.admit(pair);
+            for cause in ColdCause::ALL {
+                self.totals.entry((labels.clone(), cause)).or_default();
+            }
+        }
+    }
+
+    /// `labels` itself while it is named or there is room to name it, else
+    /// the folded pair.
+    fn admit(&mut self, labels: ColdCacheLabels) -> ColdCacheLabels {
         if self.named.contains(&labels) {
             return labels;
         }
@@ -1284,8 +1356,11 @@ pub fn read_ledger_file(path: &Path) -> Result<Vec<AccountCacheLedgerEntry>> {
 /// persistent state is a checkpoint of the classifier and the ledger after
 /// some entry ([`COLD_CACHE_CHECKPOINT_FILE`]) plus the entries recorded since
 /// ([`COLD_CACHE_LEDGER_FILE`]): [`Self::open`] loads the one and replays the
-/// other, so a restart reports at least what the process reported before
-/// (LOSS-INV2) and never starts the counters from zero. When the segment being
+/// other, so a restart restores the classifier's state and the lifetime
+/// counters (LOSS-INV2). It exports them per process ([`Self::snapshot`],
+/// LOSS-AREQ7): minus what it restored, so every restored series starts at 0
+/// and Prometheus' `increase()`, which ignores a series' first sample, sees
+/// each turn counted after the start. When the segment being
 /// written passes [`Retention::segment_bytes`], the feed forgets the sessions
 /// idle longer than [`Retention::idle_session`], writes a new checkpoint
 /// (atomically: a temporary file renamed over the old one), moves the segment
@@ -1323,6 +1398,10 @@ struct FeedState {
     /// After a failed rotation, the segment length at which to try again (0:
     /// at the bound).
     retry_at_len: u64,
+    /// The counters this process restored at open (LOSS-AREQ7): the exported
+    /// values are the counters minus these, so every series a restart
+    /// restores is exported at 0 from the first scrape and only rises.
+    baseline: ColdCacheLossSnapshot,
 }
 
 struct FeedFiles {
@@ -1353,6 +1432,7 @@ impl ColdCacheFeed {
                 files: None,
                 retention: Retention::default(),
                 retry_at_len: 0,
+                baseline: ColdCacheLossSnapshot::default(),
             }),
         }
     }
@@ -1395,6 +1475,7 @@ impl ColdCacheFeed {
         let ledger = AccountCacheLedger::resume_from(path, resume, |entry| {
             tracker.observe(&entry).map(|_| ())
         })?;
+        let baseline = tracker.snapshot();
         let feed = Self {
             state: Mutex::new(FeedState {
                 ledger,
@@ -1402,6 +1483,7 @@ impl ColdCacheFeed {
                 files: Some(files),
                 retention,
                 retry_at_len: 0,
+                baseline,
             }),
         };
         {
@@ -1448,7 +1530,25 @@ impl ColdCacheFeed {
     }
 
     /// The counters now.
+    /// The counters as this process exports them (LOSS-AREQ7): what was
+    /// counted since it opened the ledger. A series the restart restored is
+    /// exported at 0 until its next turn; a series first seen in this process
+    /// is born at its first turn (LOSS-AREQ3: absent until then).
     pub fn snapshot(&self) -> ColdCacheLossSnapshot {
+        let state = self.lock();
+        state.tracker.snapshot().since(&state.baseline)
+    }
+
+    /// Declare the accounts the proxy serves at 0 for every cause
+    /// ([`ColdCacheLossTracker::declare`]); the status calls it on every
+    /// scrape, before [`Self::snapshot`].
+    pub fn declare(&self, pairs: impl IntoIterator<Item = ColdCacheLabels>) {
+        self.lock().tracker.declare(pairs);
+    }
+
+    /// The counters over the whole ledger, the restored ones included: what
+    /// the checkpoint and the ledger hold, for reports and tests.
+    pub fn lifetime_snapshot(&self) -> ColdCacheLossSnapshot {
         self.lock().tracker.snapshot()
     }
 }

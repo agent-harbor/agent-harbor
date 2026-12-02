@@ -308,6 +308,9 @@ async fn test_exporter_serves_the_loss_series_with_bounded_labels() {
     let hub = Arc::new(FixtureHub::new(&fixture));
     let feed = LossFeed::default();
     assert!(feed.set_history_source(hub.clone()));
+    // This process started before the recorded history (LOSS-AREQ7): every
+    // window of it ended while the feed counted.
+    assert!(feed.count_from(0));
 
     let accounts = fleet(now_ms);
     // One account of the fleet was held back by a confirmed account fault when
@@ -517,6 +520,9 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
     let hub = Arc::new(FixtureHub::new(&fixture));
     let feed = LossFeed::default();
     assert!(feed.set_history_source(hub.clone()));
+    // This process started before the recorded history (LOSS-AREQ7): every
+    // window of it ended while the feed counted.
+    assert!(feed.count_from(0));
     let loss_index = (0..33)
         .find(|index| {
             hub.templates.keys().nth(index % hub.templates.len()).map(String::as_str)
@@ -998,6 +1004,9 @@ async fn test_a_stalled_history_read_times_out_and_is_skipped() {
     ));
     let feed = LossFeed::default();
     assert!(feed.set_history_source(hub.clone()));
+    // This process started before the recorded history (LOSS-AREQ7): every
+    // window of it ended while the feed counted.
+    assert!(feed.count_from(0));
     let accounts = vec![
         weekly_account("acct-ok", reset),
         weekly_account("acct-silent", reset),
@@ -1029,7 +1038,12 @@ async fn test_a_stalled_history_read_times_out_and_is_skipped() {
         (find(&found, ULL_FAMILIES[0], "acct-ok", expired).copied().expect("acct-ok") - 0.38).abs()
             < 1e-9
     );
-    assert_eq!(find(&found, ULL_FAMILIES[0], "acct-silent", expired), None);
+    // Declared at 0 from the first scrape (LOSS-AREQ7); the timed-out read
+    // counts nothing.
+    assert_eq!(
+        find(&found, ULL_FAMILIES[0], "acct-silent", expired),
+        Some(&0.0)
+    );
     let reads = |text: &str, result: &str| {
         refresh_sample(
             text,
@@ -1171,17 +1185,108 @@ async fn test_the_first_loss_of_a_series_is_visible_to_increase() {
     );
     assert_eq!(rose[&id(ULL_FAMILIES[1], ("outcome", "loss"))], 1.0);
 
-    // Control: the same loss on a process that first saw the account after the
-    // window ended (a series born at 0.38) has no base, so increase() has
-    // nothing to say about it. This is the defect the zero-born series cure.
+    // Control: a process that started after the window ended does not export
+    // it (LOSS-AREQ7): a series born at 0.38 would have no base, and
+    // increase() would say nothing about it. The loss belongs to the process
+    // that saw the window end; the hub keeps it.
     let late = LossFeed::default();
     assert!(late.set_history_source(hub));
     let born_late = scrape(&late, &accounts, reset + HOUR_MS).await;
+    assert_eq!(loss(&born_late), Some(0.0), "{born_late:?}");
+}
+
+/// LOSS-T-23 (LOSS-AREQ7): every series starts at 0 in a new process and
+/// counts only what ends after the start. The hub holds an account whose
+/// weekly window ended a week ago with 0.38 unspent (its lifetime loss) and
+/// whose current window is still open. A new feed exports every series of
+/// the account at 0 at its first scrape, before any history is read, and
+/// after its first refresh; the current window ending adds 1 and 0.38, which
+/// `increase()` sees whole; a second feed (a restart) is at 0 again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_every_series_starts_at_zero_and_counts_only_what_ends_after_the_start() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let reset = fixture.reset_ms;
+    // Two weekly windows: one ended at `reset - WEEK_MS`, one ends at `reset`.
+    let hub = Arc::new(ScriptedHub::new(&fixture, &["acct-life"], 2));
+    let accounts = vec![weekly_account("acct-life", reset)];
+    let start = reset - HOUR_MS;
+    let expired = ("cause", "expired");
+    let outcomes = ["loss", "spent", "limited", "unknown", "unreachable"];
+    let all_zero = |found: &[Sample], what: &str| {
+        assert_eq!(
+            find(found, ULL_FAMILIES[0], "acct-life", expired),
+            Some(&0.0),
+            "{what}: {found:?}"
+        );
+        for outcome in outcomes {
+            assert_eq!(
+                find(found, ULL_FAMILIES[1], "acct-life", ("outcome", outcome)),
+                Some(&0.0),
+                "{what}: outcome {outcome}: {found:?}"
+            );
+        }
+    };
+
+    // The first scrape, before any refresh has finished: declared at 0.
+    let gate = Arc::new(GatedHub::new(
+        ScriptedHub::new(&fixture, &["acct-life"], 2),
+        &[],
+    ));
+    gate.closed.send_replace(true);
+    let declared = LossFeed::default();
+    assert!(declared.set_history_source(gate.clone()));
+    let first = scrape_now(&declared, &accounts, start).await;
+    all_zero(&first, "first scrape");
+    gate.closed.send_replace(false);
+
+    // The first refresh: the hub holds the week-old loss, which ended before
+    // this process started, so it is not exported.
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    let refreshed = scrape(&feed, &accounts, start).await;
+    all_zero(&refreshed, "first refresh");
+    // Vacuity guard: the detector does see the old loss (a feed counting
+    // from before it exports it), so the 0 above is the cut, not an empty read.
+    let old = LossFeed::default();
+    assert!(old.set_history_source(hub.clone()));
+    assert!(old.count_from(0));
+    let lifetime = scrape(&old, &accounts, start).await;
     assert!(
-        prom_increase(&[], &born_late).is_empty(),
-        "a series without a base must give no increase"
+        (find(&lifetime, ULL_FAMILIES[0], "acct-life", expired)
+            .copied()
+            .expect("old loss")
+            - 0.38)
+            .abs()
+            < 1e-9
     );
-    assert!((loss(&born_late).expect("series") - 0.38).abs() < 1e-9);
+
+    // The current window ends after the start: +1 loss, +0.38.
+    let after = scrape(&feed, &accounts, reset + HOUR_MS).await;
+    assert_eq!(
+        find(&after, ULL_FAMILIES[1], "acct-life", ("outcome", "loss")),
+        Some(&1.0)
+    );
+    let rose = prom_increase(&refreshed, &after);
+    let expired_series = after
+        .iter()
+        .find(|(name, labels, _)| {
+            name == ULL_FAMILIES[0]
+                && labels["account"] == "acct-life"
+                && labels["window"] == "weekly"
+                && labels["cause"] == "expired"
+        })
+        .expect("the expired series");
+    let seen = rose[&series_id(expired_series)];
+    assert!(
+        (seen - 0.38).abs() < 1e-9,
+        "increase() saw {seen}: {rose:?}"
+    );
+
+    // A restart: a new process starts from 0 again.
+    let restarted = LossFeed::default();
+    assert!(restarted.set_history_source(hub));
+    let again = scrape(&restarted, &accounts, reset + HOUR_MS).await;
+    all_zero(&again, "after a restart");
 }
 
 /// A hub that prunes its history lowers no exported value, in either family,
@@ -1202,6 +1307,9 @@ async fn test_a_pruned_history_never_lowers_an_exported_counter() {
     ));
     let feed = LossFeed::default();
     assert!(feed.set_history_source(hub.clone()));
+    // This process started before the recorded history (LOSS-AREQ7): every
+    // window of it ended while the feed counted.
+    assert!(feed.count_from(0));
     let accounts: Vec<_> = ["acct-a", "acct-b", "acct-c", "acct-unread"]
         .iter()
         .map(|name| weekly_account(name, now))
@@ -1211,13 +1319,23 @@ async fn test_a_pruned_history_never_lowers_an_exported_counter() {
 
     let first = scrape(&feed, &accounts, now).await;
     // Vacuity guard: two windows ended with 0.38 each, and the account whose
-    // history cannot be read has no series (LOSS-INV1).
+    // history cannot be read counts nothing: it is declared at 0
+    // (LOSS-AREQ7), never given a value (LOSS-INV1).
     for name in ["acct-a", "acct-b", "acct-c"] {
         let ratio = *find(&first, ULL_FAMILIES[0], name, expired).expect("series");
         assert!((ratio - 0.76).abs() < 1e-9, "{name}: {ratio}");
         assert_eq!(find(&first, ULL_FAMILIES[1], name, lost), Some(&2.0));
     }
-    assert!(first.iter().all(|(_, labels, _)| labels["account"] != "acct-unread"));
+    assert!(
+        first
+            .iter()
+            .filter(|(_, labels, _)| labels["account"] == "acct-unread")
+            .all(|(_, _, value)| *value == 0.0)
+    );
+    assert_eq!(
+        find(&first, ULL_FAMILIES[0], "acct-unread", expired),
+        Some(&0.0)
+    );
 
     // The hub prunes the older window of `acct-a` and all of `acct-b`.
     hub.prune_oldest_window("acct-a", reset);
@@ -1241,16 +1359,13 @@ async fn test_a_pruned_history_never_lowers_an_exported_counter() {
     // in the pruned family, not the recomputed value.
     assert!(prom_increase(&first, &second).values().all(|rise| *rise == 0.0));
 
-    // Control: a process started after the pruning computes less, which is
-    // what a restart exposes (see the module docs of `loss_metrics`).
+    // Control: a process started after the pruning counts from 0
+    // (LOSS-AREQ7): a restart is a counter reset, never a lower recomputed
+    // total that Prometheus would have to guess about.
     let restarted = LossFeed::default();
     assert!(restarted.set_history_source(hub));
     let fresh = scrape(&restarted, &accounts, now + REFRESH_INTERVAL_MS + 1).await;
-    let fresh_a = find(&fresh, ULL_FAMILIES[0], "acct-a", expired).copied().unwrap();
-    assert!(
-        (fresh_a - 0.38).abs() < 1e-9,
-        "a restart recomputes from what the hub holds"
-    );
+    assert_eq!(find(&fresh, ULL_FAMILIES[0], "acct-a", expired), Some(&0.0));
     assert_eq!(find(&fresh, ULL_FAMILIES[0], "acct-b", expired), Some(&0.0));
 }
 
@@ -1531,7 +1646,8 @@ fn hub_account(now_ms: i64) -> AccountStatus {
 /// LSM2b, the reproduction: a proxy service token without the read scope
 /// (`account-limits:write` only, all the CLI could mint before LSM2b) is
 /// refused the history read by the real hub, so the exporter skips every
-/// window and serves the two families with no series. The write itself is
+/// window and counts nothing: the account's series are declared at 0
+/// (LOSS-AREQ7) and stay there. The write itself is
 /// accepted, which shows the token is otherwise valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_a_write_only_proxy_token_is_refused_the_history_read() {
@@ -1554,6 +1670,9 @@ async fn test_a_write_only_proxy_token_is_refused_the_history_read() {
 
     let feed = LossFeed::default();
     assert!(feed.set_history_source(client.clone()));
+    // Counting from before the rollover, so only the refusal can keep the
+    // loss out of the counters.
+    assert!(feed.count_from(0));
     let accounts = vec![hub_account(now_ms)];
     let loss = feed
         .refresh_now(&LossInputs {
@@ -1563,7 +1682,13 @@ async fn test_a_write_only_proxy_token_is_refused_the_history_read() {
         })
         .await;
     let found = samples(&exposition(loss, accounts, now_ms));
-    assert!(found.is_empty(), "series from a refused read: {found:?}");
+    // The account is declared at 0 (LOSS-AREQ7); a refused read counts
+    // nothing. Vacuity guard: the declared series are there to be checked.
+    assert!(!found.is_empty());
+    assert!(
+        found.iter().all(|(_, _, value)| *value == 0.0),
+        "counts from a refused read: {found:?}"
+    );
 }
 
 /// LSM2b: a proxy service token minted with `account-limits:read` reads the
@@ -1586,6 +1711,8 @@ async fn test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub() {
 
     let feed = LossFeed::default();
     assert!(feed.set_history_source(client.clone()));
+    // The proxy was running when the reported window ended (LOSS-AREQ7).
+    assert!(feed.count_from(0));
     let accounts = vec![hub_account(now_ms)];
     let loss = feed
         .refresh_now(&LossInputs {

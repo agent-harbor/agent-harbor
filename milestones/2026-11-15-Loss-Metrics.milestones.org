@@ -1289,6 +1289,27 @@
       =ah_llm_proxy_loss_history_reads_total{result}= keep a hub outage visible. Assigned
       2026-12-01 by the selection-and-accounts manager as "LSM8-D5" (D5 was taken).
 
+    - [X] D10. The loss counters start at 0 in every process (LOSS-AREQ7): the ULL families
+      count only windows that ended at or after the process start (=LossFeed::count_from=,
+      set by =serve-remote= when it starts), and every account-wide window of every account
+      the proxy knows is declared at 0 from the first scrape; the CCL families and the class
+      counter are exported minus what the restart restored (=ColdCacheFeed::snapshot=; the
+      lifetime counters stay in =lifetime_snapshot=), and every served account's CCL series
+      are declared at 0 for the three causes from the first scrape (=ColdCacheFeed::declare=,
+      LOSS-AREQ3 amended; at most 297 series, 9 per served account for the first 32 and 9 for
+      =other=). Assigned 2026-12-01 by the
+      selection-and-accounts manager as "LSM8-D10" after OBS-M13 found each series' first
+      sample to be its lifetime count; the CCL half folded in at the manager's request.
+
+    - [X] D13. Read-only report (2026-12-01): the remote proxy's live and capture sessions (295
+      live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
+      or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
+      bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
+    - [X] D15. The docs of MAS-AREQ10 (specs/Credentials-Management.md, the live-load rule of
+      specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
+      milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is
+      EWS14's, for a later executor.
+
 *** Verification
     - test_name: test_every_turn_is_counted_under_its_class
       file: crates/llm-api-proxy/tests/cold_cache_loss.rs
@@ -1332,6 +1353,27 @@
       allowed_mocks: the same in-memory source
       falsifying_mutation: LOSS-MUT-15 (no per-read timeout): red (the refresh never ends within the bound); LOSS-MUT-16 (the timestamp advances on an all-failed refresh): red at the timestamp. Observed 2026-12-01: LOSS-MUT-15 red ("a stalled read must not hold the refresh: Elapsed"); LOSS-MUT-16 red (the timestamp advanced by 300 s)
       vacuity_guard: the stalled read is entered before the clock is advanced; the timestamp is asserted present after the first refresh.
+    - test_name: test_every_series_starts_at_zero_and_counts_only_what_ends_after_the_start
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-23. A hub holding a week-old loss of 0.38 and an open window: a new feed exports every series of the account at 0 at its first scrape (before any refresh, the hub gated shut) and after its first refresh; the open window ending adds 1 and 0.38, which =increase()= sees whole; a restarted feed exports 0 again.
+      status: passing 2026-12-02 (nextest, llm-api-proxy, binary loss_metrics_export: 14 run, 14 passed)
+      allowed_mocks: =ScriptedHub= and =GatedHub= (the test file's header): the hub's history is the input, and a real hub cannot be made to hold a week-old window on cue
+      falsifying_mutation: LOSS-MUT-17 (count every window the hub holds): red at the first refresh; LOSS-MUT-18 (declare only read account-windows): red at the first scrape Observed 2026-12-02: LOSS-MUT-17 red (the first refresh exported the week-old 0.38); LOSS-MUT-18 red (the first scrape had no series).
+      vacuity_guard: a feed counting from before the old window exports its 0.38, so the 0 is the cut and not an empty read.
+    - test_name: test_a_reopened_feed_exports_the_cold_cache_counters_from_zero
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-24. A file-backed cold-cache feed that counted one gap turn is reopened: the lifetime counters it restores equal the first process', the exported series (three families) and every class are 0, and one more gap turn exports 1.
+      status: passing 2026-12-02 (binary cold_cache_loss)
+      allowed_mocks: none (a real ledger file in a temporary directory, the real feed)
+      falsifying_mutation: LOSS-MUT-19 (the reopened feed exports the restored lifetime counters): red at the 0 Observed 2026-12-02: LOSS-MUT-19 red (the restored series exported 1 turn, 10,000 tokens, 11,500 equivalents).
+      vacuity_guard: the first process exported its cold turn (1) before the restart.
+    - test_name: test_a_fresh_feed_declares_every_served_account_at_zero
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-25. A fresh state directory: two declared served accounts export six label sets (three families each) at 0 before any turn; the first gap turn of one rises from 0 to 1; 33 declared accounts are bounded at 297 series, 32 by name and =other=.
+      status: passing 2026-12-02 (binary cold_cache_loss)
+      allowed_mocks: none (a real ledger file in a temporary directory, the real feed)
+      falsifying_mutation: LOSS-MUT-20 (the served accounts are not declared): red at the first scrape Observed 2026-12-02: LOSS-MUT-20 red (no series instead of 6).
+      vacuity_guard: the first turn is classified a gap loss, so the rise is a real cold turn.
     - test_name: fleet check (with LSM7)
       file: https://high-mem-server.home.arpa:9090 (Prometheus)
       description: After the deploys: both ULL families on macbook-2012:9111; the class counter, and with it why no turn is cold; the ledger directory within its bound.
@@ -1406,6 +1448,41 @@
       timeout, which holds on any host that runs the test in under five seconds. The first
       LOSS-T-19 run with D9 failed on the test's own check (it matched the gauge's HELP line);
       the check now reads sample lines only.
+    - *D10 (2026-12-01), the cause and the choice.* The exporter exported the detector's
+      totals over everything the hub held, so a process' first sample was the account's
+      lifetime count (OBS-M13: weekly loss 7-9, =limited= 19-21), which =increase()= ignores;
+      the cold-cache feed exported what it replayed from its ledger the same way. The cut is
+      by end time (a window counts when it ended at or after the process start), not by
+      subtracting the value at the first read: an account first readable at a later refresh
+      would otherwise lose the windows that ended while the process ran. The start is the
+      time =serve-remote= installs the history source, not the first scrape, so a window
+      that ends before the first scrape still counts. The CCL families subtract what the
+      restart restored, as the manager asked; a label set first seen in a process is still
+      born at its first cold turn unless it is declared: at the manager's request (2026-12-01)
+      every served account is declared at 0 for the three causes from the first scrape
+      (LOSS-AREQ3 amended), so only an account the proxy does not serve is born at a value.
+    - *D10, spec amendments (the manager agreed 2026-12-01).* LOSS-AREQ7 (new, proposed);
+      LOSS-AREQ1's measure (the detector's totals survive a restart, the exported counters
+      count from 0); LOSS-INV2 (the verdicts survive, the counters are per process); Design
+      "Window outcomes are kept" and "Production wiring" (the lifetime totals are the hub's:
+      the detector over its history today, as =ah credentials status= runs it, the
+      window-outcome rows once built, and the ledger for CCL); LOSS-AREQ6 (before the first
+      refresh only the declared zeros);
+      LOSS-AREQ4's measure and LOSS-T-16, LOSS-T-18 and LOSS-T-20 (a restart restores the
+      lifetime counters and exports them from 0). Stated lower bound: a window that ends
+      while no proxy runs is never exported, so =increase()= over 7 or 14 days under-counts
+      across restarts and outages; the refresh timestamp, the read counter and the process
+      start show where.
+    - *D10 (2026-12-02), evidence.* loss_metrics_export 14/14, admin_surface 16/16 (LOSS-T-16
+      on the real binary, 56 families), LOSS-T-19 1/1 on the real binary, cold_cache_loss 19/19
+      after one assertion fix; the library's tests 1,053/1,054, the one failure being
+      =remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401=,
+      recorded and open on =agents= (issues/2026-11-17-a-switch-coordinator-test-expects-claude-2-1-317-to-be-unmeasured.org),
+      untouched by D10. LOSS-MUT-17 to LOSS-MUT-20 each red. Existing assertions changed for the
+      approved per-process semantics, none loosened (each listed with before, after and what
+      still pins the old behaviour in the executor's landing report): LOSS-T-12, LOSS-T-16,
+      LOSS-T-17, LOSS-T-18, LOSS-T-19's writer, LOSS-T-22, the 56-family pin, the late-process
+      and restart controls of the first-loss and pruned-history tests, and the write-only test.
     - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
       the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
       D2 together (they share the class names), then D4, then D5. D3 waits for the
