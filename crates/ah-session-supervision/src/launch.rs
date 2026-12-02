@@ -67,6 +67,7 @@ pub struct AttestedManagedLaunch {
 pub struct AuthorizedManagedSpawn {
     spawn_effect_id: String,
     allocation: AllocatedStart,
+    execution_epoch: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +115,13 @@ impl AuthorizedManagedSpawn {
 
     pub fn allocation(&self) -> &AllocatedStart {
         &self.allocation
+    }
+
+    /// The execution epoch of the consumed launch fence: the epoch the spawned
+    /// runner reports its heartbeats and end record under (Agent Session
+    /// Supervision §3.3), handed to it as `--execution-epoch`.
+    pub fn execution_epoch(&self) -> u64 {
+        self.execution_epoch
     }
 }
 
@@ -512,6 +520,7 @@ impl<'a> ManagedLaunchCoordinator<'a> {
                 vm_id: launching.allocated_vm_id.clone(),
                 container_id: launching.allocated_container_id.clone(),
             },
+            execution_epoch: launch_fence.execution_epoch(),
         };
         let (output, identity) = spawn(authorization).await?;
         self.obligations

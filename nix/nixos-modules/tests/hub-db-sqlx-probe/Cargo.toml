@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A test probe for t_hub_pg_failover: connects with sqlx exactly as the hub
+# connects to its database (see src/main.rs). Not a workspace member: it is
+# built only by the NixOS test, against the sqlx release the hub pins.
+[package]
+name = "hub-db-sqlx-probe"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+# The release the workspace resolves (Cargo.lock: sqlx 0.8.0); the workspace's
+# sqlx-core patch fixes a pool idle count and does not touch TLS or the
+# connection URL.
+sqlx = { version = "=0.8.0", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+  "any",
+] }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[workspace]
