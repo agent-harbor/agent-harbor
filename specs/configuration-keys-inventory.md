@@ -794,6 +794,38 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 **Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
 `EngineSettings` (`ServerConfig::vcs_activity_metrics`)
 
+### 6j. Session Supervision (ah-session-supervision, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-session-supervision` (`runner_settings::RunnerSupervisionSettings`:
+parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
+(`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
+flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
+(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+
+Configuration keys:
+
+- `supervision.launch` (boolean, default `false`; scope `task`; flag `--supervised`) - Launch a
+  direct launcher's session through the daemon's supervised launch. Test:
+  `supervised_cli_launch::tests::the_launch_key_is_read_as_a_boolean`
+- `supervision.report-spool` (boolean, default `false`; scope `host`; runner flag
+  `--report-spool`) - Spool runner reports to disk
+- `supervision.report-spool-max-bytes` (integer, default `65536`; scope `host`; runner flag
+  `--report-spool-max-bytes`) - The spool's cap, 4096 to 16777216
+- `supervision.report-spool-dir` (absolute path, default beside the runner manifest; scope
+  `host`; runner flag `--report-spool-dir`) - Where spool files live
+- `supervision.heartbeat-interval` (duration, default `5s`; scope `host`; runner flag
+  `--heartbeat-interval`) - Heartbeat cadence, 1 s to 30 s
+- `supervision.stale-after` (duration, default three intervals; scope `host`; no flag) - When a
+  runner is stale, at least two intervals and under 120 s
+- `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
+  after which rehydration removes an undelivered spool of a terminal session (manager
+  decision 2026-11-26, not yet seen by the operator)
+
+Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
+bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

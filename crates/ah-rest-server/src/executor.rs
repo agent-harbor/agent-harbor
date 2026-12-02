@@ -1117,6 +1117,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
     }
 }
 
@@ -2586,6 +2587,12 @@ pub struct TaskExecutor {
     /// process-configured socket directory (`AH_SOCKET_DIR`, the platform
     /// runtime directory), read when each endpoint is allocated.
     socket_dir: Option<PathBuf>,
+    /// The `[supervision]` settings of the runners this executor starts
+    /// through the managed launch, resolved by the daemon from the host's own
+    /// layers (Agent Session Supervision §3.3,
+    /// `ah_session_supervision::runner_settings`). Defaults when the host gave
+    /// none.
+    runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -3246,6 +3253,7 @@ impl TaskExecutor {
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
             socket_dir: None,
+            runner_supervision: Default::default(),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3301,6 +3309,17 @@ impl TaskExecutor {
         let socket_dir = socket_dir.into();
         self.task_manager_socket_path = Self::task_manager_socket_path_under(Some(&socket_dir));
         self.socket_dir = Some(socket_dir);
+        self
+    }
+
+    /// Give the runners this executor starts the `[supervision]` settings
+    /// `settings` (Agent Session Supervision §3.3): the daemon resolves them
+    /// from the host's own layers once, when it starts.
+    pub fn with_runner_supervision(
+        mut self,
+        settings: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    ) -> Self {
+        self.runner_supervision = settings;
         self
     }
 
@@ -3677,6 +3696,7 @@ impl TaskExecutor {
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             socket_dir: self.socket_dir.clone(),
+            runner_supervision: self.runner_supervision.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),

@@ -1643,6 +1643,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
     }
 }
 
@@ -1882,6 +1883,9 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::PreventedHalts(event) => {
             format!("Prevented halts: {}", event.count)
         }
+        // A runner's report to its daemon (Agent Session Supervision §3.3) is
+        // never served; its content (PIDs, a cgroup path) is not shown.
+        SessionEvent::RunnerReport(_) => "Runner report".to_string(),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),

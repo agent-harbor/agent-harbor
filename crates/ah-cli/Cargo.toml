@@ -612,6 +612,9 @@ ah-server = { workspace = true }
 # WA3b: `ah agent workspace finish-subset` carries out a session subset's
 # finishing plan inside its branch (`ah_session_subset::finish_subset`).
 ah-session-subset = { workspace = true }
+# Agent Session Supervision §3.3: the daemon reads the `[supervision]` keys
+# and hands them to the runners it starts (`daemon::supervision_settings`).
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
