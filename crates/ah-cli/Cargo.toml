@@ -864,6 +864,7 @@ ah-migrate = { path = "../ah-migrate" }
 # OpenTelemetry M4: in-process OTLP/HTTP and OTLP/gRPC collectors.
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+ah-plugin-protocol = { workspace = true }
 # SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
 # and fake operator desktop `ah desktop snapshot` is tested in.
 ah-private-desktop = { workspace = true }

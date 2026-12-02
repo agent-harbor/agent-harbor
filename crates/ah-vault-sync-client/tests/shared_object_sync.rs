@@ -19,6 +19,9 @@
 //! `login_device_flow.rs` — and is a pure blind relay (opaque ciphertext, no
 //! object-internals parsing), confirming the server needs no shared-object
 //! awareness.
+//!
+//! The tests after it count the relay's `PUT`s: a sync pass pushes only what
+//! the platform does not hold as it is here (OBS-M16, 2026-12-01).
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
@@ -54,6 +57,8 @@ struct StoredObject {
 #[derive(Clone, Default)]
 struct MockState {
     objects: Arc<Mutex<BTreeMap<String, StoredObject>>>,
+    /// Every `PUT` received, stored or refused.
+    puts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct MockServer {
@@ -63,6 +68,11 @@ struct MockServer {
 }
 
 impl MockServer {
+    /// The `PUT`s the relay received so far.
+    fn puts(&self) -> usize {
+        self.state.puts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn stop(self) {
         self.handle.abort();
         let _ = self.handle.await;
@@ -125,6 +135,7 @@ async fn put_object(
     if let Some(resp) = bearer_rejection(&headers) {
         return resp;
     }
+    state.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let ciphertext = body.get("ciphertext").and_then(Value::as_str).unwrap_or_default().to_string();
     let version = body.get("version").and_then(Value::as_i64).unwrap_or(0);
     if ciphertext.is_empty() || version < 1 {
@@ -417,4 +428,243 @@ async fn test_shared_object_syncs_through_client_with_provenance() {
     );
 
     mock.stop().await;
+}
+
+// =============================================================================
+// A pass pushes only what the platform does not have
+// =============================================================================
+//
+// OBS-M16 (2026-12-01): `PUT /api/v1/vault/objects/{id}` ran at 0.96/s on the
+// fleet hub, 51 % of it 409. Every daemon pass pushed every ledger object at
+// its local version, which the platform already held, so each push was a 409,
+// a GET, and a re-PUT at the next version, and every bump made the other
+// hosts pull the object and bump it again. These tests count the PUTs the mock
+// relay receives.
+
+/// A vault with one personal object, unlocked.
+fn personal_vault(dir: &std::path::Path) -> (ah_vault::Vault, String) {
+    let mut vault = ah_vault::Vault::open(dir.join("credentials"));
+    vault.create(PASS_A).expect("create vault");
+    vault.unlock(PASS_A).expect("unlock vault");
+    let id = ah_vault::object_id("work", "claude");
+    vault.seal_personal_with_id(&id, b"{\"token\":\"one\"}").expect("seal");
+    (vault, id)
+}
+
+fn client(mock: &MockServer) -> VaultSyncClient {
+    VaultSyncClient::new(VaultSyncTransport::from_url(&mock.base_url, "bearer").expect("transport"))
+}
+
+fn platform_version(mock: &MockServer, id: &str) -> i64 {
+    mock.state.objects.lock().expect("lock").get(id).map(|o| o.version).unwrap_or(0)
+}
+
+/// An object is pushed once; a pass with nothing changed pushes nothing and
+/// leaves the version alone; a local change is pushed once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_unchanged_object_is_not_pushed_again() {
+    let mock = start_mock().await;
+    let dir = tempdir().expect("tempdir");
+    let (mut vault, id) = personal_vault(dir.path());
+    let client = client(&mock);
+
+    client.sync_once(&mut vault, SyncDirection::Both).await.expect("first pass");
+    assert_eq!(mock.puts(), 1, "the new object is pushed once");
+    assert_eq!(platform_version(&mock, &id), 1);
+
+    for pass in 2..=4 {
+        let report = client.sync_once(&mut vault, SyncDirection::Both).await.expect("pass");
+        assert_eq!(
+            mock.puts(),
+            1,
+            "pass {pass} pushed an unchanged object: {report:?}"
+        );
+        assert!(report.conflicts.is_empty(), "pass {pass}: {report:?}");
+    }
+    assert_eq!(platform_version(&mock, &id), 1, "the version did not move");
+
+    vault.seal_personal_with_id(&id, b"{\"token\":\"two\"}").expect("re-seal");
+    let report = client.sync_once(&mut vault, SyncDirection::Both).await.expect("changed pass");
+    assert_eq!(mock.puts(), 2, "the change is pushed once: {report:?}");
+    assert_eq!(platform_version(&mock, &id), 2);
+    client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");
+    assert_eq!(mock.puts(), 2);
+
+    // An object the platform lost (a new or reset relay) is pushed again,
+    // although it has not changed here: refused at its local version (the
+    // empty relay wants version 1), then stored at version 1 by the conflict
+    // path. A rare case, worth two requests once.
+    mock.state.objects.lock().expect("lock").clear();
+    client
+        .sync_once(&mut vault, SyncDirection::Both)
+        .await
+        .expect("pass after a reset");
+    assert_eq!(mock.puts(), 4, "the platform's missing object is pushed");
+    assert_eq!(platform_version(&mock, &id), 1, "and stored again");
+    client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");
+    assert_eq!(mock.puts(), 4, "and then left alone");
+    mock.stop().await;
+}
+
+/// The fleet's loop: two vaults sharing a team object, each running full
+/// passes in turn. The version stays where the first push put it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_two_vaults_alternating_passes_keep_the_version_stable() {
+    let mock = start_mock().await;
+    let dir_a = tempdir().expect("tempdir A");
+    let dir_b = tempdir().expect("tempdir B");
+    let mut vault_a = ah_vault::Vault::open(dir_a.path().join("credentials"));
+    vault_a.create(PASS_A).expect("create A");
+    vault_a.unlock(PASS_A).expect("unlock A");
+    let mut vault_b = ah_vault::Vault::open(dir_b.path().join("credentials"));
+    vault_b.create(PASS_B).expect("create B");
+    vault_b.unlock(PASS_B).expect("unlock B");
+    let members = vec![
+        (
+            "refresher".to_string(),
+            vault_a.identity_x25519_public().expect("A key"),
+        ),
+        (
+            "member".to_string(),
+            vault_b.identity_x25519_public().expect("B key"),
+        ),
+    ];
+    let team_key = vault_a.create_team("eng", &members).expect("team");
+    let a_ed25519 = vault_a.identity_ed25519_public().expect("A signer");
+    vault_a
+        .set_team_default_refresher("eng", "refresher", a_ed25519)
+        .expect("refresher");
+    let id = vault_a
+        .seal_shared_credential_signed(
+            "eng",
+            &team_key,
+            "team-shared",
+            "claude",
+            &shared_payload(),
+            "refresher",
+        )
+        .expect("seal shared");
+    std::fs::create_dir_all(vault_b.paths().team_dir("eng")).expect("team dir");
+    std::fs::copy(
+        vault_a.paths().team_state_file("eng"),
+        vault_b.paths().team_state_file("eng"),
+    )
+    .expect("share team");
+
+    let (client_a, client_b) = (client(&mock), client(&mock));
+    client_a.sync_once(&mut vault_a, SyncDirection::Both).await.expect("A first");
+    let pulled = client_b.sync_once(&mut vault_b, SyncDirection::Both).await.expect("B first");
+    assert!(pulled.pulled.contains(&id), "{pulled:?}");
+    for round in 1..=3 {
+        let a = client_a.sync_once(&mut vault_a, SyncDirection::Both).await.expect("A pass");
+        let b = client_b.sync_once(&mut vault_b, SyncDirection::Both).await.expect("B pass");
+        assert_eq!(mock.puts(), 1, "round {round}: A {a:?}, B {b:?}");
+    }
+    assert_eq!(
+        platform_version(&mock, &id),
+        1,
+        "no host bumped the version"
+    );
+    mock.stop().await;
+}
+
+/// A ledger written before `synced_version` existed has no copy marked as the
+/// platform's. Its first pass pushes; the platform answers 409 for an object
+/// it holds with the same content, and the client takes the platform's
+/// version without a re-PUT. The pass after that pushes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_conflict_over_identical_content_takes_the_platform_version() {
+    let mock = start_mock().await;
+    let dir = tempdir().expect("tempdir");
+    let (mut vault, id) = personal_vault(dir.path());
+    let client = client(&mock);
+    client.sync_once(&mut vault, SyncDirection::Both).await.expect("first pass");
+    assert_eq!(mock.puts(), 1);
+
+    // The ledger as an older `ah` wrote it: no `synced_version`.
+    let mut ledger = vault.read_sync_state().expect("ledger");
+    for object in ledger.objects.values_mut() {
+        object.synced_version = None;
+    }
+    vault.write_sync_state_public(&ledger).expect("write ledger");
+
+    let report = client.sync_once(&mut vault, SyncDirection::Both).await.expect("legacy pass");
+    assert_eq!(mock.puts(), 2, "one push, refused with 409: {report:?}");
+    assert!(report.conflicts.contains(&id), "{report:?}");
+    assert!(
+        !report.pushed.contains(&id),
+        "no re-PUT of identical content: {report:?}"
+    );
+    assert_eq!(platform_version(&mock, &id), 1, "the version did not move");
+    assert_eq!(
+        vault.open_object(&id).expect("open"),
+        b"{\"token\":\"one\"}"
+    );
+
+    client.sync_once(&mut vault, SyncDirection::Both).await.expect("next pass");
+    assert_eq!(mock.puts(), 2, "now marked as the platform's copy");
+    mock.stop().await;
+}
+
+/// Two copies of one vault (one user, two hosts) change the object while
+/// apart, to the same version number. A filter on version numbers alone would
+/// see equal versions and never reconcile them; the second push is refused,
+/// and the conflict is resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_change_made_on_two_hosts_at_one_version_is_still_reconciled() {
+    let mock = start_mock().await;
+    let dir = tempdir().expect("tempdir");
+    let (mut first, id) = personal_vault(dir.path());
+    let client = client(&mock);
+    client.sync_once(&mut first, SyncDirection::Both).await.expect("first pass");
+
+    let second_dir = tempdir().expect("second host");
+    copy_dir(
+        &dir.path().join("credentials"),
+        &second_dir.path().join("credentials"),
+    );
+    let mut second = ah_vault::Vault::open(second_dir.path().join("credentials"));
+    second.unlock(PASS_A).expect("unlock the copy");
+
+    first
+        .seal_personal_with_id(&id, b"{\"token\":\"from-first\"}")
+        .expect("first change");
+    second
+        .seal_personal_with_id(&id, b"{\"token\":\"from-second\"}")
+        .expect("second change");
+    client
+        .sync_once(&mut first, SyncDirection::Both)
+        .await
+        .expect("first pushes v2");
+    assert_eq!(platform_version(&mock, &id), 2);
+
+    let report = client.sync_once(&mut second, SyncDirection::Both).await.expect("second pass");
+    assert!(
+        report.conflicts.contains(&id),
+        "the equal-version change is a conflict: {report:?}"
+    );
+    let settled = client.sync_once(&mut first, SyncDirection::Both).await.expect("first again");
+    let puts = mock.puts();
+    client.sync_once(&mut second, SyncDirection::Both).await.expect("second again");
+    client.sync_once(&mut first, SyncDirection::Both).await.expect("first quiet");
+    assert_eq!(mock.puts(), puts, "settled: no more pushes ({settled:?})");
+    assert_eq!(
+        first.open_object(&id).expect("first opens"),
+        second.open_object(&id).expect("second opens"),
+        "both hosts hold the same content"
+    );
+    mock.stop().await;
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
 }

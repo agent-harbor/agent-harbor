@@ -2597,10 +2597,10 @@ compaction delivers each record once, live.
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
   again. A loss before the hub can see it gets the same marker: the proxy
-  numbers each capture session's records (`seq`, from 1, kept across a proxy
-  restart with the backlog), so a record dropped by the queue or the backlog, or
-  held by a hub that restarted without [LRC-AREQ7](#lrc-areq7)'s persistence, leaves a hole the reader sees as a missing
-  `seq`, and the reader marks its figures partial from that record on. A
+  numbers each capture session's records (`seq`, **Record numbers** below), so
+  a record dropped by the queue or the backlog, or held by a hub that restarted
+  without [LRC-AREQ7](#lrc-areq7)'s persistence, leaves a hole the reader sees as
+  a missing `seq`, and the reader marks its figures partial from that record on. A
   recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
   next item says, and passes only `remote-proxy` records on: a direct launcher
@@ -2621,6 +2621,43 @@ compaction delivers each record once, live.
   take long to read (a topic numbered by its producer is read whole), and a
   recorder that waited for it before seeing any record stalled (M2f of the
   Status Row plan).
+- **Record numbers (`seq`)**: every usage record carries its capture
+  session's `seq`, so a reader can tell a lost record from one that never
+  existed. (Manager-accepted amendment of 2026-12-02, settled with the proxy's
+  owners before they implement it.)
+  - **Stamped when produced.** The proxy gives a record its `seq` when it
+    produces it, from 1 for each capture session, before the record enters the
+    request-side queue, not when it posts it. A record dropped after that (the
+    queue full, the backlog's bound, a post the hub answered with a final
+    `4xx`, an unreadable backlog file) therefore leaves a hole. The proxy counts
+    each drop by its reason in `ah_llm_proxy_usage_feed_dropped_total{reason}`
+    (`queue_full`, `backlog_full`, `refused`, `backlog_file`), so every hole a
+    reader sees has a counted cause.
+  - **The counter survives a restart.** The backlog file exists only while the
+    hub fails and is removed when it empties, so it cannot carry the counter.
+    The proxy keeps each capture session's next `seq` in its own file in
+    `--state-dir` (`usage-seq.json`, written as the backlog file is: atomically,
+    owner-only, at most every 5 seconds when it changed, and at shutdown). A
+    restarted proxy continues each capture session from the stored number. A
+    crash between two writes can make the proxy reuse numbers it had already
+    given; the reader handles that as below.
+  - **A re-post keeps its numbers.** A re-posted record carries the `seq` it was
+    stamped with: a backlog re-post, a re-post after a proxy restart, and the
+    re-post of each half of a batch the proxy splits after a `400`
+    (`llm_usage_item_invalid`; see REST-Service/API.md).
+  - **The hub** stores and forwards `seq` with the record and keeps no other
+    state for it.
+  - **The reader**, per capture session:
+    - a `seq` past the next one expected is a hole: it records the missing
+      range and marks the session's figures partial (`source: gap`) from the
+      first missing record on;
+    - a `seq` it already holds with the same request id is a re-post, and is
+      ignored;
+    - a `seq` that goes backwards (lower than one it holds, with a request id
+      it has not seen) means the proxy reused numbers: the reader keeps the
+      record, counts it once by its request id, and marks the figures partial
+      from there, because it cannot tell what else was lost. It never drops a
+      record for its `seq`.
 - **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
   announces the capture session, and for a session it never serves. A stream
