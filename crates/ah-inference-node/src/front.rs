@@ -37,7 +37,7 @@ pub const INTERNAL_PORT_OFFSET: u16 = 10000;
 
 /// Whether this engine checks the key itself.
 pub fn engine_supports_key(engine: &str) -> bool {
-    matches!(engine, "llama-cpp" | "speaches" | "vllm")
+    matches!(engine, "llama-cpp" | "speaches" | "vllm" | "vllm-omni")
 }
 
 /// Whether the node must front this engine: it has a key, it is reachable
