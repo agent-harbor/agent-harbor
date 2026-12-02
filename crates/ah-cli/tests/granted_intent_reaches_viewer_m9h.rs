@@ -615,6 +615,14 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         .map_err(anyhow::Error::msg)?;
     let mut intents = viewer.take_intents().context("the viewer's intent channel")?;
 
+    // A second viewer, on another session of the same daemon, stays open for the
+    // whole case: the granted intent must reach the viewer that shows the session
+    // and not this one.
+    let other = ah_cli::dashboard_lease::register_viewer(&host.daemon_socket(), ELSEWHERE)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut other_intents = other.take_intents().context("the other viewer's intent channel")?;
+
     // Case 1: the granted click reaches the viewer that shows the session.
     let (status, body) = hub_request(
         &hub,
@@ -649,6 +657,13 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
                 popup: ViewerPopup::Cost
             },
         "the viewer receives the cost popup, not {intent:?}"
+    );
+    // The other viewer's intent channel is asserted unchanged after the delivery.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(
+        other_intents.try_recv().is_err(),
+        "the other session's viewer must receive no intent; {}",
+        log.context()
     );
 
     // Case 2: the viewer moves on, so no viewer shows the session. The same
