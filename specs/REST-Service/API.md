@@ -4515,6 +4515,43 @@ them identically:
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
+- `POST /api/v1/sessions/import/held`
+
+  Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "…",
+    "sessions": [{ "agent": "claude-code", "native_session_id": "0f5c…" }]
+  }
+  ```
+
+  Response `200 OK`, one entry per key in request order. The fields after `held` are present only when it is `true`:
+
+  ```json
+  {
+    "origin_node": "byo-…",
+    "sessions": [
+      {
+        "agent": "claude-code",
+        "native_session_id": "0f5c…",
+        "held": true,
+        "session_id": "6c1e…",
+        "converter_version": 1,
+        "native_len": 48213,
+        "native_sha256": "9f86d0…",
+        "recording_generation": 2,
+        "acknowledged_seq": 812,
+        "finalized": true
+      }
+    ]
+  }
+  ```
+
+  Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
+
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
   Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). A hit carries the session's provenance (`node_hostname`, `native_session_id`, `native_file_path`) where it has one, and `has_filesystem_snapshots` from the session's own snapshot state; since FSA10 it has no `imported` field. `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).

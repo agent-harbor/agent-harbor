@@ -1206,10 +1206,11 @@ pub struct ExportArgs {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("server_mode").args(["upload", "count"])))]
 pub struct ImportArgs {
     /// Path to the native session file to import. Required unless
-    /// `--upload`, which discovers this host's stores without it.
-    #[arg(required_unless_present = "upload")]
+    /// `--upload` or `--count`, which discover this host's stores without it.
+    #[arg(required_unless_present_any = ["upload", "count"], conflicts_with = "count")]
     pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
@@ -1223,9 +1224,10 @@ pub struct ImportArgs {
     /// only grown or rewritten sessions.
     #[arg(long)]
     pub upload: bool,
-    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
-    /// Default: `[import] server`, else the default enrollment's server.
-    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    /// The server to upload to (or, with `--count`, to ask): a
+    /// `[servers.<name>]` name or an http(s) URL. Default: `[import] server`,
+    /// else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "server_mode")]
     pub server: Option<String>,
     /// Consider every session, not only those changed since the last
     /// completed upload run.
@@ -1241,12 +1243,29 @@ pub struct ImportArgs {
         long = "agents",
         value_enum,
         value_delimiter = ',',
-        requires = "upload"
+        requires = "server_mode"
     )]
     pub agents: Vec<SessionFileAgent>,
     /// Report what would be uploaded; contact no server and write nothing.
     #[arg(long, requires = "upload")]
     pub dry_run: bool,
+    /// Count this host's sessions that the import would upload against what
+    /// the server holds of each (held as it is now, held but older, upload
+    /// unfinished, missing), with the import's local markers. Read-only:
+    /// uploads nothing and writes nothing (Fleet-Session-Archive.md §3,
+    /// "Which of a host's sessions the server holds").
+    #[arg(long, conflicts_with_all = ["upload", "output", "all", "since", "dry_run", "agent"])]
+    pub count: bool,
+    /// With `--count`: keys per lookup request, 1 to 500.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS)]
+    pub batch_size: usize,
+    /// With `--count`: how many missing sessions the report lists.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = crate::session_import_upload::count::DEFAULT_MISSING_SAMPLE)]
+    pub missing_sample: usize,
+    /// With `--count`: the report as a table (`text`) or JSON
+    /// (`json`, schema ah.session-import-count.v1; also the global `--json`).
+    #[arg(long, value_enum, requires = "count")]
+    pub format: Option<crate::session_import_upload::count::CountFormat>,
 }
 
 pub async fn handle_session_command(
@@ -2057,6 +2076,24 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
+            if args.count {
+                use crate::session_import_upload::count::{CountArgs, CountFormat};
+                let format = args.format.unwrap_or(if json {
+                    CountFormat::Json
+                } else {
+                    CountFormat::Text
+                });
+                return crate::session_import_upload::count::run(
+                    CountArgs {
+                        server: args.server,
+                        agents: args.agents,
+                        batch_size: args.batch_size,
+                        missing_sample: args.missing_sample,
+                    },
+                    format,
+                )
+                .await;
+            }
             if args.upload {
                 return crate::session_import_upload::run(
                     crate::session_import_upload::UploadArgs {

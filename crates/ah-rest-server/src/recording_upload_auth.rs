@@ -391,11 +391,13 @@ pub async fn authorize_continuation_source_download(
     Ok(())
 }
 
-/// Whether `method` + `path` is the import registration route
-/// (`POST /api/v1/sessions/import`), the one route besides the recording
-/// routes that a `session_import` token is accepted on.
+/// Whether `method` + `path` is an import route: the registration
+/// (`POST /api/v1/sessions/import`) or the held lookup of the caller's own
+/// keys (`POST /api/v1/sessions/import/held`), the routes besides the
+/// recording routes that a `session_import` token is accepted on.
 pub fn session_import_route(method: &Method, path: &str) -> bool {
-    method == Method::POST && path == "/api/v1/sessions/import"
+    method == Method::POST
+        && (path == "/api/v1/sessions/import" || path == "/api/v1/sessions/import/held")
 }
 
 /// The validated claims a recording-upload request carried, inserted as a

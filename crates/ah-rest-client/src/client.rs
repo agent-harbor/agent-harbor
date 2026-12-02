@@ -3198,6 +3198,18 @@ impl RestClient {
         self.post("/api/v1/sessions/import", body).await
     }
 
+    /// Which of this host's own import keys the server holds, with its
+    /// native-file values and upload state (`POST
+    /// /api/v1/sessions/import/held`, Fleet-Session-Archive.md §3 "Which of
+    /// a host's sessions the server holds"). Read-only; at most
+    /// `SESSION_IMPORT_HELD_MAX_KEYS` keys per call.
+    pub async fn session_import_held(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
+        self.post("/api/v1/sessions/import/held", body).await
+    }
+
     /// [`Self::recording_append`] for an imported session: the request names
     /// the recording generation of the registration it uploads for
     /// ([`RECORDING_GENERATION_HEADER`]), which the server requires for an

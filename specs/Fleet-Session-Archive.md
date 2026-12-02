@@ -1004,6 +1004,60 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     2026-12-01): it runs on the server's host, by whoever may read that
     host's key storage. A database without the table (no import yet)
     prints no rows and a zero total.
+- **Which of a host's sessions the server holds** (HSS1). The census above
+  is aggregate and runs on the server's host only. A host also needs to know,
+  for each of its own sessions, whether the server holds it as it is now. That
+  is a per-key question, and the route below answers it.
+  - **Requirement (operator, 2026-12-02).** The server answers, read-only and
+    in bounded batches, which import keys it holds, and with which
+    native-file values and upload state. A key is
+    `(origin_node, agent, native_session_id)`. It reads only
+    `imported_sessions` and the recording index, never a recording. _Why:_ every other read of a session loads its recording,
+    which on the memory-bound fleet hub costs a full decode per session.
+    _Observed by:_ `ah session import --count` on a host, and the tests
+    `session_import_held_api` (ah-rest-server) and `session_import_count`
+    (ah-cli).
+  - **It does not replace the census.** The census stays local to the
+    server's host and aggregate, with no REST route (the 2026-12-01 decision
+    stands). This route answers per key, only for keys the caller names, at
+    most 500 per request, and only under the caller's own origin node.
+  - **Route.** `POST /api/v1/sessions/import/held`. It is a `POST` because a
+    batch of keys does not fit a URL. It writes nothing and repeating it
+    changes nothing. The body has `device_id`, read exactly as the
+    registration reads it, and `sessions`, a list of
+    `{"agent": "<agent>", "native_session_id": "<id>"}`.
+  - **Identity, authentication and tenant.** As the registration's
+    ("Registration" above): the same credentials are accepted, a
+    `session_import` token included, with the same tenant, and the origin
+    node is derived the same way. With a token it is the token's executor.
+    With another credential on a single-user server it is the request's
+    `device_id`, scoped as self-enrollment scopes it. A multi-tenant server
+    accepts only the token. The caller names no origin node, so a host can
+    ask only about the sessions it imported itself. Native ids and paths
+    are the host's own business, and the question is per host.
+  - **Bound.** At most 500 keys per request
+    (`SESSION_IMPORT_HELD_MAX_KEYS`); a larger batch is refused with `400`,
+    which names the bound. Each key is one lookup by the table's unique key
+    `(org_id, origin_node, agent, native_session_id)` and one by the
+    recording index's primary key, so a request costs at most 1,000 point
+    lookups whatever the size of the archive. The answer carries no session
+    content: it is the values the registration already answers. So it is not
+    charged to a read budget, as the registration is not.
+  - **Response.**
+    `{"origin_node": "<node>", "sessions": [ … ]}`, one entry per key, in
+    request order. Each entry has `agent`, `native_session_id` and `held`.
+    A held entry adds the following:
+    - `session_id`, `converter_version`, `native_len`, `native_sha256` and
+      `recording_generation`, as stored;
+    - `acknowledged_seq` and `finalized`, from the recording index. A key
+      with no index row reports `0` and `false`.
+
+    A held session whose recording is not finalized is registered with its
+    upload unfinished: a killed run, or an append registered but not yet
+    finalized.
+
+  - **Not a recording read.** A session whose `events.ahr` is missing or
+    unreadable is answered from its rows alone.
 
 ## 4. Index
 

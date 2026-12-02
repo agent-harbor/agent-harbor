@@ -1719,6 +1719,7 @@ mod tests {
 
         let accepted = [
             (Method::POST, "/api/v1/sessions/import"),
+            (Method::POST, "/api/v1/sessions/import/held"),
             (
                 Method::POST,
                 "/api/v1/sessions/any-session/recording/append",

@@ -84,15 +84,45 @@ to SDS30, and merge =origin/agents= before starting backend work.
 - [ ] Staggered rollout of the enabled import: small batches, home-pc last,
   hub load and database growth checked between batches; eli-pc via
   =home-switch.ps1=. The plan is "Rollout plan" below.
-- [ ] Per-host count of local sessions against hub-held sessions.
-  Blocked: no read-only route of the hub says which of a host's imported
-  sessions it holds without reading each session's whole recording
-  ([[file:../issues/2026-12-02-the-hub-has-no-read-only-route-that-says-which-of-a-hosts-imported-sessions-it-holds.org][issue]]).
-  The route the issue proposes needs a spec change approved by a human.
+- [x] Per-host count of local sessions against hub-held sessions.
+  =ah session import --count= (=specs/CLI/session.md=) asks the hub
+  through =POST /api/v1/sessions/import/held=. That is the bounded,
+  read-only route the operator approved on 2026-12-02
+  ([[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3,
+  "Which of a host's sessions the server holds"). It resolves the issue
+  =issues/2026-12-02-the-hub-has-no-read-only-route-that-says-which-of-a-hosts-imported-sessions-it-holds.org=,
+  which is deleted, as resolved issues are.
+  The route reaches the hub only with a hub build after hub-hff4, which is
+  agent-upgrades' lane. Until then the hub refuses the lookup, so the
+  count exits non-zero and reports nothing.
 *** Verification
 - test_name: hub session count per host
   description: After every host's first import, =ah search --sessions --format json= lists sessions from each host and none of the uploads were refused.
   status: pending
+- test_name: the_count_sorts_every_session_into_its_category
+  description: Against a real server and real imports, =ah session import --count= sorts each session into one category. One is held as it is now, one was appended to since its upload (held but older), one was left unfinished by a killed run, one was never uploaded, and one the server refused (missing, with its retry marker). The test checks the per-agent and total counts, the bounded missing sample, the JSON shape, the table, and the same answer in batches of two keys.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: an_unreachable_server_fails_the_count_without_a_report
+  description: A server that cannot be reached fails the count with a non-zero exit and a message that says so, and prints no report.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: held_lookup_answers_every_state_from_the_rows_alone
+  description: =POST /api/v1/sessions/import/held= answers held and finalized, held but unfinished, and not held. It is keyed under the caller's own origin (device or token). It still answers after the session's recording is deleted, so it reads no recording, and it writes nothing.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_is_bounded_and_validated
+  description: 500 keys are answered; 501 are refused with =400= naming the bound. A malformed key or a missing device id is =400=, and a request with no credential is =401=.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_plans_are_key_lookups_on_sqlite
+  description: On SQLite with 3,000 imports, =EXPLAIN QUERY PLAN= of the statements the route runs shows only keyed searches: the unique key of =imported_sessions= and the primary keys, with no table scan.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_plans_are_key_lookups_on_postgres
+  description: On the ephemeral PostgreSQL cluster with 3,000 imports, analyzed, =EXPLAIN= of the same statements uses =imported_sessions_key= and =recordings_index_pkey=, with no sequential scan.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
 *** Implementation Details
 **** State on 2026-12-02 (manager's report)
 - The hub (macbook-2012) has run pin 25.3, which carries FSA13, since
@@ -129,7 +159,9 @@ never by a driver.
 4. *For each host in a batch:* run the per-host count before the switch.
    Switch the host (or run the import from a shell), wait for its first
    run to finish, and read its import log. Then run the count again. The
-   count is blocked on its issue. Until it exists, the host's own report
+   count is =ah session import --count --server macbook-2012 --format json=,
+   which writes nothing. It needs the hub build after hub-hff4 that carries
+   its route. Before that, the host's own report
    (=ah session import --upload --dry-run --all --json=, which writes
    nothing) gives the local side only.
 5. *Between batches:* check the hub's load. Its device-token introspection
