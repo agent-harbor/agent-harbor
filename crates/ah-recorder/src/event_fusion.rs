@@ -89,6 +89,19 @@ struct PendingSessionEvent {
     #[allow(dead_code)]
     expects_snapshot: bool,
     received_at: Instant,
+    /// Later events of the same tool call (its result, for one) that arrived
+    /// while this one waited. They are written right after it, in arrival
+    /// order, so the call is never preceded by its own result (the
+    /// monotonic-ordering rule of `specs/AHR-Event-Fusion.md` § "Non-Filesystem
+    /// Events").
+    followers: Vec<HeldEvent>,
+}
+
+/// An event held behind a pending event of the same tool call.
+#[derive(Debug)]
+struct HeldEvent {
+    event_kind_tag: u8,
+    payload: Vec<u8>,
 }
 
 /// Configuration for the [`EventFusionBuffer`].
@@ -429,7 +442,8 @@ impl EventFusionBuffer {
     ///
     /// For tool executions (`expects_snapshot=true`), the event is buffered until
     /// a matching snapshot arrives. For non-filesystem events (thinking, messages),
-    /// the event is written immediately.
+    /// the event is written immediately, unless an earlier event of the same tool
+    /// call is still buffered: then it is held and written right after that one.
     ///
     /// Returns [`FusionOutput`] with records to write.
     pub fn register_session_event(
@@ -445,6 +459,23 @@ impl EventFusionBuffer {
         // event at flush time (no double-emit for session-file / ACP agents).
         if let Some(id) = tool_use_id {
             self.mark_expected_consumed(id);
+        }
+
+        // A later event of a call that still waits for its snapshot (the call's
+        // result, typically: an agent writes it as soon as the tool returns,
+        // before the snapshot is registered) must not be written ahead of the
+        // call (`specs/AHR-Event-Fusion.md` § "Non-Filesystem Events", the
+        // monotonic-ordering rule). Hold it behind the call.
+        if let Some(pending) = tool_use_id.and_then(|id| self.pending_session_events.get_mut(id)) {
+            debug!(
+                ?tool_use_id,
+                event_kind_tag, "Holding a session event behind its pending tool call"
+            );
+            pending.followers.push(HeldEvent {
+                event_kind_tag,
+                payload,
+            });
+            return FusionOutput::empty();
         }
 
         // Non-filesystem events are emitted immediately.
@@ -503,6 +534,7 @@ impl EventFusionBuffer {
                 tool_use_id: Some(tool_use_id.to_owned()),
                 expects_snapshot: true,
                 received_at: Instant::now(),
+                followers: Vec::new(),
             };
             return self.flush_correlated(tool_use_id, pending_snap, pending_event);
         }
@@ -516,6 +548,7 @@ impl EventFusionBuffer {
                 tool_use_id: Some(tool_use_id.to_owned()),
                 expects_snapshot: true,
                 received_at: Instant::now(),
+                followers: Vec::new(),
             },
         );
 
@@ -585,6 +618,7 @@ impl EventFusionBuffer {
                     ev.event_kind_tag,
                     ev.payload,
                 )));
+                self.push_held_events(&mut records, ev.followers);
             }
         }
 
@@ -649,6 +683,7 @@ impl EventFusionBuffer {
                     ev.event_kind_tag,
                     ev.payload,
                 )));
+                self.push_held_events(&mut records, ev.followers);
             }
         }
 
@@ -703,8 +738,22 @@ impl EventFusionBuffer {
             pending_event.payload,
         ));
 
-        FusionOutput {
-            records: vec![snapshot_record, event_record],
+        let mut records = vec![snapshot_record, event_record];
+        self.push_held_events(&mut records, pending_event.followers);
+        FusionOutput { records }
+    }
+
+    /// Append the events held behind a pending event, in the order they
+    /// arrived, right after it was written.
+    fn push_held_events(&mut self, records: &mut Vec<Record>, held: Vec<HeldEvent>) {
+        for event in held {
+            let event_idx = self.allocate_event_idx();
+            records.push(Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                event_idx,
+                event.event_kind_tag,
+                event.payload,
+            )));
         }
     }
 }
@@ -829,6 +878,94 @@ mod tests {
                 assert_eq!(ev.payload, b"ls -la");
             }
             other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// The payloads of the `RecAgentEvent` records, in written order, with
+    /// their event indices.
+    fn agent_event_payloads(records: &[Record]) -> Vec<(u32, Vec<u8>)> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::AgentEvent(ev) => Some((ev.event_idx, ev.payload.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A tool call's result that arrives while the call waits for its snapshot
+    /// is written after the call, never ahead of it, however the call is
+    /// released: by its snapshot, by the correlation timeout or at session end
+    /// (`specs/AHR-Event-Fusion.md` § "Non-Filesystem Events", the
+    /// monotonic-ordering rule). An agent writes the result as soon as the
+    /// tool returns, which can be before the recorder registers the snapshot.
+    #[test]
+    fn test_a_tool_result_is_never_written_ahead_of_its_pending_call() {
+        enum Release {
+            Snapshot,
+            Timeout,
+            SessionEnd,
+        }
+        for release in [Release::Snapshot, Release::Timeout, Release::SessionEnd] {
+            let mut buf = EventFusionBuffer::new(FusionConfig {
+                correlation_timeout: Duration::from_millis(10),
+                ..FusionConfig::default()
+            });
+            let call = buf.register_session_event(
+                Some("call-1"),
+                EVENT_TAG_TOOL_EXECUTION,
+                b"tool_use".to_vec(),
+                true,
+            );
+            assert!(call.records.is_empty(), "the call waits for its snapshot");
+            let result = buf.register_session_event(
+                Some("call-1"),
+                EVENT_TAG_TOOL_EXECUTION,
+                b"tool_result".to_vec(),
+                false,
+            );
+            assert!(
+                result.records.is_empty(),
+                "the result is held behind its pending call: {:?}",
+                result.records
+            );
+            // An event of another call is not held.
+            let other = buf.register_session_event(
+                Some("other"),
+                EVENT_TAG_AGENT_MESSAGE,
+                b"other".to_vec(),
+                false,
+            );
+            assert_eq!(other.records.len(), 1);
+
+            let output = match release {
+                Release::Snapshot => {
+                    let output =
+                        buf.register_snapshot("call-1", 7, 70, SnapshotTriggerSource::Hook);
+                    assert!(
+                        matches!(&output.records[0], Record::Snapshot(snap) if snap.snapshot_id == 7),
+                        "the call is still correlated with its snapshot: {:?}",
+                        output.records
+                    );
+                    output
+                }
+                Release::Timeout => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    buf.flush_timed_out()
+                }
+                Release::SessionEnd => buf.flush_all(),
+            };
+            let written = agent_event_payloads(&output.records);
+            assert_eq!(
+                written.iter().map(|(_, payload)| payload.as_slice()).collect::<Vec<_>>(),
+                vec![b"tool_use".as_slice(), b"tool_result".as_slice()],
+                "the call, then its result"
+            );
+            assert!(
+                written[0].0 < written[1].0,
+                "event indices follow the written order: {written:?}"
+            );
+            assert!(buf.flush_all().records.is_empty(), "nothing is left held");
         }
     }
 

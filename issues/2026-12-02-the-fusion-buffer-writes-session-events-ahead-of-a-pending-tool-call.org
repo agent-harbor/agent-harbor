@@ -1,0 +1,46 @@
+#+TITLE: The fusion buffer writes session events ahead of a tool call that waits for its snapshot
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 367b846fca (wip/clk2, a merge of origin/agents 0ced2d3d3a); the code is the same on origin/agents 44b8fd1abd
+  :area: crates/ah-recorder/src/event_fusion.rs (EventFusionBuffer::register_session_event)
+  :END:
+
+* Observed
+
+  The CLK2 click matrix
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs=) records a
+  real Codex session under =ah agent record=. The agent runs one shell command, then answers. The
+  recording holds the events in this order: =user_input=, =tool_result= (=clk-helpers=),
+  =thought=, the turn-ended notice, and only then =tool_use= (=clk-helpers=). The =tool_use= is
+  dated 45 ms before its result. The Agent Activity view therefore received a result for a call it
+  had not seen.
+
+  The session watcher feeds a =ToolUse= with =expects_snapshot= set, so
+  =EventFusionBuffer::register_session_event= holds it until a snapshot for its id arrives, the
+  correlation timeout passes or the session ends. Every event registered without
+  =expects_snapshot= is written at once, including the call's own =ToolResult= and the
+  =Thought= that follows it.
+
+* Expected
+
+  =specs/AHR-Event-Fusion.md= § "Non-Filesystem Events", the monotonic-ordering rule: while an
+  event is pending, every later session event of that session is buffered behind it and written
+  only after it.
+
+* Status of the fix
+
+  Commit "fix(recorder): never write a tool result ahead of its pending call" holds a later event
+  of the same tool call (the same =tool_use_id=) behind the pending call and writes it straight
+  after the call, however the call is released. Test:
+  =event_fusion::tests::test_a_tool_result_is_never_written_ahead_of_its_pending_call=.
+
+  Still open: events of other calls and events without a =tool_use_id= (thoughts, messages,
+  session moments) are still written ahead of a pending call, so in the recording above the
+  answer's =thought= still comes before the =tool_use=. Holding them as the rule says delays
+  every event behind a call whose snapshot never comes by the correlation timeout (5 s), and it
+  changes two existing tests' expectations
+  (=test_multiple_independent_correlations=, =test_non_timed_out_items_kept=), which expect a
+  correlated pair to be written while another call is pending. That change needs its own review.
