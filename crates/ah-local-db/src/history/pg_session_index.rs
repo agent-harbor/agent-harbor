@@ -458,8 +458,6 @@ impl SessionIndexStore for PgSessionIndex {
             session_id: doc.session_id.clone(),
             payload: entry_payload(doc),
             sealed: None,
-            tokens: Vec::new(),
-            plain_tokens: Vec::new(),
             source_seq: doc.source_seq,
         })
     }
@@ -535,7 +533,7 @@ impl SessionIndexStore for PgSessionIndex {
             let Some(stored) = stored else {
                 return Ok(SessionIndexAppendOutcome::Missing);
             };
-            let (payload, _texts, added, source_seq) =
+            let (payload, added, source_seq) =
                 append_payload(append, &stored.session, stored.source_seq);
             let provider = appended_agent(&payload, &stored.session);
             let mut tx = db.begin_tenant_tx(&append.org_id).await.map_err(tx_error)?;

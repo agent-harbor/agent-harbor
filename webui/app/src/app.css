@@ -79,6 +79,70 @@
 }
 
 /* =============================================================================
+ * Focus Ring Token (Design-System.md, "Focus States")
+ * =============================================================================
+ * The operator's decision of 2026-11-30 (call-surfaces q5): the keyboard focus
+ * ring is one width across the WebUI, 3 px, and 6 px in large-screen mode
+ * (WCALL-AREQ10; `?display=large` or the setting marks a subtree with
+ * `data-display="large"`). Its colour is `--border-active` (>= 3:1). Every
+ * focus ring reads this token: the `focus-ring` utility below for markup, and
+ * `var(--focus-ring-width)` in the component rules. No rule names a raw
+ * focus-ring width (architecture/focus-ring-utility.test.ts).
+ */
+:root {
+  --focus-ring-width: 3px;
+}
+[data-display='large'] {
+  --focus-ring-width: 6px;
+}
+
+/* The keyboard focus ring: `class="focus-ring"` on anything focusable. It is
+ * drawn on `:focus-visible` only, so a mouse click on a button shows none (a
+ * text field shows it on click too: the browser treats typing as keyboard
+ * use). It is Tailwind's ring (a box-shadow) at the token's width in
+ * `--border-active`, composed with any `shadow-*` and honouring
+ * `focus-visible:ring-inset` (a control flush against a clipping edge) and
+ * `focus-visible:ring-offset-N focus-visible:ring-offset-<surface>`. The
+ * outline stays, transparent, so forced-colours mode (which drops shadows)
+ * still shows a ring. */
+@utility focus-ring {
+  &:focus-visible {
+    outline: var(--focus-ring-width) solid transparent;
+    outline-offset: 0;
+    --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0
+      calc(var(--focus-ring-width) + var(--tw-ring-offset-width, 0px)) var(--border-active);
+    box-shadow:
+      var(--tw-inset-shadow, 0 0 #0000), var(--tw-inset-ring-shadow, 0 0 #0000),
+      var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000);
+  }
+}
+/* The same ring round a frame whose input holds keyboard focus (a search
+ * box, a field with its own buttons): the frame, not the bare input inside
+ * it, is what the ring outlines. */
+@utility focus-ring-within {
+  &:has(:focus-visible) {
+    outline: var(--focus-ring-width) solid transparent;
+    outline-offset: 0;
+    --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0
+      calc(var(--focus-ring-width) + var(--tw-ring-offset-width, 0px)) var(--border-active);
+    box-shadow:
+      var(--tw-inset-shadow, 0 0 #0000), var(--tw-inset-ring-shadow, 0 0 #0000),
+      var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000);
+  }
+}
+/* The same ring drawn on the control's `::after`, for a control whose hit
+ * area is stretched over its whole row (`after:absolute after:inset-0`): the
+ * row, not the label, is what keyboard focus outlines. */
+@utility focus-ring-after {
+  &:focus-visible {
+    outline: none;
+  }
+  &:focus-visible::after {
+    box-shadow: 0 0 0 var(--focus-ring-width) var(--border-active);
+  }
+}
+
+/* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
  * =============================================================================
  * These custom properties define the design system's color palette.
@@ -2059,7 +2123,7 @@ input[type='checkbox']:hover:not(:disabled, :checked, :indeterminate) {
   border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
 }
 input:is([type='checkbox'], [type='radio']):focus-visible {
-  outline: 2px solid var(--brand-primary);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
 }
 input:is([type='checkbox'], [type='radio']):disabled {
@@ -2108,7 +2172,7 @@ select:not([multiple], [size]):hover:not(:disabled) {
 }
 select:not([multiple], [size]):focus-visible {
   border-color: var(--brand-primary);
-  outline: 1px solid var(--brand-primary);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 0;
 }
 select:disabled {
@@ -2155,7 +2219,7 @@ select option {
  * Provides clear visual focus indicators for keyboard users.
  */
 .focus-visible-ring:focus-visible {
-  outline: 2px solid var(--border-active);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
 }
 
@@ -2249,7 +2313,7 @@ select option {
 }
 
 [role='article']:focus-visible {
-  outline: 2px solid var(--border-active);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
   border-radius: theme('borderRadius.lg');
 }
@@ -2262,7 +2326,7 @@ select option {
 }
 
 [role='feed']:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--border-active);
+  box-shadow: inset 0 0 0 var(--focus-ring-width) var(--border-active);
 }
 
 /**
@@ -2350,7 +2414,7 @@ select option {
       color var(--motion-duration-fast);
   }
   .btn:focus-visible {
-    outline: 2px solid var(--brand-primary);
+    outline: var(--focus-ring-width) solid var(--border-active);
     outline-offset: 2px;
   }
   .btn:disabled,
@@ -2470,13 +2534,20 @@ select option {
   .input:focus,
   .input:focus-within {
     border-color: var(--brand-primary);
-    outline: 1px solid var(--brand-primary);
+    outline: none;
+  }
+  /* The focus ring (Design-System.md, "Focus States"), round the field or
+     round the frame whose input holds keyboard focus. */
+  .input:focus-visible,
+  .input:has(:focus-visible) {
+    outline: var(--focus-ring-width) solid var(--border-active);
     outline-offset: 0;
   }
   .input[aria-invalid='true'] {
     border-color: var(--status-error);
   }
-  .input[aria-invalid='true']:focus {
+  /* An invalid field keeps its error edge as the ring's colour. */
+  .input[aria-invalid='true']:is(:focus-visible, :has(:focus-visible)) {
     outline-color: var(--status-error);
   }
   /* Disabled (a form while its request is in flight): the boundary stays at
@@ -2528,8 +2599,8 @@ select option {
     font-weight: 500;
   }
   .tab:focus-visible {
-    outline: 2px solid var(--brand-primary);
-    outline-offset: -2px;
+    outline: var(--focus-ring-width) solid var(--border-active);
+    outline-offset: calc(-1 * var(--focus-ring-width));
   }
 }
 
@@ -2888,7 +2959,7 @@ select option {
       0 1px 2px rgb(0 0 0 / 0.25);
   }
   .segmented-item:focus-visible {
-    outline: 2px solid var(--border-active);
+    outline: var(--focus-ring-width) solid var(--border-active);
     outline-offset: 1px;
   }
   /* A segment that cannot be chosen now (Share the code / branch with no

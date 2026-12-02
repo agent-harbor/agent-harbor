@@ -1,0 +1,46 @@
+#+TITLE: The CardForkMode story's play test fails on the base commit, so the TaskDetails Storybook run is not green
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ ebe5fa49bd (status-bar-m9e, the base before the task-page panel change)
+  :area: webui/app/src/stories/pages/TaskDetails.stories.tsx (CardForkMode, play-test)
+  :END:
+
+* Observed
+
+  Running the TaskDetails Storybook tests (=yarn test-storybook TaskDetails=
+  against a static =storybook build=) on the base commit =ebe5fa49bd=, with no
+  change of mine in the tree, gives 86 passed and 1 failed of 87. The failing
+  story is =Pages/TaskDetails › CardForkMode › play-test=, which emits one
+  console error:
+
+  : AssertionError: expected 'top' to be 'inline' // Object.is equality
+
+  The same story fails in the run with the task-page panel change applied, with
+  a different assertion (=expected <div> to be null=). The failure is therefore
+  in the story's play function, not in code the panel change touches: the panel
+  change adds a route parameter and passes it to the page's view model, and
+  =CardForkMode= sets neither.
+
+  Evidence: base run =~/tmp-m9e/sb-base.log= on arch (BUILD_EXIT=0,
+  BASE_TEST_EXIT=1); panel run =~/tmp-m9e/storybook-m9e2.log= (BUILD_EXIT=0,
+  STORYBOOK_TEST_EXIT=1).
+
+* Expected
+
+  The TaskDetails story suite passes on a green base. A story whose play test
+  asserts a card-fork state should reach the same state on every run.
+
+* Likely cause (not verified)
+
+  The two runs fail on different assertions in the same play test, which
+  suggests the play test reads the fork card's state before its animation or
+  layout settles. The story was not run in isolation, so this is not confirmed.
+
+* Next
+
+  Owner: the WebUI owner of =TaskDetails.stories.tsx=. Confirm by running
+  =CardForkMode= alone on the base several times, then fix the wait in its
+  play test.

@@ -149,6 +149,51 @@ pub fn round_period() -> Duration {
         .map_or(ROUND_PERIOD, Duration::from_millis)
 }
 
+/// The pause between two rounds while the hub's event stream is live
+/// ([`HubWake`]): the floor that retries and catches up what an event could
+/// not carry, a pull of the stored rows (a window the hub retired, the
+/// stamp the cursor needs). An event wakes a pull at once, so the rounds
+/// stop being the way another device's reading arrives.
+pub const BACKSTOP_PERIOD: Duration = Duration::from_secs(60);
+
+/// What the hub's event stream tells the sync worker. The stream is the
+/// daemon's own, shared with its relay (one connection to the hub, however
+/// many readers): the daemon turns its frames into these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubWakeItem {
+    /// The stream is served by the hub (a first frame, or again after an
+    /// outage): the worker pulls once, since events may have been missed
+    /// while it was not, and rounds slow to [`HubWake::backstop`].
+    Live,
+    /// The hub does not serve the stream (version skew, an outage, a local
+    /// fallback): the worker is back on [`round_period`] rounds.
+    Lost,
+    /// The hub says a window changed (`window_updated`). The event carries
+    /// the window as rendered at its time, not the stored row (no
+    /// observation id, device, source or stamp), so it wakes one debounced
+    /// pull rather than being merged.
+    Changed,
+}
+
+/// The hub's event stream as a wake source for the sync worker
+/// ([`spawn_sync_worker_with_hub_events`]).
+pub struct HubWake {
+    /// The stream.
+    pub events: futures::stream::BoxStream<'static, HubWakeItem>,
+    /// The pause between rounds while it is live ([`BACKSTOP_PERIOD`]).
+    pub backstop: Duration,
+}
+
+impl HubWake {
+    /// A wake source over `events` with the default backstop.
+    pub fn new(events: futures::stream::BoxStream<'static, HubWakeItem>) -> Self {
+        Self {
+            events,
+            backstop: BACKSTOP_PERIOD,
+        }
+    }
+}
+
 /// The state values of [`AccountLimitsSyncStatus::state`].
 pub mod state {
     /// No `sync-server`: this device's data only.
@@ -609,6 +654,11 @@ impl SyncWorker {
     /// The published state.
     pub fn status(&self) -> &SyncStatusHandle {
         &self.deps.status
+    }
+
+    /// The daemon database the worker reads and writes.
+    pub fn database(&self) -> &Arc<ah_local_db::Database> {
+        &self.deps.database
     }
 
     fn now(&self) -> i64 {
@@ -1349,6 +1399,8 @@ enum Wake {
     Write,
     /// A push was asked for (milestone AL40): push, and answer the requests.
     Requested,
+    /// The hub's event stream woke the worker: push and pull.
+    HubPull,
 }
 
 /// Run `worker` until the handle is shut down or dropped: a round after each
@@ -1359,6 +1411,19 @@ enum Wake {
 /// once, during a backoff too, and its requests are answered with its
 /// outcome.
 pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
+    spawn_sync_worker_inner(worker, None)
+}
+
+/// [`spawn_sync_worker`] woken also by the hub's event stream (`hub`): a
+/// `window_updated` wakes one pull, [`WRITE_DEBOUNCE`] after the first of a
+/// burst, and while the stream is live the rounds are the
+/// [`HubWake::backstop`] apart instead of [`round_period`]. A stream the hub
+/// does not serve, or that ends, leaves the worker on the short rounds.
+pub fn spawn_sync_worker_with_hub_events(worker: SyncWorker, hub: HubWake) -> SyncWorkerHandle {
+    spawn_sync_worker_inner(worker, Some(hub))
+}
+
+fn spawn_sync_worker_inner(worker: SyncWorker, hub: Option<HubWake>) -> SyncWorkerHandle {
     let (cancel, mut cancelled) = watch::channel(false);
     let status = worker.status().clone();
     status.set_worker_running(true);
@@ -1370,10 +1435,86 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
         let mut failures: u32 = 0;
         let mut next_round = tokio::time::Instant::now();
         let mut writes_open = true;
+        // The hub's event stream, when the daemon gave one, and whether the
+        // hub serves it now. Only a live stream slows the rounds.
+        let backstop = hub.as_ref().map(|hub| hub.backstop);
+        let mut hub_events = hub.map(|hub| hub.events);
+        let mut hub_live = false;
+        // The wait after a round that succeeded.
+        let calm = |live: bool| match (live, backstop) {
+            (true, Some(backstop)) => backstop,
+            _ => wait_after(0),
+        };
         loop {
             let wake = tokio::select! {
                 _ = tokio::time::sleep_until(next_round) => Wake::Round,
                 _ = status.inner.push_wake.notified() => Wake::Requested,
+                item = async {
+                    match hub_events.as_mut() {
+                        Some(events) => futures::StreamExt::next(events).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match item {
+                        None => {
+                            // The stream ended: the short rounds again.
+                            hub_events = None;
+                            if hub_live {
+                                hub_live = false;
+                                next_round = next_round.min(tokio::time::Instant::now() + wait_after(0));
+                            }
+                            continue;
+                        }
+                        Some(HubWakeItem::Lost) => {
+                            if hub_live {
+                                hub_live = false;
+                                next_round = next_round.min(tokio::time::Instant::now() + wait_after(0));
+                            }
+                            continue;
+                        }
+                        Some(HubWakeItem::Live) => {
+                            let was_live = hub_live;
+                            hub_live = true;
+                            if failures != 0 {
+                                // The backoff decides when to try again.
+                                continue;
+                            }
+                            if was_live {
+                                continue;
+                            }
+                            // Events may have been missed while it was not.
+                            Wake::HubPull
+                        }
+                        Some(HubWakeItem::Changed) => {
+                            hub_live = true;
+                            if failures != 0 {
+                                continue;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(WRITE_DEBOUNCE) => {}
+                                _ = cancelled.changed() => return,
+                            }
+                            // Coalesce the burst into this one pull; a view
+                            // change inside it still counts.
+                            if let Some(events) = hub_events.as_mut() {
+                                while let Some(next) =
+                                    futures::FutureExt::now_or_never(futures::StreamExt::next(events))
+                                {
+                                    match next {
+                                        Some(HubWakeItem::Lost) => hub_live = false,
+                                        Some(_) => {}
+                                        None => {
+                                            hub_events = None;
+                                            hub_live = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Wake::HubPull
+                        }
+                    }
+                }
                 change = writes.recv(), if failures == 0 && writes_open => {
                     if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         // The database is gone; only the rounds remain, and
@@ -1394,7 +1535,7 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
             // Every request made before this push started is answered by it:
             // what it pushes was recorded before the request.
             let requests = status.take_push_requests();
-            let outcome = if wake == Wake::Round {
+            let outcome = if matches!(wake, Wake::Round | Wake::HubPull) {
                 worker.run_once().await
             } else {
                 worker.push_now().await
@@ -1410,9 +1551,9 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
             }
             match outcome {
                 Ok(_) => {
-                    if wake == Wake::Round || failures != 0 {
+                    if matches!(wake, Wake::Round | Wake::HubPull) || failures != 0 {
                         failures = 0;
-                        next_round = tokio::time::Instant::now() + wait_after(0);
+                        next_round = tokio::time::Instant::now() + calm(hub_live);
                     }
                 }
                 Err(error) => {
@@ -1849,6 +1990,133 @@ mod tests {
         // request.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(fixture.posts(), 2, "no request follows the push");
+        handle.shutdown().await;
+    }
+
+    // -----------------------------------------------------------------------
+    // The hub's event stream wakes the pull (OBS-M16 (g)). Mocks as above:
+    // `CountingTransport` counts the pulls that reach the hub, which a real
+    // hub cannot say; the stream is a channel the test feeds, the frames the
+    // daemon makes of the relay's. Database, store and worker are real.
+    // -----------------------------------------------------------------------
+
+    /// A wake source over a channel, with `backstop` between rounds while live.
+    fn hub_wake(backstop: Duration) -> (tokio::sync::mpsc::Sender<HubWakeItem>, HubWake) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        let events = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        (
+            sender,
+            HubWake {
+                events: Box::pin(events),
+                backstop,
+            },
+        )
+    }
+
+    /// Wait until the hub has been pulled `count` times, at most `within`.
+    async fn pulls_reach(fixture: &Fixture, count: usize, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while fixture.transport.pulls.load(Ordering::SeqCst) < count {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
+    }
+
+    /// A burst of `window_updated` events costs one pull, soon after the
+    /// first, and while the stream is live the 5 s rounds are gone: nothing
+    /// pulls in a stretch longer than one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_hub_events_costs_one_pull_and_a_live_stream_ends_the_five_second_rounds() {
+        let fixture = Fixture::new().await;
+        let (events, hub) = hub_wake(Duration::from_secs(600));
+        let handle = spawn_sync_worker_with_hub_events(fixture.worker(), hub);
+        assert!(
+            pulls_reach(&fixture, 1, Duration::from_secs(3)).await,
+            "the first round pulls"
+        );
+        // The stream becoming live pulls once (events may have been missed).
+        events.send(HubWakeItem::Live).await.expect("send");
+        assert!(
+            pulls_reach(&fixture, 2, Duration::from_secs(2)).await,
+            "going live catches up"
+        );
+        // Five events in a burst: one pull, well inside a round.
+        for _ in 0..5 {
+            events.send(HubWakeItem::Changed).await.expect("send");
+        }
+        assert!(
+            pulls_reach(&fixture, 3, Duration::from_secs(2)).await,
+            "the burst pulls"
+        );
+        // Longer than a round (5 s): no further pull while live.
+        tokio::time::sleep(Duration::from_millis(5_800)).await;
+        assert_eq!(
+            fixture.transport.pulls.load(Ordering::SeqCst),
+            3,
+            "one pull for the burst, none from the 5 s rounds"
+        );
+        handle.shutdown().await;
+    }
+
+    /// The backstop is the floor while live: with no event at all, a pull
+    /// still comes every backstop (what an event cannot carry, a lost event).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_stream_still_pulls_every_backstop() {
+        let fixture = Fixture::new().await;
+        let (events, hub) = hub_wake(Duration::from_millis(700));
+        let handle = spawn_sync_worker_with_hub_events(fixture.worker(), hub);
+        assert!(pulls_reach(&fixture, 1, Duration::from_secs(3)).await);
+        events.send(HubWakeItem::Live).await.expect("send");
+        // The catch-up pull, then one per backstop: three more within ~2.5 s.
+        assert!(
+            pulls_reach(&fixture, 4, Duration::from_millis(3_500)).await,
+            "{} pulls",
+            fixture.transport.pulls.load(Ordering::SeqCst)
+        );
+        handle.shutdown().await;
+    }
+
+    /// A hub that does not serve the stream (none opened, or it never says
+    /// live) keeps the 5 s rounds: the worker behaves as it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_the_hub_does_not_serve_keeps_the_five_second_rounds() {
+        let fixture = Fixture::new().await;
+        let (_events, hub) = hub_wake(Duration::from_secs(600));
+        let handle = spawn_sync_worker_with_hub_events(fixture.worker(), hub);
+        assert!(pulls_reach(&fixture, 1, Duration::from_secs(3)).await);
+        assert!(
+            pulls_reach(&fixture, 2, Duration::from_millis(6_500)).await,
+            "a round pulls again within about 5 s"
+        );
+        handle.shutdown().await;
+    }
+
+    /// A stream that goes down (the hub stops serving it, or it ends) puts
+    /// the worker back on the short rounds at once, not after the backstop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_the_stream_returns_the_worker_to_the_short_rounds() {
+        let fixture = Fixture::new().await;
+        let (events, hub) = hub_wake(Duration::from_secs(600));
+        let handle = spawn_sync_worker_with_hub_events(fixture.worker(), hub);
+        assert!(pulls_reach(&fixture, 1, Duration::from_secs(3)).await);
+        events.send(HubWakeItem::Live).await.expect("send");
+        assert!(pulls_reach(&fixture, 2, Duration::from_secs(2)).await);
+        events.send(HubWakeItem::Lost).await.expect("send");
+        assert!(
+            pulls_reach(&fixture, 3, Duration::from_millis(6_500)).await,
+            "back on the 5 s rounds after Lost"
+        );
+        // And a stream that ends does the same.
+        events.send(HubWakeItem::Live).await.expect("send");
+        assert!(pulls_reach(&fixture, 4, Duration::from_secs(2)).await);
+        drop(events);
+        assert!(
+            pulls_reach(&fixture, 5, Duration::from_millis(6_500)).await,
+            "back on the 5 s rounds after the stream ended"
+        );
         handle.shutdown().await;
     }
 

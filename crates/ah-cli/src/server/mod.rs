@@ -466,6 +466,20 @@ async fn run_server_start(
         }
         return Ok(());
     }
+    // Under a unit with `Delegate=yes` (the packaged per-user service), the
+    // daemon moves into the unit's `daemon` leaf, so the unit holds no
+    // process and a runner it forks can make its session cgroups beside it
+    // (`ah_proc_contain::linux::delegation`, Agent Session Supervision §5).
+    #[cfg(target_os = "linux")]
+    match ah_proc_contain::linux::delegation::enter_daemon_leaf(
+        &ah_proc_contain::linux::delegation::SystemctlDelegation,
+    ) {
+        Ok(Some(leaf)) => {
+            tracing::info!(leaf = %leaf.display(), "the daemon entered its cgroup leaf")
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!(%reason, "the daemon could not enter its cgroup leaf"),
+    }
     let at_startup = args.at_startup;
     let result = apply_server_start_defaults(with_server_config(args, config)).run().await;
     startup_service_outcome(at_startup, result)

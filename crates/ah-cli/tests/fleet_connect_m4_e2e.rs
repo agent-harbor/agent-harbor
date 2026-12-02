@@ -827,11 +827,15 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
     // and this machine's automatic row exists again. Whether that row reaches
     // `connected` immediately is the server's call, not this command's: the
     // teardown wiped this device's identity material while the server still
-    // holds the previous enrollment inside its reattach window, so the re-mint
-    // is answered `409 enrollment_already_active` and retried under the pool's
-    // backoff until the old identity is reaped. That is Executor-Enrollment
-    // §2.4's transient-refusal path behaving as specified, and asserting an
-    // immediate reconnection here would be asserting a timing the server owns.
+    // holds the previous enrollment inside its reattach window, so the mint
+    // is answered `409 enrollment_already_active`. That refusal is a hold on
+    // the row (Executor-Enrollment.md §2.4.2, "A device whose enrollment is
+    // held elsewhere"): it names the holding executor, and the daemon asks
+    // again on a sign-in, a daemon start, or after an hour, by which time the
+    // old identity has been reaped. Until 2026-12-01 it was retried at the
+    // pool's 60 s cap instead (issue 2026-11-18, "... refused 409
+    // enrollment_already_active forever"). Asserting an immediate reconnection
+    // here would be asserting a timing the server owns.
     let report = run_ah_json(
         &user,
         &["server", "remote-tasks", "enable", "--json"],

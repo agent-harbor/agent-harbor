@@ -28,7 +28,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use tracing::{debug, trace};
+use tracing::debug;
 
 /// Spawn a process within a cgroup.
 ///
@@ -115,7 +115,9 @@ fn spawn_with_cgroup_procs(cmd: &Command, cgroup_path: &Path) -> Result<u32, Con
     })?;
 
     // Clone the command to allow modification
-    let mut child_cmd = clone_command(cmd)?;
+    // The earlier debug-string clone kept only the program and dropped the
+    // arguments; the shared rebuild keeps program, arguments, cwd and env.
+    let mut child_cmd = crate::command_rebuild::rebuild_command(cmd);
 
     // Set up a pre-exec hook that runs in the child after fork but before exec.
     // This moves the child process into the cgroup before exec.
@@ -127,30 +129,16 @@ fn spawn_with_cgroup_procs(cmd: &Command, cgroup_path: &Path) -> Result<u32, Con
 
     unsafe {
         child_cmd.pre_exec(move || {
-            // Write our PID to cgroup.procs to join the cgroup.
-            // In the child after fork, getpid() returns the child's PID.
-            let pid = libc::getpid();
-            let pid_str = format!("{pid}\n");
-
-            // Write the PID to the cgroup.procs file.
-            // We use raw write since we have the fd.
-            let result = libc::write(
-                cgroup_procs_fd,
-                pid_str.as_ptr() as *const libc::c_void,
-                pid_str.len(),
-            );
-
-            if result < 0 {
-                let err = std::io::Error::last_os_error();
-                // Note: We can't use tracing here because we're in a forked child
-                // before exec. The write syscall is async-signal-safe, but most
-                // library functions (including tracing) are not.
-                // Silently returning the error is acceptable - the spawn will fail
-                // and the parent will log the error appropriately.
-                return Err(err);
+            // Writing "0" to cgroup.procs moves the writing process (cgroup
+            // v2). Formatting the child's PID here allocated after fork, which
+            // is not async-signal-safe in a multithreaded parent.
+            if libc::write(cgroup_procs_fd, b"0".as_ptr().cast(), 1) == 1 {
+                Ok(())
+            } else {
+                // No tracing in a forked child: the spawn fails and the
+                // parent reports the error.
+                Err(std::io::Error::last_os_error())
             }
-
-            Ok(())
         });
     }
 
@@ -171,58 +159,6 @@ fn spawn_with_cgroup_procs(cmd: &Command, cgroup_path: &Path) -> Result<u32, Con
     );
 
     Ok(pid)
-}
-
-/// Clone a Command object with all its configured properties.
-///
-/// This is a workaround for `Command` not being `Clone`. We extract the
-/// information we need and recreate a similar Command.
-fn clone_command(cmd: &Command) -> Result<Command, ContainError> {
-    // Unfortunately, Command doesn't expose its internal state nicely.
-    // We use debug formatting to extract the program name, which is a hack
-    // but works for our purposes.
-    let debug_str = format!("{cmd:?}");
-
-    // Parse the program name from debug output like: "/bin/sleep" "--" "10"
-    // This is fragile but there's no better way without accessing Command internals.
-    let program = extract_program_from_debug(&debug_str).ok_or_else(|| {
-        ContainError::spawn_failed("could not extract program from Command".to_string())
-    })?;
-
-    // We can't reliably clone all command properties through the public API.
-    // For a proper implementation, we would need to:
-    // 1. Accept the program and args separately
-    // 2. Use a custom CommandBuilder that we control
-    //
-    // For now, we do a best-effort clone using get_program() and get_args().
-
-    // Attempting to use the debug representation is too fragile.
-    // Instead, we'll reconstruct what we can from available methods.
-    let new_cmd = Command::new(&program);
-
-    // Copy arguments - we can't get these from Command, so we rely on the caller
-    // to pass a fresh Command each time. This is a limitation.
-    //
-    // NOTE: The proper fix is to have the caller provide program/args separately,
-    // or to use a custom wrapper type instead of std::process::Command.
-
-    trace!(
-        program = %program,
-        "Cloned command (args may not be preserved)"
-    );
-
-    Ok(new_cmd)
-}
-
-/// Extract the program name from Command's debug output.
-///
-/// Command's Debug impl outputs something like: `"/bin/sleep" "--" "10"`
-/// We extract the first quoted string as the program name.
-fn extract_program_from_debug(debug_str: &str) -> Option<String> {
-    // Find the first quoted string
-    let start = debug_str.find('"')? + 1;
-    let end = debug_str[start..].find('"')? + start;
-    Some(debug_str[start..end].to_string())
 }
 
 /// Spawn a process directly into a cgroup using clone3 + CLONE_INTO_CGROUP.
@@ -373,29 +309,6 @@ fn spawn_with_clone3(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-
-    /// Test extract_program_from_debug with various formats.
-    #[test]
-    #[serial_test::parallel(process_state)]
-    fn test_extract_program_from_debug() {
-        // Standard Command debug output
-        let debug = r#""/bin/sleep" "--" "10""#;
-        assert_eq!(
-            extract_program_from_debug(debug),
-            Some("/bin/sleep".to_string())
-        );
-
-        // Just the program
-        let debug = r#""/usr/bin/echo""#;
-        assert_eq!(
-            extract_program_from_debug(debug),
-            Some("/usr/bin/echo".to_string())
-        );
-
-        // No quotes
-        let debug = "no quotes here";
-        assert_eq!(extract_program_from_debug(debug), None);
-    }
 
     /// Integration test for spawning in a cgroup.
     /// Requires actual cgroup v2 access.
