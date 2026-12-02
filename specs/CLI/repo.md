@@ -765,6 +765,32 @@ Linux) is `not-applicable`; a file the user cannot read (not a member of
 <!-- The check id `snapshot-daemon` and its three finding ids (QA5) Approved
 by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 13). -->
 
+**Session trust files (`session-trust`, added 2026-11-30; 🚧 Linux only, not
+yet approved).** A launch hands the agent trust variables that name a CA file
+in the launch's directory. A process reads that file when it starts, so once
+the file is gone every process the agent starts cannot verify the proxy's
+certificates, and Node reports `SELF_SIGNED_CERT_IN_CHAIN`.
+
+- Asked for by main-manager on 2026-11-30, relayed by agent-upgrades. Before
+  the launch held its directory
+  ([Remote-LLM-Proxy-Launch.md § Q115](../Remote-LLM-Proxy-Launch.md#refusals-that-say-why-and-the-address-a-lookup-leaves-out-decision-q115),
+  "The capture directories"), the `/tmp` cleaner deleted that file ten days
+  into a session.
+- The check reads the environment each of the user's running processes was
+  started with (`/proc/<pid>/environ`), whichever version of `ah` launched
+  it. For each absolute path that `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE` or `GOOSE_CA_CERT_PATH` names and
+  that does not exist, it reports one `warning` finding,
+  `session-trust.missing-ca-file`.
+- The finding's summary names the file and how many processes trust it. Its
+  detail names the variables and up to eight process ids.
+- There is no fix action: the remedy is to restart the session.
+- The status is `ok` with nothing missing and `warning` with a finding. It
+  is `unknown`, with no finding, when `/proc` cannot be listed. A process
+  whose environment cannot be read is passed over.
+- The check is `not-applicable` on every platform but Linux, until macOS
+  reads other processes' environments.
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it

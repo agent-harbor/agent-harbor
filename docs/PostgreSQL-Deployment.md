@@ -510,6 +510,119 @@ Percona's patched server, and Percona recommends an external key manager
 The requirements are FHA-AREQ6 and FHA-AREQ15 in
 [`specs/Durable-Execution-State-and-HA.md` § 10](../specs/Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql).
 
+## High availability: the NixOS database pair
+
+The hub's highly available database (FHA-AREQ2, FHA-AREQ6, FHA-AREQ12) is
+three NixOS modules. Placing them on hosts, and naming those hosts, is the
+deployment's work.
+
+| Host                       | Module                                                                           | Runs                                                                                                  |
+| -------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| each of two database hosts | `services.agent-harbor.hub-database` and `services.agent-harbor.hub-etcd`        | PostgreSQL 17 under Patroni, an etcd member, pgBackRest                                               |
+| a witness host             | `services.agent-harbor.hub-etcd`                                                 | the third etcd member, so the store keeps a quorum when a database host is lost                       |
+| each hub replica host      | `services.agent-harbor.fleet-hub` with `database.backend = "postgresql-cluster"` | the hub, and HAProxy on loopback routing to the primary (`services.agent-harbor.hub-database-router`) |
+
+What the modules fix:
+
+- **Replication** is synchronous while the standby is connected and
+  asynchronous while it is not (Patroni `synchronous_mode` on,
+  `synchronous_mode_strict` off). Patroni promotes only the synchronous
+  standby, so a failover loses no transaction a client saw committed. With
+  the default timings (`ttl` 20 s, `loop_wait` 5 s), the standby is promoted
+  within 30 s of losing the primary.
+- **TLS everywhere.** `pg_hba` has only `hostssl` lines: the hub's role from
+  `hub.clientNetworks`, and replication and `pg_rewind` from the members.
+  Nodes connect to each other with `sslmode=verify-full`. The Patroni REST
+  API and etcd use TLS, and etcd requires client certificates. The local
+  socket serves only `postgres` (peer authentication).
+- **The router.** sqlx does not accept libpq's multi-host URLs, so each hub
+  host runs HAProxy on loopback. It polls `GET /primary` on every node's
+  REST API, with the certificate verified, and cuts the sessions of a node
+  that stops being the primary. The hub connects to the router's
+  `serviceName`, which resolves to 127.0.0.1, with `sslmode=verify-full`.
+  The TLS session runs end to end to PostgreSQL.
+- **Volumes.** The data directory, the WAL (`initdb --waldir`) and the
+  backup staging (the archive spool and the restore drill's scratch copy)
+  are options. By default Patroni does not start unless each one is a
+  separate mount on dm-crypt/LUKS or an encrypted ZFS dataset.
+  `ah-hub-db-check-volumes` performs the check and can be run by hand.
+- **Backups.** WAL is archived continuously (`archive_timeout` 60 s) and
+  backups follow a schedule (full weekly, differential daily, incremental
+  every six hours), on the primary only, into an off-host repository the
+  deployment names (`backup.repository`, for example SFTP or S3).
+  pgBackRest always encrypts the repository (`aes-256-cbc`) with
+  `backup.cipherPassFile`, a key separate from the volume keys.
+  `ah-hub-pgbackrest` is the operator's pgBackRest with the configuration
+  and secrets applied.
+- **Restore drill.** A monthly unit restores the latest backup into a
+  scratch copy on the staging volume, recovers it on a private socket, runs
+  a check query and discards the copy. By default it runs on a replica.
+
+What the deployment provides:
+
+- **Certificates, from its own CA.** Each database node's certificate names
+  the node's address and the router's `serviceName`. It serves PostgreSQL,
+  the REST API, the etcd listeners and Patroni's etcd client, so it carries
+  both serverAuth and clientAuth. Keys are owned by `postgres` (and by
+  `etcd` for the etcd copy), mode 0600. The certificates must be complete
+  by RFC 5280: Patroni runs on Python 3.13, which verifies strictly by
+  default and refuses a CA certificate without `keyUsage` (keyCertSign) and a
+  leaf without an authority key identifier. Give the router's members a
+  `tlsName` the certificate carries as a DNS name: HAProxy's `verifyhost`
+  does not match IP address entries.
+- **Secrets as files:** the replication, rewind, REST API and hub role
+  passwords, the repository passphrase, and the repository's credentials
+  (`backup.environmentFile`, `PGBACKREST_*` variables). None of them goes
+  into the Nix store.
+- **The encrypted volumes**, mounted before the database units start.
+
+**Alerts.** `services.agent-harbor.hub-database.monitoring.rulesFile` is a
+Prometheus rule file. Import it into the deployment's Prometheus
+(`services.prometheus.ruleFiles`), and scrape each node's Patroni
+`/metrics` over TLS and each node's node exporter. The module points the
+node exporter's textfile collector at its metrics directory when the
+exporter is enabled. The rules cover a missing primary, a member down,
+replication lag, a lost synchronous standby, a failover, volume use, backup
+age (and no backup at all), WAL archive failures and staleness, and failed
+or stale restore drills. `nix/nixos-modules/hub-database/alert-rules.nix`
+lists the thresholds; override them with `monitoring.thresholds`.
+
+**Restoring to a point in time.** A restore creates a new cluster from the
+repository. The old cluster must be stopped: it archives into the same
+stanza.
+
+1. Stop every hub replica and the old cluster's Patroni.
+2. On one database host, set `restore.fromBackup.enable = true` with a new
+   `scope` (or empty the old scope's keys in etcd), and either
+   `restore.fromBackup.targetTime` or `targetTimeFile`. The restore refuses
+   to start while the target file is missing or empty, so a forgotten target
+   never becomes "the end of the archive". Leave both unset to restore to
+   the end of the archive.
+3. Patroni restores with pgBackRest, recovers to the target and promotes.
+   Then it runs the restore-barrier hook (`restore.fromBackup.barrierCommand`,
+   default `ah server restore-barrier raise`). It takes the leader key only
+   if the hook exits 0. The routers send hubs only to the leader, so no hub
+   reaches the restored database before the barrier is raised, and a failing
+   hook keeps the node out of service. Until the product implements the
+   command (Durable-Execution-State-and-HA M20), the default fails, and the
+   restore fails closed with it.
+4. Turn `restore.fromBackup` off again, and let the other host join as a
+   replica.
+
+The restore-barrier contract: the hook is called as
+`<command> --restore-id <uuid> --horizon <target|latest>`, with `PGHOST`,
+`PGPORT`, `PGUSER=postgres`, `PGDATABASE` (the hub's database),
+`AH_HUB_POSTGRES_URL`, `AH_RESTORE_ID` and `AH_RESTORE_HORIZON` set.
+
+**Tests.** `just test-nixos-hub-pg-failover` (`t_hub_pg_failover`: the
+primary is powered off; the standby is promoted, and a client through the
+router writes again, within 30 s, with nothing committed lost),
+`just test-nixos-hub-pg-backup-restore` (`t_hub_pg_backup_restore`: LUKS
+volumes, an encrypted SFTP repository, the restore drill, and a
+point-in-time restore behind the barrier hook), and the evaluation and
+alert-rule checks `ah-hub-database-eval-test` and
+`ah-hub-database-alerts-test`.
+
 ## Monitoring
 
 ### Key Metrics to Monitor

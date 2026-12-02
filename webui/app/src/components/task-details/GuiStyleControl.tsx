@@ -41,10 +41,11 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
     button.focus();
   };
   onMount(() => {
-    // The "GUI" tab is the choice's view switch.
+    // The "GUI" tab beside it is the choice's view switch (in any session
+    // view switch: the centre column's or a question's embedded view's).
     button
       .closest('[role="presentation"]')
-      ?.querySelector('[data-testid="center-view-tab-activity"]')
+      ?.querySelector('[role="tab"]')
       ?.setAttribute('data-gui-switch', '');
   });
   return (

@@ -18,8 +18,11 @@
 //! here infers an OOM from an exit status or a signal.
 //!
 //! Which cgroup a session's execution runs in is for whoever contains the
-//! execution to record; no milestone deliverable owns production OOM evidence
-//! collection yet. This module reads whatever cgroup directory it is given.
+//! execution to record. On Linux that is the session cgroup the containment
+//! controller creates (`ah_proc_contain::linux::SessionContainer`), and
+//! [`crate::session_oom`] takes this module's baseline there at launch and
+//! reads it again when the execution ends or is lost (milestone M4). This
+//! module reads whatever cgroup directory it is given.
 //! A process's cgroup v2 directory is found from `/proc/<pid>/cgroup` by
 //! `ah_proc_contain::linux::process_cgroup_dir`, which this crate already
 //! depends on (Linux); this module does not parse that file again.
@@ -53,12 +56,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::session_supervision::OomEvidenceSource;
+use serde::{Deserialize, Serialize};
 
 /// The file a cgroup v2 memory controller reports its events in.
 pub const MEMORY_EVENTS_FILE: &str = "memory.events";
 
 /// The counters of a `memory.events` file this module reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CgroupMemoryEvents {
     /// Times the cgroup's memory usage reached `memory.max` and the OOM
     /// killer was about to run. Not itself a kill.
@@ -136,7 +140,10 @@ pub fn read_memory_events(cgroup_dir: &Path) -> Result<CgroupMemoryEvents, Memor
 }
 
 /// The `memory.events` counters of one cgroup when an execution started.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable so that a supervisor that loses its memory (a daemon restart)
+/// can read the counters again against the baseline it recorded at launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CgroupOomWatch {
     cgroup_dir: PathBuf,
     baseline: CgroupMemoryEvents,
@@ -151,6 +158,15 @@ impl CgroupOomWatch {
             cgroup_dir,
             baseline,
         })
+    }
+
+    /// A watch whose baseline was recorded earlier (for an execution that
+    /// was lost and is examined again).
+    pub fn from_baseline(cgroup_dir: impl Into<PathBuf>, baseline: CgroupMemoryEvents) -> Self {
+        Self {
+            cgroup_dir: cgroup_dir.into(),
+            baseline,
+        }
     }
 
     pub fn cgroup_dir(&self) -> &Path {
@@ -168,12 +184,19 @@ impl CgroupOomWatch {
     /// termination.
     pub fn evidence(&self) -> Result<OomEvidenceSource, MemoryEventsError> {
         let after = read_memory_events(&self.cgroup_dir)?;
-        Ok(OomEvidenceSource::CgroupMemoryEvents {
+        Ok(self.evidence_from(after))
+    }
+
+    /// The evidence of a reading already taken: the baseline and `after`,
+    /// both recorded, so that attribution compares the two and never reads
+    /// an absolute counter.
+    pub fn evidence_from(&self, after: CgroupMemoryEvents) -> OomEvidenceSource {
+        OomEvidenceSource::CgroupMemoryEvents {
             cgroup: self.cgroup_dir.display().to_string(),
             oom_kill_before: self.baseline.oom_kill,
             oom_kill_after: after.oom_kill,
             oom_group_kill_before: self.baseline.oom_group_kill,
             oom_group_kill_after: after.oom_group_kill,
-        })
+        }
     }
 }

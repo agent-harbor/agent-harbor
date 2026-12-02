@@ -30,6 +30,13 @@
 //! | goose | the session's rows imported into `sessions.db` ([`carry_goose_session`]) |
 //! | opencode | the session imported by `opencode import` ([`opencode_import_document`]) |
 //!
+//! A relaunch of a session whose process was lost also names the directory the
+//! lost execution ran in (`ah <agent> --resume-recover-cwd`): that execution's
+//! own transcript, positively attributed to it, can hold turns the recorded
+//! history the seed was written from never received, and
+//! [`recover_lost_claude_session`] resumes it instead when it is the more
+//! complete of the two.
+//!
 //! A fork is a new session with a fresh native ID, so carrying it never
 //! replaces another session: a destination that already holds different
 //! content is refused, except a transcript that continues the seeded one
@@ -287,6 +294,564 @@ pub fn carry_claude_session(source: &Path, claude_dir: &Path, cwd: &Path) -> Age
         &with_recorded_cwd(&bytes, &project.to_string_lossy()),
     )?;
     Ok(destination)
+}
+
+/// One conversational element of a Claude Code transcript, as
+/// [`recover_lost_claude_session`] compares two transcripts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ClaudeTurn {
+    /// A user message's text.
+    UserText(String),
+    /// An assistant message's text. Not compared for containment: the
+    /// recorded history keeps a bounded copy of it.
+    AgentText,
+    /// A tool call, by the id the agent gave it.
+    ToolUse(String),
+    /// A tool result, by the id of the call it answers.
+    ToolResult(String),
+}
+
+/// The conversation `jsonl` holds: its main-thread user and assistant
+/// messages, element by element, in order. Records of another kind
+/// (attachments, request snapshots, summaries) and sub-agent records
+/// (`isSidechain`) are not part of it. Lines that do not parse are skipped:
+/// the agent may have been stopped in the middle of writing one.
+fn claude_conversation(jsonl: &[u8]) -> Vec<ClaudeTurn> {
+    let mut turns = Vec::new();
+    for line in jsonl.split(|byte| *byte == b'\n') {
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        let role = record.get("type").and_then(serde_json::Value::as_str);
+        if !matches!(role, Some("user" | "assistant"))
+            || record.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let user = role == Some("user");
+        match record.pointer("/message/content") {
+            Some(serde_json::Value::String(text)) if user => {
+                turns.push(ClaudeTurn::UserText(text.clone()));
+            }
+            Some(serde_json::Value::String(_)) => turns.push(ClaudeTurn::AgentText),
+            Some(serde_json::Value::Array(blocks)) => {
+                for block in blocks {
+                    let text = |key: &str| {
+                        block.get(key).and_then(serde_json::Value::as_str).map(str::to_string)
+                    };
+                    match block.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") if user => {
+                            if let Some(text) = text("text") {
+                                turns.push(ClaudeTurn::UserText(text));
+                            }
+                        }
+                        Some("text") => turns.push(ClaudeTurn::AgentText),
+                        Some("tool_use") => {
+                            if let Some(id) = text("id") {
+                                turns.push(ClaudeTurn::ToolUse(id));
+                            }
+                        }
+                        Some("tool_result") => {
+                            if let Some(id) = text("tool_use_id") {
+                                turns.push(ClaudeTurn::ToolResult(id));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// Whether `transcript` holds every user message, tool call and tool result
+/// `seed` holds, each as many times. Assistant text is not compared (see
+/// [`ClaudeTurn::AgentText`]).
+///
+/// A user message of the seed is held by an equal one in the transcript, or
+/// by one that ends with it: a launch composes its first turn by putting text
+/// in front of the prompt it was given (a prompt snapshot's task fragments,
+/// `ah_prompt_assembly`, a sandbox notice), never after it, and the transcript
+/// records the composed turn the agent received, while the recorded history
+/// can hold the prompt alone.
+/// Each transcript message holds one seed message at most.
+fn holds_every_recorded_turn(transcript: &[ClaudeTurn], seed: &[ClaudeTurn]) -> bool {
+    let mut used = vec![false; transcript.len()];
+    seed.iter().filter(|turn| **turn != ClaudeTurn::AgentText).all(|turn| {
+        let held = |candidate: &ClaudeTurn| match (turn, candidate) {
+            (ClaudeTurn::UserText(wanted), ClaudeTurn::UserText(have)) => {
+                have == wanted
+                    || (!wanted.trim().is_empty() && have.trim_end().ends_with(wanted.trim()))
+            }
+            _ => candidate == turn,
+        };
+        // An exact match first, so a composed turn is not spent on a seed
+        // message another transcript message equals.
+        let found = transcript
+            .iter()
+            .enumerate()
+            .position(|(index, candidate)| !used[index] && candidate == turn)
+            .or_else(|| {
+                transcript
+                    .iter()
+                    .enumerate()
+                    .position(|(index, candidate)| !used[index] && held(candidate))
+            });
+        match found {
+            Some(index) => {
+                used[index] = true;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// The largest transcript [`recover_lost_claude_session`] reads whole. A
+/// larger one (or a seed larger than this) is not recovered from, and the
+/// relaunch resumes its seed as before.
+pub const MAX_RECOVERED_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read `path` whole, or `None` when it is larger than
+/// [`MAX_RECOVERED_TRANSCRIPT_BYTES`] or is not a regular file.
+fn read_bounded(path: &Path) -> AgentResult<Option<Vec<u8>>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("reading", path, error)),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_RECOVERED_TRANSCRIPT_BYTES {
+        return Ok(None);
+    }
+    std::fs::read(path).map(Some).map_err(|error| io_error("reading", path, error))
+}
+
+/// `jsonl` with every record's top-level `sessionId` set to `session_id`. A
+/// line that is not a JSON object is kept verbatim.
+fn with_session_id(jsonl: &[u8], session_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(jsonl.len());
+    for line in jsonl.split_inclusive(|byte| *byte == b'\n') {
+        let (body, newline) = match line.strip_suffix(b"\n") {
+            Some(body) => (body, &b"\n"[..]),
+            None => (line, &b""[..]),
+        };
+        match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(serde_json::Value::Object(mut record))
+                if record.get("sessionId").is_some_and(serde_json::Value::is_string) =>
+            {
+                record.insert(
+                    "sessionId".to_string(),
+                    serde_json::Value::String(session_id.to_string()),
+                );
+                out.extend(
+                    serde_json::to_vec(&serde_json::Value::Object(record))
+                        .expect("a JSON object serializes"),
+                );
+                out.extend_from_slice(newline);
+            }
+            _ => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
+/// What [`LaunchTranscriptWatch::find`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTranscriptFinding {
+    /// No transcript of the launch yet.
+    Pending,
+    /// The one transcript of the launch: its path and session id.
+    Found(PathBuf, String),
+    /// More than one candidate: none is attributed.
+    Ambiguous,
+}
+
+/// The most of a transcript's head [`LaunchTranscriptWatch`] reads looking
+/// for its first user message.
+const LAUNCH_TRANSCRIPT_HEAD_BYTES: u64 = 1024 * 1024;
+
+/// How long [`LaunchTranscriptWatch::spawn`] watches, after attributing the
+/// first match, for a second one that makes it ambiguous and revokes it.
+pub const LAUNCH_TRANSCRIPT_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The first main-thread user record of a Claude Code transcript: its `cwd`,
+/// and the text of its message (a string content, or the last text block of
+/// a block content: Claude Code puts its own context blocks before the
+/// prompt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FirstUserRecord {
+    cwd: Option<String>,
+    text: String,
+}
+
+/// Read `path` up to its first main-thread user record, at most
+/// [`LAUNCH_TRANSCRIPT_HEAD_BYTES`]. `None` when the head holds none (yet).
+fn first_user_record(path: &Path) -> Option<FirstUserRecord> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader =
+        std::io::BufReader::new(std::io::Read::take(file, LAUNCH_TRANSCRIPT_HEAD_BYTES));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("user")
+            || record.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let text = match record.pointer("/message/content") {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Array(blocks)) => blocks
+                .iter()
+                .rev()
+                .find(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                .and_then(|block| block.get("text").and_then(serde_json::Value::as_str))?
+                .to_string(),
+            _ => return None,
+        };
+        let cwd = record.get("cwd").and_then(serde_json::Value::as_str).map(str::to_string);
+        return Some(FirstUserRecord { cwd, text });
+    }
+}
+
+/// The size and modification time of a file, to tell a changed candidate
+/// from one already judged.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// Finds the transcript a Claude Code launch writes when the launch does not
+/// name its conversation (no `--session-id`), to attribute it to the
+/// execution without changing what Claude Code is given.
+///
+/// Claude Code names a new conversation itself, so the launcher learns its
+/// transcript only once it appears: `<claude dir>/projects/<slug of cwd>/<id>.jsonl`.
+/// That directory is shared (other sessions in the same working directory,
+/// and the user's own in a host home), and a relaunch's prompt can be as
+/// short as "continue", so a transcript is taken only on positive evidence
+/// that this launch wrote it:
+///
+/// - it is new: absent from the directory when the watch was made, before
+///   the agent started, and modified since;
+/// - its first user message is this launch's: its `cwd` is the launch's
+///   working directory, and its text ends with the launch's prompt. The
+///   launcher may put text before the prompt it was given (a sandbox notice),
+///   never after it, so an equal or a prefix-extended message is the
+///   launch's, and a message that goes on past the prompt is not;
+/// - no execution-transcript record attributes it already (to another
+///   session, or another execution);
+/// - it is the only such transcript: [`Self::find`] reports two as
+///   [`LaunchTranscriptFinding::Ambiguous`]. [`Self::spawn`] attributes the
+///   first unique match at once and revokes it if a second one appears
+///   within [`LAUNCH_TRANSCRIPT_SETTLE`]. A launch without a prompt
+///   attributes nothing.
+///
+/// Each candidate's head is read once per version of it (its size and
+/// modification time): a rejected transcript is not read again until it
+/// changes, and only up to its first user message.
+#[derive(Debug, Clone)]
+pub struct LaunchTranscriptWatch {
+    project_dir: PathBuf,
+    cwd: PathBuf,
+    before: std::collections::HashSet<PathBuf>,
+    started: std::time::SystemTime,
+    prompt: String,
+    attributions: Option<PathBuf>,
+    /// The candidates judged so far, by path: the stamp they were judged at
+    /// and whether they matched.
+    judged: std::collections::HashMap<PathBuf, (FileStamp, bool)>,
+    /// How many candidate heads were read, for tests.
+    heads_read: usize,
+}
+
+impl LaunchTranscriptWatch {
+    /// A watch for a launch in `cwd` with Claude Code's configuration
+    /// directory `claude_dir` and the prompt `prompt`, made before the agent
+    /// starts. `None` for a launch without a prompt.
+    pub fn before_launch(claude_dir: &Path, cwd: &Path, prompt: Option<&str>) -> Option<Self> {
+        let prompt = prompt.map(str::trim).filter(|prompt| !prompt.is_empty())?.to_string();
+        let cwd = physical_cwd(cwd);
+        let project_dir = claude_dir
+            .join("projects")
+            .join(ah_core::agent_paths::claude_project_dir_name(&cwd));
+        let before = Self::transcripts(&project_dir).into_iter().collect();
+        Some(Self {
+            project_dir,
+            cwd,
+            before,
+            // Coarse filesystem timestamps can round a write down: allow a
+            // second before the watch.
+            started: std::time::SystemTime::now() - std::time::Duration::from_secs(1),
+            prompt,
+            attributions: None,
+            judged: std::collections::HashMap::new(),
+            heads_read: 0,
+        })
+    }
+
+    /// Refuse every transcript the execution-transcript record at `path`
+    /// already attributes (`crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME`).
+    #[must_use]
+    pub fn refusing_attributed_in(mut self, path: PathBuf) -> Self {
+        self.attributions = Some(path);
+        self
+    }
+
+    /// How many candidate heads this watch has read.
+    pub fn heads_read(&self) -> usize {
+        self.heads_read
+    }
+
+    fn transcripts(project_dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(project_dir) else {
+            return Vec::new();
+        };
+        entries
+            .map_while(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .collect()
+    }
+
+    /// Whether `record` is the launch's first user message.
+    fn is_launch_message(&self, record: &FirstUserRecord) -> bool {
+        let same_cwd = record.cwd.as_deref().is_some_and(|cwd| {
+            Path::new(cwd) == self.cwd || physical_cwd(Path::new(cwd)) == self.cwd
+        });
+        same_cwd && record.text.trim_end().ends_with(&self.prompt)
+    }
+
+    /// The transcripts that match now, with their session ids.
+    fn matches(&mut self) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        for path in Self::transcripts(&self.project_dir) {
+            if self.before.contains(&path) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let modified = metadata.modified().ok();
+            if !metadata.is_file() || modified.is_none_or(|modified| modified < self.started) {
+                continue;
+            }
+            let stamp = (metadata.len(), modified);
+            let matched = match self.judged.get(&path) {
+                Some((judged_at, matched)) if *judged_at == stamp => *matched,
+                _ => {
+                    self.heads_read += 1;
+                    let matched = first_user_record(&path)
+                        .is_some_and(|record| self.is_launch_message(&record));
+                    self.judged.insert(path.clone(), (stamp, matched));
+                    matched
+                }
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string) {
+                found.push((path, id));
+            }
+        }
+        if !found.is_empty() {
+            if let Some(record) = &self.attributions {
+                let listed = crate::recorded_native_sessions::RecordedNativeSessions::load(record)
+                    .unwrap_or_default();
+                found.retain(|(path, _)| !listed.lists_path(path));
+            }
+        }
+        found
+    }
+
+    /// Look for the launch's transcript now.
+    pub fn find(&mut self) -> LaunchTranscriptFinding {
+        let mut found = self.matches();
+        match found.len() {
+            0 => LaunchTranscriptFinding::Pending,
+            1 => {
+                let (path, id) = found.remove(0);
+                LaunchTranscriptFinding::Found(path, id)
+            }
+            _ => LaunchTranscriptFinding::Ambiguous,
+        }
+    }
+
+    /// Look for the launch's transcript every `poll`, on a thread of its own,
+    /// and hand the first unique match to `record` at once (its session id
+    /// and path): the launcher can be killed a moment after its agent starts,
+    /// and an attribution that waited would be lost with it. The thread then
+    /// watches for `settle`: a second match in that time means the first was
+    /// not proven, and it is handed to `revoke`. A second match before any
+    /// first, or two at once, records nothing. Without a match by `deadline`
+    /// the thread ends with nothing recorded.
+    pub fn spawn(
+        mut self,
+        poll: std::time::Duration,
+        settle: std::time::Duration,
+        deadline: std::time::Duration,
+        record: impl FnOnce(&str, &Path) + Send + 'static,
+        revoke: impl FnOnce(&str, &Path) + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<LaunchTranscriptFinding>> {
+        std::thread::Builder::new()
+            .name("launch-transcript-attribution".to_string())
+            .spawn(move || {
+                let until = std::time::Instant::now() + deadline;
+                let mut record = Some(record);
+                // The attributed match, and when it was attributed.
+                let mut first: Option<(PathBuf, String, std::time::Instant)> = None;
+                loop {
+                    let now = std::time::Instant::now();
+                    let finding = self.find();
+                    match (&first, finding) {
+                        (None, LaunchTranscriptFinding::Ambiguous) => {
+                            return LaunchTranscriptFinding::Ambiguous;
+                        }
+                        (None, LaunchTranscriptFinding::Found(path, id)) => {
+                            if let Some(record) = record.take() {
+                                record(&id, &path);
+                            }
+                            first = Some((path, id, now));
+                        }
+                        (None, LaunchTranscriptFinding::Pending) => {
+                            if now >= until {
+                                return LaunchTranscriptFinding::Pending;
+                            }
+                        }
+                        (Some((path, id, _)), LaunchTranscriptFinding::Ambiguous) => {
+                            revoke(id, path);
+                            return LaunchTranscriptFinding::Ambiguous;
+                        }
+                        (Some((path, id, _)), LaunchTranscriptFinding::Found(other, _))
+                            if other != *path =>
+                        {
+                            revoke(id, path);
+                            return LaunchTranscriptFinding::Ambiguous;
+                        }
+                        // Still the one match (or no longer found, as a
+                        // transcript an attribution now lists is not):
+                        // the attribution stands once the window has passed.
+                        (Some((path, id, since)), _) => {
+                            if now.duration_since(*since) >= settle {
+                                return LaunchTranscriptFinding::Found(path.clone(), id.clone());
+                            }
+                        }
+                    }
+                    std::thread::sleep(poll);
+                }
+            })
+    }
+}
+
+/// A Claude Code session a relaunch recovered from the transcript its lost
+/// execution left ([`recover_lost_claude_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredClaudeSession {
+    /// The fresh session ID it is installed under, which the launch resumes.
+    pub session_id: String,
+    /// Where it is installed: `<claude_dir>/projects/<slug of cwd>/<id>.jsonl`.
+    pub path: PathBuf,
+    /// The transcript it was recovered from.
+    pub source: PathBuf,
+}
+
+/// Recover the conversation a relaunched Claude Code session had from the
+/// transcript its lost execution left, when that transcript is more complete
+/// than the session the relaunch was seeded with.
+///
+/// A relaunch is seeded from the session's recorded history
+/// ([`carry_claude_session`] carries that seed). The history is a projection
+/// of the agent's transcript that the recorder writes as the agent works, so
+/// an execution lost mid-turn (its process killed with the server under it)
+/// can leave a transcript that holds turns the history never received: in
+/// the worst case the history holds no turn at all, and the relaunch would
+/// start a new conversation.
+///
+/// Only a transcript positively attributed to the lost execution is a
+/// candidate: `attributed` lists the transcripts the session's executions
+/// ran, the most recent first, from the execution-transcript record
+/// (`crate::recorded_native_sessions::execution_transcripts_of`). The agent's
+/// home is shared: the AH-managed one by every session of the agent, and with
+/// `--home-isolation host` the user's own. So the directory under `lost_cwd`'s
+/// project key can hold other sessions' transcripts, and the user's own, and
+/// none of them is ever taken. The candidate is the most recent attributed
+/// transcript that is in that directory (the lost execution ran in
+/// `lost_cwd`), holds a conversation and is no larger than
+/// [`MAX_RECOVERED_TRANSCRIPT_BYTES`]. With no such transcript nothing is
+/// recovered, even when the seed is empty.
+///
+/// The candidate is compared with `seed` (the seeded session file, if the
+/// relaunch has one) by their conversations ([`claude_conversation`]). It is
+/// recovered only when it holds every user message, tool call and tool result
+/// the seed holds ([`holds_every_recorded_turn`]) and more elements than the
+/// seed, so a recorded turn is never dropped: a seed holding something the
+/// transcript lacks (a turn delivered while the session was dormant, which no
+/// execution wrote) is kept as it is. The recovered transcript is installed,
+/// verbatim but for its records' `cwd` and `sessionId`, as a new session under
+/// `cwd`'s project key with a fresh ID; the transcript it came from is not
+/// changed.
+///
+/// Returns `None` when there is nothing to recover.
+pub fn recover_lost_claude_session(
+    claude_dir: &Path,
+    lost_cwd: &Path,
+    attributed: &[PathBuf],
+    seed: Option<&Path>,
+    cwd: &Path,
+) -> AgentResult<Option<RecoveredClaudeSession>> {
+    let lost_project = physical_cwd(&claude_dir.join("projects").join(
+        ah_core::agent_paths::claude_project_dir_name(&physical_cwd(lost_cwd)),
+    ));
+    let mut candidate = None;
+    for path in attributed {
+        let resolved = physical_cwd(path);
+        let in_lost_project = resolved.parent() == Some(lost_project.as_path())
+            && resolved.extension().is_some_and(|ext| ext == "jsonl");
+        if !in_lost_project {
+            continue;
+        }
+        let Some(bytes) = read_bounded(&resolved)? else {
+            continue;
+        };
+        let turns = claude_conversation(&bytes);
+        if !turns.is_empty() {
+            candidate = Some((resolved, bytes, turns));
+            break;
+        }
+    }
+    let Some((source, bytes, turns)) = candidate else {
+        return Ok(None);
+    };
+    if let Some(seed) = seed {
+        let Some(seed_bytes) = read_bounded(seed)? else {
+            return Ok(None);
+        };
+        let seeded = claude_conversation(&seed_bytes);
+        if turns.len() <= seeded.len() || !holds_every_recorded_turn(&turns, &seeded) {
+            return Ok(None);
+        }
+    }
+    let session_id = uuid::Uuid::new_v4().hyphenated().to_string();
+    let project = physical_cwd(cwd);
+    let path = claude_dir
+        .join("projects")
+        .join(ah_core::agent_paths::claude_project_dir_name(&project))
+        .join(format!("{session_id}.jsonl"));
+    let rewritten = with_session_id(
+        &with_recorded_cwd(&bytes, &project.to_string_lossy()),
+        &session_id,
+    );
+    install_session_file(&path, &rewritten)?;
+    Ok(Some(RecoveredClaudeSession {
+        session_id,
+        path,
+        source,
+    }))
 }
 
 /// Carry a Qwen Code session into the Qwen home under `home` for a launch in
@@ -753,6 +1318,7 @@ pub fn opencode_import_document(source_db: &Path) -> AgentResult<(String, serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn lines(bytes: &[u8]) -> Vec<serde_json::Value> {
         String::from_utf8_lossy(bytes)
@@ -1462,5 +2028,562 @@ mod tests {
         assert_eq!(message["parts"][0]["id"], "prt_1");
         assert_eq!(message["parts"][0]["messageID"], "msg_1");
         assert_eq!(message["parts"][0]["text"], "hi");
+    }
+
+    /// The lost execution's transcript, as Claude Code writes one: the prompt,
+    /// a record of another kind, a tool call and its result.
+    fn lost_claude_transcript(cwd: &Path) -> String {
+        let cwd = cwd.to_string_lossy();
+        [
+            json!({"type": "user", "sessionId": "lost", "cwd": cwd,
+                "message": {"role": "user", "content": "Read a.txt, then report."}}),
+            json!({"type": "attachment", "sessionId": "lost", "cwd": cwd}),
+            json!({"type": "assistant", "sessionId": "lost", "cwd": cwd,
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_0000", "name": "Read", "input": {}}]}}),
+            json!({"type": "user", "sessionId": "lost", "cwd": cwd,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_0000", "content": "a"}]}}),
+        ]
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect()
+    }
+
+    /// A seed written from the recorded history: user messages and, when
+    /// given, the tool call with its result.
+    fn seed_file(dir: &Path, users: &[&str], with_call: bool) -> PathBuf {
+        let mut records: Vec<Value> = users
+            .iter()
+            .map(|text| json!({"type": "user", "message": {"role": "user", "content": text}}))
+            .collect();
+        if with_call {
+            records.push(
+                json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_0000", "name": "Read", "input": {}}]}}),
+            );
+            records.push(
+                json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_0000", "content": "a"}]}}),
+            );
+        }
+        let path = dir.join("seed.jsonl");
+        std::fs::write(
+            &path,
+            records.iter().map(|record| format!("{record}\n")).collect::<String>(),
+        )
+        .expect("seed");
+        path
+    }
+
+    struct Recovery {
+        _temp: tempfile::TempDir,
+        claude_dir: PathBuf,
+        lost: PathBuf,
+        cwd: PathBuf,
+        dir: PathBuf,
+        /// The lost execution's own transcript, attributed to it.
+        own: PathBuf,
+        /// An unrelated, older and longer conversation under the same key:
+        /// another session's, or the user's own in a host home.
+        unrelated: PathBuf,
+    }
+
+    fn recovery_world() -> Recovery {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = dunce::canonicalize(temp.path()).expect("canonical");
+        let lost = dir.join("lost worktree");
+        let cwd = dir.join("branched worktree");
+        std::fs::create_dir_all(&lost).expect("lost");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let claude_dir = dir.join("agent-home/.claude");
+        let project = claude_dir
+            .join("projects")
+            .join(ah_core::agent_paths::claude_project_dir_name(&lost));
+        std::fs::create_dir_all(&project).expect("project");
+        let own = project.join("own.jsonl");
+        std::fs::write(&own, lost_claude_transcript(&lost)).expect("own");
+        let unrelated = project.join("unrelated.jsonl");
+        let lines: String = (1..=6)
+            .map(|n| {
+                format!(
+                    "{}\n",
+                    json!({"type": "user", "sessionId": "other", "cwd": lost.to_string_lossy(),
+                        "message": {"role": "user", "content": format!("UNRELATED TURN {n}")}})
+                )
+            })
+            .collect();
+        std::fs::write(&unrelated, lines).expect("unrelated");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&unrelated)
+            .and_then(|file| file.set_modified(old))
+            .expect("age the unrelated transcript");
+        Recovery {
+            _temp: temp,
+            claude_dir,
+            lost,
+            cwd,
+            dir,
+            own,
+            unrelated,
+        }
+    }
+
+    fn recover(
+        world: &Recovery,
+        attributed: &[PathBuf],
+        seed: Option<&Path>,
+    ) -> Option<RecoveredClaudeSession> {
+        recover_lost_claude_session(&world.claude_dir, &world.lost, attributed, seed, &world.cwd)
+            .expect("recover")
+    }
+
+    /// No seed (the history held nothing): the lost execution's attributed
+    /// transcript is installed under the relaunch's project key with a fresh
+    /// ID, its records naming the relaunch's directory and that ID, although
+    /// a longer unrelated transcript sits beside it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_empty_history_recovers_the_attributed_transcript_not_a_longer_one() {
+        let world = recovery_world();
+        let recovered = recover(&world, std::slice::from_ref(&world.own), None)
+            .expect("a transcript to recover");
+        uuid::Uuid::parse_str(&recovered.session_id).expect("a session ID");
+        assert_eq!(recovered.source, world.own);
+        assert_eq!(
+            recovered.path,
+            world
+                .claude_dir
+                .join("projects")
+                .join(ah_core::agent_paths::claude_project_dir_name(&world.cwd))
+                .join(format!("{}.jsonl", recovered.session_id))
+        );
+        let records = lines(&std::fs::read(&recovered.path).expect("read"));
+        assert_eq!(records.len(), 4);
+        for record in &records {
+            assert_eq!(record["cwd"], world.cwd.to_string_lossy().as_ref());
+            assert_eq!(record["sessionId"], recovered.session_id.as_str());
+        }
+        assert_eq!(records[2]["message"]["content"][0]["id"], "toolu_0000");
+        assert_eq!(
+            std::fs::read_to_string(&world.own).expect("source"),
+            lost_claude_transcript(&world.lost),
+            "the lost transcript is left as it was"
+        );
+    }
+
+    /// Without a positive attribution nothing is recovered, even with an
+    /// empty history and transcripts under the lost directory's key: the
+    /// unrelated longer one is never adopted.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn nothing_is_recovered_without_an_attribution() {
+        let world = recovery_world();
+        assert_eq!(recover(&world, &[], None), None);
+        let seed = seed_file(&world.dir, &["Read a.txt, then report."], false);
+        assert_eq!(recover(&world, &[], Some(&seed)), None);
+    }
+
+    /// An attributed transcript that is not under the lost directory's key
+    /// (an earlier execution's, in another workspace), a missing one, or one
+    /// with no conversation is not a candidate; the next attribution is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_an_attributed_transcript_of_the_lost_directory_is_a_candidate() {
+        let world = recovery_world();
+        let elsewhere = world.claude_dir.join("projects/-elsewhere/earlier.jsonl");
+        std::fs::create_dir_all(elsewhere.parent().expect("parent")).expect("dir");
+        std::fs::write(&elsewhere, lost_claude_transcript(&world.lost)).expect("earlier");
+        let project = world.own.parent().expect("project").to_path_buf();
+        let empty = project.join("empty.jsonl");
+        std::fs::write(&empty, "{\"type\":\"summary\"}\n").expect("empty");
+        assert_eq!(
+            recover(&world, std::slice::from_ref(&elsewhere), None),
+            None
+        );
+        let recovered = recover(
+            &world,
+            &[
+                elsewhere,
+                project.join("missing.jsonl"),
+                empty,
+                world.own.clone(),
+            ],
+            None,
+        )
+        .expect("the attributed transcript of the lost directory");
+        assert_eq!(recovered.source, world.own);
+    }
+
+    /// A seed behind the transcript (the history had the prompt only) is
+    /// replaced by the transcript, which holds everything it holds; so is a
+    /// seed whose prompt the transcript holds inside its composed first turn.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_seed_behind_the_transcript_is_replaced() {
+        let world = recovery_world();
+        let seed = seed_file(&world.dir, &["Read a.txt, then report."], false);
+        assert!(recover(&world, std::slice::from_ref(&world.own), Some(&seed)).is_some());
+        let composed = world.dir.join("composed.jsonl");
+        std::fs::write(
+            &composed,
+            lost_claude_transcript(&world.lost).replace(
+                "Read a.txt, then report.",
+                "Task fragments.\\n\\nRead a.txt, then report.",
+            ),
+        )
+        .expect("composed");
+        let project = world.own.parent().expect("project").to_path_buf();
+        let composed_own = project.join("composed-own.jsonl");
+        std::fs::rename(&composed, &composed_own).expect("move");
+        assert!(
+            recover(&world, &[composed_own], Some(&seed)).is_some(),
+            "the composed first turn holds the recorded prompt"
+        );
+    }
+
+    /// A seed as complete as the transcript, or holding a turn the transcript
+    /// lacks (one delivered while the session was dormant), is kept: no
+    /// recorded turn is dropped.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_seed_the_transcript_does_not_cover_is_kept() {
+        let world = recovery_world();
+        let complete = seed_file(&world.dir, &["Read a.txt, then report."], true);
+        assert_eq!(
+            recover(&world, std::slice::from_ref(&world.own), Some(&complete)),
+            None
+        );
+        let other = seed_file(
+            &world.dir,
+            &["Read a.txt, then report.", "A dormant turn."],
+            false,
+        );
+        assert_eq!(
+            recover(&world, std::slice::from_ref(&world.own), Some(&other)),
+            None
+        );
+    }
+
+    /// A transcript larger than the bound is not read, and nothing is
+    /// recovered from it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_oversized_transcript_is_not_read() {
+        let world = recovery_world();
+        let file = std::fs::File::options().append(true).open(&world.own).expect("open");
+        file.set_len(MAX_RECOVERED_TRANSCRIPT_BYTES + 1).expect("grow");
+        assert_eq!(
+            recover(&world, std::slice::from_ref(&world.own), None),
+            None
+        );
+        let _ = &world.unrelated;
+    }
+
+    /// A transcript in `dir` whose first user message, recorded in `cwd`, is
+    /// `prompt` after Claude Code's own context block.
+    fn transcript_with_prompt(dir: &Path, cwd: &Path, id: &str, prompt: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("project");
+        let path = dir.join(format!("{id}.jsonl"));
+        let cwd = cwd.to_string_lossy();
+        let records = [
+            json!({"type": "queue-operation", "sessionId": id}),
+            json!({"type": "user", "sessionId": id, "cwd": cwd, "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>context</system-reminder>"},
+                {"type": "text", "text": prompt}]}}),
+            json!({"type": "assistant", "sessionId": id, "cwd": cwd, "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "ok"}]}}),
+        ];
+        std::fs::write(
+            &path,
+            records.iter().map(|record| format!("{record}\n")).collect::<String>(),
+        )
+        .expect("transcript");
+        path
+    }
+
+    struct WatchWorld {
+        _temp: tempfile::TempDir,
+        dir: PathBuf,
+        cwd: PathBuf,
+        claude_dir: PathBuf,
+        project: PathBuf,
+    }
+
+    fn watch_world() -> WatchWorld {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = dunce::canonicalize(temp.path()).expect("canonical");
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let claude_dir = dir.join(".claude");
+        let project = claude_dir
+            .join("projects")
+            .join(ah_core::agent_paths::claude_project_dir_name(&cwd));
+        WatchWorld {
+            _temp: temp,
+            dir,
+            cwd,
+            claude_dir,
+            project,
+        }
+    }
+
+    fn watch(world: &WatchWorld, prompt: &str) -> LaunchTranscriptWatch {
+        LaunchTranscriptWatch::before_launch(&world.claude_dir, &world.cwd, Some(prompt))
+            .expect("watch")
+    }
+
+    /// The watch takes the one new transcript whose first user message is
+    /// the launch's, in the launch's directory: the prompt, or the prompt
+    /// after text the launcher put in front of it. It leaves out a transcript
+    /// that was there before, one with another prompt, and finds nothing
+    /// while there is none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_takes_only_its_own_new_transcript() {
+        let world = watch_world();
+        let earlier = transcript_with_prompt(&world.project, &world.cwd, "earlier", "Wake up.");
+        assert!(
+            LaunchTranscriptWatch::before_launch(&world.claude_dir, &world.cwd, None).is_none()
+        );
+        assert!(
+            LaunchTranscriptWatch::before_launch(&world.claude_dir, &world.cwd, Some("  "))
+                .is_none()
+        );
+        let mut watch = watch(&world, "Wake up.");
+        assert_eq!(watch.find(), LaunchTranscriptFinding::Pending);
+        std::fs::write(&earlier, "touched after the watch\n").expect("touch");
+        transcript_with_prompt(&world.project, &world.cwd, "another", "Something else.");
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Pending,
+            "neither is the launch's"
+        );
+        let own = transcript_with_prompt(
+            &world.project,
+            &world.cwd,
+            "own",
+            "A notice the launcher prepends.\nWake up.\n",
+        );
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Found(own, "own".to_string())
+        );
+    }
+
+    /// A foreign transcript whose message goes on past the launch's prompt
+    /// (a superset of it) is not the launch's, nor is one recorded in
+    /// another directory under the same project key; the launch's own beside
+    /// them is found.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_refuses_a_superset_prompt_and_another_cwd() {
+        let world = watch_world();
+        let mut watch = watch(&world, "Wake up.");
+        transcript_with_prompt(
+            &world.project,
+            &world.cwd,
+            "superset",
+            "Wake up. Then refactor the parser.",
+        );
+        transcript_with_prompt(
+            &world.project,
+            &world.dir.join("elsewhere"),
+            "elsewhere",
+            "Wake up.",
+        );
+        assert_eq!(watch.find(), LaunchTranscriptFinding::Pending);
+        let own = transcript_with_prompt(&world.project, &world.cwd, "own", "Wake up.");
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Found(own, "own".to_string())
+        );
+    }
+
+    /// A transcript the execution-transcript record already attributes (to
+    /// another session, or another execution) is never taken.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_refuses_an_attributed_transcript() {
+        let world = watch_world();
+        let record = world.dir.join(crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME);
+        let mut watch = watch(&world, "Wake up.").refusing_attributed_in(record.clone());
+        let theirs = transcript_with_prompt(&world.project, &world.cwd, "theirs", "Wake up.");
+        crate::recorded_native_sessions::RecordedNativeSessionsLedger::new(
+            world.dir.join(crate::recorded_native_sessions::LEDGER_FILE_NAME),
+            "another-session",
+        )
+        .record_execution(
+            &ah_core::observed_events::AgentType::ClaudeCode,
+            "theirs",
+            &theirs,
+        )
+        .expect("attribute");
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Pending,
+            "attributed already"
+        );
+        let own = transcript_with_prompt(&world.project, &world.cwd, "own", "Wake up.");
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Found(own, "own".to_string())
+        );
+    }
+
+    /// A match that appears before the launch's own is attributed at once,
+    /// and revoked when the launch's own joins it inside the settle window:
+    /// with the real record, recovery then has no transcript for the
+    /// session. Two matches at once attribute nothing. A single match that
+    /// stays the only one keeps its attribution.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_revokes_an_attribution_a_second_match_contradicts() {
+        use crate::recorded_native_sessions::{
+            LEDGER_FILE_NAME, RecordedNativeSessionsLedger, execution_transcripts_of,
+        };
+        use ah_core::observed_events::AgentType;
+        let run = |world: &WatchWorld, watch: LaunchTranscriptWatch, settle_ms: u64| {
+            let ledger =
+                RecordedNativeSessionsLedger::new(world.dir.join(LEDGER_FILE_NAME), "session");
+            let revoker = ledger.clone();
+            watch
+                .spawn(
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(settle_ms),
+                    std::time::Duration::from_secs(5),
+                    move |id, path| {
+                        ledger.record_execution(&AgentType::ClaudeCode, id, path).unwrap()
+                    },
+                    move |id, path| {
+                        revoker.revoke_execution(&AgentType::ClaudeCode, id, path).unwrap()
+                    },
+                )
+                .expect("spawn")
+        };
+        let listed = |world: &WatchWorld| {
+            execution_transcripts_of(
+                &world.dir.join(crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME),
+                "session",
+                &AgentType::ClaudeCode,
+            )
+            .expect("read the record")
+        };
+
+        // A foreign match first, the launch's own inside the window.
+        let first = watch_world();
+        let handle = run(
+            &first,
+            watch(&first, "Wake up.").refusing_attributed_in(
+                first.dir.join(crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME),
+            ),
+            1000,
+        );
+        let foreign = transcript_with_prompt(&first.project, &first.cwd, "foreign", "Wake up.");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while listed(&first).is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(listed(&first), vec![foreign], "attributed at once");
+        transcript_with_prompt(&first.project, &first.cwd, "own", "Wake up.");
+        assert_eq!(
+            handle.join().expect("join"),
+            LaunchTranscriptFinding::Ambiguous
+        );
+        assert!(
+            listed(&first).is_empty(),
+            "revoked: no transcript stands for the session"
+        );
+
+        // Two at once.
+        let second = watch_world();
+        let mut both = watch(&second, "Wake up.");
+        transcript_with_prompt(&second.project, &second.cwd, "one", "Wake up.");
+        transcript_with_prompt(&second.project, &second.cwd, "two", "Wake up.");
+        assert_eq!(both.find(), LaunchTranscriptFinding::Ambiguous);
+        assert_eq!(
+            run(&second, both, 50).join().expect("join"),
+            LaunchTranscriptFinding::Ambiguous
+        );
+        assert!(listed(&second).is_empty(), "nothing is recorded");
+
+        // One that stays the only one.
+        let third = watch_world();
+        let handle = run(
+            &third,
+            watch(&third, "Wake up.").refusing_attributed_in(
+                third.dir.join(crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME),
+            ),
+            100,
+        );
+        let own = transcript_with_prompt(&third.project, &third.cwd, "own", "Wake up.");
+        assert_eq!(
+            handle.join().expect("join"),
+            LaunchTranscriptFinding::Found(own.clone(), "own".to_string())
+        );
+        assert_eq!(listed(&third), vec![own]);
+    }
+
+    /// A rejected candidate is read again only when it changes, and only its
+    /// head is read: a transcript whose first user message is followed by
+    /// more than the head bound is judged from its head.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_reads_each_candidate_head_once_per_change() {
+        let world = watch_world();
+        let mut watch = watch(&world, "Wake up.");
+        let other = transcript_with_prompt(&world.project, &world.cwd, "other", "Something else.");
+        assert_eq!(watch.find(), LaunchTranscriptFinding::Pending);
+        assert_eq!(watch.find(), LaunchTranscriptFinding::Pending);
+        assert_eq!(
+            watch.heads_read(),
+            1,
+            "an unchanged rejected candidate is not read again"
+        );
+        let mut file = std::fs::File::options().append(true).open(&other).expect("open");
+        std::io::Write::write_all(&mut file, b"{\"type\":\"summary\"}\n").expect("append");
+        drop(file);
+        assert_eq!(watch.find(), LaunchTranscriptFinding::Pending);
+        assert_eq!(watch.heads_read(), 2, "a changed candidate is judged again");
+
+        let own = transcript_with_prompt(&world.project, &world.cwd, "own", "Wake up.");
+        let file = std::fs::File::options().append(true).open(&own).expect("open");
+        file.set_len(LAUNCH_TRANSCRIPT_HEAD_BYTES * 4)
+            .expect("grow past the head bound");
+        assert_eq!(
+            watch.find(),
+            LaunchTranscriptFinding::Found(own, "own".to_string())
+        );
+    }
+
+    /// The launcher can be killed a moment after its agent writes the first
+    /// user message (a server restart under a live session): the first unique
+    /// match is attributed at once, not after the settle window, so the
+    /// attribution survives a kill inside the window.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_watch_attributes_the_first_unique_match_at_once() {
+        let world = watch_world();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        let _handle = watch(&world, "Wake up.")
+            .spawn(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(120),
+                move |id, _| sink.lock().unwrap().push(id.to_string()),
+                |_, _| panic!("nothing contradicts the match"),
+            )
+            .expect("spawn");
+        transcript_with_prompt(&world.project, &world.cwd, "own", "Wake up.");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while recorded.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The thread is still inside its settle window; the process could end
+        // here, and the attribution must already be written.
+        assert_eq!(*recorded.lock().unwrap(), vec!["own".to_string()]);
     }
 }

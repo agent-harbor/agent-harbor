@@ -3648,6 +3648,11 @@ impl AgentLaunch {
         // of parsing it out of "Task … created on … (sessions: …)". The local
         // path is deliberately untouched: there `--json` is consumed by the
         // detach branch, because what a launcher prints is the agent's.
+        // Agent Session Supervision §3.2: a supervised launch is the daemon's;
+        // this process only asks for it and then views it.
+        if crate::supervised_cli_launch::requested(&self)? {
+            return crate::supervised_cli_launch::run(self).await;
+        }
         let server_target = self.common.server_target();
         // A launcher turns this machine's own sandbox on by default (it is
         // not opt-in as for `ah agent start`). That default protects a local
@@ -4513,6 +4518,10 @@ impl AgentLaunch {
             private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,
+            // A direct launcher is not started by the daemon's supervised launch
+            // (Agent Session Supervision §3.2), so it has no execution epoch and no
+            // supervision flags: its reports are never stored.
+            supervision: Default::default(),
             notification_socket,
             initial_input,
             initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")

@@ -33,7 +33,7 @@ export function Switch(props: SwitchProps): JSX.Element {
       disabled={props.disabled}
       data-testid={props.testId}
       onClick={() => props.onChange(!props.checked)}
-      class="relative inline-flex h-5 w-9 flex-none cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+      class="relative inline-flex h-5 w-9 flex-none cursor-pointer items-center rounded-full border transition-colors focus-ring disabled:cursor-not-allowed disabled:opacity-50"
       classList={{
         'border-brand-primary bg-brand-primary': props.checked,
         'border-bdr-interactive bg-surface-input': !props.checked,

@@ -912,7 +912,9 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(pill.getAttribute('title')).toBe(pill.getAttribute('aria-label'));
       for (const id of ['mgr-1', 'rev-sec', 'rev-test']) {
         const avatar = screen.getByTestId(`agent-avatar-${id}`);
-        expect(avatar.style.width).toBe('20px');
+        // A capsule at least 20 px wide: a glyph like MG widens it (TDP-AREQ26).
+        expect(avatar.style.minWidth).toBe('20px');
+        expect(avatar.style.width).toBe('');
         expect(avatar.style.height).toBe('20px');
         // No double outline: no border, no offset ring.
         expect(avatar.style.border).toBe('');

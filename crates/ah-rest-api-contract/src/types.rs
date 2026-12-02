@@ -8257,6 +8257,40 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8479,6 +8513,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
         }
     }
 

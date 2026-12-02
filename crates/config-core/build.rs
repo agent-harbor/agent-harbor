@@ -628,6 +628,9 @@ mod schema {
         pub max_upload_bytes_per_second: Option<u64>,
         /// Run at the idle IO priority and a lowered CPU priority (default true).
         pub low_priority: Option<bool>,
+        /// The longest one session's conversion may take, in seconds
+        /// (default 600; 0 is no limit).
+        pub conversion_time_limit_secs: Option<u64>,
     }
 
     /// Minimal history section for schema generation

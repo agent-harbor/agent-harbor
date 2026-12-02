@@ -20,9 +20,10 @@
 //!   conversation; each turn is a message;
 //! - SDS9: the adapter sources (`messages`, `email`, `forums`) live in their
 //!   own sealed tables (`adapter_store`), keyed by provider account;
-//! - **search** narrows with the keyed blind index on disk (only HMACs of
-//!   3-grams reach the database), decrypts the candidates, and runs the query
-//!   with **FTS5** over an index built in memory for this one query: a
+//! - **search** decrypts the most recently active conversations the filter
+//!   admits (at most [`MAX_SEARCH_CANDIDATES`]; this store keeps no index on
+//!   disk, SDS30), and runs the query with **FTS5** over an index built in
+//!   memory for this one query: a
 //!   `unicode61` table for words, phrases and prefixes and a `trigram` table
 //!   for substrings, ranked by `bm25()` with a title weight and by recency.
 //!   The index is an in-memory SQLite database, so no plaintext token reaches
@@ -35,9 +36,9 @@
 //!   under the history key like every payload.
 //!
 //! SDS3 replaces this implementation with one over the page-encrypted
-//! `history.sqlite`, whose on-disk FTS5 indexes take the place of the blind
-//! index and the per-query index; the query language ([`query`]), the model
-//! and every caller stay as they are.
+//! `history.sqlite`, whose on-disk FTS5 indexes take the place of the
+//! per-query index; the query language ([`query`]), the model and every
+//! caller stay as they are. This one serves in-memory databases.
 
 mod adapter_store;
 pub mod backup;
@@ -117,8 +118,7 @@ pub const HISTORY_SCHEMA_STATEMENTS: &[&str] = &[
         PRIMARY KEY (source, partition_key)
     )
     "#,
-    // SDS9: the adapter sources' conversations and their blind index
-    // (`adapter_store`).
+    // SDS9: the adapter sources' conversations (`adapter_store`).
     r#"
     CREATE TABLE IF NOT EXISTS history_conversations (
         conversation_id    TEXT NOT NULL PRIMARY KEY,
@@ -135,25 +135,13 @@ pub const HISTORY_SCHEMA_STATEMENTS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_history_conversations_activity
         ON history_conversations (last_activity DESC, conversation_id)
     "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS history_blind_index (
-        token_hmac       BLOB NOT NULL,
-        token_kind       INTEGER NOT NULL,
-        conversation_id  TEXT NOT NULL,
-        PRIMARY KEY (token_hmac, token_kind, conversation_id)
-    )
-    "#,
-    r#"
-    CREATE INDEX IF NOT EXISTS idx_history_blind_index_conversation
-        ON history_blind_index (conversation_id)
-    "#,
 ];
 
 /// The most conversations one search decrypts and indexes: the most
-/// recently active of the blind index's candidates.
+/// recently active ones (the SDS8 store), or of the index's candidates (the
+/// FTS5 and PostgreSQL stores).
 pub const MAX_SEARCH_CANDIDATES: usize = 1_000;
-/// The most conversations a listing (or a search the blind index cannot
-/// narrow) decrypts, newest first.
+/// The most conversations a listing decrypts, newest first.
 pub const MAX_SCAN: usize = 2_000;
 /// The most hits a search returns.
 pub const MAX_SEARCH_LIMIT: usize = 100;
@@ -486,8 +474,7 @@ pub struct EncryptedHistoryStore {
     /// How many conversations a search decrypts at most
     /// ([`MAX_SEARCH_CANDIDATES`]).
     max_candidates: usize,
-    /// How many conversations a listing (or an unnarrowed search) decrypts at
-    /// most ([`MAX_SCAN`]).
+    /// How many conversations a listing decrypts at most ([`MAX_SCAN`]).
     max_scan: usize,
 }
 
@@ -906,23 +893,15 @@ impl HistoryStore for EncryptedHistoryStore {
         content: &dyn ContentFilter,
     ) -> HistoryResult<SearchOutcome> {
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-        let ordered = self.admissible_ids(filter).await?;
-        let words = query.index_words();
-        let chat_narrowed = self.store.trigram_candidates(&words).await?;
-        let adapter_narrowed =
-            adapter_store::AdapterStore::new(&self.store).trigram_candidates(&words).await?;
-        let candidates: Vec<StoredId> = match (chat_narrowed, adapter_narrowed) {
-            (Some(chats), Some(adapters)) => ordered
-                .into_iter()
-                .filter(|id| match id {
-                    StoredId::Chat(id) => chats.contains(id),
-                    StoredId::Adapter(id) => adapters.contains(id),
-                })
-                .take(self.max_candidates)
-                .collect(),
-            // Both narrow or neither does: the same words decide it.
-            _ => ordered.into_iter().take(self.max_scan).collect(),
-        };
+        // No index narrows the candidates (SDS30): the most recently active
+        // conversations the filter admits are decrypted, and the per-query
+        // FTS5 index over them decides the hits.
+        let candidates: Vec<StoredId> = self
+            .admissible_ids(filter)
+            .await?
+            .into_iter()
+            .take(self.max_candidates)
+            .collect();
         let transcripts = self.load_admitted(candidates, filter, usize::MAX).await?;
         if transcripts.is_empty() {
             return Ok(SearchOutcome {

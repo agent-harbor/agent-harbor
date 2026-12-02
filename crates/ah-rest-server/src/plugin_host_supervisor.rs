@@ -1097,6 +1097,22 @@ async fn pump_stdout_with_replies<R>(
                             let _ = replies
                                 .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
                         }
+                        crate::plugin_intents::IntentLine::DeliverSession {
+                            tenant,
+                            session_id,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_session(
+                                &tenant,
+                                &session_id,
+                                &intent,
+                                *result,
+                            )
+                            .await;
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
                         crate::plugin_intents::IntentLine::Drop => {}
                     }
                 });
