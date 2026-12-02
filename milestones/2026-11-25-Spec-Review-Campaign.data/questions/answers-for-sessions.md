@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's -->
 
 <!-- cspell:words omnibox -->
 
@@ -1998,3 +1998,49 @@ read` and the chrome title `No known input required`." For `control-center-error
   **Drafted wording** (Agent-Question-Automation.md, settings table and timeline):
 
   > `manager.time-to-answer`: duration, `off`, or `auto` (default `10m`). Under `auto`, a draft whose confidence is _settled by spec_, in a category `auto-answer` permits, is sent as soon as it is prepared; every other draft waits as for `10m`.
+
+### Q-1104 — licence keys: the window is `accepted_until` alone; `valid_from` is dropped (2026-12-01)
+
+- Decision: the operator's rule was "if `valid_from` adds a real option, keep it and extend the grammar". It adds none
+  (nothing parses or plans it; an issue-time check protects nothing, since the key holder picks the issue time), so it
+  is dropped. The four-field keyring grammar `key_id = hex [, status [, accepted_until ]]` stands; `bake.nim` learns the
+  keyring form; the Rust consumer already conforms.
+- Applies to: metacraft-dev-guidelines `policies/license-signing-operations.md` § The Verification Keyring (entry model,
+  lines 389-396) and § The Keyring File; `infra/scripts/metacraft-license-signing/bake.nim`; the metacraft-pm record
+  `issues/2026-11-30-the-licence-keyring-file-cannot-carry-the-valid-from-its-entry-model-says-verification-checks.md`.
+- Drafted wording: as in `Q-1104.md` § "Operator's answer (2026-12-01) and the facts".
+
+### Q-1105 — Agent-run renewal job (2026-12-01)
+
+- Decision: host-service certificates signed by the development root are renewed by a renewal job the agent runs.
+- Applies to: Inbox entry `re052/new:4` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d077/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1105.md`:
+  - Drafted wording for (a), appended to § 4.1:
+
+  "A host-service leaf (§ 2.1) is renewed by infra's renewal job, not by a superadmin. The job holds a renewal key that can re-sign only the names and addresses infra's inventory already lists for that host. It re-mints the leaf once a third of its validity remains, lands and deploys it, and passes only when the host's handshake presents the new serial. Adding a name is still a superadmin's act."
+
+  The § 4 table row changes to: "| Minting authority | the org's superadmin group for new names; infra's renewal job for re-minting an existing host-service row |".
+
+### Q-1106 — Pinned Debian + apt snapshot (2026-12-01)
+
+- Decision: the shipping Linux x64 launcher is built from one immutable input, the digest-pinned Debian image with a pinned apt snapshot, as gated.
+- Applies to: Inbox entry `re052/new:5` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1106.md`:
+  - **Drafted wording (option 1), § Declared Debian shipping container:** "The shipping Linux x64 toolchain is one immutable input: the digest-pinned Debian image with its apt sources fixed to one `snapshot.debian.org` timestamp, so every install resolves the same packages. The size gate and `release.yml` both build in that container, and each run records the resolved package manifest. Packaging jobs admit a preinstalled Nix only when its version is in the set the workflow declares; any other Nix fails the job."
+
+### Q-1107 — x86_64-darwin is withdrawn (2026-12-01)
+
+- Decision: option 3, not the recommendation. CodeTracer ships no x86_64-darwin build: the owning flake stops
+  advertising it, so three platforms have three gating CI legs, and the Marketing promotion's platform list and the
+  download pages drop Intel Macs. The README's "untested platform" disclosure goes.
+- **Scope check for the session:** the finding (`d078` #18) concerns the flake the Marketing build-test graph promotes
+  (`Marketing-Complete-Original-Build-Test-Graph.md`). The decision as relayed also covers CodeTracer's download
+  pages; confirm which flakes and pages advertise x86_64-darwin today and withdraw it from each.
+- Applies to: Inbox entry `re052/new:6` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The owning flake's `systems` list, its CI workflow legs, the README and the download pages.
+- Drafted wording (§ Platform and live qualification, replacing its first sentences):
+
+  > The owning flake advertises three platforms: x86_64-linux, aarch64-linux and aarch64-darwin. Each has a CI leg
+  > whose result gates merge. x86_64-darwin (Intel Macs) is not supported: no build is published for it, and no
+  > download page offers it.
+
+  The session confirms the three platform names against the flake before applying.
