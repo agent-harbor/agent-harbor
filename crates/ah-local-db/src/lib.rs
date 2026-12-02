@@ -1008,17 +1008,17 @@ pub use chat_history::session_index::{
     SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
-/// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
-/// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
+/// archive encryption at rest, search over the decrypted sessions, and
+/// background backfill cursor state machine
+/// ([`specs/Encrypted-Chat-History-Database.md`]).
 pub use chat_history::{
-    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
-    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
-    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
-    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
-    INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
-    compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
+    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, ChatAeadCipher,
+    ChatCitation, ChatConversationPayload, ChatHistoryError, ChatHistoryKeyHierarchy,
+    ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchHit, ChatSearchQuery,
+    ChatSessionAccount, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals, ChatSurface,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    INFO_AHR_ARCHIVE, INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter,
+    UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
 };

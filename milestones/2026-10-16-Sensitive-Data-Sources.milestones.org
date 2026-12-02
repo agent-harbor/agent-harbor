@@ -2935,36 +2935,36 @@ and FSA8's import code are changed only after asking fsa-mgr.
 
 *** Deliverables
 
-- [ ] No implicit at-rest conversion (SDS-AREQ14): =Database::open_daemon_database=
+- [x] No implicit at-rest conversion (SDS-AREQ14): =Database::open_daemon_database=
   and =Database::open_sqlite_path_keyed= never convert an existing plaintext
   file, on any platform; the daemon start opens it plaintext and does not load
-  the key for it. New files may be created encrypted.
-- [ ] The gated conversion (SDS-AREQ14): =ah server encrypt-database --db-path
+  the key for it. New files may be created encrypted. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] The gated conversion (SDS-AREQ14): =ah server encrypt-database --db-path
   --backup --key-escrow=, over =ah_local_db::daemon_db_conversion::convert_database=.
   It runs only with the database unused, writes the backup under the
   exclusive lock and verifies it (=integrity_check=, row counts per table)
   before it changes anything, checks the encrypted copy's row counts before
-  the rename, and logs each phase and the bytes written while it runs.
-- [ ] Key escrow checked (SDS-AREQ15): the conversion refuses an escrow that
+  the rename, and logs each phase and the bytes written while it runs. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] Key escrow checked (SDS-AREQ15): the conversion refuses an escrow that
   is missing, inside the database's directory, or holding another key. The
   infra side (agenix secret for the hub's =daemon-db.key=, the hub module
-  installing it) is agent-upgrades' deploy lane, not this milestone.
-- [ ] Workstation key escrow (SDS-AREQ15, operator decision 2026-12-01):
+  installing it) is agent-upgrades' deploy lane, not this milestone. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] Workstation key escrow (SDS-AREQ15, operator decision 2026-12-01):
   =ah server export-key --age <recipients> --out <file>= writes the daemon
   key age-encrypted plus its fingerprint, and =encrypt-database
   --key-escrow-declared <file>= accepts that secret once it is committed and
-  published in its repository.
-- [ ] Remove =build_session_blind_index=, the HMAC blind-index tables
+  published in its repository. — Landed 2026-12-01 (=1df5ef979e=).
+- [-] Remove =build_session_blind_index=, the HMAC blind-index tables
   (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
   ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
-  migration that drops them (SQLite; PostgreSQL: see the open question).
-- [ ] Search served from FTS5 inside the encrypted databases: the segment
+  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. Remaining: ranking from the index (the BM25 over decrypted candidates stays until then).
+- [x] Search served from FTS5 inside the encrypted databases: the segment
   index, option (b) (=words= + =full-trigrams=) by default; the chat-history
-  candidate rule no longer checks blind-index tokens.
-- [ ] =ah chat-history search= moved onto the FTS5 store only.
-- [ ] The import path simplified: an imported or indexed session writes its
-  payload and segments only, no blind tokens.
-- [ ] The supported query operators written into the spec for HSS (phrases,
+  candidate rule no longer checks blind-index tokens. — 2026-12-02: =record_candidates= is the segment lookup alone.
+- [x] =ah chat-history search= moved onto the FTS5 store only. — It opens =history.sqlite= (=Fts5HistoryStore=); the SDS8 store answers only in-memory databases, by a bounded scan.
+- [x] The import path simplified: an imported or indexed session writes its
+  payload and segments only, no blind tokens. — 2026-12-02: no tokens are computed for an imported or indexed session.
+- [x] The supported query operators written into the spec for HSS (phrases,
   prefixes, substrings through trigrams, no regular expressions, typo
   tolerance only as suggestions with =vocabulary-trigrams=). Done in the spec
   2026-12-01.
@@ -2985,27 +2985,36 @@ and FSA8's import code are changed only after asking fsa-mgr.
 - test_name: a_daemon_start_never_converts_an_existing_plaintext_database
   file: crates/ah-local-db/tests/sds3_daemon_db_keying.rs
   description: =open_daemon_database= with the key on an existing plaintext database returns =LeftPlaintext=, leaves the file plaintext and serves its rows; an explicitly keyed open of it fails with =PlaintextNotConverted= and leaves the file byte-identical. Control: a new file is created encrypted.
-  status: pending
+  status: passing 2026-12-01 (Linux)
 - test_name: the_gated_conversion_refuses_without_a_valid_escrow_or_a_new_backup_path
   file: crates/ah-local-db/tests/sds30_gated_conversion.rs
   description: The conversion refuses a missing escrow, an escrow inside the database's directory, an escrow holding another key, an existing backup path and a database another process holds open; each time the database is byte-identical afterwards and no backup is left.
-  status: pending
+  status: passing 2026-12-01 (Linux)
 - test_name: the_gated_conversion_writes_a_verified_backup_then_encrypts
   file: crates/ah-local-db/tests/sds30_gated_conversion.rs
   description: With a matching escrow outside the directory, the conversion writes a plaintext backup that passes =integrity_check= and holds every row, then the database is encrypted under the key, holds no plaintext, opens keyed and reads every row; progress reports name each phase in order.
-  status: pending
+  status: passing 2026-12-01 (Linux)
 - test_name: the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it
   file: crates/ah-cli/tests/sds3_daemon_db_keying.rs
   description: =ah server start= with keying on leaves a plaintext =daemon.sqlite= plaintext and serves; =ah server encrypt-database= with the daemon stopped converts it, after which a start serves it keyed.
-  status: pending
+  status: passing 2026-12-01 (Linux)
 - test_name: a_declared_escrow_is_accepted_only_when_committed_published_and_of_this_key
   file: crates/ah-local-db/tests/sds30_gated_conversion.rs
   description: A declared escrow (an age file and its fingerprint) is refused when its fingerprint is another key's, when it is untracked, modified, or committed but on no remote-tracking branch, and when it lies inside the database's directory; committed and pushed to a fixture remote, the conversion runs.
-  status: pending
+  status: passing 2026-12-01 (Linux)
 - test_name: export_key_writes_an_age_secret_that_decrypts_to_the_key
   file: crates/ah-cli/tests/sds30_export_key.rs
   description: ah server export-key encrypts the daemon key to an X25519 and an ssh-ed25519 recipient; each identity decrypts it to the 32 key bytes; the fingerprint file matches; the key appears in neither file nor the output; existing outputs are refused.
-  status: pending
-- test_name: dropped_blind_index_tables_are_gone_after_migration
-  description: A database migrated from one with the blind-index tables holds none of them, and searches through CLI, REST, MCP and =ah chat-history search= answer from FTS5.
-  status: pending
+  status: passing 2026-12-01 (Linux)
+- test_name: a_chat_history_search_finds_a_word_past_the_blind_index_cap
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: A chat-history search on the FTS5 store finds a word that appears only after the blind index's per-session cap of distinct words.
+  status: passing 2026-12-02 (Linux)
+- test_name: opening_the_store_creates_no_blind_index_table
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: Opening daemon.sqlite and the chat-history store leaves none of the retired tables (the frozen migration's empty chat_blind_index is dropped).
+  status: passing 2026-12-02 (Linux)
+- test_name: retired_tables_are_dropped_when_small_and_reported_when_not
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: Small retired tables are dropped; tables over the threshold are kept and reported with a size of at least the threshold.
+  status: passing 2026-12-02 (Linux)
