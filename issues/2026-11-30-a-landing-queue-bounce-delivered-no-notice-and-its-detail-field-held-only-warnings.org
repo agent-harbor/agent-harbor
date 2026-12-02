@@ -97,3 +97,35 @@ Only the reporting of the bounce is at issue here.
    under =landing/agent-harbor/bounces/<b>/<sha>.toml=.
 3. Observe that no notice arrives in the registered session, and that =detail=
    holds the run's trailing warnings rather than its =error:= lines.
+
+* A local clippy run flags a line the gate accepts
+
+Recorded 2026-12-01, while fixing the bounce above, because it briefly led me
+to conclude that =agents= itself was red. It is not.
+
+A Linux clippy run over the three packages the S5 milestone touched
+(=cargo clippy -p <pkg> --all-targets -- -D warnings=, inside the dev shell)
+reported an error in code this branch does not change:
+
+: error: unnecessary closure used with `bool::then`
+:   --> crates/ah-notification-routing/src/sinks/push/mod.rs:273:5
+: error: could not compile `ah-notification-routing` (lib) due to 1 previous error
+
+That file is byte-identical to =origin/agents= (sha256 =e0454ad176ec10f6= on
+both sides), =git diff origin/agents...HEAD= for the crate is empty, the module
+is not =cfg=-gated and the crate has no =[features]= section, so no feature
+combination can account for it. The line arrived on =agents= in =01defe5ff5=.
+
+The landing queue'"'"'s gate does **not** fail on it: at least eight landings
+passed after that commit, the latest being =mq6-reframed-question-ui= as
+=0b63538687e=. So the two lint configurations differ; =agents= is not red.
+
+The likely mechanism: =scripts/nix-env.sh= exports =RUSTC_WORKSPACE_WRAPPER=,
+which makes clippy lint every workspace member in the dependency graph of
+whatever =-p= names, not just that package. A local =cargo clippy -p <crate>=
+inside the dev shell therefore lints strictly more than the gate'"'"'s own
+invocation does, and can fail on a sibling crate the change never touches.
+
+Worth settling, because the asymmetry costs time in both directions: a local
+run that fails where the gate passes invites exactly the wrong conclusion, and
+a gate that lints less than the dev shell can let a lint regression land.

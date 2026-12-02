@@ -197,6 +197,12 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Ask the daemon to launch the session, supervised, and become its
+    /// viewer (`supervision.launch`; Agent Session Supervision §3.2). Linux
+    /// only until milestones M4m and M4w.
+    #[arg(long)]
+    pub supervised: bool,
+
     /// Model to use specifically for Grok agent (overrides --model)
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
@@ -2558,6 +2564,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            supervised: false,
             manager_feed: None,
             grok_model: None,
             muse_model: None,

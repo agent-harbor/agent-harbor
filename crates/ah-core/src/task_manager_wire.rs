@@ -773,6 +773,16 @@ pub struct SessionEventSeqPayload {
 /// record that follows (`ah_rest_api_contract::UsageTimingFold`).
 pub const USAGE_TIMING_CARRIER_SEQ: u64 = 0;
 
+/// The sequence number of a runner-report carrier frame
+/// ([`SessionEventSeqPayload::runner_report_carrier`];
+/// `specs/Agent-Session-Supervision.md` §3.3, operator decision 2026-11-25):
+/// 0, as for the usage-timing carrier and for the same reason. A reader that
+/// predates the usage-timing carrier drops the frame unread; one that has it
+/// and not this carrier cannot decode the event and drops the frame; neither
+/// consumes a sequence number. This daemon stores the report it carries and
+/// never writes, uploads or publishes it.
+pub const RUNNER_REPORT_CARRIER_SEQ: u64 = 0;
+
 impl SessionEventSeqPayload {
     /// The frame that carries `event`'s first-usage time just before it
     /// (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate"): `None`
@@ -784,10 +794,26 @@ impl SessionEventSeqPayload {
             .map(|carrier| Self::new(USAGE_TIMING_CARRIER_SEQ, &carrier))
     }
 
-    /// Whether this frame is a usage-timing carrier
-    /// ([`USAGE_TIMING_CARRIER_SEQ`]).
+    /// Whether this frame is a carrier: a usage-timing carrier
+    /// ([`USAGE_TIMING_CARRIER_SEQ`]) or a runner-report carrier
+    /// ([`RUNNER_REPORT_CARRIER_SEQ`]), which share the number 0. A reader
+    /// tells them apart by the event it decodes.
     pub fn is_usage_timing_carrier(&self) -> bool {
         self.seq == USAGE_TIMING_CARRIER_SEQ
+    }
+
+    /// The carrier of a runner's report (`report_json`, the JSON of
+    /// `ah_domain_types::session_supervision::RunnerReport`) made at
+    /// `timestamp_ms` (`specs/Agent-Session-Supervision.md` §3.3): a
+    /// `SessionEvent::RunnerReport` numbered [`RUNNER_REPORT_CARRIER_SEQ`].
+    pub fn runner_report_carrier(report_json: &str, timestamp_ms: u64) -> Self {
+        Self::new(
+            RUNNER_REPORT_CARRIER_SEQ,
+            &SessionEvent::RunnerReport(ah_rest_api_contract::SessionRunnerReportEvent {
+                report_json: report_json.as_bytes().to_vec(),
+                timestamp: timestamp_ms,
+            }),
+        )
     }
 
     /// Wrap a typed `SessionEvent` with a sequence number.

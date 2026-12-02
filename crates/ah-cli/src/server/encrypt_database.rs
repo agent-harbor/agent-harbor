@@ -24,13 +24,15 @@
 use std::path::PathBuf;
 
 use ah_local_db::daemon_db_conversion::{
-    ConversionProgress, ConversionRequest, PROGRESS_INTERVAL, convert_database, read_key_escrow,
+    ConversionProgress, ConversionRequest, KeyEscrow, PROGRESS_INTERVAL, convert_database,
+    read_key_escrow,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 
 /// Arguments of `ah server encrypt-database`.
 #[derive(Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("escrow").required(true).args(["key_escrow", "key_escrow_declared"])))]
 pub struct EncryptDatabaseArgs {
     /// The plaintext `daemon.sqlite` to convert in place. Required: the
     /// conversion never guesses which database it changes.
@@ -43,9 +45,14 @@ pub struct EncryptDatabaseArgs {
     pub backup: PathBuf,
     /// A file outside the database's directory holding the daemon key (32
     /// raw bytes or 64 hexadecimal characters, as `daemon-db.key`): the key's
-    /// escrow (SDS-AREQ15). Read only.
+    /// escrow (SDS-AREQ15), such as the hub's agenix secret mount. Read only.
     #[arg(long, value_name = "PATH")]
-    pub key_escrow: PathBuf,
+    pub key_escrow: Option<PathBuf>,
+    /// A declared escrow instead (SDS-AREQ15, workstations): the age file
+    /// `ah server export-key` wrote, with its `.fingerprint`, committed and
+    /// pushed in the infra repository's checkout. It is not decrypted.
+    #[arg(long, value_name = "PATH")]
+    pub key_escrow_declared: Option<PathBuf>,
     /// Confirms that no server, recorder or other `ah` process has the
     /// database open. The conversion also refuses when SQLite reports
     /// another connection.
@@ -64,15 +71,24 @@ impl EncryptDatabaseArgs {
             );
         }
         let database = std::path::absolute(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        // SDS-AREQ15 before the key is loaded: a refused escrow loads,
-        // provisions and changes nothing.
-        read_key_escrow(&database, &self.key_escrow)?;
+        let escrow = match (&self.key_escrow, &self.key_escrow_declared) {
+            (Some(file), None) => KeyEscrow::File(file),
+            (None, Some(declared)) => KeyEscrow::Declared(declared),
+            _ => bail!("name exactly one of --key-escrow and --key-escrow-declared"),
+        };
+        // SDS-AREQ15 before the key is loaded, where that is possible: a
+        // refused key file loads, provisions and changes nothing. A declared
+        // escrow names the key by its fingerprint, so it is checked with the
+        // loaded key (by `convert_database`), which its export loaded first.
+        if let KeyEscrow::File(file) = escrow {
+            read_key_escrow(&database, file)?;
+        }
         let key = load_daemon_key(&database).await?;
         let progress = |line: &ConversionProgress| eprintln!("encrypt-database: {line}");
         let request = ConversionRequest {
             database: &database,
             backup: &self.backup,
-            key_escrow: &self.key_escrow,
+            key_escrow: escrow,
             key: &key,
             progress: &progress,
             progress_interval: PROGRESS_INTERVAL,
@@ -94,7 +110,9 @@ impl EncryptDatabaseArgs {
 
 /// The daemon key for `database`, from the host's key storage as the daemon
 /// loads it; a keystore dialog may appear, since a person runs this command.
-async fn load_daemon_key(database: &std::path::Path) -> Result<ah_vault_crypto::SymmetricKey> {
+pub(crate) async fn load_daemon_key(
+    database: &std::path::Path,
+) -> Result<ah_vault_crypto::SymmetricKey> {
     let loader = crate::chat_history_cmd::daemon_database_key_loader_for_opener(database);
     tokio::task::spawn_blocking(move || loader.load_or_provision())
         .await

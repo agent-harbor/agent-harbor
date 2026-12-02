@@ -17,6 +17,20 @@
   kept it as an alias for those clients (2026-11-27), and REST-Service/API.md
   § Extensions names it.
 
+* Progress
+
+  2026-12-01: the internal names are done (manager, 2026-12-01: the operator
+  ruled the old name is fixed; the route and its wire names wait for this
+  issue). The platform's marketplace view model, page, stories and tests and
+  their open-source mirror in =js-libs/platform-contract= no longer say Extra:
+  =ExtensionSku=, =ExtensionCta=, =PublishedExtensionSummary=,
+  =FreeExtensionListing=, =PaidExtensionListing=, =formatExtensionPrice=, the
+  =paid-extensions-section= test id and the page's copy, and the rest-client's
+  =listExtensionCatalog= and =createExtensionCheckout=. Left for this issue: the
+  =/api/v1/catalog/extras= and =/api/v1/orgs/{org}/extras/{sku}/checkout=
+  routes, the =extra-*= SKU ids, and the Rust =ExtraSku= catalog module
+  (=extra_catalog.rs=) that serves them.
+
 * What closes it
 
   In the platform repository: serve =GET /api/v1/catalog/extensions=, move
