@@ -1460,6 +1460,25 @@ async fn stateless_proxy_refuses_a_disk_state_dir() {
         format!("nothing was written to the disk state directory: {written:?}"),
     );
 
+    // A missing state directory under a disk parent is refused before it is
+    // created: the filesystem checked is that of its nearest existing
+    // ancestor, so a refused start creates nothing at all.
+    let missing_parent = disk.path().join("missing-parent");
+    let mut missing = ProxySetup::bare(disk.path());
+    missing.state_dir = missing_parent.join("state");
+    missing.extra_args.push("--stateless".to_string());
+    let output = missing.run_to_exit(STEP_TIMEOUT);
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    log.line(format!("missing under disk: {} {stderr}", output.status));
+    log.check(
+        !output.status.success() && stderr.contains("--stateless"),
+        "a missing state directory under a disk parent is refused",
+    );
+    log.check(
+        !missing_parent.exists(),
+        "the refused start created neither the state directory nor its parent",
+    );
+
     // Control: a tmpfs state directory (/dev/shm is one on Linux).
     let ram = tempfile::tempdir_in("/dev/shm").expect("tmpfs tempdir");
     let on_ram = state_filesystem(ram.path()).expect("statfs");

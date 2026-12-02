@@ -1306,10 +1306,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `--stateless` (FHA-AREQ9 of
   [Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql))
   keeps the proxy's state in RAM only: the state directory must be on a
-  RAM-backed filesystem (tmpfs or ramfs). Before reading or writing anything
-  there, a start with `--stateless` creates the directory if it is missing
-  and refuses one on any other filesystem, naming the directory and what it
-  is on; nothing is written to it. A unit gives such a proxy a tmpfs
+  RAM-backed filesystem (tmpfs or ramfs). Before it creates, reads or writes
+  anything, a start with `--stateless` checks the filesystem of the
+  directory, or of its nearest existing ancestor when the directory is
+  missing, and refuses one that is not RAM-backed, naming the directory and
+  what it is on: a refused start creates and writes nothing. Only then is a
+  missing directory created (and checked again). A unit gives such a proxy a tmpfs
   directory (its `RuntimeDirectory=`, or a `StateDirectory=` on a tmpfs
   mount). The mode is Linux-only. Its CA key comes from the unit's
   credential (`$CREDENTIALS_DIRECTORY`) into RAM; it is never copied from

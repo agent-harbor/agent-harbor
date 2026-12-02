@@ -586,23 +586,46 @@ use crate::cold_cache_loss::COLD_CACHE_LEDGER_FILE;
 /// runs in memory, the file is left exactly as it is for an operator to
 /// inspect, and the failure is logged as an error. The counters restart from
 /// zero in that case, which a Prometheus counter reset represents correctly.
-/// The stateless mode's refusal (FHA-AREQ9): `state_dir`, created when
-/// missing, must be on tmpfs or ramfs before anything is written into it.
+/// The stateless mode's refusal (FHA-AREQ9): `state_dir` must be on tmpfs or
+/// ramfs. The filesystem checked is that of `state_dir` when it exists, else
+/// that of its nearest existing ancestor, before anything is created: a
+/// refused start creates nothing. Only an accepted, missing `state_dir` is
+/// then created, and checked again (a mount point below the ancestor could
+/// place it elsewhere).
 pub fn require_ram_state_dir(state_dir: &Path) -> Result<(), RemoteProxyError> {
     let unchecked = |error| RemoteProxyError::StatelessStateDirUnchecked {
         path: state_dir.to_path_buf(),
         error,
     };
-    std::fs::create_dir_all(state_dir).map_err(unchecked)?;
-    let filesystem = super::stateless::state_filesystem(state_dir).map_err(unchecked)?;
-    if filesystem.is_ram() {
-        Ok(())
-    } else {
+    let refuse = |filesystem: super::stateless::StateFilesystem| {
         Err(RemoteProxyError::StatelessStateDirOnDisk {
             path: state_dir.to_path_buf(),
             filesystem: filesystem.to_string(),
         })
+    };
+    let existing = state_dir
+        .ancestors()
+        .find(|dir| dir.as_os_str().is_empty() || dir.exists())
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            }
+        })
+        .unwrap_or(Path::new("."));
+    let filesystem = super::stateless::state_filesystem(existing).map_err(unchecked)?;
+    if !filesystem.is_ram() {
+        return refuse(filesystem);
     }
+    if existing != state_dir {
+        std::fs::create_dir_all(state_dir).map_err(unchecked)?;
+        let created = super::stateless::state_filesystem(state_dir).map_err(unchecked)?;
+        if !created.is_ram() {
+            return refuse(created);
+        }
+    }
+    Ok(())
 }
 
 fn open_cold_cache_feed(state_dir: &Path) -> Arc<crate::cold_cache_loss::ColdCacheFeed> {
