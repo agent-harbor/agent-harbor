@@ -251,7 +251,8 @@ The two gutters take 4 px each (TDP-24).
 
 - **TDP-36** Landmarks: `header`, the two `aside`s, `main` (centre),
   `footer`/status; the focus order is top bar → left → centre (strip, view,
-  card) → right → status bar; a visible focus ring everywhere (2 px, ≥ 3:1).
+  card) → right → status bar; a visible focus ring everywhere
+  (3 px `--focus-ring-width`, 6 px in large-screen mode, ≥ 3:1).
 - **TDP-37** `Escape` peels one layer: lightbox → popup/menu → open question
   form → a sidebar shown as a narrow-width overlay (TOP-69 in
   [top-bar.md](top-bar.md); closing it leaves the saved open/closed choice

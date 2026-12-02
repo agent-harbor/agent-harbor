@@ -3185,3 +3185,9 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(=llm-api-proxy) & binary(=relay_traffic_report) & test(=the_remote_traffic_report_reuses_one_connection)'
 slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
+
+# granted_intent_reaches_viewer_m9h starts a hub and a daemon process and waits
+# for the daemon's answer, which the server bounds at 30 s.
+[[profile.default.overrides]]
+filter = 'binary(=granted_intent_reaches_viewer_m9h)'
+slow-timeout = { period = "120s", terminate-after = 4 }

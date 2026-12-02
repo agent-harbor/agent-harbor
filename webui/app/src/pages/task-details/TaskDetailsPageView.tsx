@@ -148,7 +148,7 @@ function ExportButton(props: {
       disabled={props.disabled}
       type="button"
       title={props.title}
-      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
+      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-ring disabled:cursor-not-allowed disabled:opacity-50"
       data-testid={props.testId}
     >
       <Show
@@ -900,7 +900,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       >
         <button
           type="button"
-          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-ring focus-visible:ring-inset "
           title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
@@ -1230,7 +1230,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         type="button"
                         onClick={() => setShowTaskProgress(!showTaskProgress())}
                         aria-expanded={showTaskProgress()}
-                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-ring"
                         title={`${progress().text}${
                           progress().current ? ` · now ${progress().current}` : ''
                         } — milestones and sessions`}
