@@ -70,6 +70,11 @@ in
       // {
         nativeBuildInputs = (args.nativeBuildInputs or [ ]) ++ [ perl ];
       }
+      # SQLite's global memory statistics off, as .cargo/config.toml's [env]
+      # sets for cargo builds (see there).
+      // lib.optionalAttrs (!(args ? LIBSQLITE3_FLAGS)) {
+        LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0";
+      }
       //
         lib.optionalAttrs (releaseCodegenUnits != null && !(args ? CARGO_PROFILE_RELEASE_CODEGEN_UNITS))
           {

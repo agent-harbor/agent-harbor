@@ -5348,4 +5348,61 @@ mod tests {
         assert_eq!(PoolConfig::default().connect_timeout, 30);
         assert_eq!(SQLITE_READ_POOL_ACQUIRE_TIMEOUT, Duration::from_secs(10));
     }
+
+    /// SQLite's global memory statistics are off (`SQLITE_DEFAULT_MEMSTATUS=0`,
+    /// set through `LIBSQLITE3_FLAGS` in `.cargo/config.toml` and the Nix
+    /// Rust builder). With them on, every `sqlite3_malloc` and `sqlite3_free`
+    /// takes the global `SQLITE_MUTEX_STATIC_MEM`: 39% of a recorded daemon's
+    /// atomic operations and a contention point natively. Nothing in Agent
+    /// Harbor reads the statistics (`sqlite3_memory_used`, the heap limits).
+    ///
+    /// The compile options are written to the test log (and to the file
+    /// `AH_SQLITE_COMPILE_OPTIONS_OUT` names), so a build's options can be
+    /// compared with another's.
+    #[tokio::test]
+    async fn sqlite_is_built_without_global_memory_statistics() {
+        let mut log = TestLog::new("sqlite_is_built_without_global_memory_statistics");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open an in-memory database");
+        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+            .execute(&pool)
+            .await
+            .expect("create a table");
+        for index in 0..200 {
+            sqlx::query("INSERT INTO t (body) VALUES (?)")
+                .bind("x".repeat(index * 10))
+                .execute(&pool)
+                .await
+                .expect("insert a row");
+        }
+        let options: Vec<String> = sqlx::query_scalar("PRAGMA compile_options")
+            .fetch_all(&pool)
+            .await
+            .expect("read the compile options");
+        let listing = options.join("\n");
+        writeln!(log.file, "{listing}").expect("write the compile options to the test log");
+        if let Ok(out) = std::env::var("AH_SQLITE_COMPILE_OPTIONS_OUT") {
+            std::fs::write(&out, format!("{listing}\n")).expect("write the compile options");
+        }
+        // SAFETY: sqlite3_memory_used reads a counter; it has no preconditions.
+        let used = unsafe { libsqlite3_sys::sqlite3_memory_used() };
+        writeln!(log.file, "sqlite3_memory_used={used}").expect("write to the test log");
+        pool.close().await;
+
+        assert!(
+            options.iter().any(|option| option == "DEFAULT_MEMSTATUS=0"),
+            "SQLite must be built with SQLITE_DEFAULT_MEMSTATUS=0; compile options: {options:?} \
+             (log: {})",
+            log.path.display()
+        );
+        assert_eq!(
+            used,
+            0,
+            "with the memory statistics off, sqlite3_memory_used stays 0 after queries (log: {})",
+            log.path.display()
+        );
+    }
 }

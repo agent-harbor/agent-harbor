@@ -405,6 +405,8 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
   On PostgreSQL the same statement is the row or advisory lock that serializes the operation under READ COMMITTED. A test for each such path holds the SQLite writer lock on a file-backed WAL database and requires the operation to wait and succeed. Example: `team_mutations_write_first_and_wait_for_a_concurrent_sqlite_writer`.
 
+- **SQLite keeps no global memory statistics.** The bundled SQLite (SQLCipher, through `libsqlite3-sys`) is built with `SQLITE_DEFAULT_MEMSTATUS=0`. `LIBSQLITE3_FLAGS` carries it, in `.cargo/config.toml`'s `[env]` for cargo builds and in `nix/workspace-rust-platform.nix` for the Nix builds. With the statistics on, every `sqlite3_malloc` and `sqlite3_free` in the process takes one global mutex (`SQLITE_MUTEX_STATIC_MEM`). That mutex is a contention point between connections, and under a recorder it accounted for 39 % of a daemon's atomic operations (59 % in a release build). The cost is that `sqlite3_memory_used`, `sqlite3_memory_highwater`, the `SQLITE_STATUS_MEMORY_USED` status, and the soft and hard heap limits (`sqlite3_soft_heap_limit64`, `PRAGMA soft_heap_limit`/`hard_heap_limit`) no longer track anything. Nothing in Agent Harbor uses them, and nothing may start to without turning the statistics back on. Test: `ah-local-db` `connection::tests::sqlite_is_built_without_global_memory_statistics`.
+
 ### Security and Privacy
 
 - Secrets are never stored in plain text in this DB. Authentication with remote services uses OS‑level keychains or scoped token stores managed by the CLI and/or OS keychain helpers.

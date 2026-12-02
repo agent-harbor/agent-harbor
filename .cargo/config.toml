@@ -1,5 +1,16 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+[env]
+# SQLite's global memory statistics off (`SQLITE_DEFAULT_MEMSTATUS=0`):
+# with them on, every sqlite3_malloc and sqlite3_free takes the global
+# SQLITE_MUTEX_STATIC_MEM, a contention point natively and most of a recorded
+# daemon's atomic operations. `libsqlite3-sys` adds LIBSQLITE3_FLAGS to its
+# bundled build's own -D flags. Nothing reads the statistics
+# (sqlite3_memory_used, the heap limits). nix/workspace-rust-platform.nix sets
+# the same for the Nix builds. Test: ah-local-db
+# `connection::tests::sqlite_is_built_without_global_memory_statistics`.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
 [build]
 rustflags = ["--check-cfg=cfg(stackable_hooks_internal_export)"]
