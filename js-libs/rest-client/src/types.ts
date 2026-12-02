@@ -11854,6 +11854,121 @@ export interface SessionWatchHandlers {
 }
 
 // =============================================================================
+// Session lifecycle feed (specs/REST-Service/API.md § Session Lifecycle Feed,
+// Federated-Remote-Daemon M2; mirrors crates/ah-rest-api-contract/src/
+// session_lifecycle.rs). `GET /api/v1/session-lifecycle/events[?after=<cursor>]`
+// (SSE): `lifecycle` frames with the cursor as their `id`, `resync` when the
+// cursor cannot be replayed (rebuild from `GET /api/v1/sessions`, keep reading),
+// `caught_up` after the replay. A server with no journal answers 501.
+// =============================================================================
+
+/** The SSE event name of a lifecycle change. */
+export const SESSION_LIFECYCLE_EVENT = 'lifecycle';
+/** The SSE event name of a resync request. */
+export const SESSION_LIFECYCLE_RESYNC_EVENT = 'resync';
+/** The SSE event name of the end of a replay. */
+export const SESSION_LIFECYCLE_CAUGHT_UP_EVENT = 'caught_up';
+
+/** What happened to a session. `session_completed` covers every terminal status. */
+export type SessionLifecycleKind =
+  | 'session_created'
+  | 'session_status_changed'
+  | 'session_completed'
+  | 'session_removed';
+
+/**
+ * A `lifecycle` frame's `data`: the session's coarse state after the change.
+ * A `session_status_changed` whose `previousStatus` equals `status` is an
+ * executor change, not a status change.
+ */
+export interface SessionLifecycleEvent {
+  kind: SessionLifecycleKind;
+  sessionId: string;
+  /** The status after the change (for a removal, the last one known). */
+  status: SessionStatus;
+  /** Absent for a new session. */
+  previousStatus?: SessionStatus;
+  /** The agent software (`claude`, `codex`, ...). */
+  agent?: string;
+  /** The repository URL, without credentials. */
+  repo?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  endedAt?: string;
+  /** The enrolled executor the session runs on; absent when server-resident, unplaced or removed. */
+  executor?: string;
+  /** The front-end the session was started from; a server that predates it omits it (`unknown`). */
+  originFrontEnd?: OriginFrontEnd;
+  /** The machine the session runs on (FES-M2), when known. */
+  host?: string;
+  /** The prompt's first line, at most 160 characters (FES-M2); absent when withheld or empty. */
+  title?: string;
+  description?: string;
+  handle?: SessionHandle;
+  branch?: string;
+  /** The fields the session's machine withholds. */
+  withheld?: string[];
+  /** When the server recorded the change. */
+  at: string;
+}
+
+/** Why the server asks the follower to rebuild its view from the session list. */
+export type SessionLifecycleResyncReason =
+  | 'no_cursor'
+  | 'invalid_cursor'
+  | 'unknown_epoch'
+  | 'cursor_expired'
+  | 'lagged';
+
+/** `resync`: list the sessions, then continue with the changes after `cursor`. */
+export interface SessionLifecycleResync {
+  cursor: string;
+  reason: SessionLifecycleResyncReason;
+}
+
+/** `caught_up`: the replay after the follower's cursor is complete. */
+export interface SessionLifecycleCaughtUp {
+  cursor: string;
+  replayed: number;
+}
+
+/**
+ * Why a lifecycle subscription ended. The subscription is closed when it is
+ * reported; the caller reopens it with `after: subscription.cursor()`.
+ * - `unavailable`: the server keeps no journal (501); polling is the fallback.
+ * - `refused`: another non-2xx answer (401, 403, 404, 5xx).
+ * - `network`: the connection could not be made and no status could be read.
+ * - `closed`: an open stream dropped.
+ */
+export type SessionLifecycleFailure =
+  | { kind: 'unavailable'; status: 501 }
+  | { kind: 'refused'; status: number }
+  | { kind: 'network' }
+  | { kind: 'closed' };
+
+/** What a lifecycle subscription reports. */
+export interface SessionLifecycleHandlers {
+  /** The stream is open. */
+  onOpen?: () => void;
+  /** A change, with its cursor (the frame's `id`). */
+  onLifecycle: (event: SessionLifecycleEvent, cursor: string) => void;
+  /** The cursor could not be replayed: rebuild from `GET /api/v1/sessions`. */
+  onResync: (frame: SessionLifecycleResync) => void;
+  /** The replay is over; later frames are live. */
+  onCaughtUp?: (frame: SessionLifecycleCaughtUp) => void;
+  /** The subscription ended (it is closed); reported once. */
+  onError: (failure: SessionLifecycleFailure) => void;
+}
+
+/** An open lifecycle subscription. */
+export interface SessionLifecycleSubscription {
+  /** Stop reading; nothing is reported after it. */
+  close(): void;
+  /** The cursor to resume from: the last frame's id, or the last `resync`/`caught_up` cursor. */
+  cursor(): string | undefined;
+}
+
+// =============================================================================
 // Context breakdown (specs/REST-Service/API.md § Context Breakdown;
 // specs/LLM-Request-Capture.md LRC-AREQ4; specs/WebUI-PRD.md WPAR-AREQ2)
 // Mirrors crates/ah-rest-api-contract/src/context_breakdown.rs and the
