@@ -92,6 +92,8 @@ export interface AppShellViewProps {
 function ShellRings(props: {
   services: CallsServices;
   answeredCalls?: AnsweredCallServices | undefined;
+  /** The shell's bottom band, where the collapsed call bar goes. */
+  band?: () => HTMLElement | undefined;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
@@ -111,6 +113,7 @@ function ShellRings(props: {
           <ActiveCall
             answered={call}
             services={props.answeredCalls!}
+            barMount={props.band}
             onDismiss={() => setActive(undefined)}
           />
         )}
@@ -149,6 +152,9 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   // The calls' services, likewise once: one ring stream per tab.
   const calls = untrack(() => props.calls);
   const answeredCalls = untrack(() => props.answeredCalls);
+  // The bottom band's element: the collapsed call bar is portalled into it,
+  // so it is a row above the status bar on every page (WCALL-AREQ4).
+  const [band, setBand] = createSignal<HTMLElement | undefined>();
   // The user's choice per sidebar, the same on every page (TOP-66): read again
   // whenever a page of the shell's bar opens, since a page with its own bar
   // (task, home, conversation) may have changed it meanwhile.
@@ -238,6 +244,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   return (
     <ShellSidePanelContext.Provider value={host}>
       <AppFrame
+        band={<div ref={setBand} class="shrink-0" data-testid="app-shell-band" />}
         navbar={
           <Show when={shellBar()}>
             <Navbar
@@ -289,6 +296,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
           <ShellRings
             services={services()}
             answeredCalls={answeredCalls}
+            band={band}
             onCallAnswered={props.onCallAnswered}
           />
         )}

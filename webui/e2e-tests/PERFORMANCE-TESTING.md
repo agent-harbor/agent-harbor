@@ -220,26 +220,23 @@ events did not arrive fails, whatever the memory figures say.
 
 ### SSE Latency Measurement
 
-SSE latency is measured by observing DOM mutations after SSE events:
+SSE latency is the time from the server sending one identified event to the page showing
+that event:
 
-```typescript
-const latency = await page.evaluate(() => {
-  return new Promise(resolve => {
-    const startTime = performance.now();
+1. The test starts a session whose mock scenario emits, after the page has loaded and
+   subscribed, a log event carrying a marker unique to the run (for example
+   `perf-sse-<uuid>`). The mock server records the wall-clock time at which it wrote that
+   event's frame to the stream.
+2. In the page, a `MutationObserver` on the task feed stops the clock when an element whose
+   text contains the marker is in the DOM, taking `Date.now()`. Mutations that do not add
+   the marker (a draft row, a status tick) do not stop it.
+3. The latency is the page time minus the server's send time. Both clocks are the same
+   host's.
 
-    const observer = new MutationObserver(() => {
-      const endTime = performance.now();
-      observer.disconnect();
-      resolve(endTime - startTime);
-    });
-
-    const taskFeed = document.querySelector('[data-testid="task-feed"]');
-    if (taskFeed) {
-      observer.observe(taskFeed, { childList: true, subtree: true });
-    }
-  });
-});
-```
+The test fails when the marked event is not rendered within its deadline (2 s), when the
+latency is 300 ms or more, or when no session could be started. It never skips: a run that
+measured nothing is a failure, not a pass. The marker, both timestamps and the latency are
+logged as the test's evidence.
 
 ## Running Performance Tests
 
