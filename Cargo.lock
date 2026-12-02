@@ -3197,6 +3197,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "log",
+ "regex",
  "rusqlite",
  "semver 1.0.28",
  "serde",

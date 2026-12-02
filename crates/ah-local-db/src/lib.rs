@@ -56,6 +56,7 @@ pub mod group_commit;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
+pub mod hub_migrate;
 pub mod image_gc_reconciliation;
 pub mod imported_sessions;
 pub mod inbound_email_nonces;

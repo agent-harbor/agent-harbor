@@ -126,6 +126,10 @@ libc = { workspace = true }
 # (`ConnectOptions::log_statements` takes a `log::LevelFilter`) to prove the
 # keying helpers still turn it off.
 log = { workspace = true }
+# FHA-M5 (`tests/hub_migrate.rs`): the fixture generator reads PostgreSQL CHECK
+# definitions to write rows that satisfy them. Already in the lockfile through
+# other crates.
+regex = "1"
 # SDS2: the cookie importer and the agent adapters open their databases through
 # rusqlite; `tests/sqlcipher_compat.rs` proves those unkeyed connections still
 # behave as plain SQLite on the SQLCipher engine.
