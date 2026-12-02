@@ -1,0 +1,43 @@
+#+TITLE: A landing-queue bounce never reached the registered tmux window of a session on another host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the landing queue (gate host macbook-2012), branch =hub-ha-nixos= of a session on nixos-ci-bare-002 (FHA-M6, hub-ha-nixos)
+  :area: =scripts/land_queue.py= (notice delivery: =--remote-notify=, the manager copy), the gate host's queue configuration
+  :related: metacraft-dev-guidelines =policies/agents-landing-queue.md= §5.1 (notices); agent-harbor =AGENTS.md= § "Landing on =agents=" ("A conflict or a red gate comes back to your session as a bounce message")
+  :END:
+
+* Observed
+
+  - 2026-12-01T14:17:36Z: =hub-ha-nixos= registered from nixos-ci-bare-002 with
+    =--session nixos-ci-bare-002:hub-ha-nixos@hub-ha --manager nixos-ci-bare-003:hub-ha@agent-upgrades --hub macbook-2012 --unverified=
+    (the hub knows neither handle). =register= warned that the session "is a
+    tmux window on this host, so the queue's notices reach it only through its
+    --remote-notify route (fleet-campaign send), not the hub".
+  - The window exists under exactly that name on nixos-ci-bare-002
+    (=tmux display -p -t $TMUX_PANE '#S:#I:#W'= prints =ai:59:hub-ha-nixos@hub-ha=).
+  - 2026-12-01T14:19:39Z: the queue bounced =dc60952028ce= with a conflict
+    (=landing/agent-harbor/bounces/hub-ha-nixos/dc60952028ce90fedaff5c0abf9424654e619b37.toml=
+    in the record store: =reason = "conflict"=, tried against =4721a8130353=).
+  - No notice arrived in the session's window, and the manager did not mention
+    receiving the copy. The session learnt of the bounce about three hours
+    later, only by running =land_queue.py status --branch hub-ha-nixos=.
+  - The bounce record names the session and the manager but holds no
+    delivery outcome, so the store cannot show whether delivery was attempted.
+
+* Expected
+
+  As =AGENTS.md= states: a conflict "comes back to your session as a bounce
+  message", and the manager handle "gets a copy of any notice the session
+  certainly missed". When the gate cannot reach a window (no
+  =--remote-notify= route for that host, or a failed send), the manager copy
+  should go out, and the bounce record should say whether and how each notice
+  was delivered.
+
+* Not investigated
+
+  The gate host's journal (=journalctl --user -u agent-harbor-land-queue.service=
+  on macbook-2012) was not read from nixos-ci-bare-002; it should show whether
+  a send to the window was attempted and how it failed.

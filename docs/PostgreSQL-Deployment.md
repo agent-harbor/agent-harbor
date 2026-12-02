@@ -370,6 +370,109 @@ pg_basebackup -D /backup/path -Ft -z -P
 - Encrypt backup files at rest using AES-256
 - Store encryption keys in a secure key management system
 
+## Moving a hub from SQLite to PostgreSQL
+
+A hub that runs on SQLite (`daemon.sqlite`, SQLCipher-encrypted) moves to
+PostgreSQL with `ah server db migrate`
+([specs/CLI/server.md](../specs/CLI/server.md#ah-server-db-migrate)). The
+cutover is one planned stop. Its length is the deployment's own bound, set by
+a rehearsal on a copy (FHA-AREQ5): if the rehearsal exceeds the bound, the
+cutover does not run.
+
+### What the tool guarantees
+
+- It opens the SQLite file the way the server does, with the daemon key from
+  the keychain or the key file beside the database. A wrong or missing key
+  stops it before PostgreSQL is touched.
+- It refuses before writing anything, naming each problem: a table or column
+  it has no rule for, a type it cannot convert, rows in a table PostgreSQL
+  does not have, rows that reference missing parents. `--accept-unmigrated`
+  names tables whose rows are left behind knowingly.
+- It copies by primary key and content hash, deletes what the source no longer
+  has, moves serial sequences past the copied ids, and with `--verify`
+  compares every table's count and content hash on both sides.
+- A run that stops is resumed by running it again.
+
+### What the devices send while the hub is stopped
+
+The cutover stops the hub; the devices keep working. What each device sends
+its hub waits on the device and goes when the hub is back. Set
+`[hub] cutover-buffer` ([specs/Configuration.md](../specs/Configuration.md))
+on the devices to at least the cutover bound.
+
+| Stream                                                             | Where it waits while the hub is stopped                                      | Its bound, and past it                                                                                                                                                                                     | Class          |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| Recording frames, and the session events the hub derives from them | the session's `events.ahr` on the device, and the uploader's queue in memory | none while the daemon runs: network errors and `5xx` are retried without a limit; `401`/`403`/`404` are retried for `cutover-buffer`, then the session's upload stops visibly (an `upload-stopped` marker) | (a) durable    |
+| Session import (`ah session import --upload`)                      | the agents' native session files and the import's per-file state             | none: the next run uploads what the stopped one did not                                                                                                                                                    | (a) durable    |
+| Account limits from the device's daemon                            | the daemon's database, sent past an acknowledged cursor                      | none: re-sent when the hub is back                                                                                                                                                                         | (a) durable    |
+| Account-limit observations from an LLM proxy                       | a bounded buffer in the proxy's memory                                       | snapshots of limit windows: the next response observes them again                                                                                                                                          | (c) refreshing |
+| Usage records from an LLM proxy                                    | the proxy's backlog, kept in a file across restarts                          | 32,768 records or 32 MiB (about seven hours at a measured rate); past it the oldest are dropped and counted, and the device falls back to the agent's transcript, marked partial                           | (b) bounded    |
+
+Class (c) streams carry the latest state of something the sender observes
+again on its own, so a stop delays their freshness and loses nothing that
+matters after it. One gap remains in class (a): a device daemon restarted
+while the hub is stopped does not re-send the frames between the last
+acknowledged one and the restart, which stay in `events.ahr` on the device;
+avoid restarting device daemons during the cutover (tracked as an issue).
+Breakage reports go to the maintainers' ingest endpoint, not the hub, and a
+cutover does not touch them.
+
+### The rehearsal (on a copy, never on the production database)
+
+Each deployment runs this on a copy of its own database, on a bench host it
+has agreed for the purpose, before its cutover.
+
+1. **Copy a backup to the bench host.** Use the hub's latest consistent backup
+   (`ah server backup-database` output, or the hourly snapshot). An encrypted
+   backup needs the production daemon key: copy the key file beside the copy,
+   mode 0600, owned by the account that runs the tool, to the agreed bench host
+   only, and delete it together with the copy when the rehearsal ends. Nothing
+   else of production goes to the bench host.
+2. **Full copy, while the source "serves".** Into an empty PostgreSQL database
+   on the bench:
+
+   ```bash
+   PGPASSWORD=... ah server db migrate --from /bench/daemon.sqlite \
+     --to 'postgres://hub@bench-db:5432/hub?sslmode=verify-full&sslrootcert=/bench/ca.crt' \
+     --verify --json > full-copy.json
+   ```
+
+   Record the per-table times (`tables[].elapsed_ms`).
+
+3. **An hour of synthetic writes.** Start a hub on the bench copy (SQLite) and
+   drive it with the hot-path harness (`bench/hub-hot-paths/`) for an hour, so
+   the copy diverges as production would between the backup and the cutover.
+4. **The cutover, measured.** Note the watermark (the instant the full copy's
+   source was taken), stop the bench hub, and time the step from the stop to a
+   healthy hub on PostgreSQL:
+
+   ```bash
+   ah server db migrate --from /bench/daemon.sqlite --to '<url>' \
+     --delta-since <watermark> --verify --json > delta.json
+   # then start the hub with AH_HUB_POSTGRES_URL and wait for /api/v1/healthz
+   ```
+
+   The stop-to-healthy time, with the per-table times of `delta.json`, is the
+   measured cutover length. With the default rule (a full comparison) every
+   table is read on both sides, so the delta scales with the database's size,
+   not with the hour's writes. FHA-M2 drops the legacy history tables first,
+   which shrinks a production database by about 41 GB.
+
+5. **The rollback.** Write to the PostgreSQL hub for a few minutes, stop it,
+   then copy back into a copy of the SQLite file kept from step 4 and start
+   the hub on SQLite:
+
+   ```bash
+   ah server db migrate --reverse --from /bench/daemon.sqlite.rollback --to '<url>' --verify
+   ```
+
+6. **Clean up.** Delete the database copies, the key file and the bench
+   PostgreSQL database.
+
+The deployment's cutover runs steps 2 and 4 against production, with the
+bound the rehearsal measured. It keeps the SQLite files, read-only, for the
+rollback window it has chosen.
+
 ## Encryption at rest
 
 **Recommended for high-availability setups: PostgreSQL without

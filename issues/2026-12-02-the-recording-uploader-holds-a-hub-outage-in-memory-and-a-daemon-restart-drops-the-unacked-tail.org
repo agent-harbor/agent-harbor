@@ -1,0 +1,61 @@
+#+TITLE: The recording uploader holds a hub outage in memory, and a daemon restart during it never sends the unacknowledged tail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: code reading on =agents= (=4721a813035=), FHA-M5 (hub-ha-nixos), while classifying what a device sends its hub during a cutover
+  :area: =crates/ah-server/src/uploader.rs= (=AhrUploader=), =crates/ah-server/src/recorder.rs= (=enqueue_upstream=), =crates/ah-rest-server/src/ahr_events.rs= (=events.ahr=)
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M5; must land before any production cutover, FHA-AREQ5)
+  :related: [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 10 (FHA-AREQ5: a cutover stop of the deployment's bound loses nothing); plan =milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org= FHA-M5 (the daemon upload buffer); =docs/PostgreSQL-Deployment.md= "What the devices send while the hub is stopped"
+  :END:
+
+* Observed
+
+  1. *Unbounded memory.* =AhrUploader= keeps every frame the hub has not
+     acknowledged in a per-session =VecDeque= (=SessionUploadState::pending=),
+     fed by an unbounded channel. While the hub is away it retries without a
+     limit, so the queue grows with the outage, bounded only by the host's
+     memory.
+  2. *No replay after a restart.* After a daemon restart nothing re-sends the
+     frames between the last acknowledged sequence number (=<events.ahr>.uploaded=)
+     and the restart. =ensure_session_loaded= restores only the acknowledged
+     offset; the only reader of =events.ahr= for upload is the switch-os flusher
+     and the in-VM SC8 path. The frames stay in =events.ahr= on the device but
+     never reach the hub. The module documentation ("so the daemon can resume
+     from the last acknowledged offset on restart") promises more than the code
+     does.
+  3. *No one-to-one map from the file to the upload.* The recorder uploads a
+     fresh record per =SessionEventSeq= (=enqueue_upstream=: its own timestamp,
+     the producer's sequence number), and a legacy frame writes two events to
+     =events.ahr= under one sequence number while uploading only the first.
+     So a replay from =events.ahr= cannot rebuild the uploaded frames by
+     position; it needs the sequence number of every record (or a per-record
+     marker of what was uploaded).
+
+* Expected
+
+  - A stated memory bound for the queue: past it the frames are dropped from
+    memory and refilled from =events.ahr= at the acknowledged offset when the
+    hub answers, with nothing lost.
+  - After a daemon restart, the unacknowledged tail is re-sent from
+    =events.ahr=, as the module documentation already says.
+  - Both rest on one mechanism, replaying =events.ahr= from the acknowledged
+    sequence number, which needs the file-to-upload map of item 3.
+
+* Follow-up: showing a stopped upload
+
+  An =upload-stopped= marker (=<events.ahr>.upload-stopped=, read with
+  =ah_server::uploader::upload_stopped=) is shown by =ah session status= and
+  the TUI's session row. FHA-M5 ships the durable marker, the error log and
+  =upload_stopped()=; nothing displays it yet (hub-ha, 2026-12-02).
+
+* Why not fixed in FHA-M5's first commits
+
+  hub-ha asked for the memory bound in FHA-M5 only if it was a small change.
+  It is not, and hub-ha planned it as an FHA-M5 item of its own, after the
+  milestone's current commits and before any production cutover: the replay needs the sequence map of item 3, and a recorder
+  change. FHA-M5 fixed the refusal handling (=401/403/404= retried for
+  =[hub] cutover-buffer=, a visible stop past it) and documents the restart
+  gap in the deployment guide ("avoid restarting device daemons during the
+  cutover").
