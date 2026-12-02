@@ -13,10 +13,14 @@ import { expect, userEvent, within } from 'storybook/test';
 import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
 
 import {
+  CITED_SPEC_DIFF,
+  CITED_SPEC_PATH,
   STAND_IN_MANAGER_SESSION,
   manyFeedbackRequests,
   passedOnQuestionExample,
   reframedQuestionExamples,
+  reframedQuestionWithLinksExample,
+  relatedOptionsExample,
   richQuestionExamples,
 } from '../fixtures/feedback';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
@@ -386,5 +390,113 @@ export const ManagerComposing: Story = {
       { ...base, feedback: [original!] },
       { managerComposing: { [original!.id]: STAND_IN_MANAGER_SESSION } },
     );
+  },
+};
+
+// ── Related options (specs/Agent-Feedback.md § "Related options"; feedback.md § 9) ──
+
+/** The page with one related-options request open. */
+function relatedPage(kind: 'tree' | 'matrix') {
+  const base = defaultTaskDetailsFixture();
+  const question = relatedOptionsExample(kind, base.session.id);
+  return page({ ...base, feedback: [question] }, { openFeedbackId: question.id });
+}
+
+/**
+ * A two-question tree with a follow-up: **Store** appears once **Scope** is
+ * answered; with *Per run* chosen, *On the hub* looks unavailable with its
+ * reason and a **Choose Scope: Fleet-wide** link, which makes that choice;
+ * choosing *On the hub* then reveals **Reset**, one level deeper.
+ */
+export const RelatedOptionsTree: Story = {
+  render: () => relatedPage('tree'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Per run' }));
+    const hub = await canvas.findByRole('radio', { name: 'On the hub' });
+    await expect(hub.getAttribute('aria-disabled')).toBe('true');
+    await expect(canvas.queryByRole('group', { name: /Reset/ })).toBeNull();
+    await userEvent.click(await canvas.findByRole('button', { name: 'Choose Scope: Fleet-wide' }));
+    await expect(hub.getAttribute('aria-disabled')).toBeNull();
+    await userEvent.click(hub);
+    await expect(await canvas.findByRole('group', { name: /Reset/ })).toBeVisible();
+  },
+};
+
+/**
+ * Two questions in which every option of the second requires options of the
+ * first, drawn as a grid: each cell one choice of both ("SQLite × On the
+ * laptop"), the cells that cannot be chosen greyed out, and the arrow keys
+ * skipping them. The grid is drawn only where it fits the form, which needs
+ * a real layout, so its behaviour is asserted by the component tests
+ * (`RelatedOptionsForm.test.tsx`) rather than by a play function. The story
+ * pins a 1280 px viewport, well above the 600 px floor, so it draws the grid
+ * rather than the two questions in order.
+ */
+export const RelatedOptionsMatrix: Story = {
+  parameters: {
+    viewport: {
+      options: { w1280: { name: '1280 px', styles: { width: '1280px', height: '900px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w1280' } },
+  render: () => relatedPage('matrix'),
+};
+
+/**
+ * A choice cleared by an earlier change: *In the RunSpec* needed *Scope: Per
+ * run*, so choosing *Fleet-wide* cleared it, and **Store** says "Cleared:
+ * needs Scope: Per run" with **Undo** until the next change.
+ */
+export const RelatedOptionsClearedUndo: Story = {
+  render: () => relatedPage('tree'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Per run' }));
+    await userEvent.click(await canvas.findByRole('radio', { name: 'In the RunSpec' }));
+    await userEvent.click(await canvas.findByRole('radio', { name: 'Fleet-wide' }));
+    await expect(await canvas.findByTestId('related-cleared')).toHaveTextContent(
+      'Cleared: needs Scope: Per run',
+    );
+    await expect(await canvas.findByTestId('related-undo')).toBeVisible();
+  },
+};
+
+/**
+ * The matrix's two questions at phone width (390 px): below 600 px the grid
+ * is never drawn, and the two questions are asked in order.
+ */
+export const RelatedOptionsPhoneWidth: Story = {
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' } },
+  render: () => relatedPage('matrix'),
+};
+
+/**
+ * A reframed question with links and citations: each option's description
+ * shows its links beside it. `specs/Auth.md:12` resolves in the asking
+ * session's workspace and opens in the files sidebar, the RFC opens in a new
+ * tab, and `docs/sessions-ttl.md`, which the workspace does not hold, stays
+ * plain text. The path lookups are the stand-in's (see
+ * `reframedQuestionWithLinksExample`).
+ */
+export const ReframedQuestionWithLinks: Story = {
+  render: () => {
+    const base = agentsTaskDetailsFixture(2);
+    const fixture: TaskDetailsFixture = {
+      ...base,
+      fileDiffs: { ...base.fileDiffs, [CITED_SPEC_PATH]: CITED_SPEC_DIFF },
+      feedback: reframedQuestionWithLinksExample(base.session.id),
+    };
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const file = await canvas.findByTestId('activity-file-link');
+    await expect(file).toHaveTextContent(`${CITED_SPEC_PATH}:12`);
+    const url = await canvas.findByTestId('activity-url-link');
+    await expect(url.getAttribute('target')).toBe('_blank');
+    await expect(url.getAttribute('rel')).toBe('noopener noreferrer');
+    await expect(canvas.queryByRole('button', { name: 'docs/sessions-ttl.md' })).toBeNull();
   },
 };

@@ -161,9 +161,9 @@
    :END:
 
 *** Deliverables
-    - [ ] Agent-Feedback.md § Related options.
-    - [ ] The server's =requires= check at create and at respond.
-    - [ ] The WebUI rendering (tree, matrix, disabled with the reason), its stories
+    - [x] Agent-Feedback.md § Related options.
+    - [x] The server's =requires= check at create and at respond.
+    - [x] The WebUI rendering (tree, matrix, disabled with the reason), its stories
           and component tests; the CLI's numbered form.
 
 *** Verification
