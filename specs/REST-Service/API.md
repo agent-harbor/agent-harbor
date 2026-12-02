@@ -5442,6 +5442,18 @@ gate stayed held. From now on:
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
 
+_Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
+session-driving findings): one answer payload._ This route answered a
+feedback request (a numeric `{requestId}`) with the task route's keys,
+`selectedOptions` and `confirmed`, and a parked question with `optionIds`
+and `confirm`. A client had to know which kind of request it held. From
+now on:
+
+- `response` is one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
+  `{ "confirm": true | false }`, whatever the request is.
+- The feedback route's spellings, `selectedOptions` and `confirmed`, are
+  still accepted on either kind of request, as aliases.
+
 ##### UI actions on a session's files
 
 ☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
